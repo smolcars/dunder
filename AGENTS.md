@@ -30,9 +30,18 @@ There is no code yet. When the Cargo workspace is created, add the build, test a
 - SQLite for storage, with a new schema.
 - Admin dashboard in SolidJS, built to static files.
 
-The HTTP framework and SQLite crate are not chosen yet; see TODO.md.
+Storage uses `rusqlite` with bundled SQLite. Config is one JSON file. For anything else, first check whether a crate already in the dependency tree does the job.
+
+## Testing
+
+The aim is correctness, not a coverage number.
+
+- Write a unit test only when it covers something important: money maths, state transitions, parsing of untrusted input, a bug that was found. Do not write tests for the sake of having them.
+- End-to-end scenarios against real lnd nodes are the most valuable tests here. Keep them few. Each scenario covers the correct case and a bad case: an attempt to steal money or to exploit a weakness.
+- A test that only repeats the implementation, or checks that a mock was called, is not worth having.
 
 ## Working in this repository
 
-- Commits go straight to `main`.
+- The default branch is `master`. Work lands through pull requests: one branch per milestone in TODO.md, reviewed, then squash-merged once CI passes.
+- The original TypeScript code is the reference when porting behaviour. Clone https://github.com/hsjoberg/dunder-lsp outside this repository and read it; do not copy its structure.
 - Keep the docs in step with the code: a change that makes docs/design.md or TODO.md wrong updates them in the same commit.

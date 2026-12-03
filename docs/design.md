@@ -24,7 +24,8 @@ A is what the original Dunder does. B is new.
 4. The wallet shows the invoice to the payer.
 5. The payment arrives and lnd holds it. Dunder runs the checks from step 2 again.
 6. If a check fails, Dunder cancels the invoice. The payer gets their money back and nothing is owed.
-7. If the checks pass, Dunder records the decision, settles the invoice, and then opens the channel.
+7. If the checks pass, Dunder records the decision and settles the invoice.
+8. Dunder waits until lnd reports every part of the payment as final, then opens the channel.
 
 ### Why settle before opening
 
@@ -32,9 +33,57 @@ Settling first means Dunder is never out of pocket: it only opens a channel afte
 
 The other order (open, then settle) would put Dunder's money at risk: if the settle failed after the channel was open, the pushed amount would be gone.
 
+### Why wait for the payment to be final
+
+A settled invoice is not yet money in hand. lnd reports an invoice as settled as soon as it has sent the preimage to the channel peer the payment came through. Until that peer acknowledges, the payment can still be taken back in part: if the peer stalls, lnd claims the payment on-chain, but parts too small to have their own on-chain output are lost.
+
+A payer who is also Dunder's channel peer could use this. They send the payment as many tiny parts, let Dunder settle, stall, and keep the pushed amount while Dunder collects nothing.
+
+So Dunder opens the channel only after lnd reports every part of the payment as finally settled. It asks lnd with `LookupHtlcResolution` for each part listed on the invoice. This needs `store-final-htlc-resolutions=true` in `lnd.conf`; Dunder checks for it at startup. For an honest payment this adds well under a second.
+
+If a part ends up final but not settled, Dunder received less than the invoice amount. The request goes to `review` and nothing is paid out until an admin decides.
+
 If the channel open fails after settling, Dunder owes the user. The debt is stored and paid by a later open: when the wallet reconnects, when it calls `/claim`, or from a background loop.
 
-### Consequences for the wallet
+## Request lifecycle
+
+Every request has one state.
+
+| State | Meaning | Does Dunder owe anything? |
+| --- | --- | --- |
+| `registered` | The request is stored and its hold invoice exists. Not paid. | No |
+| `settling` | The checks passed and the decision to settle is stored. The settle call may or may not have reached lnd. | Not known until lnd is asked |
+| `settled` | lnd reports the invoice settled. Waiting for the payment to become final, then for the channel to open. | Yes |
+| `opened` | The channel exists and its channel point is stored. | No |
+| `cancelled` | lnd reports the invoice cancelled: a check failed, it expired, or it was never paid. | No |
+| `review` | The payment was settled but did not arrive in full. An admin decides. | Held |
+| `refunded` | B only. An admin recorded that the fee was returned by hand. | No |
+
+Rules that every change to this code must keep:
+
+1. **lnd's invoice state is the truth.** A request becomes `settled` only when lnd reports the invoice settled, and `cancelled` only when lnd reports it cancelled. Dunder never infers either from its own actions or from an error.
+2. **One function advances a request.** It reads the stored state and lnd's state and takes the next step. It is safe to call at any time and any number of times: on an invoice event, on a timer, at startup. There is no separate recovery code.
+3. **Store first, then act.** The request row is stored before the invoice is created. The decision to settle is stored before the settle call. The open attempt is stored, and marked as sent, before the open call.
+4. **The terms are fixed at registration.** Fee, channel size and pushed amount are stored with the request and never recomputed. Paying more than the invoice amount does not raise the pushed amount.
+5. **A channel is opened only for a `settled` request whose payment is final,** and at most once per request.
+6. **One open at a time per wallet.**
+
+### Checks while the payment is held
+
+All must pass, or the invoice is cancelled and the payer refunded:
+
+- The product (A or B) is switched on.
+- The wallet is connected to Dunder's node.
+- The current on-chain fee estimate is within the configured ceilings.
+- The on-chain balance, minus lnd's anchor reserve and minus what is already committed to other unopened requests, covers this channel and its fee.
+- The wallet has no other request that is paid but not yet opened, and no pending channel with Dunder.
+- Every part of the payment has enough blocks left before it expires for lnd to claim it on-chain if needed.
+
+If the checks cannot be completed (lnd is unreachable, for example), the invoice is cancelled once it has been held longer than a configured time.
+
+Dunder absorbs any rise in the on-chain fee between registration and payment. The rise is bounded by the fee ceiling and the invoice's 10 minute expiry.
+
+## Consequences for the wallet
 
 - The invoice names Dunder's node as the payee, not the wallet's node.
 - The wallet never sees an incoming Lightning payment. The money appears as its starting balance in the new channel. This is the same as in the original.
@@ -46,7 +95,7 @@ The original settled payments through lnd's HTLC interceptor, with a preimage su
 
 - Collecting the parts of a multi-part payment and timing them out.
 - Checking each HTLC's amount, expiry and dust limit.
-- Tracking each HTLC's final outcome and recovering missed events.
+- The event stream that tracked each HTLC's outcome, and the code that recovered missed events. Dunder now asks lnd for the outcome of the parts listed on the invoice.
 - Force-closing a channel and bumping its fee when a payer stalls a settled payment.
 
 Each of these is an assumption about lnd's behaviour with hold invoices and is confirmed by an end-to-end test before the old logic is dropped.
@@ -68,6 +117,12 @@ Dunder's lnd macaroon also gets smaller: `CloseChannel` and `BumpForceCloseFee` 
 | Receiving payments | Hold invoice, created by Dunder. No interceptor for payments. |
 | Order of operations | Check while held, record, settle, then open. Cancel if a check fails. |
 | Preimage | Generated by Dunder. |
+| When to open | Only after lnd reports every part of the payment as finally settled. |
+| Overpayment | The pushed amount is fixed at registration. Anything paid above the invoice amount is not pushed. |
+| Pricing for B | On-chain fee + a flat base + a rate per sat of channel size. All three are configurable. |
+| Refunds for B | Dunder keeps retrying the open. An admin can mark a request as refunded after paying the buyer back by hand. |
+| Wallet API paths | Under `/api/v1/`. Documented in docs/api.md. |
+| Config format | One JSON file, checked at startup. Unknown keys are an error. |
 | Products | Both A and B. |
 | Public-to-public forwards | Still rejected. lnd can only reject a forward through the interceptor, so a small one is kept for this alone. It holds no state, touches no money, and lets a forward through when it cannot tell. |
 | Old signature format | Dropped. Only signed messages are accepted. |
@@ -76,6 +131,5 @@ Dunder's lnd macaroon also gets smaller: `CloseChannel` and `BumpForceCloseFee` 
 
 ## Open questions
 
-- **Pricing for B.** The original only charged the on-chain fee. That is too little for B, because Dunder locks up its own funds and, as the side that opened the channel, pays if the channel is force-closed. Proposed: on-chain fee + a flat base + a rate per sat of channel size, each configurable. Not confirmed.
-- **Refunds for B.** When a paid-for channel cannot be opened, the buyer may prefer a refund to waiting. Proposed start: retry only, with an admin able to mark a refund as paid by hand.
 - **Blixt users only.** The node should serve only Blixt Wallet users. The original has no such check, and how to identify a Blixt user is undecided. Parked.
+- **The numbers for B's pricing.** The formula is decided; the defaults in the example config are placeholders until the operator sets them.
