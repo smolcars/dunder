@@ -362,13 +362,16 @@ pub struct HtlcFinalResolution {
 
 /// Channel identity and visibility fields returned by `ListChannels`, used by the
 /// node-policy HTLC interceptor.
+///
+/// `peer_scid_alias` is left out on purpose. It is an id the peer chose, lnd's switch
+/// never uses it to find a channel for a forward, and a peer could set it to the id of
+/// another channel of ours.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelVisibilityInfo {
     pub private: bool,
     pub chan_id: u64,
     pub zero_conf_confirmed_scid: u64,
     pub alias_scids: Vec<u64>,
-    pub peer_scid_alias: u64,
 }
 
 /// Handler invoked for each intercepted forward on `routerrpc.HtlcInterceptor`.
@@ -941,7 +944,6 @@ impl Lnd {
                 chan_id: ch.chan_id,
                 zero_conf_confirmed_scid: ch.zero_conf_confirmed_scid,
                 alias_scids: ch.alias_scids,
-                peer_scid_alias: ch.peer_scid_alias,
             })
             .collect())
     }

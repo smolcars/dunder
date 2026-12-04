@@ -30,6 +30,15 @@ pub const STREAM_RECONNECT_MAX: Duration = Duration::from_secs(30);
 /// re-enabling failure logging for a fresh outage.
 pub const STREAM_STABLE_DURATION: Duration = Duration::from_secs(30);
 
+/// The value lnd puts in `outgoing_requested_chan_id` for a forward addressed to a node
+/// instead of a channel (a blinded route). It is not a channel id.
+const NODE_ID_FORWARD_SCID: u64 = u64::MAX;
+
+/// True when `id` cannot name a channel: missing (zero) or the node-forward marker.
+fn is_not_a_channel_id(id: u64) -> bool {
+    id == 0 || id == NODE_ID_FORWARD_SCID
+}
+
 /// Policy decision for a single forwarded HTLC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardDecision {
@@ -41,7 +50,8 @@ pub enum ForwardDecision {
 ///
 /// Rejects **only** when both channel IDs are present and non-zero, both exist in
 /// `public_by_chan_id`, and both are public (`true`). Lets the forward through in every
-/// other case: missing or zero ID, ID absent from the map, or either channel private.
+/// other case: missing or zero ID, a forward addressed to a node, ID absent from the map,
+/// or either channel private.
 pub fn decide_forward(
     incoming_chan_id: Option<u64>,
     outgoing_chan_id: Option<u64>,
@@ -50,7 +60,7 @@ pub fn decide_forward(
     let (Some(in_id), Some(out_id)) = (incoming_chan_id, outgoing_chan_id) else {
         return ForwardDecision::Resume;
     };
-    if in_id == 0 || out_id == 0 {
+    if is_not_a_channel_id(in_id) || is_not_a_channel_id(out_id) {
         return ForwardDecision::Resume;
     }
     if public_by_chan_id.get(&in_id) == Some(&true) && public_by_chan_id.get(&out_id) == Some(&true)
@@ -61,16 +71,17 @@ pub fn decide_forward(
     }
 }
 
-/// Builds a map from every known non-zero SCID / alias of each channel to whether that
+/// Builds a map from every non-zero id lnd's switch accepts for a channel to whether that
 /// channel is public (`!private`).
 ///
-/// Covers `chan_id`, `zero_conf_confirmed_scid`, `peer_scid_alias`, and every entry in
-/// `alias_scids`. Zero values are skipped.
+/// Covers `chan_id`, `zero_conf_confirmed_scid` and every entry in `alias_scids`: the ids
+/// our own lnd assigned. Zero values are skipped. If two channels ever share an id, the
+/// entry is public only when both are, so a doubt lets the forward through.
 pub fn build_channel_visibility_map(channels: &[ChannelVisibilityInfo]) -> HashMap<u64, bool> {
     let mut map = HashMap::new();
     for ch in channels {
         let is_public = !ch.private;
-        for id in [ch.chan_id, ch.zero_conf_confirmed_scid, ch.peer_scid_alias]
+        for id in [ch.chan_id, ch.zero_conf_confirmed_scid]
             .into_iter()
             .chain(ch.alias_scids.iter().copied())
         {
@@ -151,7 +162,7 @@ impl ChannelVisibilityCache {
         let (Some(in_id), Some(out_id)) = (incoming_chan_id, outgoing_chan_id) else {
             return ForwardDecision::Resume;
         };
-        if in_id == 0 || out_id == 0 {
+        if is_not_a_channel_id(in_id) || is_not_a_channel_id(out_id) {
             return ForwardDecision::Resume;
         }
 
@@ -348,8 +359,10 @@ mod tests {
         map.insert(102, true);
         map.insert(201, false);
         map.insert(202, false);
-        // Even if zero somehow appeared in the map, zero IDs must always resume.
+        // Even if zero or the node-forward marker somehow appeared in the map, they must
+        // always resume.
         map.insert(0, true);
+        map.insert(u64::MAX, true);
 
         assert_eq!(
             decide_forward(Some(101), Some(102), &map),
@@ -409,14 +422,12 @@ mod tests {
                 chan_id: 1_000_001,
                 zero_conf_confirmed_scid: 0,
                 alias_scids: vec![],
-                peer_scid_alias: 0,
             },
             ChannelVisibilityInfo {
                 private: true,
                 chan_id: 16_000_000_001,
                 zero_conf_confirmed_scid: 850_000_001,
                 alias_scids: vec![16_000_000_001, 16_000_000_002, 0],
-                peer_scid_alias: 16_000_000_003,
             },
         ];
 
@@ -427,11 +438,10 @@ mod tests {
         assert_eq!(map.get(&16_000_000_001), Some(&false));
         assert_eq!(map.get(&850_000_001), Some(&false));
         assert_eq!(map.get(&16_000_000_002), Some(&false));
-        assert_eq!(map.get(&16_000_000_003), Some(&false));
 
         // Forwarding from the public channel to any alias or confirmed SCID of the private
         // zero-conf channel must be resumed.
-        for wallet_id in [16_000_000_001, 850_000_001, 16_000_000_002, 16_000_000_003] {
+        for wallet_id in [16_000_000_001, 850_000_001, 16_000_000_002] {
             assert_eq!(
                 decide_forward(Some(1_000_001), Some(wallet_id), &map),
                 ForwardDecision::Resume
