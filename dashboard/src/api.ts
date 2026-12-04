@@ -10,7 +10,9 @@
  * nothing, so conclusions ("the session is gone", "lnd could not be queried") are drawn only
  * from an answer that has the whole shape of Dunder's error body (`status: "ERROR"`, `code`,
  * `reason`) together with the HTTP status Dunder sends that code with. Any other error
- * answer is reported as not having come from Dunder.
+ * answer is reported as not having come from Dunder. A success answer is handed to the page
+ * only if it has the fields its endpoint returns (`responseShapes`): the views read those
+ * fields without checking again.
  */
 
 export interface AdminIdentity {
@@ -181,7 +183,7 @@ export function classifyApiError(error: ApiError): ApiErrorAction {
     };
   }
 
-  if (error.code === "ADMIN_API_DISABLED") {
+  if (error.httpStatus === 403 && error.code === "ADMIN_API_DISABLED") {
     return {
       kind: "config_error",
       code: "ADMIN_API_DISABLED",
@@ -191,7 +193,7 @@ export function classifyApiError(error: ApiError): ApiErrorAction {
     };
   }
 
-  if (error.code === "HTTPS_REQUIRED") {
+  if (error.httpStatus === 403 && error.code === "HTTPS_REQUIRED") {
     return {
       kind: "config_error",
       code: "HTTPS_REQUIRED",
@@ -252,16 +254,129 @@ export interface ApiRequestOptions {
   readonly notifyUnauthorized?: boolean;
 }
 
+/**
+ * How long one request may take, answer body included. Dunder itself answers a slow lnd
+ * with `503` after 20 seconds, so a request still open after this is stuck somewhere.
+ */
+export const REQUEST_TIMEOUT_MS = 30_000;
+
+type Body = Record<string, unknown>;
+
+function isStr(value: unknown): boolean {
+  return typeof value === "string";
+}
+
+function isNum(value: unknown): boolean {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isBool(value: unknown): boolean {
+  return typeof value === "boolean";
+}
+
+function isAdminIdentity(value: unknown): boolean {
+  return isRecord(value) && isStr(value["pubkey"]) && isStr(value["name"]);
+}
+
+/**
+ * For each endpoint the page uses: does a `status: "OK"` body have the fields the page
+ * reads? A body without them is not that endpoint's answer (something in front of Dunder
+ * answered, or this dashboard build does not match the running Dunder), and showing it
+ * would break the view that reads it.
+ */
+export const responseShapes = {
+  ok: (_body: Body): boolean => true,
+  loginStart: (body: Body): boolean =>
+    isStr(body["lnurl"]) &&
+    isStr(body["k1"]) &&
+    isStr(body["token"]) &&
+    isNum(body["expiresInSecs"]),
+  loginComplete: (body: Body): boolean =>
+    body["state"] === "pending" ||
+    (body["state"] === "authenticated" &&
+      isAdminIdentity(body["admin"]) &&
+      isNum(body["createdAt"]) &&
+      isNum(body["expiresAt"]) &&
+      isNum(body["idleExpiresAt"])),
+  session: (body: Body): boolean =>
+    isAdminIdentity(body["admin"]) &&
+    isNum(body["createdAt"]) &&
+    isNum(body["lastSeenAt"]) &&
+    isNum(body["expiresAt"]) &&
+    isNum(body["idleExpiresAt"]),
+  overview: (body: Body): boolean => {
+    const states = body["requestsByState"];
+    const owed = body["owed"];
+    return (
+      isBool(body["channelOpeningEnabled"]) &&
+      isBool(body["channelOpeningConfigEnabled"]) &&
+      isBool(body["channelOpeningPaused"]) &&
+      isRecord(states) &&
+      ["registered", "settling", "settled", "opened", "cancelled", "review", "refunded"].every(
+        (state) => isNum(states[state]),
+      ) &&
+      isRecord(owed) &&
+      isNum(owed["count"]) &&
+      isNum(owed["receivePushSat"]) &&
+      isNum(body["reviewCount"]) &&
+      isNum(body["unknownOpenAttemptCount"])
+    );
+  },
+  node: (body: Body): boolean => {
+    const balance = body["onChainBalance"];
+    return (
+      isStr(body["identityPubkey"]) &&
+      isStr(body["alias"]) &&
+      isStr(body["version"]) &&
+      isNum(body["blockHeight"]) &&
+      isBool(body["syncedToChain"]) &&
+      isRecord(balance) &&
+      isNum(balance["confirmedSat"]) &&
+      isNum(balance["unconfirmedSat"]) &&
+      isNum(balance["anchorReserveSat"])
+    );
+  },
+} as const;
+
+function isAbort(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
 export async function apiRequest<T>(
   path: string,
+  hasShape: (body: Body) => boolean,
   options: ApiRequestOptions = {},
 ): Promise<T> {
   const method = options.method ?? "GET";
+
+  // The request's own deadline, joined with the caller's signal.
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
+  const callerSignal = options.signal;
+  const onCallerAbort = (): void => controller.abort();
+  if (callerSignal !== undefined) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+  const timeoutError = (): ApiError =>
+    new ApiError(
+      0,
+      "TIMEOUT",
+      `No answer within ${REQUEST_TIMEOUT_MS / 1000} seconds. Check that Dunder is running.`,
+    );
+
   const init: RequestInit = {
     method,
     credentials: "same-origin",
     cache: "no-store",
-    signal: options.signal,
+    signal: controller.signal,
   };
   if (method !== "GET") {
     init.headers = { "Content-Type": "application/json" };
@@ -269,18 +384,41 @@ export async function apiRequest<T>(
   }
 
   let response: Response;
+  let text = "";
   try {
-    response = await fetch(path, init);
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      throw err;
+    try {
+      response = await fetch(path, init);
+    } catch (err) {
+      if (timedOut) {
+        throw timeoutError();
+      }
+      if (isAbort(err)) {
+        throw err;
+      }
+      throw new ApiError(0, "NETWORK_ERROR", "Could not reach Dunder. Check your connection.");
     }
-    throw new ApiError(0, "NETWORK_ERROR", "Could not reach Dunder. Check your connection.");
+    try {
+      text = await response.text();
+    } catch (err) {
+      if (timedOut) {
+        throw timeoutError();
+      }
+      if (isAbort(err)) {
+        throw err;
+      }
+      // The connection was cut after the headers. The status that arrived still counts:
+      // the answer is treated as one without a body.
+      text = "";
+    }
+  } finally {
+    clearTimeout(timer);
+    if (callerSignal !== undefined) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
   }
 
   const retryAfterSecs = parseRetryAfterHeader(response.headers.get("Retry-After"));
   let parsed: unknown = null;
-  const text = await response.text();
   if (text.length > 0) {
     try {
       parsed = JSON.parse(text) as unknown;
@@ -300,8 +438,7 @@ export async function apiRequest<T>(
         ? { code: parsed["code"], reason: parsed["reason"] }
         : null;
     const code = dunderError !== null ? dunderError.code : `HTTP_${response.status}`;
-    const reason =
-      dunderError !== null ? dunderError.reason : notFromDunder(response);
+    const reason = dunderError !== null ? dunderError.reason : notFromDunder(response);
     const error = new ApiError(response.status, code, reason, retryAfterSecs);
     if (
       response.status === 401 &&
@@ -315,10 +452,13 @@ export async function apiRequest<T>(
   }
 
   if (!isRecord(parsed) || parsed["status"] !== "OK") {
+    throw new ApiError(response.status, "INVALID_RESPONSE", notFromDunder(response));
+  }
+  if (!hasShape(parsed)) {
     throw new ApiError(
       response.status,
       "INVALID_RESPONSE",
-      notFromDunder(response),
+      "Unexpected answer: it lacks the fields this page reads. It did not come from Dunder, or this dashboard build does not match the running Dunder.",
     );
   }
 
@@ -326,7 +466,7 @@ export async function apiRequest<T>(
 }
 
 export function startLogin(signal?: AbortSignal): Promise<LoginStartResponse> {
-  return apiRequest<LoginStartResponse>("/admin/api/login/start", {
+  return apiRequest<LoginStartResponse>("/admin/api/login/start", responseShapes.loginStart, {
     method: "POST",
     body: {},
     signal,
@@ -339,7 +479,7 @@ export function completeLogin(
   k1: string,
   signal?: AbortSignal,
 ): Promise<LoginCompleteResponse> {
-  return apiRequest<LoginCompleteResponse>("/admin/api/login/complete", {
+  return apiRequest<LoginCompleteResponse>("/admin/api/login/complete", responseShapes.loginComplete, {
     method: "POST",
     body: { token, k1 },
     signal,
@@ -348,7 +488,7 @@ export function completeLogin(
 }
 
 export function logout(signal?: AbortSignal): Promise<OkResponse> {
-  return apiRequest<OkResponse>("/admin/api/logout", {
+  return apiRequest<OkResponse>("/admin/api/logout", responseShapes.ok, {
     method: "POST",
     body: {},
     signal,
@@ -360,7 +500,7 @@ export function getSession(
   signal?: AbortSignal,
   notifyUnauthorized = true,
 ): Promise<SessionResponse> {
-  return apiRequest<SessionResponse>("/admin/api/session", {
+  return apiRequest<SessionResponse>("/admin/api/session", responseShapes.session, {
     method: "GET",
     signal,
     notifyUnauthorized,
@@ -368,14 +508,14 @@ export function getSession(
 }
 
 export function getOverview(signal?: AbortSignal): Promise<OverviewResponse> {
-  return apiRequest<OverviewResponse>("/admin/api/overview", {
+  return apiRequest<OverviewResponse>("/admin/api/overview", responseShapes.overview, {
     method: "GET",
     signal,
   });
 }
 
 export function getNode(signal?: AbortSignal): Promise<NodeResponse> {
-  return apiRequest<NodeResponse>("/admin/api/node", {
+  return apiRequest<NodeResponse>("/admin/api/node", responseShapes.node, {
     method: "GET",
     signal,
   });

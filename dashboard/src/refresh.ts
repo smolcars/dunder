@@ -30,6 +30,15 @@ export function readClocks(): ClockReading {
   return { monoMs: performance.now(), wallMs: Date.now() };
 }
 
+/**
+ * True when `windowMs` or more have passed since `since` on either clock, or when `since`
+ * appears to lie in the future on either.
+ */
+export function windowPassed(since: ClockReading, now: ClockReading, windowMs: number): boolean {
+  const elapsed = [now.monoMs - since.monoMs, now.wallMs - since.wallMs];
+  return elapsed.some((ms) => ms < 0 || ms >= windowMs);
+}
+
 export type RefreshDecision =
   | { readonly shouldRefresh: true; readonly reason: "active" }
   | { readonly shouldRefresh: false; readonly reason: "hidden" | "idle" };
@@ -53,11 +62,7 @@ export function decideAutoRefresh(input: RefreshCheckInput): RefreshDecision {
     return { shouldRefresh: false, reason: "idle" };
   }
   const windowMs = input.activityWindowMs ?? ACTIVITY_WINDOW_MS;
-  const elapsed = [
-    input.now.monoMs - input.lastActivity.monoMs,
-    input.now.wallMs - input.lastActivity.wallMs,
-  ];
-  if (elapsed.some((ms) => ms < 0 || ms >= windowMs)) {
+  if (windowPassed(input.lastActivity, input.now, windowMs)) {
     return { shouldRefresh: false, reason: "idle" };
   }
   return { shouldRefresh: true, reason: "active" };

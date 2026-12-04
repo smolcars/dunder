@@ -821,7 +821,7 @@ Response (`200 OK`):
 | `409` | `REQUEST_NOT_SETTLING` | `cancel-settling` attempted on a request whose state is not `settling`. |
 | `409` | `INVOICE_EXISTS_ON_LND` | `cancel-settling` refused because lnd still has the request's invoice (the payment worker handles it). |
 | `409` | `INVOICE_TOO_LARGE` | `cancel-settling` refused because lnd has the request's invoice but it is too large for Dunder to read. Nothing was written. |
-| `503` | `LND_UNAVAILABLE` | Node query (`GET /admin/api/node`) or admin action (`refund`, `acknowledge-channel`, `mark-opened`, or `cancel-settling`) refused because lnd could not be asked within 20 seconds. Nothing was recorded. |
+| `503` | `LND_UNAVAILABLE` | Node query (`GET /admin/api/node`) or admin action (`refund`, `acknowledge-channel`, `mark-opened`, or `cancel-settling`) refused because Dunder got no usable answer from lnd: lnd was unreachable, did not answer within 20 seconds, or refused or failed the call. Nothing was recorded. |
 | `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds 16 KiB. |
 | `415` | `UNSUPPORTED_MEDIA_TYPE` | Missing or non-JSON `Content-Type` on a non-`GET` admin endpoint. |
 | `429` | `RATE_LIMITED` | Per-IP rate limit exceeded (`Retry-After` header set). |

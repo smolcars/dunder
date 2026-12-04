@@ -17,6 +17,7 @@ import {
   REFRESH_INTERVAL_MS,
   decideAutoRefresh,
   readClocks,
+  windowPassed,
 } from "./refresh.ts";
 
 /**
@@ -48,17 +49,6 @@ const REQUEST_STATES: readonly StateRow[] = [
   { key: "refunded", label: "refunded", note: "Manual refund recorded" },
 ];
 
-/** A fulfilled load together with the wall-clock time its answer arrived. */
-interface Stamped<T> {
-  readonly value: T;
-  readonly at: string;
-}
-
-async function stamped<T>(load: Promise<T>): Promise<Stamped<T>> {
-  const value = await load;
-  return { value, at: formatClockTime(new Date()) };
-}
-
 function formatClockTime(date: Date): string {
   const hh = date.getHours().toString().padStart(2, "0");
   const mm = date.getMinutes().toString().padStart(2, "0");
@@ -84,8 +74,8 @@ export function OverviewView(props: OverviewViewProps) {
   // When the last real input happened, on both clocks (see refresh.ts). It is written in
   // one place only, `noteInput`.
   let lastActivity: ClockReading | null = null;
-  // A reading of `performance.now()`, compared only with other readings of it.
-  let lastLoadStartMs = 0;
+  // When the last load started, on both clocks; `null` before the first.
+  let lastLoadStart: ClockReading | null = null;
   let inFlight = false;
   let disposed = false;
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -96,80 +86,94 @@ export function OverviewView(props: OverviewViewProps) {
       return;
     }
     inFlight = true;
-    lastLoadStartMs = performance.now();
+    lastLoadStart = readClocks();
     setRefreshing(true);
 
     const controller = new AbortController();
     activeAbort = controller;
+    let rateLimitedMsg: string | null = null;
 
-    const [sessionRes, overviewRes, nodeRes] = await Promise.allSettled([
-      getSession(controller.signal),
-      stamped(getOverview(controller.signal)),
-      stamped(getNode(controller.signal)),
-    ]);
+    // What a failed request means for its panel: the text to show, or `null` when the panel
+    // is to be left as it is. A failed load removes what the panel showed (old counts or
+    // balances must not stand next to the error as if current). Three cases leave it: a
+    // rate limit (the data is only older, and the panel's own time says how old), Dunder's
+    // own "no session" answer (the page is on its way to the login view), and an abort
+    // (the view is gone).
+    const failure = (reason: unknown, fallback: string): NodeLoadError | null => {
+      if (reason instanceof ApiError) {
+        const action = classifyApiError(reason);
+        if (action.kind === "rate_limited") {
+          rateLimitedMsg = action.message;
+          return null;
+        }
+        if (action.kind === "unauthorized") {
+          return null;
+        }
+        // Only Dunder's own `LND_UNAVAILABLE` answer (not a bare 503) is reported as a
+        // failed query to lnd. Anything else (Dunder unreachable, a proxy error, a
+        // timeout) is a failure to load, which says nothing about lnd.
+        return { lnd: action.kind === "lnd_unavailable", message: action.message };
+      }
+      if (reason instanceof DOMException && reason.name === "AbortError") {
+        return null;
+      }
+      return { lnd: false, message: fallback };
+    };
+
+    // Each answer is applied when it arrives, and each panel's time is the time of its own
+    // answer. The node request can take 20 seconds when lnd is slow; the overview's counts
+    // and warnings must not wait for it. None of these handlers throws.
+    const sessionLoad = getSession(controller.signal).then(
+      (session) => {
+        if (!disposed) {
+          props.onSessionUpdated(session);
+        }
+      },
+      (reason: unknown) => {
+        failure(reason, "");
+      },
+    );
+    const overviewLoad = getOverview(controller.signal).then(
+      (loaded) => {
+        if (disposed) {
+          return;
+        }
+        setOverview(loaded);
+        setOverviewError(null);
+        setOverviewUpdated(formatClockTime(new Date()));
+      },
+      (reason: unknown) => {
+        const failed = failure(reason, "Failed to load overview from Dunder.");
+        if (!disposed && failed !== null) {
+          setOverview(null);
+          setOverviewError(failed.message);
+        }
+      },
+    );
+    const nodeLoad = getNode(controller.signal).then(
+      (loaded) => {
+        if (disposed) {
+          return;
+        }
+        setNode(loaded);
+        setNodeError(null);
+        setNodeUpdated(formatClockTime(new Date()));
+      },
+      (reason: unknown) => {
+        const failed = failure(reason, "Failed to load node status from Dunder.");
+        if (!disposed && failed !== null) {
+          setNode(null);
+          setNodeError(failed);
+        }
+      },
+    );
+    await Promise.all([sessionLoad, overviewLoad, nodeLoad]);
 
     inFlight = false;
     if (disposed) {
       return;
     }
     setRefreshing(false);
-
-    let rateLimitedMsg: string | null = null;
-
-    if (sessionRes.status === "fulfilled") {
-      props.onSessionUpdated(sessionRes.value);
-    } else if (sessionRes.reason instanceof ApiError) {
-      const action = classifyApiError(sessionRes.reason);
-      if (action.kind === "rate_limited") {
-        rateLimitedMsg = action.message;
-      }
-    }
-
-    // A failed load removes what the panel showed (old counts or balances must not stand
-    // next to the error as if current). A rate-limited load keeps it: the data is only
-    // older, and the panel's own time says how old. That time is when the panel's own
-    // answer arrived, not when the slower of the two requests ended.
-    if (overviewRes.status === "fulfilled") {
-      setOverview(overviewRes.value.value);
-      setOverviewError(null);
-      setOverviewUpdated(overviewRes.value.at);
-    } else if (overviewRes.reason instanceof ApiError) {
-      const action = classifyApiError(overviewRes.reason);
-      if (action.kind === "rate_limited") {
-        rateLimitedMsg = action.message;
-      } else if (action.kind !== "unauthorized") {
-        setOverview(null);
-        setOverviewError(action.message);
-      }
-    } else if (
-      !(overviewRes.reason instanceof DOMException && overviewRes.reason.name === "AbortError")
-    ) {
-      setOverview(null);
-      setOverviewError("Failed to load overview from Dunder.");
-    }
-
-    if (nodeRes.status === "fulfilled") {
-      setNode(nodeRes.value.value);
-      setNodeError(null);
-      setNodeUpdated(nodeRes.value.at);
-    } else if (nodeRes.reason instanceof ApiError) {
-      const action = classifyApiError(nodeRes.reason);
-      if (action.kind === "rate_limited") {
-        rateLimitedMsg = action.message;
-      } else if (action.kind !== "unauthorized") {
-        setNode(null);
-        // Only Dunder's own `LND_UNAVAILABLE` answer (not a bare 503) is reported as a
-        // failed query to lnd. Anything else (Dunder unreachable, a proxy error, a
-        // timeout) is a failure to load, which says nothing about lnd.
-        setNodeError({ lnd: action.kind === "lnd_unavailable", message: action.message });
-      }
-    } else if (
-      !(nodeRes.reason instanceof DOMException && nodeRes.reason.name === "AbortError")
-    ) {
-      setNode(null);
-      setNodeError({ lnd: false, message: "Failed to load node status from Dunder." });
-    }
-
     setRateLimitMessage(rateLimitedMsg);
   };
 
@@ -187,7 +191,11 @@ export function OverviewView(props: OverviewViewProps) {
 
     const handleUserInput = (): void => {
       // Catch up at once after a pause, unless the data was loaded a moment ago.
-      if (noteInput() && performance.now() - lastLoadStartMs >= REFRESH_INTERVAL_MS) {
+      if (
+        noteInput() &&
+        (lastLoadStart === null ||
+          windowPassed(lastLoadStart, readClocks(), REFRESH_INTERVAL_MS))
+      ) {
         void loadAll();
       }
     };
