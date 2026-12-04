@@ -72,18 +72,13 @@ jobs:
           rustc --version
           wait "$p_btc"
           wait "$p_lnd"
-      - id: rust-cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: e2e
           save-if: ${{ github.ref == 'refs/heads/master' && matrix.suite == 'core' }}
       - name: Compile e2e tests
         run: |
           set -euo pipefail
-          extra_args=(--locked)
-          if [[ "${{ steps.rust-cache.outputs.cache-hit }}" == "true" ]]; then
-            extra_args+=(--offline)
-          fi
           if [[ "${{ matrix.suite }}" == "channels" ]]; then
             targets=(--test channels)
           else
@@ -95,7 +90,7 @@ jobs:
               fi
             done
           fi
-          cargo test -p dunder-e2e "${targets[@]}" --no-run "${extra_args[@]}" --message-format=json-render-diagnostics \
+          cargo test -p dunder-e2e "${targets[@]}" --no-run --locked --message-format=json-render-diagnostics \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.name)\t\(.executable)"' \
             > /tmp/e2e-bins.tsv
           cat /tmp/e2e-bins.tsv
@@ -132,10 +127,6 @@ jobs:
             # Two parallel lanes keep peak container count low on a 4-vCPU runner:
             #   Lane 1: payments -> startup (plus any future extra test binaries)
             #   Lane 2: wallet_api -> clippy (dunder-e2e)
-            clippy_args=(--locked)
-            if [[ "${{ steps.rust-cache.outputs.cache-hit }}" == "true" ]]; then
-              clippy_args+=(--offline)
-            fi
             lane1() {
               local fail=0
               for t in payments startup; do
@@ -156,7 +147,7 @@ jobs:
               if [[ -n "${bin_by_name[wallet_api]:-}" ]]; then
                 run_logged wallet_api "${bin_by_name[wallet_api]}" || fail=1
               fi
-              run_logged clippy cargo clippy -p dunder-e2e --all-targets "${clippy_args[@]}" -- -D warnings || fail=1
+              run_logged clippy cargo clippy -p dunder-e2e --all-targets --locked -- -D warnings || fail=1
               return "$fail"
             }
 
