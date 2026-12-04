@@ -619,6 +619,15 @@ fn parse_http_origin(value: &str) -> Result<String, HttpOriginError> {
         return Err(HttpOriginError::Invalid);
     }
 
+    // A URL parser reads a host whose last label is a number as an IPv4 address and
+    // rewrites it (`127.1` becomes `127.0.0.1`), so only the full dotted form is accepted.
+    let last_label = host.rsplit('.').next().unwrap_or(host);
+    let looks_numeric = last_label.bytes().all(|b| b.is_ascii_digit())
+        || last_label.to_ascii_lowercase().starts_with("0x");
+    if looks_numeric && host.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(HttpOriginError::Invalid);
+    }
+
     match port_opt {
         None => Ok(authority.to_ascii_lowercase()),
         Some(p) => {
@@ -856,11 +865,16 @@ mod tests {
             "https://dunder.example.com:08443",
             "https://[0:0:0:0:0:0:0:1]:8443",
             "https://[::ffff:1.2.3.4]:8443",
+            "https://127.1:8443",
+            "https://0x7f.0.0.1:8443",
         ] {
             let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
             cfg.public_domain = bad.to_string();
             assert!(cfg.validate().is_err(), "{bad:?} must be refused");
         }
+        let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+        cfg.public_domain = "http://127.0.0.1:8080".to_string();
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

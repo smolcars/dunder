@@ -5,7 +5,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::hex;
-use crate::rate_limit::{FixedWindowLimiter, RateLimitExceeded, ReplayCache, ReplayError};
+use crate::rate_limit::{
+    ConsumeError, FixedWindowLimiter, RateLimitExceeded, ReplayCache, ReplayError,
+};
 use crate::time;
 
 /// Maximum UTF-8 byte length of the signed `message` JSON string (4 KiB).
@@ -263,33 +265,29 @@ pub fn complete_verification_at<T>(
         return Err(SignedRequestError::TimestampOutOfRange);
     }
 
-    // A replay is refused before it is counted, so someone holding a copy of a signed
-    // message cannot use up the wallet's quota with it.
+    // One step under the replay table's lock: refuse a replay, count the request against
+    // the wallet's quota, store the digest. A replay is refused before it is counted, so
+    // someone holding a copy of a signed message cannot use up the wallet's quota with it.
+    // A request over the quota stores no digest, so one key can hold at most its
+    // per-minute limit of live digests.
     let digest = replay_digest(&parsed.pubkey, &parsed.message);
-    if replay_cache.is_live(&digest, now_secs) {
-        return Err(SignedRequestError::Replayed);
-    }
-
-    // The per-pubkey limit is checked before the digest is stored, so one key can hold at
-    // most its per-minute limit of live digests.
-    pubkey_limiter
-        .check_at(parsed.pubkey.clone(), now_instant)
-        .map_err(SignedRequestError::PubkeyRateLimited)?;
-
-    match replay_cache.consume_at(
-        digest,
-        parsed.timestamp,
-        MAX_TIMESTAMP_SKEW_SECS,
-        process_started_at_secs,
-        now_secs,
-    ) {
-        Ok(()) => {}
-        Err(ReplayError::TimestampOutOfRange) => {
-            return Err(SignedRequestError::TimestampOutOfRange);
-        }
-        Err(ReplayError::Replayed) => return Err(SignedRequestError::Replayed),
-        Err(ReplayError::TableFull) => return Err(SignedRequestError::ReplayCacheFull),
-    }
+    replay_cache
+        .consume_if_admitted_at(
+            digest,
+            parsed.timestamp,
+            MAX_TIMESTAMP_SKEW_SECS,
+            process_started_at_secs,
+            now_secs,
+            || pubkey_limiter.check_at(parsed.pubkey.clone(), now_instant),
+        )
+        .map_err(|err| match err {
+            ConsumeError::Replay(ReplayError::TimestampOutOfRange) => {
+                SignedRequestError::TimestampOutOfRange
+            }
+            ConsumeError::Replay(ReplayError::Replayed) => SignedRequestError::Replayed,
+            ConsumeError::Replay(ReplayError::TableFull) => SignedRequestError::ReplayCacheFull,
+            ConsumeError::NotAdmitted(exceeded) => SignedRequestError::PubkeyRateLimited(exceeded),
+        })?;
 
     Ok(VerifiedSignedRequest {
         pubkey: parsed.pubkey,
@@ -868,6 +866,48 @@ mod tests {
                 Err(SignedRequestError::Replayed)
             ));
         }
+
+        // Copies arriving at the same moment on other threads are counted once as well.
+        let racing = make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "nonce-racing-00001");
+        let racing_limiter = FixedWindowLimiter::new(2, Duration::from_secs(60), 100);
+        let accepted = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        complete_verification_at(
+                            parse(&racing),
+                            &pk,
+                            &replay,
+                            &racing_limiter,
+                            t0,
+                            NOW,
+                            STARTED_AT,
+                        )
+                        .is_ok()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|ok| *ok)
+                .count()
+        });
+        assert_eq!(accepted, 1);
+        let after_race = make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "nonce-after-race-01");
+        assert!(
+            complete_verification_at(
+                parse(&after_race),
+                &pk,
+                &replay,
+                &racing_limiter,
+                t0,
+                NOW,
+                STARTED_AT
+            )
+            .is_ok(),
+            "eight copies of one message must use one slot of a quota of two"
+        );
 
         // The wallet's own next request still fits in its quota.
         let next = make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "nonce-wallet-next-01");

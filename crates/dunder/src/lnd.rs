@@ -423,7 +423,10 @@ impl Lnd {
     where
         F: std::future::Future<Output = Result<T, LndClientError>>,
     {
-        let result = tokio::time::timeout(self.call_timeout, fut)
+        // Boxed: a tonic call future is about 10 KB, and every caller would otherwise carry
+        // it inline in its own future. Request handlers make several lnd calls, and their
+        // futures grew large enough to overflow a 2 MB thread stack in a debug build.
+        let result = tokio::time::timeout(self.call_timeout, Box::pin(fut))
             .await
             .map_err(|_| LndError::Timeout {
                 method,

@@ -114,6 +114,14 @@ pub enum ReplayError {
     TableFull,
 }
 
+/// Why [`ReplayCache::consume_if_admitted_at`] did not store a digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumeError<E> {
+    Replay(ReplayError),
+    /// The caller's `admit` refused the request.
+    NotAdmitted(E),
+}
+
 /// Bounded in-memory replay cache with atomic freshness check and digest insertion.
 ///
 /// Each digest is retained until `message_timestamp + max_skew_secs + REPLAY_EXPIRY_MARGIN_SECS`
@@ -133,25 +141,23 @@ impl ReplayCache {
         }
     }
 
-    /// True when `digest` is stored and has not expired.
-    pub fn is_live(&self, digest: &[u8; 32], now_secs: i64) -> bool {
-        let map = self.entries.lock().unwrap_or_else(|poisoned| {
-            log::warn!("recovering from poisoned replay-cache mutex");
-            poisoned.into_inner()
-        });
-        map.get(digest)
-            .is_some_and(|&expires_at| expires_at > now_secs)
-    }
-
-    /// Checks freshness and stores `digest` in one step under the table's lock.
-    pub fn consume_at(
+    /// Checks freshness, refuses a replay, asks `admit` and stores `digest`, all in one
+    /// step under the table's lock.
+    ///
+    /// `admit` is where the caller counts the request against a quota. It runs only for a
+    /// message that is fresh, not a replay, and has room in the table, and the digest is
+    /// stored only if it agrees. Doing it under the same lock means two copies of one
+    /// message arriving together are counted once: the second sees the first one's digest.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_if_admitted_at<E>(
         &self,
         digest: [u8; 32],
         message_timestamp_secs: i64,
         max_skew_secs: i64,
         min_timestamp_secs: i64,
         now_secs: i64,
-    ) -> Result<(), ReplayError> {
+        admit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), ConsumeError<E>> {
         let mut map = self.entries.lock().unwrap_or_else(|poisoned| {
             log::warn!("recovering from poisoned replay-cache mutex");
             poisoned.into_inner()
@@ -164,7 +170,32 @@ impl ReplayCache {
             max_skew_secs,
             min_timestamp_secs,
             now_secs,
+            admit,
         )
+    }
+
+    /// [`Self::consume_if_admitted_at`] with nothing to ask.
+    #[cfg(test)]
+    pub fn consume_at(
+        &self,
+        digest: [u8; 32],
+        message_timestamp_secs: i64,
+        max_skew_secs: i64,
+        min_timestamp_secs: i64,
+        now_secs: i64,
+    ) -> Result<(), ReplayError> {
+        self.consume_if_admitted_at(
+            digest,
+            message_timestamp_secs,
+            max_skew_secs,
+            min_timestamp_secs,
+            now_secs,
+            || Ok::<(), std::convert::Infallible>(()),
+        )
+        .map_err(|err| match err {
+            ConsumeError::Replay(err) => err,
+            ConsumeError::NotAdmitted(never) => match never {},
+        })
     }
 
     #[cfg(test)]
@@ -176,7 +207,8 @@ impl ReplayCache {
     }
 }
 
-fn consume_locked(
+#[allow(clippy::too_many_arguments)]
+fn consume_locked<E>(
     map: &mut HashMap<[u8; 32], i64>,
     max_entries: usize,
     digest: [u8; 32],
@@ -184,34 +216,37 @@ fn consume_locked(
     max_skew_secs: i64,
     min_timestamp_secs: i64,
     now_secs: i64,
-) -> Result<(), ReplayError> {
+    admit: impl FnOnce() -> Result<(), E>,
+) -> Result<(), ConsumeError<E>> {
     if message_timestamp_secs < min_timestamp_secs {
-        return Err(ReplayError::TimestampOutOfRange);
+        return Err(ConsumeError::Replay(ReplayError::TimestampOutOfRange));
     }
     let skew = (i128::from(now_secs) - i128::from(message_timestamp_secs)).abs();
     if skew > i128::from(max_skew_secs) {
-        return Err(ReplayError::TimestampOutOfRange);
+        return Err(ConsumeError::Replay(ReplayError::TimestampOutOfRange));
     }
+
+    if map
+        .get(&digest)
+        .is_some_and(|&expires_at| expires_at > now_secs)
+    {
+        return Err(ConsumeError::Replay(ReplayError::Replayed));
+    }
+
+    // Room is made before `admit` runs, so a request refused for a full table is not
+    // counted against the caller's quota. An expired entry for this digest is replaced.
+    if !map.contains_key(&digest) && map.len() >= max_entries {
+        map.retain(|_, &mut exp| exp > now_secs);
+        if map.len() >= max_entries {
+            return Err(ConsumeError::Replay(ReplayError::TableFull));
+        }
+    }
+
+    admit().map_err(ConsumeError::NotAdmitted)?;
 
     let expires_at_secs = message_timestamp_secs
         .saturating_add(max_skew_secs)
         .saturating_add(REPLAY_EXPIRY_MARGIN_SECS);
-
-    if let Some(&existing_expires_at) = map.get(&digest) {
-        if existing_expires_at > now_secs {
-            return Err(ReplayError::Replayed);
-        }
-        map.insert(digest, expires_at_secs);
-        return Ok(());
-    }
-
-    if map.len() >= max_entries {
-        map.retain(|_, &mut exp| exp > now_secs);
-        if map.len() >= max_entries {
-            return Err(ReplayError::TableFull);
-        }
-    }
-
     map.insert(digest, expires_at_secs);
     Ok(())
 }

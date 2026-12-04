@@ -197,29 +197,20 @@ impl Db {
     /// returns the `expires_at` it stored.
     pub async fn insert_channel_request_with_cap(
         &self,
-        mut req: NewChannelRequest,
+        req: NewChannelRequest,
         expiry_secs: i64,
         max_unpaid_requests: u32,
         expiry_grace_secs: u64,
-    ) -> Result<(InsertRequestOutcome, i64), DbError> {
+    ) -> Result<InsertRequestOutcome, DbError> {
         self.call(move |conn| {
-            // `created_at` and `expires_at` are stamped here, once this call holds the
-            // connection, and not by the caller: the wait for the connection would otherwise
-            // sit between `expires_at` and the moment lnd creates the invoice, and the grace
-            // period only allows for the lnd call.
-            let now = crate::time::unix_now_secs();
-            req.created_at = now;
-            req.expires_at = now
-                .checked_add(expiry_secs)
-                .ok_or_else(|| DbError::CorruptData("expires_at overflows".to_string()))?;
-            let outcome = insert_channel_request_with_cap(
+            insert_channel_request_with_cap(
                 conn,
                 &req,
-                now,
+                &crate::time::unix_now_secs,
+                expiry_secs,
                 max_unpaid_requests,
                 expiry_grace_secs,
-            )?;
-            Ok((outcome, req.expires_at))
+            )
         })
         .await
     }
@@ -398,7 +389,7 @@ impl fmt::Debug for NewChannelRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertRequestOutcome {
-    Inserted(i64),
+    Inserted { id: i64, expires_at: i64 },
     TooManyUnpaidRequests,
     IncompletePaidRequest,
 }
@@ -421,6 +412,16 @@ pub struct WalletRequestSummary {
 
 /// Inserts a new request in the `registered` state and returns its row id.
 pub fn insert_channel_request(conn: &Connection, req: &NewChannelRequest) -> Result<i64, DbError> {
+    insert_channel_request_at(conn, req, req.created_at, req.expires_at)
+}
+
+/// Inserts `req` with the given times in place of its own `created_at` and `expires_at`.
+fn insert_channel_request_at(
+    conn: &Connection,
+    req: &NewChannelRequest,
+    created_at: i64,
+    expires_at: i64,
+) -> Result<i64, DbError> {
     let preimage_hex = req.preimage.to_hex();
     conn.execute(
         "INSERT INTO channel_request (
@@ -439,8 +440,8 @@ pub fn insert_channel_request(conn: &Connection, req: &NewChannelRequest) -> Res
             req.capacity_sat,
             req.push_sat,
             RequestState::Registered.as_str(),
-            req.created_at,
-            req.expires_at,
+            created_at,
+            expires_at,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -452,14 +453,25 @@ pub fn insert_channel_request(conn: &Connection, req: &NewChannelRequest) -> Res
 /// A `registered` row counts toward `max_unpaid_requests` while `expires_at + expiry_grace_secs > now`
 /// (equivalently `expires_at > now - expiry_grace_secs`), covering the window where lnd's invoice
 /// may still be payable after the pre-call `expires_at` estimate.
+///
+/// `req.created_at` and `req.expires_at` are ignored. Both are stamped from `clock` once the
+/// write transaction is held: `created_at = now`, `expires_at = now + expiry_secs`. Waiting
+/// for the connection or for another writer therefore happens before the stamp, and only the
+/// commit and the lnd call lie between `expires_at` and the moment lnd creates the invoice.
+/// The grace period allows for those.
 pub fn insert_channel_request_with_cap(
     conn: &mut Connection,
     req: &NewChannelRequest,
-    now: i64,
+    clock: &dyn Fn() -> i64,
+    expiry_secs: i64,
     max_unpaid_requests: u32,
     expiry_grace_secs: u64,
 ) -> Result<InsertRequestOutcome, DbError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock();
+    let expires_at = now
+        .checked_add(expiry_secs)
+        .ok_or_else(|| DbError::CorruptData("expires_at overflows".to_string()))?;
 
     if has_incomplete_paid_request(&tx, &req.pubkey, None)? {
         return Ok(InsertRequestOutcome::IncompletePaidRequest);
@@ -477,9 +489,9 @@ pub fn insert_channel_request_with_cap(
         return Ok(InsertRequestOutcome::TooManyUnpaidRequests);
     }
 
-    let id = insert_channel_request(&tx, req)?;
+    let id = insert_channel_request_at(&tx, req, now, expires_at)?;
     tx.commit()?;
-    Ok(InsertRequestOutcome::Inserted(id))
+    Ok(InsertRequestOutcome::Inserted { id, expires_at })
 }
 
 /// Records the BOLT11 invoice on a request row once (returns `false` if the row does not exist
@@ -1665,8 +1677,15 @@ mod tests {
                 req.expires_at = now + 600;
 
                 barrier.wait();
-                insert_channel_request_with_cap(&mut conn, &req, now, max_unpaid, expiry_grace_secs)
-                    .unwrap()
+                insert_channel_request_with_cap(
+                    &mut conn,
+                    &req,
+                    &|| now,
+                    600,
+                    max_unpaid,
+                    expiry_grace_secs,
+                )
+                .unwrap()
             }));
         }
 
@@ -1674,7 +1693,7 @@ mod tests {
         let mut capped = 0usize;
         for h in handles {
             match h.join().unwrap() {
-                InsertRequestOutcome::Inserted(_) => inserted += 1,
+                InsertRequestOutcome::Inserted { .. } => inserted += 1,
                 InsertRequestOutcome::TooManyUnpaidRequests => capped += 1,
                 other => panic!("unexpected outcome: {other:?}"),
             }
@@ -1695,7 +1714,8 @@ mod tests {
                 insert_channel_request_with_cap(
                     conn,
                     &inside_grace,
-                    now + 601,
+                    &|| now + 601,
+                    600,
                     max_unpaid,
                     expiry_grace_secs,
                 )?,
@@ -1705,7 +1725,8 @@ mod tests {
                 insert_channel_request_with_cap(
                     conn,
                     &inside_grace,
-                    now + 600 + expiry_grace_secs as i64 - 1,
+                    &|| now + 600 + expiry_grace_secs as i64 - 1,
+                    600,
                     max_unpaid,
                     expiry_grace_secs,
                 )?,
@@ -1720,11 +1741,12 @@ mod tests {
             let outcome = insert_channel_request_with_cap(
                 conn,
                 &after_grace,
-                now + 600 + expiry_grace_secs as i64,
+                &|| now + 600 + expiry_grace_secs as i64,
+                600,
                 max_unpaid,
                 expiry_grace_secs,
             )?;
-            assert!(matches!(outcome, InsertRequestOutcome::Inserted(_)));
+            assert!(matches!(outcome, InsertRequestOutcome::Inserted { .. }));
             Ok(())
         })
         .unwrap();
@@ -1783,7 +1805,7 @@ mod tests {
             blocked.pubkey = settled_req.pubkey.clone();
             blocked.invoice = None;
             assert_eq!(
-                insert_channel_request_with_cap(conn, &blocked, 1_700_000_010, 5, 35)?,
+                insert_channel_request_with_cap(conn, &blocked, &|| 1_700_000_010, 600, 5, 35)?,
                 InsertRequestOutcome::IncompletePaidRequest
             );
             assert!(has_incomplete_paid_request(

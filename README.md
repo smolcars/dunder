@@ -35,7 +35,7 @@ What Dunder needs around it:
 - lnd started with `store-final-htlc-resolutions=true`. Dunder refuses to start without it.
 - lnd's `max-commit-fee-rate-anchors` left at its default of 10 sat/vB. If you raise it, raise `receive.extraChannelCapacitySat` as well: allow 281 sat for each sat/vB, plus 2,000 sat.
 - A TLS-terminating reverse proxy in front, listed in `limits.trustedProxies`. Dunder serves plain HTTP.
-- `publicDomain` written the way a URL parser prints it: no default port, no leading zeros in the port.
+- `publicDomain` written the way a URL parser prints it: no default port, no leading zeros in the port, an IP address in its usual full form.
 
 ```sh
 cargo build --release

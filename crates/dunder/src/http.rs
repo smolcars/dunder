@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -107,6 +107,35 @@ const FALLBACK_INTERNAL_ERROR_JSON: &[u8] =
 #[derive(Clone)]
 struct CachedError;
 
+/// Longest the lnd work behind one public `GET` may take. It is below `REQUEST_TIMEOUT`,
+/// so a load always ends with something to cache (a failure is cached briefly) before the
+/// request that started it is cancelled. Without it, a stalled lnd would have every
+/// request start the load again. One load can be several lnd calls, each with its own
+/// timeout (the first fee estimate also fetches an address), so the lnd call timeout
+/// alone does not bound it.
+const PUBLIC_LOAD_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Runs the lnd work for a cache load under `PUBLIC_LOAD_TIMEOUT` and logs a failure.
+async fn load_from_lnd<T>(
+    what: &'static str,
+    work: impl Future<Output = Result<T, LndError>>,
+) -> Result<T, CachedError> {
+    match tokio::time::timeout(PUBLIC_LOAD_TIMEOUT, work).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => {
+            log::warn!("{what} failed: {err}");
+            Err(CachedError)
+        }
+        Err(_) => {
+            log::warn!(
+                "{what} did not finish within {}s",
+                PUBLIC_LOAD_TIMEOUT.as_secs()
+            );
+            Err(CachedError)
+        }
+    }
+}
+
 struct HttpState {
     config: Config,
     expected_domain: String,
@@ -197,14 +226,15 @@ impl HttpState {
     ///
     /// It is worked out from the uptime on the monotonic clock and the wall clock now,
     /// not read once at startup: if the wall clock is stepped back after start, a fixed
-    /// reading would refuse every wallet until the clock caught up with it again. The
-    /// uptime is rounded up, so the result is never later than the real start.
+    /// reading would refuse every wallet until the clock caught up with it again.
     fn process_started_at_secs(&self) -> i64 {
-        let elapsed = self.started.elapsed();
-        let uptime_secs = elapsed
-            .as_secs()
-            .saturating_add(u64::from(elapsed.subsec_nanos() > 0));
-        time::unix_now_secs().saturating_sub(i64::try_from(uptime_secs).unwrap_or(i64::MAX))
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        // Subtracted at full resolution and rounded once: rounding the two readings
+        // separately could put the result a second before the real start.
+        let started = now.saturating_sub(self.started.elapsed());
+        i64::try_from(started.as_secs()).unwrap_or(i64::MAX)
     }
 }
 
@@ -395,12 +425,10 @@ async fn handle_request(
     let raw_path = req.uri().path().to_string();
     let cors = is_wallet_api_path(&raw_path);
 
-    let response = match tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        dispatch_request(state, peer_addr, req, &raw_path, cors),
-    )
-    .await
-    {
+    // Boxed, so the handler's state lives on the heap and not in the frames of the
+    // connection task that polls it.
+    let dispatch = Box::pin(dispatch_request(state, peer_addr, req, &raw_path, cors));
+    let response = match tokio::time::timeout(REQUEST_TIMEOUT, dispatch).await {
         Ok(resp) => resp,
         Err(_) => {
             log::warn!("HTTP request timed out on {raw_path}");
@@ -716,10 +744,7 @@ async fn handle_info(state: &HttpState) -> Response<Full<Bytes>> {
     let result = state
         .info_cache
         .get_or_load((), || async {
-            let info = state.lnd.get_info().await.map_err(|err| {
-                log::warn!("GET /api/v1/info lnd GetInfo failed: {err}");
-                CachedError
-            })?;
+            let info = load_from_lnd("GET /api/v1/info GetInfo", state.lnd.get_info()).await?;
             let uri = format!(
                 "{}@{}",
                 info.identity_pubkey, state.config.lnd.public_node_address
@@ -755,9 +780,8 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
 
             let receive_cap = fees::receive_channel_capacity_sat(&state.config.receive).ok();
             let purchase_min_cap = state.config.purchase.min_channel_capacity_sat;
-            // The two estimates run at the same time, so the slowest lnd call bounds the
-            // load. One after the other, two calls that each run into the lnd timeout would
-            // outlast the request timeout, and the cancelled load would cache nothing.
+            // The two estimates run at the same time and each is bounded by
+            // `PUBLIC_LOAD_TIMEOUT`, so the load ends before the request timeout does.
             let receive_request = state
                 .config
                 .receive
@@ -767,24 +791,23 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
             let shared = receive_request == Some(purchase_min_cap);
             let purchase_request =
                 (state.config.purchase.enabled && !shared).then_some(purchase_min_cap);
-            let estimate = |product: &'static str, capacity_sat: Option<u64>| async move {
+            let estimate = |what: &'static str, capacity_sat: Option<u64>| async move {
                 let capacity_sat = capacity_sat?;
                 Some(
-                    state
-                        .lnd
-                        .estimate_fee(capacity_sat, 1)
+                    load_from_lnd(what, state.lnd.estimate_fee(capacity_sat, 1))
                         .await
-                        .inspect_err(|err| {
-                            log::warn!(
-                                "GET /api/v1/service-status {product} EstimateFee failed: {err}"
-                            );
-                        })
                         .ok(),
                 )
             };
             let (receive_result, purchase_result) = tokio::join!(
-                estimate("receive", receive_request),
-                estimate("purchase", purchase_request)
+                estimate(
+                    "GET /api/v1/service-status receive EstimateFee",
+                    receive_request
+                ),
+                estimate(
+                    "GET /api/v1/service-status purchase EstimateFee",
+                    purchase_request
+                )
             );
             // `Some(None)` is an estimate that was asked for and failed.
             let had_lnd_error = receive_result == Some(None) || purchase_result == Some(None);
@@ -905,15 +928,13 @@ async fn handle_estimate_fee(state: &HttpState, query: Option<&str>) -> Response
 
     let result = state
         .estimate_fee_cache
-        .get_or_load(target_conf, || async move {
-            state
-                .lnd
-                .estimate_fee(ESTIMATE_FEE_REFERENCE_SAT, target_conf)
-                .await
-                .map_err(|err| {
-                    log::warn!("GET /api/v1/estimate-fee (targetConf={target_conf}) failed: {err}");
-                    CachedError
-                })
+        .get_or_load(target_conf, || {
+            load_from_lnd(
+                "GET /api/v1/estimate-fee EstimateFee",
+                state
+                    .lnd
+                    .estimate_fee(ESTIMATE_FEE_REFERENCE_SAT, target_conf),
+            )
         })
         .await;
 
@@ -1165,7 +1186,7 @@ async fn handle_channel_request(
         fee_msat: terms.fee_msat,
         capacity_sat: terms.capacity_sat,
         push_sat: terms.push_sat,
-        // Both are set by the insert, once it holds the database.
+        // Both are set by the insert, once it holds the write transaction.
         created_at: 0,
         expires_at: 0,
     };
@@ -1185,8 +1206,8 @@ async fn handle_channel_request(
         )
         .await
     {
-        Ok((InsertRequestOutcome::Inserted(id), expires_at)) => (id, expires_at),
-        Ok((InsertRequestOutcome::TooManyUnpaidRequests, _)) => {
+        Ok(InsertRequestOutcome::Inserted { id, expires_at }) => (id, expires_at),
+        Ok(InsertRequestOutcome::TooManyUnpaidRequests) => {
             return error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 "TOO_MANY_UNPAID_REQUESTS",
@@ -1194,7 +1215,7 @@ async fn handle_channel_request(
                 None,
             );
         }
-        Ok((InsertRequestOutcome::IncompletePaidRequest, _)) => {
+        Ok(InsertRequestOutcome::IncompletePaidRequest) => {
             return error_response(
                 StatusCode::CONFLICT,
                 "INCOMPLETE_PAID_REQUEST",
