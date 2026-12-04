@@ -1,0 +1,1553 @@
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{
+    self, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    ACCESS_CONTROL_MAX_AGE, ALLOW, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER,
+};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, oneshot};
+
+use crate::cache::SingleFlightCache;
+use crate::client_ip::{self, ClientKey, TrustedProxies};
+use crate::config::Config;
+use crate::db::{Db, InsertRequestOutcome, NewChannelRequest, RequestKind, WalletRequestSummary};
+use crate::eligibility::{self, EligibilityError};
+use crate::fees::{self, ChannelTerms, FeeError, FeeEstimate};
+use crate::hex;
+use crate::lnd::{HoldInvoiceParams, Lnd, LndError, NodeInfo};
+use crate::preimage::Preimage;
+use crate::rate_limit::{
+    FixedWindowLimiter, MAX_RATE_LIMIT_ENTRIES, MAX_REPLAY_ENTRIES, RATE_LIMIT_WINDOW,
+    REPLAY_RETENTION, ReplayCache,
+};
+use crate::signed_request::{self, SignedRequestError, VerifiedSignedRequest};
+use crate::time;
+
+/// Maximum accepted HTTP request body size (16 KiB).
+/// Bounds per-request memory allocation on the public API; larger payloads are
+/// rejected with 413 without reading the remainder of the stream.
+pub const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024;
+
+/// Maximum time allowed to receive HTTP request headers on a connection.
+/// Protects against slowloris clients holding sockets open while trickling headers.
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time allowed to read a request body after headers have been parsed.
+/// Prevents slow-POST clients from tying up worker tasks.
+pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Overall wall-clock timeout for handling a single HTTP request.
+/// Set above the default 30 s lnd RPC timeout so normal lnd timeouts return 503
+/// while still bounding stalled multi-step requests.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Maximum number of concurrent TCP connections served at once.
+/// Prevents socket and task exhaustion under connection floods.
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+
+/// Maximum time to wait for active HTTP connections to drain on shutdown.
+pub const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Cache TTL for public unauthenticated GET endpoints so each triggers at most
+/// one lnd call every 30 seconds.
+pub const PUBLIC_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Maximum UTF-8 byte length of the optional `description` field on `/api/v1/register`.
+pub const MAX_DESCRIPTION_BYTES: usize = 200;
+
+/// Reference output size used by `GET /api/v1/estimate-fee`.
+pub const ESTIMATE_FEE_REFERENCE_SAT: u64 = 100_000;
+
+/// Maximum number of requests returned by `POST /api/v1/check-status`.
+pub const CHECK_STATUS_LIMIT: usize = 20;
+
+const WALLET_API_PREFIX: &str = "/api/v1/";
+const PATH_INFO: &str = "/api/v1/info";
+const PATH_SERVICE_STATUS: &str = "/api/v1/service-status";
+const PATH_ESTIMATE_FEE: &str = "/api/v1/estimate-fee";
+const PATH_REGISTER: &str = "/api/v1/register";
+const PATH_PURCHASE: &str = "/api/v1/purchase";
+const PATH_CHECK_STATUS: &str = "/api/v1/check-status";
+
+// gRPC status codes (tonic::Code) returned by lnd VerifyMessage on malformed signatures.
+const GRPC_CODE_UNKNOWN: i32 = 2;
+const GRPC_CODE_INVALID_ARGUMENT: i32 = 3;
+
+const FALLBACK_INTERNAL_ERROR_JSON: &[u8] =
+    br#"{"status":"ERROR","code":"INTERNAL_ERROR","reason":"Internal server error."}"#;
+
+#[derive(Clone)]
+struct CachedError;
+
+struct HttpState {
+    config: Config,
+    expected_domain: String,
+    node_info: NodeInfo,
+    db: Db,
+    lnd: Lnd,
+    trusted_proxies: TrustedProxies,
+    ip_limiter: FixedWindowLimiter<ClientKey>,
+    pubkey_limiter: FixedWindowLimiter<String>,
+    replay_cache: ReplayCache,
+    info_cache: SingleFlightCache<(), InfoResponse, CachedError>,
+    service_status_cache: SingleFlightCache<(), ServiceStatusResponse, CachedError>,
+    estimate_fee_cache: SingleFlightCache<u32, FeeEstimate, CachedError>,
+}
+
+/// Starts the HTTP server on `listener` and runs until `shutdown_rx` fires,
+/// then drains active connections gracefully.
+pub async fn serve(
+    listener: TcpListener,
+    config: Config,
+    node_info: NodeInfo,
+    db: Db,
+    lnd: Lnd,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) {
+    let expected_domain = config.public_domain_host().unwrap_or_default();
+    let trusted_proxies = TrustedProxies::from_config(&config.limits.trusted_proxies)
+        .unwrap_or_else(|err| {
+            log::error!("failed to parse validated trustedProxies ({err}); trusting no proxies");
+            TrustedProxies::default()
+        });
+
+    let state = Arc::new(HttpState {
+        ip_limiter: FixedWindowLimiter::new(
+            config.limits.requests_per_ip_per_minute,
+            RATE_LIMIT_WINDOW,
+            MAX_RATE_LIMIT_ENTRIES,
+        ),
+        pubkey_limiter: FixedWindowLimiter::new(
+            config.limits.signed_requests_per_pubkey_per_minute,
+            RATE_LIMIT_WINDOW,
+            MAX_RATE_LIMIT_ENTRIES,
+        ),
+        replay_cache: ReplayCache::new(REPLAY_RETENTION, MAX_REPLAY_ENTRIES),
+        info_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL),
+        service_status_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL),
+        estimate_fee_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL),
+        config,
+        expected_domain,
+        node_info,
+        db,
+        lnd,
+        trusted_proxies,
+    });
+
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let graceful = GracefulShutdown::new();
+
+    loop {
+        let permit = tokio::select! {
+            _ = &mut shutdown_rx => break,
+            permit = Arc::clone(&conn_semaphore).acquire_owned() => match permit {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
+
+        let accepted = tokio::select! {
+            _ = &mut shutdown_rx => {
+                drop(permit);
+                break;
+            }
+            res = listener.accept() => res,
+        };
+
+        let (stream, peer_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                log::warn!("failed to accept TCP connection: {err}");
+                drop(permit);
+                continue;
+            }
+        };
+
+        let state = Arc::clone(&state);
+        let watcher = graceful.watcher();
+
+        tokio::spawn(async move {
+            let _permit = permit;
+            let io = TokioIo::new(stream);
+            let service = service_fn(move |req| {
+                let state = Arc::clone(&state);
+                async move { Ok::<_, Infallible>(handle_request(state, peer_addr, req).await) }
+            });
+
+            let conn = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT)
+                .serve_connection(io, service);
+
+            if let Err(err) = watcher.watch(conn).await {
+                log::debug!("HTTP connection from {peer_addr} ended with error: {err}");
+            }
+        });
+    }
+
+    if tokio::time::timeout(SHUTDOWN_GRACE_TIMEOUT, graceful.shutdown())
+        .await
+        .is_err()
+    {
+        log::warn!(
+            "timed out waiting {}s for active HTTP connections to close",
+            SHUTDOWN_GRACE_TIMEOUT.as_secs()
+        );
+    }
+    log::info!("http server stopped cleanly");
+}
+
+/// CORS is enabled ONLY for paths that literally start with `/api/v1/`.
+/// Admin endpoints (under `/admin/`) and any non-`/api/v1/` path never receive CORS headers.
+fn is_wallet_api_path(raw_path: &str) -> bool {
+    raw_path.starts_with(WALLET_API_PREFIX)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Info,
+    ServiceStatus,
+    EstimateFee,
+    Register,
+    Purchase,
+    CheckStatus,
+}
+
+impl Route {
+    /// Matches the exact raw path without percent-decoding or trailing-slash tolerance.
+    fn match_exact(raw_path: &str) -> Option<Self> {
+        match raw_path {
+            PATH_INFO => Some(Self::Info),
+            PATH_SERVICE_STATUS => Some(Self::ServiceStatus),
+            PATH_ESTIMATE_FEE => Some(Self::EstimateFee),
+            PATH_REGISTER => Some(Self::Register),
+            PATH_PURCHASE => Some(Self::Purchase),
+            PATH_CHECK_STATUS => Some(Self::CheckStatus),
+            _ => None,
+        }
+    }
+
+    const fn method(self) -> Method {
+        match self {
+            Self::Info | Self::ServiceStatus | Self::EstimateFee => Method::GET,
+            Self::Register | Self::Purchase | Self::CheckStatus => Method::POST,
+        }
+    }
+
+    const fn allow_header(self) -> &'static str {
+        match self {
+            Self::Info | Self::ServiceStatus | Self::EstimateFee => "GET, OPTIONS",
+            Self::Register | Self::Purchase | Self::CheckStatus => "POST, OPTIONS",
+        }
+    }
+}
+
+async fn handle_request(
+    state: Arc<HttpState>,
+    peer_addr: SocketAddr,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let raw_path = req.uri().path().to_string();
+    let cors = is_wallet_api_path(&raw_path);
+
+    let response = match tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        dispatch_request(state, peer_addr, req, &raw_path, cors),
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => {
+            log::warn!("HTTP request timed out on {raw_path}");
+            error_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "REQUEST_TIMEOUT",
+                "The request timed out.",
+                None,
+            )
+        }
+    };
+
+    if cors {
+        with_wallet_cors(response)
+    } else {
+        response
+    }
+}
+
+async fn dispatch_request(
+    state: Arc<HttpState>,
+    peer_addr: SocketAddr,
+    req: Request<Incoming>,
+    raw_path: &str,
+    is_wallet_api: bool,
+) -> Response<Full<Bytes>> {
+    // Per-IP rate limit applies to every `/api/v1/` request before reading the body or calling lnd.
+    if is_wallet_api {
+        let xff_values: Vec<&[u8]> = req
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .map(HeaderValue::as_bytes)
+            .collect();
+        let client_ip =
+            client_ip::resolve_client_ip(peer_addr.ip(), xff_values, &state.trusted_proxies);
+        let client_key = ClientKey::from_ip(client_ip);
+        if let Err(exceeded) = state.ip_limiter.check(client_key) {
+            return error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "Too many requests. Try again later.",
+                Some(exceeded.retry_after_secs),
+            );
+        }
+    }
+
+    let Some(route) = Route::match_exact(raw_path) else {
+        return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", None);
+    };
+
+    if req.method() == Method::OPTIONS && is_wallet_api {
+        return cors_preflight_response(route);
+    }
+
+    if *req.method() != route.method() {
+        let mut resp = error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "METHOD_NOT_ALLOWED",
+            "Method not allowed.",
+            None,
+        );
+        if let Ok(val) = HeaderValue::from_str(route.allow_header()) {
+            resp.headers_mut().insert(ALLOW, val);
+        }
+        return resp;
+    }
+
+    match route {
+        Route::Info => handle_info(&state).await,
+        Route::ServiceStatus => handle_service_status(&state).await,
+        Route::EstimateFee => handle_estimate_fee(&state, req.uri().query()).await,
+        Route::Register => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_register(&state, &body).await
+        }
+        Route::Purchase => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_purchase(&state, &body).await
+        }
+        Route::CheckStatus => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_check_status(&state, &body).await
+        }
+    }
+}
+
+fn with_wallet_cors(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+    resp.headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp
+}
+
+fn cors_preflight_response(route: Route) -> Response<Full<Bytes>> {
+    let mut resp = json_response(StatusCode::OK, &OkResponse { status: "OK" });
+    let headers = resp.headers_mut();
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    if let Ok(methods) = HeaderValue::from_str(route.allow_header()) {
+        headers.insert(ACCESS_CONTROL_ALLOW_METHODS, methods);
+    }
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type"),
+    );
+    headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+    resp
+}
+
+enum BodyReadError {
+    TooLarge,
+    Hyper(hyper::Error),
+}
+
+async fn read_request_body(req: Request<Incoming>) -> Result<Vec<u8>, Response<Full<Bytes>>> {
+    if let Some(cl) = req.headers().get(CONTENT_LENGTH)
+        && let Ok(cl_str) = cl.to_str()
+        && let Ok(cl_len) = cl_str.trim().parse::<usize>()
+        && cl_len > MAX_REQUEST_BODY_BYTES
+    {
+        return Err(error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "PAYLOAD_TOO_LARGE",
+            "Request body exceeds the 16 KiB limit.",
+            None,
+        ));
+    }
+
+    match tokio::time::timeout(
+        BODY_READ_TIMEOUT,
+        read_body_limited(req.into_body(), MAX_REQUEST_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(BodyReadError::TooLarge)) => Err(error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "PAYLOAD_TOO_LARGE",
+            "Request body exceeds the 16 KiB limit.",
+            None,
+        )),
+        Ok(Err(BodyReadError::Hyper(err))) => {
+            log::debug!("failed to read HTTP request body: {err}");
+            Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+                "Failed to read request body.",
+                None,
+            ))
+        }
+        Err(_) => Err(error_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "REQUEST_TIMEOUT",
+            "Timed out while reading request body.",
+            None,
+        )),
+    }
+}
+
+async fn read_body_limited(
+    mut body: Incoming,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    let mut buf = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(BodyReadError::Hyper)?;
+        if let Ok(data) = frame.into_data() {
+            if buf.len().saturating_add(data.len()) > max_bytes {
+                return Err(BodyReadError::TooLarge);
+            }
+            buf.extend_from_slice(&data);
+        }
+    }
+    Ok(buf)
+}
+
+#[derive(Serialize)]
+struct OkResponse {
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    status: &'static str,
+    code: &'a str,
+    reason: &'a str,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InfoResponse {
+    status: &'static str,
+    identity_pubkey: String,
+    alias: String,
+    uri: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReceiveStatus {
+    available: bool,
+    fee_sat: Option<u64>,
+    min_payment_sat: Option<u64>,
+    max_payment_sat: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PurchaseStatus {
+    available: bool,
+    min_channel_capacity_sat: u64,
+    max_channel_capacity_sat: u64,
+    base_fee_sat: u64,
+    fee_rate_ppm: u64,
+    on_chain_fee_sat: Option<u64>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServiceStatusResponse {
+    status: &'static str,
+    uri: String,
+    receive: ReceiveStatus,
+    purchase: PurchaseStatus,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EstimateFeeResponse {
+    status: &'static str,
+    fee_sat: u64,
+    fee_rate_sat_per_vbyte: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegisterData {
+    amount_sat: u64,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PurchaseData {
+    capacity_sat: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckStatusData {}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChannelRequestResponse {
+    status: &'static str,
+    payment_request: String,
+    payment_hash: String,
+    invoice_amount_msat: i64,
+    fee_sat: u64,
+    capacity_sat: i64,
+    push_sat: i64,
+    expires_at: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckStatusResponse {
+    status: &'static str,
+    requests: Vec<WalletRequestItem>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WalletRequestItem {
+    payment_hash: String,
+    kind: &'static str,
+    state: &'static str,
+    invoice_amount_msat: i64,
+    fee_msat: i64,
+    capacity_sat: i64,
+    push_sat: i64,
+    channel_point: Option<String>,
+    created_at: i64,
+    expires_at: i64,
+    payment_request: Option<String>,
+}
+
+impl From<WalletRequestSummary> for WalletRequestItem {
+    fn from(row: WalletRequestSummary) -> Self {
+        Self {
+            payment_hash: row.payment_hash,
+            kind: row.kind.as_str(),
+            state: row.state.as_str(),
+            invoice_amount_msat: row.invoice_amount_msat,
+            fee_msat: row.fee_msat,
+            capacity_sat: row.capacity_sat,
+            push_sat: row.push_sat,
+            channel_point: row.channel_point,
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+            payment_request: row.payment_request,
+        }
+    }
+}
+
+async fn handle_info(state: &HttpState) -> Response<Full<Bytes>> {
+    let result = state
+        .info_cache
+        .get_or_load((), || async {
+            let info = state.lnd.get_info().await.map_err(|err| {
+                log::warn!("GET /api/v1/info lnd GetInfo failed: {err}");
+                CachedError
+            })?;
+            let uri = format!(
+                "{}@{}",
+                info.identity_pubkey, state.config.lnd.public_node_address
+            );
+            Ok(InfoResponse {
+                status: "OK",
+                identity_pubkey: info.identity_pubkey,
+                alias: info.alias,
+                uri,
+            })
+        })
+        .await;
+
+    match result {
+        Ok(resp) => json_response(StatusCode::OK, &resp),
+        Err(CachedError) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Lightning node information is temporarily unavailable.",
+            None,
+        ),
+    }
+}
+
+async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
+    let result = state
+        .service_status_cache
+        .get_or_load((), || async {
+            let uri = format!(
+                "{}@{}",
+                state.node_info.identity_pubkey, state.config.lnd.public_node_address
+            );
+
+            let receive_cap = fees::receive_channel_capacity_sat(&state.config.receive).ok();
+            let purchase_min_cap = state.config.purchase.min_channel_capacity_sat;
+
+            let receive_estimate = if state.config.receive.enabled {
+                match receive_cap {
+                    Some(cap) => match state.lnd.estimate_fee(cap, 1).await {
+                        Ok(est) => Some(est),
+                        Err(err) => {
+                            log::warn!(
+                                "GET /api/v1/service-status receive EstimateFee failed: {err}"
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            let purchase_estimate = if state.config.purchase.enabled {
+                if state.config.receive.enabled && receive_cap == Some(purchase_min_cap) {
+                    receive_estimate
+                } else {
+                    match state.lnd.estimate_fee(purchase_min_cap, 1).await {
+                        Ok(est) => Some(est),
+                        Err(err) => {
+                            log::warn!(
+                                "GET /api/v1/service-status purchase EstimateFee failed: {err}"
+                            );
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+
+            let receive = match receive_estimate {
+                Some(est) => {
+                    let fee_ok = !fees::is_fee_too_high(est, &state.config.on_chain_fee);
+                    let charged = fees::charged_on_chain_fee_sat(
+                        est.fee_sat,
+                        state.config.on_chain_fee.user_fee_percent,
+                    )
+                    .ok();
+                    let min_pay = charged
+                        .and_then(|c| fees::receive_min_payment_sat(c, &state.config.receive).ok());
+                    let available = state.config.receive.enabled
+                        && fee_ok
+                        && min_pay
+                            .is_some_and(|min| min <= state.config.receive.max_payment_sat);
+                    ReceiveStatus {
+                        available,
+                        fee_sat: charged,
+                        min_payment_sat: min_pay,
+                        max_payment_sat: state.config.receive.max_payment_sat,
+                    }
+                }
+                None => ReceiveStatus {
+                    available: false,
+                    fee_sat: None,
+                    min_payment_sat: None,
+                    max_payment_sat: state.config.receive.max_payment_sat,
+                },
+            };
+
+            let purchase = match purchase_estimate {
+                Some(est) => {
+                    let charged = fees::charged_on_chain_fee_sat(
+                        est.fee_sat,
+                        state.config.on_chain_fee.user_fee_percent,
+                    )
+                    .ok();
+                    let terms_ok = fees::compute_purchase_terms(
+                        purchase_min_cap,
+                        est,
+                        &state.config.on_chain_fee,
+                        &state.config.purchase,
+                    )
+                    .is_ok();
+                    PurchaseStatus {
+                        available: state.config.purchase.enabled && terms_ok,
+                        min_channel_capacity_sat: state.config.purchase.min_channel_capacity_sat,
+                        max_channel_capacity_sat: state.config.purchase.max_channel_capacity_sat,
+                        base_fee_sat: state.config.purchase.base_fee_sat,
+                        fee_rate_ppm: state.config.purchase.fee_rate_ppm,
+                        on_chain_fee_sat: charged,
+                    }
+                }
+                None => PurchaseStatus {
+                    available: false,
+                    min_channel_capacity_sat: state.config.purchase.min_channel_capacity_sat,
+                    max_channel_capacity_sat: state.config.purchase.max_channel_capacity_sat,
+                    base_fee_sat: state.config.purchase.base_fee_sat,
+                    fee_rate_ppm: state.config.purchase.fee_rate_ppm,
+                    on_chain_fee_sat: None,
+                },
+            };
+
+            Ok::<_, CachedError>(ServiceStatusResponse {
+                status: "OK",
+                uri,
+                receive,
+                purchase,
+            })
+        })
+        .await;
+
+    match result {
+        Ok(resp) => json_response(StatusCode::OK, &resp),
+        Err(CachedError) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Service status is temporarily unavailable.",
+            None,
+        ),
+    }
+}
+
+/// Parses the optional `targetConf` query parameter (1..=1008, default 1).
+fn parse_target_conf_query(query: Option<&str>) -> Option<u32> {
+    let Some(q) = query else {
+        return Some(1);
+    };
+    if q.is_empty() {
+        return Some(1);
+    }
+    let val_str = q.strip_prefix("targetConf=")?;
+    if val_str.is_empty() || !val_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: u32 = val_str.parse().ok()?;
+    if (1..=1008).contains(&parsed) {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+async fn handle_estimate_fee(state: &HttpState, query: Option<&str>) -> Response<Full<Bytes>> {
+    let Some(target_conf) = parse_target_conf_query(query) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "targetConf must be an integer between 1 and 1008.",
+            None,
+        );
+    };
+
+    let result = state
+        .estimate_fee_cache
+        .get_or_load(target_conf, || async move {
+            state
+                .lnd
+                .estimate_fee(ESTIMATE_FEE_REFERENCE_SAT, target_conf)
+                .await
+                .map_err(|err| {
+                    log::warn!(
+                        "GET /api/v1/estimate-fee (targetConf={target_conf}) failed: {err}"
+                    );
+                    CachedError
+                })
+        })
+        .await;
+
+    match result {
+        Ok(est) => json_response(
+            StatusCode::OK,
+            &EstimateFeeResponse {
+                status: "OK",
+                fee_sat: est.fee_sat,
+                fee_rate_sat_per_vbyte: est.fee_rate_sat_per_vbyte,
+            },
+        ),
+        Err(CachedError) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Fee estimation is temporarily unavailable.",
+            None,
+        ),
+    }
+}
+
+async fn verify_wallet_post<T, V>(
+    state: &HttpState,
+    body: &[u8],
+    endpoint: &'static str,
+    validate_data: V,
+) -> Result<VerifiedSignedRequest<T>, Response<Full<Bytes>>>
+where
+    T: DeserializeOwned,
+    V: FnOnce(&T) -> Result<(), Response<Full<Bytes>>>,
+{
+    let parsed = signed_request::parse_signed_request::<T>(
+        body,
+        endpoint,
+        &state.expected_domain,
+        time::unix_now_secs(),
+    )
+    .map_err(signed_request_error_response)?;
+
+    // Validate endpoint-specific data constraints before making any lnd RPC.
+    validate_data(&parsed.data)?;
+
+    let verified = match state
+        .lnd
+        .verify_message(parsed.message.as_bytes(), &parsed.signature)
+        .await
+    {
+        Ok(v) => v,
+        Err(LndError::Rpc {
+            code: GRPC_CODE_UNKNOWN | GRPC_CODE_INVALID_ARGUMENT,
+            message,
+            ..
+        }) => {
+            log::debug!("VerifyMessage rejected signature on {endpoint}: {message}");
+            return Err(error_response(
+                StatusCode::UNAUTHORIZED,
+                "INVALID_SIGNATURE",
+                "Signature verification failed.",
+                None,
+            ));
+        }
+        Err(err) => {
+            log::error!("VerifyMessage RPC failed on {endpoint}: {err}");
+            return Err(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "Unable to verify request signature right now.",
+                None,
+            ));
+        }
+    };
+
+    // lnd's `valid` flag is intentionally ignored; the recovered pubkey is the proof.
+    signed_request::complete_verification(
+        parsed,
+        &verified.pubkey,
+        &state.replay_cache,
+        &state.pubkey_limiter,
+        Instant::now(),
+    )
+    .map_err(signed_request_error_response)
+}
+
+async fn handle_register(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {
+    let verified = match verify_wallet_post::<RegisterData, _>(
+        state,
+        body,
+        PATH_REGISTER,
+        |data| {
+            if let Some(desc) = &data.description
+                && desc.len() > MAX_DESCRIPTION_BYTES
+            {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_REQUEST",
+                    "Description must be at most 200 bytes.",
+                    None,
+                ));
+            }
+            Ok(())
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let memo = verified.data.description.unwrap_or_default();
+    handle_channel_request(
+        state,
+        RequestKind::Receive,
+        verified.pubkey,
+        ChannelRequestInput::Receive {
+            amount_sat: verified.data.amount_sat,
+        },
+        memo,
+    )
+    .await
+}
+
+async fn handle_purchase(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {
+    let verified = match verify_wallet_post::<PurchaseData, _>(
+        state,
+        body,
+        PATH_PURCHASE,
+        |_| Ok(()),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let memo = format!("Dunder channel purchase ({} sat)", verified.data.capacity_sat);
+    handle_channel_request(
+        state,
+        RequestKind::Purchase,
+        verified.pubkey,
+        ChannelRequestInput::Purchase {
+            capacity_sat: verified.data.capacity_sat,
+        },
+        memo,
+    )
+    .await
+}
+
+enum ChannelRequestInput {
+    Receive { amount_sat: u64 },
+    Purchase { capacity_sat: u64 },
+}
+
+/// Shared execution path for `POST /api/v1/register` (A) and `POST /api/v1/purchase` (B).
+async fn handle_channel_request(
+    state: &HttpState,
+    kind: RequestKind,
+    pubkey: String,
+    input: ChannelRequestInput,
+    memo: String,
+) -> Response<Full<Bytes>> {
+    // Check product switch and static bounds before estimating fees.
+    let target_capacity_sat = match (&input, kind) {
+        (ChannelRequestInput::Receive { amount_sat }, RequestKind::Receive) => {
+            if !state.config.receive.enabled {
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PRODUCT_DISABLED",
+                    "Receive-on-demand channels are currently unavailable.",
+                    None,
+                );
+            }
+            if *amount_sat == 0 || *amount_sat > state.config.receive.max_payment_sat {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "AMOUNT_OUT_OF_RANGE",
+                    "Requested amount is outside the allowed limits.",
+                    None,
+                );
+            }
+            match fees::receive_channel_capacity_sat(&state.config.receive) {
+                Ok(cap) => cap,
+                Err(err) => {
+                    log::error!("invalid receive channel capacity configuration: {err}");
+                    return internal_error_response();
+                }
+            }
+        }
+        (ChannelRequestInput::Purchase { capacity_sat }, RequestKind::Purchase) => {
+            if !state.config.purchase.enabled {
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PRODUCT_DISABLED",
+                    "Channel purchases are currently unavailable.",
+                    None,
+                );
+            }
+            if *capacity_sat < state.config.purchase.min_channel_capacity_sat
+                || *capacity_sat > state.config.purchase.max_channel_capacity_sat
+            {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "CAPACITY_OUT_OF_RANGE",
+                    "Requested channel capacity is outside the allowed limits.",
+                    None,
+                );
+            }
+            *capacity_sat
+        }
+        _ => return internal_error_response(),
+    };
+
+    let estimate = match state.lnd.estimate_fee(target_capacity_sat, 1).await {
+        Ok(est) => est,
+        Err(err) => {
+            log::warn!("{kind} EstimateFee for {target_capacity_sat} sat failed: {err}");
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "Product is temporarily unavailable.",
+                None,
+            );
+        }
+    };
+
+    let terms = match compute_terms(&state.config, &input, estimate) {
+        Ok(t) => t,
+        Err(err) => return fee_error_response(err),
+    };
+
+    if let Err(err) = eligibility::check_request_eligibility(
+        &state.config,
+        &state.db,
+        &state.lnd,
+        kind,
+        &pubkey,
+        &terms,
+        Some(estimate),
+        None,
+    )
+    .await
+    {
+        return eligibility_error_response(err);
+    }
+
+    // Generate the 32-byte preimage and its SHA-256 payment hash.
+    let preimage = match Preimage::generate() {
+        Ok(p) => p,
+        Err(err) => {
+            log::error!("failed to generate random preimage: {err}");
+            return internal_error_response();
+        }
+    };
+    let payment_hash_bytes = preimage.payment_hash();
+    let payment_hash_hex = hex::encode(&payment_hash_bytes);
+
+    let now = time::unix_now_secs();
+    let Ok(expiry_secs_i64) = i64::try_from(state.config.invoice.expiry_secs) else {
+        log::error!("invoice.expirySecs overflows i64");
+        return internal_error_response();
+    };
+    let Some(expires_at) = now.checked_add(expiry_secs_i64) else {
+        log::error!("expires_at timestamp overflow");
+        return internal_error_response();
+    };
+
+    // Store first (invoice NULL) inside a single BEGIN IMMEDIATE transaction enforcing caps.
+    let new_req = NewChannelRequest {
+        kind,
+        pubkey,
+        payment_hash: payment_hash_hex.clone(),
+        preimage,
+        invoice: None,
+        invoice_amount_msat: terms.invoice_amount_msat,
+        fee_msat: terms.fee_msat,
+        capacity_sat: terms.capacity_sat,
+        push_sat: terms.push_sat,
+        created_at: now,
+        expires_at,
+    };
+
+    let request_id = match state
+        .db
+        .insert_channel_request_with_cap(
+            new_req,
+            now,
+            state.config.limits.max_unpaid_requests_per_pubkey,
+        )
+        .await
+    {
+        Ok(InsertRequestOutcome::Inserted(id)) => id,
+        Ok(InsertRequestOutcome::TooManyUnpaidRequests) => {
+            return error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "TOO_MANY_UNPAID_REQUESTS",
+                "Too many unpaid requests. Pay or wait for an earlier invoice to expire first.",
+                None,
+            );
+        }
+        Ok(InsertRequestOutcome::IncompletePaidRequest) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "INCOMPLETE_PAID_REQUEST",
+                "A previous paid request is still being completed.",
+                None,
+            );
+        }
+        Err(err) => {
+            log::error!("failed to insert channel_request: {err}");
+            return internal_error_response();
+        }
+    };
+
+    // Only after the row is committed, create the hold invoice on lnd.
+    // On failure or timeout, leave the row intact so M3 can reconcile its state with lnd.
+    let hold_invoice = match state
+        .lnd
+        .add_hold_invoice(HoldInvoiceParams {
+            payment_hash: payment_hash_bytes,
+            value_msat: terms.invoice_amount_msat,
+            expiry_secs: expiry_secs_i64,
+            cltv_expiry: u64::from(state.config.invoice.final_cltv_delta),
+            memo,
+        })
+        .await
+    {
+        Ok(inv) => inv,
+        Err(err) => {
+            log::error!(
+                "AddHoldInvoice failed for request_id={request_id} payment_hash={payment_hash_hex}: {err}"
+            );
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "Could not create Lightning invoice right now. Please try again.",
+                None,
+            );
+        }
+    };
+
+    match state
+        .db
+        .set_request_invoice(
+            request_id,
+            hold_invoice.payment_request.clone(),
+            time::unix_now_secs(),
+        )
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            log::error!(
+                "set_request_invoice did not update request_id={request_id} payment_hash={payment_hash_hex}"
+            );
+            return internal_error_response();
+        }
+        Err(err) => {
+            log::error!(
+                "failed to persist invoice for request_id={request_id} payment_hash={payment_hash_hex}: {err}"
+            );
+            return internal_error_response();
+        }
+    }
+
+    json_response(
+        StatusCode::OK,
+        &ChannelRequestResponse {
+            status: "OK",
+            payment_request: hold_invoice.payment_request,
+            payment_hash: payment_hash_hex,
+            invoice_amount_msat: terms.invoice_amount_msat,
+            fee_sat: terms.fee_sat,
+            capacity_sat: terms.capacity_sat,
+            push_sat: terms.push_sat,
+            expires_at,
+        },
+    )
+}
+
+fn compute_terms(
+    config: &Config,
+    input: &ChannelRequestInput,
+    estimate: FeeEstimate,
+) -> Result<ChannelTerms, FeeError> {
+    match input {
+        ChannelRequestInput::Receive { amount_sat } => fees::compute_receive_terms(
+            *amount_sat,
+            estimate,
+            &config.on_chain_fee,
+            &config.receive,
+        ),
+        ChannelRequestInput::Purchase { capacity_sat } => fees::compute_purchase_terms(
+            *capacity_sat,
+            estimate,
+            &config.on_chain_fee,
+            &config.purchase,
+        ),
+    }
+}
+
+async fn handle_check_status(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {
+    let verified = match verify_wallet_post::<CheckStatusData, _>(
+        state,
+        body,
+        PATH_CHECK_STATUS,
+        |_| Ok(()),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let rows = match state
+        .db
+        .list_wallet_requests(verified.pubkey, CHECK_STATUS_LIMIT)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            log::error!("failed to list wallet requests: {err}");
+            return internal_error_response();
+        }
+    };
+
+    let requests: Vec<WalletRequestItem> = rows.into_iter().map(WalletRequestItem::from).collect();
+    json_response(
+        StatusCode::OK,
+        &CheckStatusResponse {
+            status: "OK",
+            requests,
+        },
+    )
+}
+
+fn signed_request_error_response(err: SignedRequestError) -> Response<Full<Bytes>> {
+    match err {
+        SignedRequestError::MalformedBody => error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Request body must be a valid signed request JSON object.",
+            None,
+        ),
+        SignedRequestError::MessageSize => error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Signed message must be non-empty and at most 4 KiB.",
+            None,
+        ),
+        SignedRequestError::SignatureFormat => error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Signature format is invalid.",
+            None,
+        ),
+        SignedRequestError::InvalidPubkey => error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Public key must be 66 lower-case hexadecimal characters.",
+            None,
+        ),
+        SignedRequestError::MalformedMessage => error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Signed message must be a valid JSON object.",
+            None,
+        ),
+        SignedRequestError::InvalidEndpoint => error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_ENDPOINT",
+            "Signed message is for a different endpoint.",
+            None,
+        ),
+        SignedRequestError::InvalidDomain => error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_DOMAIN",
+            "Signed message is for a different domain.",
+            None,
+        ),
+        SignedRequestError::TimestampOutOfRange => error_response(
+            StatusCode::BAD_REQUEST,
+            "TIMESTAMP_OUT_OF_RANGE",
+            "Signed message timestamp is too old or too far in the future.",
+            None,
+        ),
+        SignedRequestError::InvalidNonce => error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Signed message nonce must be 16 to 128 printable ASCII characters.",
+            None,
+        ),
+        SignedRequestError::InvalidData => error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Signed request data is invalid for this endpoint.",
+            None,
+        ),
+        SignedRequestError::SignatureMismatch => error_response(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_SIGNATURE",
+            "Signature does not match the provided public key.",
+            None,
+        ),
+        SignedRequestError::Replayed => error_response(
+            StatusCode::CONFLICT,
+            "REPLAYED_REQUEST",
+            "This signed message has already been used.",
+            None,
+        ),
+        SignedRequestError::ReplayCacheFull => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Server is temporarily busy. Please try again shortly.",
+            Some(REPLAY_RETENTION.as_secs()),
+        ),
+        SignedRequestError::PubkeyRateLimited(exceeded) => error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "Too many requests for this wallet. Try again later.",
+            Some(exceeded.retry_after_secs),
+        ),
+    }
+}
+
+fn fee_error_response(err: FeeError) -> Response<Full<Bytes>> {
+    match err {
+        FeeError::FeeTooHigh => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "FEE_TOO_HIGH",
+            "Bitcoin on-chain fees are currently too high.",
+            None,
+        ),
+        FeeError::AmountBelowMinimum { min_payment_sat } => error_response(
+            StatusCode::BAD_REQUEST,
+            "AMOUNT_OUT_OF_RANGE",
+            &format!("Requested amount is below the minimum of {min_payment_sat} sat."),
+            None,
+        ),
+        FeeError::AmountAboveMaximum { max_payment_sat } => error_response(
+            StatusCode::BAD_REQUEST,
+            "AMOUNT_OUT_OF_RANGE",
+            &format!("Requested amount exceeds the maximum of {max_payment_sat} sat."),
+            None,
+        ),
+        FeeError::NonPositivePush => error_response(
+            StatusCode::BAD_REQUEST,
+            "AMOUNT_OUT_OF_RANGE",
+            "Requested amount must exceed the on-chain fee.",
+            None,
+        ),
+        FeeError::CapacityBelowMinimum { min_capacity_sat } => error_response(
+            StatusCode::BAD_REQUEST,
+            "CAPACITY_OUT_OF_RANGE",
+            &format!("Requested capacity is below the minimum of {min_capacity_sat} sat."),
+            None,
+        ),
+        FeeError::CapacityAboveMaximum { max_capacity_sat } => error_response(
+            StatusCode::BAD_REQUEST,
+            "CAPACITY_OUT_OF_RANGE",
+            &format!("Requested capacity exceeds the maximum of {max_capacity_sat} sat."),
+            None,
+        ),
+        FeeError::ZeroInvoiceAmount => {
+            log::warn!("refused channel request whose computed invoice amount was 0 msat");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "Product is temporarily unavailable.",
+                None,
+            )
+        }
+        FeeError::InvalidConfig(msg) => {
+            log::error!("invalid fee configuration encountered: {msg}");
+            internal_error_response()
+        }
+        FeeError::Overflow => {
+            log::error!("integer overflow computing channel terms");
+            internal_error_response()
+        }
+    }
+}
+
+fn eligibility_error_response(err: EligibilityError) -> Response<Full<Bytes>> {
+    match err {
+        EligibilityError::ProductDisabled(_) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PRODUCT_DISABLED",
+            "This product is currently unavailable.",
+            None,
+        ),
+        EligibilityError::IncompletePaidRequest => error_response(
+            StatusCode::CONFLICT,
+            "INCOMPLETE_PAID_REQUEST",
+            "A previous paid request is still being completed.",
+            None,
+        ),
+        EligibilityError::PeerNotConnected => error_response(
+            StatusCode::BAD_REQUEST,
+            "PEER_NOT_CONNECTED",
+            "Wallet is not connected to Dunder's Lightning node.",
+            None,
+        ),
+        EligibilityError::FeeEstimateUnavailable(lnd_err) => {
+            log::warn!("eligibility fee estimate unavailable: {lnd_err}");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "Product is temporarily unavailable.",
+                None,
+            )
+        }
+        EligibilityError::FeeTooHigh => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "FEE_TOO_HIGH",
+            "Bitcoin on-chain fees are currently too high.",
+            None,
+        ),
+        EligibilityError::InsufficientBalance => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "INSUFFICIENT_BALANCE",
+            "Dunder does not currently have enough on-chain liquidity for this channel.",
+            None,
+        ),
+        EligibilityError::Lnd(lnd_err) => {
+            log::error!("eligibility lnd check failed: {lnd_err}");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "Lightning node is temporarily unavailable.",
+                None,
+            )
+        }
+        EligibilityError::Db(db_err) => {
+            log::error!("eligibility database check failed: {db_err}");
+            internal_error_response()
+        }
+    }
+}
+
+fn internal_error_response() -> Response<Full<Bytes>> {
+    error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "INTERNAL_ERROR",
+        "Internal server error.",
+        None,
+    )
+}
+
+fn error_response(
+    status: StatusCode,
+    code: &str,
+    reason: &str,
+    retry_after_secs: Option<u64>,
+) -> Response<Full<Bytes>> {
+    let mut resp = json_response(
+        status,
+        &ErrorBody {
+            status: "ERROR",
+            code,
+            reason,
+        },
+    );
+    if let Some(secs) = retry_after_secs
+        && let Ok(val) = HeaderValue::from_str(&secs.max(1).to_string())
+    {
+        resp.headers_mut().insert(RETRY_AFTER, val);
+    }
+    resp
+}
+
+fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
+    let (status, bytes) = match serde_json::to_vec(body) {
+        Ok(b) => (status, Bytes::from(b)),
+        Err(err) => {
+            log::error!("failed to serialize HTTP JSON response: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Bytes::from_static(FALLBACK_INTERNAL_ERROR_JSON),
+            )
+        }
+    };
+
+    let mut resp = Response::new(Full::new(bytes));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cors_and_routing_match_exact_raw_paths() {
+        // CORS only applies to literal /api/v1/ prefix.
+        assert!(is_wallet_api_path("/api/v1/info"));
+        assert!(is_wallet_api_path("/api/v1/unknown"));
+        assert!(!is_wallet_api_path("/api/v1"));
+        assert!(!is_wallet_api_path("/%61pi/v1/info"));
+        assert!(!is_wallet_api_path("/admin/login"));
+        assert!(!is_wallet_api_path("/admin/api/requests"));
+        assert!(!is_wallet_api_path("/"));
+
+        // Exact routing: no trailing-slash tolerance, no percent-decoding.
+        assert_eq!(Route::match_exact("/api/v1/info"), Some(Route::Info));
+        assert_eq!(Route::match_exact("/api/v1/info/"), None);
+        assert_eq!(Route::match_exact("/api/v1/%69nfo"), None);
+        assert_eq!(
+            Route::match_exact("/api/v1/service-status"),
+            Some(Route::ServiceStatus)
+        );
+        assert_eq!(
+            Route::match_exact("/api/v1/estimate-fee"),
+            Some(Route::EstimateFee)
+        );
+        assert_eq!(
+            Route::match_exact("/api/v1/register"),
+            Some(Route::Register)
+        );
+        assert_eq!(
+            Route::match_exact("/api/v1/purchase"),
+            Some(Route::Purchase)
+        );
+        assert_eq!(
+            Route::match_exact("/api/v1/check-status"),
+            Some(Route::CheckStatus)
+        );
+        assert_eq!(Route::match_exact("/api/v1/claim"), None);
+    }
+
+    #[test]
+    fn target_conf_query_parsing_is_strict() {
+        assert_eq!(parse_target_conf_query(None), Some(1));
+        assert_eq!(parse_target_conf_query(Some("")), Some(1));
+        assert_eq!(parse_target_conf_query(Some("targetConf=1")), Some(1));
+        assert_eq!(parse_target_conf_query(Some("targetConf=6")), Some(6));
+        assert_eq!(parse_target_conf_query(Some("targetConf=1008")), Some(1008));
+
+        for bad in [
+            "targetConf=0",
+            "targetConf=1009",
+            "targetConf=-1",
+            "targetConf=+1",
+            "targetConf=1.5",
+            "targetConf=abc",
+            "targetConf=",
+            "targetConf=1&extra=2",
+            "targetConf=1&targetConf=2",
+            "other=1",
+            "targetConf=%31",
+        ] {
+            assert_eq!(
+                parse_target_conf_query(Some(bad)),
+                None,
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+}

@@ -1,9 +1,11 @@
+pub mod cache;
 pub mod client_ip;
 pub mod config;
 pub mod db;
 pub mod eligibility;
 pub mod fees;
 pub mod hex;
+pub mod http;
 pub mod lnd;
 pub mod logging;
 pub mod preimage;
@@ -13,7 +15,9 @@ pub mod signed_request;
 pub mod time;
 
 use std::fmt;
+use std::net::SocketAddr;
 
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -26,6 +30,10 @@ pub enum AppError {
     Config(ConfigError),
     Db(DbError),
     Lnd(LndError),
+    Http {
+        listen_addr: String,
+        source: std::io::Error,
+    },
     Shutdown(tokio::task::JoinError),
 }
 
@@ -35,6 +43,10 @@ impl fmt::Display for AppError {
             Self::Config(err) => write!(f, "{err}"),
             Self::Db(err) => write!(f, "database initialization failed: {err}"),
             Self::Lnd(err) => write!(f, "lnd initialization failed: {err}"),
+            Self::Http {
+                listen_addr,
+                source,
+            } => write!(f, "failed to bind HTTP server on {listen_addr}: {source}"),
             Self::Shutdown(err) => write!(f, "shutdown task failed: {err}"),
         }
     }
@@ -46,6 +58,7 @@ impl std::error::Error for AppError {
             Self::Config(err) => Some(err),
             Self::Db(err) => Some(err),
             Self::Lnd(err) => Some(err),
+            Self::Http { source, .. } => Some(source),
             Self::Shutdown(err) => Some(err),
         }
     }
@@ -76,6 +89,7 @@ pub struct AppHandle {
     db: Db,
     lnd: Lnd,
     node_info: NodeInfo,
+    listen_addr: SocketAddr,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
@@ -84,6 +98,7 @@ impl fmt::Debug for AppHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppHandle")
             .field("node_info", &self.node_info)
+            .field("listen_addr", &self.listen_addr)
             .finish_non_exhaustive()
     }
 }
@@ -119,9 +134,32 @@ impl App {
         }
         log::info!("verified lnd store-final-htlc-resolutions=true");
 
+        let listener = TcpListener::bind(&config.listen_addr)
+            .await
+            .map_err(|source| AppError::Http {
+                listen_addr: config.listen_addr.clone(),
+                source,
+            })?;
+        let listen_addr = listener.local_addr().map_err(|source| AppError::Http {
+            listen_addr: config.listen_addr.clone(),
+            source,
+        })?;
+        log::info!("HTTP server listening on {listen_addr}");
+
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_db = db.clone();
+        let server_lnd = lnd.clone();
+        let server_node_info = node_info.clone();
         let task = tokio::spawn(async move {
-            let _ = shutdown_rx.await;
+            http::serve(
+                listener,
+                config,
+                server_node_info,
+                server_db,
+                server_lnd,
+                shutdown_rx,
+            )
+            .await;
             log::info!("dunder stopped cleanly");
         });
 
@@ -129,6 +167,7 @@ impl App {
             db,
             lnd,
             node_info,
+            listen_addr,
             shutdown_tx: Some(shutdown_tx),
             task,
         })
@@ -136,6 +175,10 @@ impl App {
 }
 
 impl AppHandle {
+    pub fn listen_addr(&self) -> SocketAddr {
+        self.listen_addr
+    }
+
     pub fn node_info(&self) -> &NodeInfo {
         &self.node_info
     }

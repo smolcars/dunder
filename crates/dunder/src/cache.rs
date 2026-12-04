@@ -1,0 +1,229 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+
+struct CacheInner<K, T, E> {
+    next_id: u64,
+    slots: HashMap<K, Slot<T, E>>,
+}
+
+enum Slot<T, E> {
+    Ready {
+        value: T,
+        expires_at: Instant,
+    },
+    InFlight {
+        id: u64,
+        rx: watch::Receiver<Option<Result<T, E>>>,
+    },
+}
+
+/// TTL cache with single-flight coalescing for concurrent callers.
+///
+/// While a load is in flight for key `K`, concurrent callers wait on the same
+/// future instead of issuing duplicate backend RPCs. Errors are returned to
+/// waiting callers and not cached so recovery is immediate.
+pub struct SingleFlightCache<K, T, E> {
+    ttl: Duration,
+    inner: Arc<Mutex<CacheInner<K, T, E>>>,
+}
+
+impl<K, T, E> Clone for SingleFlightCache<K, T, E> {
+    fn clone(&self) -> Self {
+        Self {
+            ttl: self.ttl,
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+struct InFlightGuard<K: Eq + Hash, T, E> {
+    inner: Arc<Mutex<CacheInner<K, T, E>>>,
+    key: Option<K>,
+    id: u64,
+}
+
+impl<K: Eq + Hash, T, E> InFlightGuard<K, T, E> {
+    fn disarm(&mut self) {
+        self.key = None;
+    }
+}
+
+impl<K: Eq + Hash, T, E> Drop for InFlightGuard<K, T, E> {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|poisoned| {
+            log::warn!("recovering from poisoned single-flight cache mutex");
+            poisoned.into_inner()
+        });
+        if matches!(guard.slots.get(&key), Some(Slot::InFlight { id, .. }) if *id == self.id) {
+            guard.slots.remove(&key);
+        }
+    }
+}
+
+impl<K, T, E> SingleFlightCache<K, T, E>
+where
+    K: Eq + Hash + Clone,
+    T: Clone,
+    E: Clone,
+{
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            inner: Arc::new(Mutex::new(CacheInner {
+                next_id: 0,
+                slots: HashMap::new(),
+            })),
+        }
+    }
+
+    pub async fn get_or_load<F, Fut>(&self, key: K, loader: F) -> Result<T, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        loop {
+            let role = {
+                let now = Instant::now();
+                let mut guard = self.inner.lock().unwrap_or_else(|poisoned| {
+                    log::warn!("recovering from poisoned single-flight cache mutex");
+                    poisoned.into_inner()
+                });
+
+                match guard.slots.get(&key) {
+                    Some(Slot::Ready { value, expires_at }) if *expires_at > now => {
+                        return Ok(value.clone());
+                    }
+                    Some(Slot::InFlight { rx, .. }) => Role::Wait(rx.clone()),
+                    _ => {
+                        let id = guard.next_id;
+                        guard.next_id = guard.next_id.wrapping_add(1);
+                        let (tx, rx) = watch::channel(None);
+                        guard.slots.insert(key.clone(), Slot::InFlight { id, rx });
+                        Role::Lead { id, tx }
+                    }
+                }
+            };
+
+            match role {
+                Role::Wait(mut rx) => {
+                    if rx.wait_for(|v| v.is_some()).await.is_ok()
+                        && let Some(result) = rx.borrow().clone()
+                    {
+                        return result;
+                    }
+                    // The leader was cancelled before producing a result; loop and retry.
+                }
+                Role::Lead { id, tx } => {
+                    let mut cleanup = InFlightGuard {
+                        inner: Arc::clone(&self.inner),
+                        key: Some(key.clone()),
+                        id,
+                    };
+
+                    let result = loader().await;
+
+                    {
+                        let mut guard = self.inner.lock().unwrap_or_else(|poisoned| {
+                            log::warn!("recovering from poisoned single-flight cache mutex");
+                            poisoned.into_inner()
+                        });
+                        match &result {
+                            Ok(val) => {
+                                guard.slots.insert(
+                                    key,
+                                    Slot::Ready {
+                                        value: val.clone(),
+                                        expires_at: Instant::now() + self.ttl,
+                                    },
+                                );
+                            }
+                            Err(_) => {
+                                if matches!(
+                                    guard.slots.get(&key),
+                                    Some(Slot::InFlight { id: cur, .. }) if *cur == id
+                                ) {
+                                    guard.slots.remove(&key);
+                                }
+                            }
+                        }
+                    }
+
+                    cleanup.disarm();
+                    let _ = tx.send(Some(result.clone()));
+                    return result;
+                }
+            }
+        }
+    }
+}
+
+enum Role<T, E> {
+    Wait(watch::Receiver<Option<Result<T, E>>>),
+    Lead {
+        id: u64,
+        tx: watch::Sender<Option<Result<T, E>>>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn coalesces_concurrent_callers_and_respects_ttl() {
+        let cache: SingleFlightCache<u32, u64, &'static str> =
+            SingleFlightCache::new(Duration::from_millis(60));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cache = cache.clone();
+            let calls = Arc::clone(&calls);
+            handles.push(tokio::spawn(async move {
+                cache
+                    .get_or_load(1, || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Ok(42)
+                    })
+                    .await
+            }));
+        }
+
+        for h in handles {
+            assert_eq!(h.await.unwrap(), Ok(42));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Cached hit within TTL does not invoke loader again.
+        let cached = cache
+            .get_or_load(1, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(99)
+            })
+            .await;
+        assert_eq!(cached, Ok(42));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // After TTL expires, loader runs again.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let refreshed = cache
+            .get_or_load(1, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(99)
+            })
+            .await;
+        assert_eq!(refreshed, Ok(99));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
