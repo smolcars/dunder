@@ -92,6 +92,12 @@ const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// (`ENHANCE_YOUR_CALM` / `too_many_pings`). Keeping this `false` works with lnd's
 /// default configuration; every finished response, `Streaming`, and request sender must
 /// therefore be dropped promptly when done.
+///
+/// One ping can still reach lnd with nothing open: a call that starts on a connection
+/// that has been quiet for the whole interval sends its ping ahead of the call. lnd counts
+/// that against the connection only if it has sent nothing since the previous ping, which
+/// takes several calls in a row that lnd never answered; lnd then closes the connection,
+/// and the calls in flight end with an unknown outcome like any other transport failure.
 const HTTP2_KEEP_ALIVE_WHILE_IDLE: bool = false;
 
 /// Largest invoice, as lnd encodes it, that Dunder will settle.

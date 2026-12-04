@@ -1044,9 +1044,9 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         // open indefinitely, the interceptor never reconnects, and public-to-public forwards
         // keep succeeding past the 60 s bound. With keepalive (20 s interval + 10 s timeout,
         // `while_idle=false`), `stream_client` tears down after ~30 s and reconnects after 1 s
-        // backoff, and `client` tears down its frozen pooled connection on the first
-        // `ListChannels` reload (which triggers an immediate ping since 20 s already elapsed,
-        // timing out 10 s later), so the policy refuses forwards again in ~42-45 s (< 60 s).
+        // backoff. `client` is pinged only while a call is open on it; the test makes one
+        // such call (see below), so its frozen connection is torn down at about the same
+        // time, and the policy refuses forwards again after about 32 s (< 60 s).
         assert!(
             config.node_policy.reject_public_to_public_forwards,
             "scenario 6 requires node policy enabled"
@@ -1127,11 +1127,27 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         // 2. Freeze all proxy connections (Dunder's sockets stay open and silent).
         let conns_before_freeze = lnd_proxy.accepted_connections();
         let frozen_count = lnd_proxy.freeze_connections().await;
+        // Both of Dunder's connections must be among the frozen ones: the one for single
+        // calls and the one for streams. (If they ever shared a connection, one recovery
+        // would look like two.)
         assert!(
-            frozen_count >= 1,
-            "expected at least one active lnd gRPC connection to freeze"
+            frozen_count >= 2,
+            "expected both of Dunder's lnd gRPC connections to be frozen, froze {frozen_count}"
         );
         let freeze_started = Instant::now();
+
+        // The connection for single calls is pinged only while a call is open on it. Left to
+        // itself, the first such call would be the interceptor's channel list after it has
+        // reconnected (about 31 s in), and that connection would be replaced about 10 s later.
+        // One call that is open when the connection has been quiet for 20 s (it gives up at
+        // `callTimeoutSecs`, 15 s here) makes both connections time out together instead.
+        let quiet_call = {
+            let lnd = app.lnd().clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                lnd.block_height().await
+            })
+        };
 
         // Confirm lnd released the old interceptor during the gap (without --requireinterceptor,
         // a forward succeeds while Dunder's side is still parked on the silent socket).
@@ -1162,9 +1178,11 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         assert_eq!(during_gap.status, HtlcStatus::Succeeded as i32);
 
         // 3. Poll until keepalive closes the frozen connections, Dunder reconnects over new
-        // TCP connections, and the public-to-public forward is refused again (within 60 s).
-        let recovery_bound = Duration::from_secs(60);
-        let recovered_after = tokio::time::timeout(recovery_bound, async {
+        // TCP connections, and the public-to-public forward is refused again, within 60 s
+        // of the freeze (not of the end of the check above).
+        let recovery_deadline =
+            tokio::time::Instant::from_std(freeze_started + Duration::from_secs(60));
+        let recovered_after = tokio::time::timeout_at(recovery_deadline, async {
             loop {
                 tokio::time::sleep(Duration::from_millis(1_500)).await;
                 let attempt = send_two_hop_forward(
@@ -1190,9 +1208,17 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         .expect(
             "scenario 6: node-policy interceptor did not recover from frozen lnd connection within 60s",
         );
+        // The policy cannot refuse again before both connections were replaced: the stream
+        // for the interceptor, and the single-call connection for its channel list.
         assert!(
-            lnd_proxy.accepted_connections() > conns_before_freeze,
-            "expected Dunder to open a new connection through the proxy after freeze"
+            lnd_proxy.accepted_connections() >= conns_before_freeze + 2,
+            "expected Dunder to replace both frozen connections, accepted {} -> {}",
+            conns_before_freeze,
+            lnd_proxy.accepted_connections()
+        );
+        assert!(
+            quiet_call.await.expect("join quiet call").is_err(),
+            "a call on the frozen connection must fail, not hang or succeed"
         );
         eprintln!(
             "scenario 6 (keepalive freeze recovery): policy enforced again after {recovered_after:?} (frozen={frozen_count}, conns {}->{})",

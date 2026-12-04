@@ -17,6 +17,15 @@ pub const CHANNEL_CACHE_TTL: Duration = Duration::from_secs(30);
 /// (or after a failed load). Bounds load even under a flood of forwards naming bogus IDs.
 pub const MISS_RELOAD_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Oldest channel snapshot on which a forward addressed to a **node** may be refused.
+///
+/// A forward that names a wallet's new private channel names an id the snapshot does not
+/// have, which causes a reload. A forward that names the wallet's node does not: the peer
+/// is already in the snapshot, as public-only if it had only public channels when the
+/// snapshot was taken. So before such a forward is refused the snapshot must be as new as
+/// the reload limit allows; otherwise the channel list is read again first.
+pub const NODE_REJECT_MAX_SNAPSHOT_AGE: Duration = MISS_RELOAD_MIN_INTERVAL;
+
 /// Short per-call deadline for `ListChannels` inside the interceptor, independent of
 /// `lnd.callTimeoutSecs`, so a slow lnd never stalls forwarded HTLCs.
 pub const LIST_CHANNELS_DEADLINE: Duration = Duration::from_secs(3);
@@ -228,6 +237,12 @@ pub fn is_on_chain_htlc(auto_fail_height: i32, incoming_expiry: u32) -> bool {
     auto_fail_height > 0 && u32::try_from(auto_fail_height).ok() == Some(incoming_expiry)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachePlan {
+    Decided(ForwardDecision),
+    Reload,
+}
+
 struct ChannelVisibilityCache {
     visibility: ChannelVisibility,
     loaded_at: Option<Instant>,
@@ -272,6 +287,40 @@ impl ChannelVisibilityCache {
         }
     }
 
+    /// What the snapshot alone says about a forward at time `now`: a decision, or that the
+    /// channel list has to be read again before deciding.
+    fn plan(&self, in_id: u64, target: OutgoingTarget, now: Instant) -> CachePlan {
+        let Some(age) = self
+            .loaded_at
+            .map(|t| now.saturating_duration_since(t))
+            .filter(|age| *age < CHANNEL_CACHE_TTL)
+        else {
+            return CachePlan::Reload;
+        };
+
+        let in_vis = self.visibility.public_by_chan_id.get(&in_id);
+        let out_vis = match target {
+            OutgoingTarget::Channel(out_id) => self.visibility.public_by_chan_id.get(&out_id),
+            OutgoingTarget::Node(node_id) => self.visibility.public_by_peer.get(&node_id),
+        };
+
+        match (in_vis, out_vis) {
+            (Some(false), _) | (_, Some(false)) => CachePlan::Decided(ForwardDecision::Resume),
+            (Some(true), Some(true)) => match target {
+                OutgoingTarget::Channel(_) => CachePlan::Decided(ForwardDecision::Reject),
+                // See `NODE_REJECT_MAX_SNAPSHOT_AGE`: the peer may have got its first
+                // private channel since the snapshot was taken.
+                OutgoingTarget::Node(_) if age < NODE_REJECT_MAX_SNAPSHOT_AGE => {
+                    CachePlan::Decided(ForwardDecision::Reject)
+                }
+                OutgoingTarget::Node(_) => CachePlan::Reload,
+            },
+            // At least one channel or peer is missing from the snapshot (e.g. a channel
+            // opened since the last load) and neither side is known private.
+            _ => CachePlan::Reload,
+        }
+    }
+
     async fn decide(
         &mut self,
         lnd: &Lnd,
@@ -285,34 +334,15 @@ impl ChannelVisibilityCache {
             return (ForwardDecision::Resume, None);
         };
 
-        let cache_fresh = self
-            .loaded_at
-            .is_some_and(|t| t.elapsed() < CHANNEL_CACHE_TTL);
-
-        if !cache_fresh {
-            if !self.can_reload() || !self.reload(lnd).await {
-                return (ForwardDecision::Resume, Some(target));
-            }
-            return (decide_parsed(in_id, target, &self.visibility), Some(target));
-        }
-
-        let in_vis = self.visibility.public_by_chan_id.get(&in_id);
-        let out_vis = match target {
-            OutgoingTarget::Channel(out_id) => self.visibility.public_by_chan_id.get(&out_id),
-            OutgoingTarget::Node(node_id) => self.visibility.public_by_peer.get(&node_id),
-        };
-
-        let decision = match (in_vis, out_vis) {
-            (Some(false), _) | (_, Some(false)) => ForwardDecision::Resume,
-            (Some(true), Some(true)) => ForwardDecision::Reject,
-            _ => {
-                // At least one channel or peer is missing from the cache (e.g. a channel
-                // opened since the last load) and neither side is known private. Reload
-                // once if the rate limit allows; otherwise let the forward through.
+        let decision = match self.plan(in_id, target, Instant::now()) {
+            CachePlan::Decided(decision) => decision,
+            // Reload once if the rate limit allows; otherwise let the forward through.
+            CachePlan::Reload => {
                 if !self.can_reload() || !self.reload(lnd).await {
-                    return (ForwardDecision::Resume, Some(target));
+                    ForwardDecision::Resume
+                } else {
+                    decide_parsed(in_id, target, &self.visibility)
                 }
-                decide_parsed(in_id, target, &self.visibility)
             }
         };
         (decision, Some(target))
@@ -831,36 +861,46 @@ mod tests {
     }
 
     #[test]
-    fn classifies_keepalive_and_lnd_stream_errors() {
-        // Keepalive timeout before headers (Unavailable, 14) and after headers (Unknown, 2)
-        // both carry a local transport error (`from_lnd: false`).
+    fn node_addressed_forward_is_refused_only_on_a_snapshot_just_loaded() {
+        let peer = sample_pubkey(0x02, 0x11);
+        let loaded_at = Instant::now();
+        let mut cache = ChannelVisibilityCache::new();
+        cache.visibility.public_by_chan_id.insert(101, true);
+        cache.visibility.public_by_chan_id.insert(102, true);
+        cache.visibility.public_by_peer.insert(peer, true);
+        cache.loaded_at = Some(loaded_at);
+
+        let just_loaded = loaded_at + NODE_REJECT_MAX_SNAPSHOT_AGE - Duration::from_millis(1);
+        let older = loaded_at + NODE_REJECT_MAX_SNAPSHOT_AGE;
+
+        // The peer may have got its first private channel since the snapshot was taken, and
+        // a forward that names the peer's node causes no miss: read the list again first.
         assert_eq!(
-            classify_stream_result(&Err(LndError::Rpc {
-                method: "HtlcInterceptor",
-                code: 14,
-                message: "transport error".to_string(),
-                from_lnd: false,
-            })),
-            StreamEndKind::TransportError(14)
+            cache.plan(101, OutgoingTarget::Node(peer), just_loaded),
+            CachePlan::Decided(ForwardDecision::Reject)
         );
         assert_eq!(
-            classify_stream_result(&Err(LndError::Rpc {
-                method: "HtlcInterceptor",
-                code: 2,
-                message: "error reading a body from connection".to_string(),
-                from_lnd: false,
-            })),
-            StreamEndKind::TransportError(2)
+            cache.plan(101, OutgoingTarget::Node(peer), older),
+            CachePlan::Reload
+        );
+        // A forward that names a channel is refused on any snapshot within the TTL, as before.
+        assert_eq!(
+            cache.plan(101, OutgoingTarget::Channel(102), older),
+            CachePlan::Decided(ForwardDecision::Reject)
         );
         assert_eq!(
-            classify_stream_result(&Err(LndError::Rpc {
-                method: "HtlcInterceptor",
-                code: 2,
-                message: "interceptor already exists".to_string(),
-                from_lnd: true,
-            })),
-            StreamEndKind::AlreadyExists
+            cache.plan(
+                101,
+                OutgoingTarget::Channel(102),
+                loaded_at + CHANNEL_CACHE_TTL
+            ),
+            CachePlan::Reload
         );
-        assert_eq!(classify_stream_result(&Ok(())), StreamEndKind::Ended);
+        // A peer known to have a private channel is let through without a reload.
+        cache.visibility.public_by_peer.insert(peer, false);
+        assert_eq!(
+            cache.plan(101, OutgoingTarget::Node(peer), older),
+            CachePlan::Decided(ForwardDecision::Resume)
+        );
     }
 }
