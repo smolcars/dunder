@@ -47,5 +47,8 @@
   },
   "nodePolicy": {
     "rejectPublicToPublicForwards": true
+  },
+  "dashboard": {
+    "dir": "./dashboard/dist"
   }
 }

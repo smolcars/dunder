@@ -1,0 +1,78 @@
+name: Dashboard
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - "dashboard/**"
+      - ".github/workflows/dashboard.yml"
+  pull_request:
+    paths:
+      - "dashboard/**"
+      - ".github/workflows/dashboard.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dashboard-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  dashboard:
+    name: Typecheck, test, and build dashboard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: dashboard/.nvmrc
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Verify no inline scripts or styles in build output
+        run: |
+          node -e '
+          const fs = require("node:fs");
+          const path = require("node:path");
+          function walk(dir) {
+            let out = [];
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) out = out.concat(walk(full));
+              else out.push(full);
+            }
+            return out;
+          }
+          for (const file of walk("dist")) {
+            const text = fs.readFileSync(file, "utf8");
+            if (file.endsWith(".html")) {
+              if (/<script(?![^>]*\bsrc=)/i.test(text)) {
+                console.error("Inline <script> found in", file);
+                process.exit(1);
+              }
+              if (/<style\b/i.test(text) || /\bstyle\s*=/i.test(text)) {
+                console.error("Inline style found in", file);
+                process.exit(1);
+              }
+            } else if (file.endsWith(".js")) {
+              if (/<style\b/i.test(text) || /\bstyle\s*=\s*["\x27]/i.test(text)) {
+                console.error("Inline style markup found in", file);
+                process.exit(1);
+              }
+            }
+          }
+          console.log("CSP inline check passed.");
+          '

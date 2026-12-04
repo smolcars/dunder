@@ -44,7 +44,7 @@ Dunder is in development and has not been released.
 | Admin login and read-only admin API | Done |
 | Admin actions: pause channel opening, record a refund, return a request from review | Done |
 | Admin actions for channel opens and payments that need a person to decide | Done |
-| Admin dashboard (web page) | Not started |
+| Admin dashboard (web page) | In progress (serving, login, overview done; lists, actions and charts next) |
 | Deployment guide and cutover | Not started |
 
 [TODO.md](TODO.md) has the full work list.
@@ -55,6 +55,7 @@ Dunder is in development and has not been released.
 - **lnd** v0.21 or later, set up as described in [Setting up lnd](#setting-up-lnd). Dunder is tested against v0.21.8.
 - **A reverse proxy** that terminates TLS. Dunder itself serves plain HTTP.
 - **Docker**, only if you want to run the end-to-end tests.
+- **Node.js** 24 (see [dashboard/.nvmrc](dashboard/.nvmrc)), only if you want to build the admin dashboard.
 
 SQLite is built in; there is no database server to install.
 
@@ -95,6 +96,7 @@ Dunder reads one JSON file. [config.example.json](config.example.json) lists eve
 | `invoice` | Invoice expiry, and how long and under what conditions a payment may be held. |
 | `limits` | Rate limits per wallet and per IP address, the cap on unpaid requests, and the list of trusted proxies. |
 | `nodePolicy` | Whether Dunder rejects forwards between two public channels. |
+| `dashboard` | Optional. Directory of built static files (`dir`) served at `/admin/`. Omit to disable serving the web dashboard. |
 
 Run one Dunder per database. A running Dunder locks its database, and a second one refuses to start.
 
@@ -146,7 +148,19 @@ What an admin can do today, through the admin API:
 - record a refund that was paid by hand;
 - return a request that was set aside for review, once the money is confirmed to be there.
 
-Every action is written to a log that cannot be changed, with who did it and when. There is no web dashboard yet; the actions are HTTP calls described in [docs/admin-api.md](docs/admin-api.md).
+Every action is written to a log that cannot be changed, with who did it and when. The HTTP API is described in [docs/admin-api.md](docs/admin-api.md).
+
+### Admin dashboard
+
+To build the web dashboard and serve it from Dunder at `/admin/`:
+
+```sh
+cd dashboard
+npm ci --ignore-scripts
+npm run build
+```
+
+Then set `"dashboard": { "dir": "./dashboard/dist" }` (or the absolute path to `dist`) in `config.json` and start Dunder. Dunder loads the directory into memory once at startup; restart Dunder after rebuilding the dashboard. Omit the `dashboard` section if you do not want Dunder to serve the web UI.
 
 ## Development
 
@@ -156,6 +170,12 @@ cargo fmt --all --check                       # formatting
 cargo clippy --all-targets -- -D warnings     # lints
 cargo test                                    # unit tests
 cargo test -p dunder-e2e                      # end-to-end tests, needs Docker
+
+# Dashboard (in dashboard/)
+npm ci --ignore-scripts                       # install pinned packages
+npm run typecheck                             # TypeScript type check
+npm test                                      # unit tests (Node 24 built-in runner)
+npm run build                                 # production static build
 ```
 
 The end-to-end tests start real `bitcoind` and `lnd` nodes in Docker and run whole sales against them, including attempts to get paid twice or to get a channel without paying.
@@ -167,6 +187,7 @@ Layout:
 | `crates/dunder` | The service. |
 | `crates/dunder/migrations` | The database schema. |
 | `crates/e2e` | End-to-end tests. |
+| `dashboard` | Admin web dashboard (SolidJS 2 and Vite). |
 | `docs` | Design notes and API references. |
 
 Changes land through pull requests against `master`. [AGENTS.md](AGENTS.md) has the rules for working on the code, in particular for anything that handles money.

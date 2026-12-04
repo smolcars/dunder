@@ -409,6 +409,13 @@ pub struct WalletBalance {
     pub anchor_reserve_sat: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeWalletBalance {
+    pub confirmed_balance_sat: u64,
+    pub unconfirmed_balance_sat: u64,
+    pub anchor_reserve_sat: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoldInvoiceParams {
     pub payment_hash: [u8; 32],
@@ -769,6 +776,16 @@ impl Lnd {
     /// Queries the confirmed balance of lnd's `default` account (the only account
     /// channel funding spends from) along with the wallet's anchor-channel reserve.
     pub async fn wallet_balance(&self) -> Result<WalletBalance, LndError> {
+        let balance = self.node_wallet_balance().await?;
+        Ok(WalletBalance {
+            confirmed_balance_sat: balance.confirmed_balance_sat,
+            anchor_reserve_sat: balance.anchor_reserve_sat,
+        })
+    }
+
+    /// Queries the confirmed, unconfirmed, and anchor-channel reserve balances of lnd's
+    /// `default` account (the account channel funding spends from).
+    pub async fn node_wallet_balance(&self) -> Result<NodeWalletBalance, LndError> {
         let mut client = self.client.clone();
         let req = WalletBalanceRequest {
             account: "default".to_string(),
@@ -786,6 +803,11 @@ impl Lnd {
                 method: "WalletBalance",
                 details: format!("negative confirmed_balance {}", resp.confirmed_balance),
             })?;
+        let unconfirmed_balance_sat =
+            u64::try_from(resp.unconfirmed_balance).map_err(|_| LndError::InvalidResponse {
+                method: "WalletBalance",
+                details: format!("negative unconfirmed_balance {}", resp.unconfirmed_balance),
+            })?;
         let anchor_reserve_sat =
             u64::try_from(resp.reserved_balance_anchor_chan).map_err(|_| {
                 LndError::InvalidResponse {
@@ -797,8 +819,9 @@ impl Lnd {
                 }
             })?;
 
-        Ok(WalletBalance {
+        Ok(NodeWalletBalance {
             confirmed_balance_sat,
+            unconfirmed_balance_sat,
             anchor_reserve_sat,
         })
     }

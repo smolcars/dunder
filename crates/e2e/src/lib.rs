@@ -163,6 +163,7 @@ pub fn write_dunder_config(
         node_policy: NodePolicyConfig {
             reject_public_to_public_forwards: true,
         },
+        dashboard: None,
     };
 
     let json = serde_json::to_string_pretty(&config)?;

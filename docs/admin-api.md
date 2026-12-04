@@ -209,6 +209,32 @@ Response (`200 OK`):
 - `channelOpeningEnabled`: the effective combined switch (`channelOpeningConfigEnabled && !channelOpeningPaused`). The API cannot switch opening on when the config says off.
 - `owed.count` is the number of requests in `settled`; `owed.receivePushSat` is the sum of `pushSat` across `settled` `receive` requests.
 
+### `GET /admin/api/node`
+
+Returns the lnd node's identity, sync status, block height, and on-chain balance for the `default` account (the account channel opens spend from).
+
+Calls lnd's `GetInfo` and `WalletBalance` RPCs with the same 20-second deadline used by admin action checks. Results are cached in memory via `SingleFlightCache` for **10 seconds** on success and **3 seconds** on error so a refreshing dashboard cannot hammer lnd. No preimage, macaroon, or filesystem path is ever returned.
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "identityPubkey": "66-char-lowercase-hex",
+  "alias": "dunder",
+  "version": "0.21.8-beta ...",
+  "blockHeight": 850144,
+  "syncedToChain": true,
+  "onChainBalance": {
+    "confirmedSat": 14500000,
+    "unconfirmedSat": 250000,
+    "anchorReserveSat": 40000
+  }
+}
+```
+
+If lnd is unreachable or does not answer within 20 seconds, returns `503` (`LND_UNAVAILABLE`).
+
 ### `GET /admin/api/requests`
 
 Lists channel requests newest first (`id DESC`).
@@ -791,9 +817,18 @@ Response (`200 OK`):
 | `409` | `REQUEST_NOT_SETTLING` | `cancel-settling` attempted on a request whose state is not `settling`. |
 | `409` | `INVOICE_EXISTS_ON_LND` | `cancel-settling` refused because lnd still has the request's invoice (the payment worker handles it). |
 | `409` | `INVOICE_TOO_LARGE` | `cancel-settling` refused because lnd has the request's invoice but it is too large for Dunder to read. Nothing was written. |
-| `503` | `LND_UNAVAILABLE` | Admin action (`refund`, `acknowledge-channel`, `mark-opened`, or `cancel-settling`) refused because lnd could not be asked within 20 seconds. Nothing was recorded. |
+| `503` | `LND_UNAVAILABLE` | Node query (`GET /admin/api/node`) or admin action (`refund`, `acknowledge-channel`, `mark-opened`, or `cancel-settling`) refused because lnd could not be asked within 20 seconds. Nothing was recorded. |
 | `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds 16 KiB. |
 | `415` | `UNSUPPORTED_MEDIA_TYPE` | Missing or non-JSON `Content-Type` on a non-`GET` admin endpoint. |
 | `429` | `RATE_LIMITED` | Per-IP rate limit exceeded (`Retry-After` header set). |
 | `500` | `INTERNAL_ERROR` | Unexpected internal error. |
 | `504` | `REQUEST_TIMEOUT` | Overall request timeout exceeded. |
+
+## Dashboard static files
+
+When the optional `dashboard.dir` setting is configured, Dunder serves the built web dashboard on the same origin under `/admin` and `/admin/…` (outside `/admin/api/`, which always takes precedence). These paths are not part of the JSON API:
+
+- Files are loaded once into memory at startup and matched by exact raw path (no decoding, no normalisation, no filesystem access per request, no SPA fallback to `index.html` — the dashboard uses hash routes `/admin/#/…`).
+- `GET`/`HEAD /admin` responds with `308 Permanent Redirect` to `/admin/`; `GET`/`HEAD /admin/` serves `index.html`; `GET`/`HEAD /admin/<path>` serves `<path>` or `404`; any other method on an existing path responds with `405` (`Allow: GET, HEAD`).
+- Responses are public (no session cookie required; the static assets hold no secrets), covered by the per-IP rate limit, and carry strict security headers (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, and `Cache-Control`).
+- When `dashboard` is absent from the config file, all non-API `/admin` paths return `404`.

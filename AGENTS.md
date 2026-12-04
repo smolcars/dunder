@@ -11,6 +11,10 @@ Dunder is a Lightning Service Provider for Blixt Wallet, built on lnd. This repo
 - End-to-end lint: `cargo clippy -p dunder-e2e --all-targets -- -D warnings`
 - End-to-end tests (requires Docker): `cargo test -p dunder-e2e`
 - Check for leftover e2e containers: `docker ps -a --filter label=spawn-lnd=true`
+- Dashboard install (in `dashboard/`): `npm ci --ignore-scripts`
+- Dashboard typecheck (in `dashboard/`): `npm run typecheck`
+- Dashboard unit tests (in `dashboard/`): `npm test`
+- Dashboard build (in `dashboard/`): `npm run build`
 
 ## Read first
 
@@ -37,6 +41,8 @@ Dunder is a Lightning Service Provider for Blixt Wallet, built on lnd. This repo
 - End-to-end tests use [`spawn-lnd`](https://github.com/niteshbalusu11/spawn-lnd), in a separate crate so its dependencies do not compile in the normal test job.
 - SQLite for storage, with a new schema.
 - Admin dashboard in SolidJS, built to static files.
+
+The dashboard pins only `solid-js`, `@solidjs/web`, `vite`, `@solidjs/vite-plugin`, and `typescript` (installed with `npm ci --ignore-scripts`); adding another package needs a clear reason because the dashboard runs with the admin's session.
 
 Storage uses `rusqlite` with bundled SQLite (`STRICT` tables, embedded migrations tracked with `PRAGMA user_version`). Config is one JSON file parsed with `serde`/`serde_json` (`deny_unknown_fields`, camelCase). The HTTP server is `hyper` used directly with a hand-written router, and SHA-256 comes from `openssl`; both were already in the dependency tree via `lnd_grpc_rust`. Logging uses `log` with a hand-written stderr logger; OS randomness uses `getrandom` (already in the dependency tree); hex, RFC 3339/Unix time, CLI parsing, and error enums are written by hand. `lnd_grpc_rust` bundles `protoc` via `protoc-bin-vendored`. For anything else, first check whether a crate already in the dependency tree does the job.
 
