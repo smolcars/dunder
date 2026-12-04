@@ -11,6 +11,8 @@ import { RequestGuard } from "./stale.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
 
 export interface ActionsViewProps {
+  /** Called after a load has succeeded: the server has counted it as activity. */
+  readonly onLoaded: () => void;
   readonly beforeId: number | null;
 }
 
@@ -42,6 +44,7 @@ export function ActionsView(props: ActionsViewProps) {
         return;
       }
       lastLoadedKey = key;
+      props.onLoaded();
       setData(resp);
       setError(null);
       setLoadedAt(formatClockTime(new Date()));

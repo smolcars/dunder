@@ -9,6 +9,8 @@ import { type ChartDayInput, computeChartLayout } from "./statsChart.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
 
 export interface StatisticsViewProps {
+  /** Called after a load has succeeded: the server has counted it as activity. */
+  readonly onLoaded: () => void;
   readonly days: StatsWindowDays;
 }
 
@@ -304,6 +306,7 @@ export function StatisticsView(props: StatisticsViewProps) {
         return;
       }
       lastLoadedKey = key;
+      props.onLoaded();
       setData(resp);
       setError(null);
       setLoadedAt(formatClockTime(new Date(resp.generatedAt * 1000)));

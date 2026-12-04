@@ -34,7 +34,12 @@ function ChannelMemoCell(props: { readonly memo: string }) {
   );
 }
 
-export function PendingChannelsView() {
+export interface PendingChannelsViewProps {
+  /** Called after a load has succeeded: the server has counted it as activity. */
+  readonly onLoaded: () => void;
+}
+
+export function PendingChannelsView(props: PendingChannelsViewProps) {
   const [data, setData] = createSignal<PendingChannelsResponse | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
@@ -55,6 +60,7 @@ export function PendingChannelsView() {
         return;
       }
       setData(resp);
+      props.onLoaded();
       setError(null);
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);

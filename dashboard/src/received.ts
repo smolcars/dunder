@@ -43,7 +43,7 @@ export function describeReceived(input: ReceivedInput): ReceivedStatement {
       tone: "status-neutral",
       badge: "No settled payment recorded",
       summary:
-        "No payment has been settled for this request. Payment parts are recorded only when the invoice is settled.",
+        "No settled payment is recorded for this request. Dunder records the payment and its parts when it sees the invoice settled on lnd.",
     };
   }
   if (state === "cancelled") {

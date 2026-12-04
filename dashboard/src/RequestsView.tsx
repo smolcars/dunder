@@ -16,6 +16,8 @@ import { RequestGuard } from "./stale.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
 
 export interface RequestsViewProps {
+  /** Called after a load has succeeded: the server has counted it as activity. */
+  readonly onLoaded: () => void;
   readonly state: RequestState | null;
   readonly pubkey: string | null;
   readonly beforeId: number | null;
@@ -56,6 +58,7 @@ export function RequestsView(props: RequestsViewProps) {
         return;
       }
       lastLoadedKey = key;
+      props.onLoaded();
       setData(resp);
       setError(null);
       setLoadedAt(formatClockTime(new Date()));

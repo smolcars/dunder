@@ -27,6 +27,8 @@ import { RequestGuard } from "./stale.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
 
 export interface OpenAttemptDetailViewProps {
+  /** Called after a load has succeeded: the server has counted it as activity. */
+  readonly onLoaded: () => void;
   readonly id: string;
 }
 
@@ -114,6 +116,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
         return;
       }
       lastLoadedKey = key;
+      props.onLoaded();
       setData(resp);
       setError(null);
       setLoadedAt(formatClockTime(new Date()));

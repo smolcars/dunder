@@ -35,7 +35,12 @@ export function App() {
   const [loggingOut, setLoggingOut] = createSignal(false);
   const [logoutError, setLogoutError] = createSignal<string | null>(null);
 
+  // Counts the sessions this page has shown, so an answer about an earlier one is dropped.
+  let sessionEpoch = 0;
+  let deadlinesRequest: AbortController | null = null;
+
   const checkSession = async (): Promise<void> => {
+    sessionEpoch += 1;
     setLogoutError(null);
     setAuth({ kind: "checking" });
     try {
@@ -68,6 +73,7 @@ export function App() {
 
   onSettled(() => {
     setUnauthorizedHandler(() => {
+      sessionEpoch += 1;
       setLogoutError(null);
       setAuth({
         kind: "unauthenticated",
@@ -89,6 +95,7 @@ export function App() {
   });
 
   const handleAuthenticated = (resp: LoginCompleteAuthenticatedResponse): void => {
+    sessionEpoch += 1;
     setLogoutError(null);
     setAuth({
       kind: "authenticated",
@@ -105,6 +112,32 @@ export function App() {
 
   const handleSessionUpdated = (session: SessionResponse): void => {
     setAuth({ kind: "authenticated", session });
+  };
+
+  // Every load of a page counts as activity on the server and moves the idle deadline, but
+  // only the overview asks for the session itself. After any other page has loaded, ask
+  // once, so the countdown in the header shows the server's deadline and not an old one.
+  // This runs only after a load the admin started (opening a page, a filter, "Refresh"),
+  // never on a timer, so it cannot keep an unattended session alive.
+  const refreshSessionDeadlines = (): void => {
+    if (auth().kind !== "authenticated") {
+      return;
+    }
+    deadlinesRequest?.abort();
+    const controller = new AbortController();
+    deadlinesRequest = controller;
+    const epoch = sessionEpoch;
+    getSession(controller.signal).then(
+      (session) => {
+        if (epoch === sessionEpoch && !controller.signal.aborted) {
+          setAuth({ kind: "authenticated", session });
+        }
+      },
+      () => {
+        // Dunder's own "no session" answer is handled by the unauthorized handler. After
+        // any other failure the countdown stays as it was; the next load asks again.
+      },
+    );
   };
 
   // "Logged out." is shown only when Dunder itself says so: its success answer, or its own
@@ -129,6 +162,7 @@ export function App() {
     }
     setLoggingOut(false);
     if (ended) {
+      sessionEpoch += 1;
       setAuth({ kind: "unauthenticated", notice: "Logged out." });
     } else {
       setLogoutError(`Log out is not confirmed: you may still be signed in. ${failure}`);
@@ -260,26 +294,33 @@ export function App() {
                     state={r().state}
                     pubkey={r().pubkey}
                     beforeId={r().beforeId}
+                    onLoaded={refreshSessionDeadlines}
                   />
                 )}
               </Match>
               <Match when={requestDetailRoute()}>
-                {(r) => <RequestDetailView id={r().id} />}
+                {(r) => <RequestDetailView id={r().id} onLoaded={refreshSessionDeadlines} />}
               </Match>
               <Match when={openAttemptsRoute()}>
-                {(r) => <OpenAttemptsView state={r().state} cursor={r().cursor} />}
+                {(r) => (
+                  <OpenAttemptsView
+                    state={r().state}
+                    cursor={r().cursor}
+                    onLoaded={refreshSessionDeadlines}
+                  />
+                )}
               </Match>
               <Match when={openAttemptDetailRoute()}>
-                {(r) => <OpenAttemptDetailView id={r().id} />}
+                {(r) => <OpenAttemptDetailView id={r().id} onLoaded={refreshSessionDeadlines} />}
               </Match>
               <Match when={route().view === "pending-channels"}>
-                <PendingChannelsView />
+                <PendingChannelsView onLoaded={refreshSessionDeadlines} />
               </Match>
               <Match when={actionsRoute()}>
-                {(r) => <ActionsView beforeId={r().beforeId} />}
+                {(r) => <ActionsView beforeId={r().beforeId} onLoaded={refreshSessionDeadlines} />}
               </Match>
               <Match when={statisticsRoute()}>
-                {(r) => <StatisticsView days={r().days} />}
+                {(r) => <StatisticsView days={r().days} onLoaded={refreshSessionDeadlines} />}
               </Match>
               <Match when={notFoundRoute()}>
                 {(nf) => (
