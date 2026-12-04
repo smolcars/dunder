@@ -33,6 +33,8 @@ CREATE TABLE channel_request (
     channel_point TEXT NULL,
     note TEXT NULL,
     created_at INTEGER NOT NULL,
+    -- Earliest Unix timestamp when the hold invoice can expire (computed before calling lnd;
+    -- lnd measures expiry from its own creation time, so the invoice carries the exact expiry).
     expires_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     settled_at INTEGER NULL,

@@ -80,6 +80,10 @@ pub const ESTIMATE_FEE_REFERENCE_SAT: u64 = 100_000;
 /// Maximum number of requests returned by `POST /api/v1/check-status`.
 pub const CHECK_STATUS_LIMIT: usize = 20;
 
+/// Extra margin (in seconds) added on top of `lnd.callTimeoutSecs` when counting
+/// `registered` rows toward the unpaid-request cap past `expires_at`.
+const UNPAID_CAP_EXPIRY_MARGIN_SECS: u64 = 5;
+
 const WALLET_API_PREFIX: &str = "/api/v1/";
 const PATH_INFO: &str = "/api/v1/info";
 const PATH_SERVICE_STATUS: &str = "/api/v1/service-status";
@@ -1145,12 +1149,18 @@ async fn handle_channel_request(
         expires_at,
     };
 
+    let unpaid_expiry_grace_secs = state
+        .config
+        .lnd
+        .call_timeout_secs
+        .saturating_add(UNPAID_CAP_EXPIRY_MARGIN_SECS);
     let request_id = match state
         .db
         .insert_channel_request_with_cap(
             new_req,
             now,
             state.config.limits.max_unpaid_requests_per_pubkey,
+            unpaid_expiry_grace_secs,
         )
         .await
     {

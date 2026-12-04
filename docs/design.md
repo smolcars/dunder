@@ -51,11 +51,11 @@ Every request has one state.
 
 | State | Meaning | Does Dunder owe anything? |
 | --- | --- | --- |
-| `registered` | The request is stored and its hold invoice exists. Not paid. | No |
+| `registered` | The request is stored. Its hold invoice normally exists; if creating it failed or was interrupted, lnd may not have it. Not paid. | No |
 | `settling` | The checks passed and the decision to settle is stored. The settle call may or may not have reached lnd. | Not known until lnd is asked |
 | `settled` | lnd reports the invoice settled. Waiting for the payment to become final, then for the channel to open. | Yes |
 | `opened` | The channel exists and its channel point is stored. | No |
-| `cancelled` | lnd reports the invoice cancelled: a check failed, it expired, or it was never paid. | No |
+| `cancelled` | lnd reports the invoice cancelled (a check failed, it expired, or it was never paid), or lnd has no invoice for a `registered` request once its expiry plus the lnd call timeout has passed. | No |
 | `review` | The payment was settled but did not arrive in full. An admin decides. | Held |
 | `refunded` | An admin recorded that the money was returned by hand (B from `settled`; either product from `review`). | No |
 
@@ -69,7 +69,7 @@ Allowed moves between states:
 
 Rules that every change to this code must keep:
 
-1. **lnd's invoice state is the truth.** A request becomes `settled` only when lnd reports the invoice settled, and `cancelled` only when lnd reports it cancelled. Dunder never infers either from its own actions or from an error.
+1. **lnd's invoice state is the truth.** A request becomes `settled` only when lnd reports the invoice settled, and `cancelled` only when lnd reports it cancelled. Dunder never infers either from its own actions or from an error. The one exception is a `registered` request whose invoice creation failed or was interrupted (see rule 3): if lnd has no invoice for a `registered` request once its expiry plus the lnd call timeout has passed, the request is `cancelled`. By then lnd would have the invoice if it had been created, and an invoice lnd does not have cannot be paid.
 2. **One function advances a request.** It reads the stored state and lnd's state and takes the next step. It is safe to call at any time and any number of times: on an invoice event, on a timer, at startup. There is no separate recovery code.
 3. **Store first, then act.** The request row is stored before the invoice is created. The decision to settle is stored before the settle call. The open attempt is stored, and marked as sent, before the open call.
 4. **The terms are fixed at registration.** Fee, channel size and pushed amount are stored with the request and never recomputed. Paying more than the invoice amount does not raise the pushed amount.

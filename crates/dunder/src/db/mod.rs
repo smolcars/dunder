@@ -164,14 +164,20 @@ impl Db {
 
     /// Atomically checks the wallet's paid-but-unopened and unpaid-request limits and
     /// inserts a new `registered` request inside a `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Unpaid `registered` rows count toward the cap until `expires_at + expiry_grace_secs`
+    /// because `expires_at` is computed before lnd creates the invoice.
     pub async fn insert_channel_request_with_cap(
         &self,
         req: NewChannelRequest,
         now: i64,
         max_unpaid_requests: u32,
+        expiry_grace_secs: u64,
     ) -> Result<InsertRequestOutcome, DbError> {
-        self.call(move |conn| insert_channel_request_with_cap(conn, &req, now, max_unpaid_requests))
-            .await
+        self.call(move |conn| {
+            insert_channel_request_with_cap(conn, &req, now, max_unpaid_requests, expiry_grace_secs)
+        })
+        .await
     }
 
     /// Stores the BOLT11 payment request on a `channel_request` row whose `invoice` is still NULL.
@@ -398,11 +404,16 @@ pub fn insert_channel_request(conn: &Connection, req: &NewChannelRequest) -> Res
 
 /// Atomically enforces per-wallet caps (`max_unpaid_requests` and no in-flight paid request)
 /// and inserts a new `registered` row inside a `BEGIN IMMEDIATE` transaction.
+///
+/// A `registered` row counts toward `max_unpaid_requests` while `expires_at + expiry_grace_secs > now`
+/// (equivalently `expires_at > now - expiry_grace_secs`), covering the window where lnd's invoice
+/// may still be payable after the pre-call `expires_at` estimate.
 pub fn insert_channel_request_with_cap(
     conn: &mut Connection,
     req: &NewChannelRequest,
     now: i64,
     max_unpaid_requests: u32,
+    expiry_grace_secs: u64,
 ) -> Result<InsertRequestOutcome, DbError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -410,10 +421,12 @@ pub fn insert_channel_request_with_cap(
         return Ok(InsertRequestOutcome::IncompletePaidRequest);
     }
 
+    let grace_i64 = i64::try_from(expiry_grace_secs).unwrap_or(i64::MAX);
+    let cutoff = now.saturating_sub(grace_i64);
     let unpaid_count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM channel_request
          WHERE pubkey = ?1 AND state = 'registered' AND expires_at > ?2",
-        params![req.pubkey, now],
+        params![req.pubkey, cutoff],
         |row| row.get(0),
     )?;
     if unpaid_count >= i64::from(max_unpaid_requests) {
@@ -1532,6 +1545,7 @@ mod tests {
         let pubkey = sample_pubkey('a');
         let now = 1_700_000_100;
         let max_unpaid: u32 = 3;
+        let expiry_grace_secs: u64 = 35;
         let threads: u32 = 12;
 
         // Open separate SQLite connections across OS threads to exercise real
@@ -1555,7 +1569,8 @@ mod tests {
                 req.expires_at = now + 600;
 
                 barrier.wait();
-                insert_channel_request_with_cap(&mut conn, &req, now, max_unpaid).unwrap()
+                insert_channel_request_with_cap(&mut conn, &req, now, max_unpaid, expiry_grace_secs)
+                    .unwrap()
             }));
         }
 
@@ -1571,16 +1586,48 @@ mod tests {
         assert_eq!(inserted, max_unpaid as usize);
         assert_eq!(capped, (threads - max_unpaid) as usize);
 
-        // Once those requests expire, a new request is accepted again.
+        // Rows past expires_at (now + 600) but still inside expires_at + grace still count
+        // toward the cap; only once expires_at + grace has elapsed is a new request accepted.
         let db = Db::open_sync(&db_path).unwrap();
         db.with_conn(|conn| {
-            let mut expired_later = sample_request_seq(RequestKind::Receive, 99);
-            expired_later.pubkey = pubkey.clone();
-            expired_later.invoice = None;
-            expired_later.created_at = now + 601;
-            expired_later.expires_at = now + 1201;
-            let outcome =
-                insert_channel_request_with_cap(conn, &expired_later, now + 601, max_unpaid)?;
+            let mut inside_grace = sample_request_seq(RequestKind::Receive, 98);
+            inside_grace.pubkey = pubkey.clone();
+            inside_grace.invoice = None;
+            inside_grace.created_at = now + 601;
+            inside_grace.expires_at = now + 1201;
+            assert_eq!(
+                insert_channel_request_with_cap(
+                    conn,
+                    &inside_grace,
+                    now + 601,
+                    max_unpaid,
+                    expiry_grace_secs,
+                )?,
+                InsertRequestOutcome::TooManyUnpaidRequests
+            );
+            assert_eq!(
+                insert_channel_request_with_cap(
+                    conn,
+                    &inside_grace,
+                    now + 600 + expiry_grace_secs as i64 - 1,
+                    max_unpaid,
+                    expiry_grace_secs,
+                )?,
+                InsertRequestOutcome::TooManyUnpaidRequests
+            );
+
+            let mut after_grace = sample_request_seq(RequestKind::Receive, 99);
+            after_grace.pubkey = pubkey.clone();
+            after_grace.invoice = None;
+            after_grace.created_at = now + 600 + expiry_grace_secs as i64;
+            after_grace.expires_at = after_grace.created_at + 600;
+            let outcome = insert_channel_request_with_cap(
+                conn,
+                &after_grace,
+                now + 600 + expiry_grace_secs as i64,
+                max_unpaid,
+                expiry_grace_secs,
+            )?;
             assert!(matches!(outcome, InsertRequestOutcome::Inserted(_)));
             Ok(())
         })
@@ -1640,7 +1687,7 @@ mod tests {
             blocked.pubkey = settled_req.pubkey.clone();
             blocked.invoice = None;
             assert_eq!(
-                insert_channel_request_with_cap(conn, &blocked, 1_700_000_010, 5)?,
+                insert_channel_request_with_cap(conn, &blocked, 1_700_000_010, 5, 35)?,
                 InsertRequestOutcome::IncompletePaidRequest
             );
             assert!(has_incomplete_paid_request(

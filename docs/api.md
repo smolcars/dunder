@@ -25,7 +25,7 @@ Dunder serves plain HTTP and must run behind a TLS-terminating reverse proxy lis
 | Concurrent connections per peer | 16 per non-proxy peer (IPv6 bucketed by `/64`; peers in `limits.trustedProxies` are exempt) |
 | Per-IP rate limit | Configured `limits.requestsPerIpPerMinute` per 60 s window (default 120). IPv6 is bucketed by `/64`; IPv4-mapped IPv6 counts as IPv4. Applies to every `/api/v1/` request. |
 | Per-wallet signed rate limit | Configured `limits.signedRequestsPerPubkeyPerMinute` per 60 s window (default 30) |
-| Unpaid requests per wallet | Configured `limits.maxUnpaidRequestsPerPubkey` active `registered` requests (default 5) |
+| Unpaid requests per wallet | Configured `limits.maxUnpaidRequestsPerPubkey` active `registered` requests (default 5), counted until `expiresAt + lnd.callTimeoutSecs + 5 s` |
 | Public `GET` cache | 30 seconds per endpoint (and per `targetConf` on `/estimate-fee`) |
 
 When a rate limit is exceeded, the response status is `429` with a `Retry-After` header in seconds.
@@ -192,6 +192,8 @@ Response (`200 OK`):
 }
 ```
 
+`expiresAt` is the earliest moment the invoice can expire (computed before lnd creates it); the BOLT11 `paymentRequest` itself carries the exact expiry.
+
 ### `POST /api/v1/purchase`
 
 Signed request for **Product B (buy a channel)**. The wallet must already be connected to Dunder's node as a peer. The returned hold invoice charges only the fee (`pushSat` is `0`).
@@ -218,6 +220,8 @@ Response (`200 OK`):
   "expiresAt": 1731629400
 }
 ```
+
+`expiresAt` is the earliest moment the invoice can expire; the BOLT11 `paymentRequest` itself carries the exact expiry.
 
 ### `POST /api/v1/check-status`
 
