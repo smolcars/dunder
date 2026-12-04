@@ -1106,6 +1106,15 @@ button {
   font-size: 13px;
 }
 
+.wrap-text {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.warnings-stack.alert .alert-body {
+  flex: 0 1 auto;
+}
+
 .action-trigger-row {
   display: flex;
   flex-wrap: wrap;

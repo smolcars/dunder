@@ -783,7 +783,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                                     </span>
                                   </dd>
                                   <dt>Note as stored</dt>
-                                  <dd class="wrap-cell">{payload().note}</dd>
+                                  <dd class="wrap-text">{payload().note}</dd>
                                 </dl>
 
                                 <div class="action-trigger-row">

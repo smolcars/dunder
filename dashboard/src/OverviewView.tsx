@@ -634,7 +634,7 @@ export function OverviewView(props: OverviewViewProps) {
                         {payload().paused ? "paused = true (pause)" : "paused = false (resume)"}
                       </dd>
                       <dt>Note</dt>
-                      <dd class="wrap-cell">
+                      <dd class="wrap-text">
                         {payload().note !== null ? payload().note : <span class="muted">(none)</span>}
                       </dd>
                     </dl>

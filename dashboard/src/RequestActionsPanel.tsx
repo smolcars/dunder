@@ -659,7 +659,7 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
                           </dd>
                         </Show>
                         <dt>Note as stored</dt>
-                        <dd class="wrap-cell">{payload().note}</dd>
+                        <dd class="wrap-text">{payload().note}</dd>
                       </dl>
 
                       <ActingAdminLine admin={props.actingAdmin} />

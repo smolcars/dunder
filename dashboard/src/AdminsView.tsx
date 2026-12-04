@@ -667,7 +667,7 @@ export function AdminsView(props: AdminsViewProps) {
           <div class="panel-header">
             <h3 id="admins-list-heading" class="panel-title">
               Configured admins
-              <Show when={data()}>{(d) => ` (${d().admins.length})`}</Show>
+              <Show when={data()}>{(d) => <> ({d().admins.length})</>}</Show>
             </h3>
           </div>
 

@@ -1158,12 +1158,13 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
         }
         const targetPaused = body["paused"];
         if (mode === "write-unchanged" || store.channelOpeningPaused === targetPaused) {
+          const effectivePaused = mode === "write-unchanged" ? targetPaused : store.channelOpeningPaused;
           sendJson(httpRes, 200, {
             status: "OK",
             channelOpeningEnabled:
-              store.channelOpeningConfigEnabled && !store.channelOpeningPaused,
+              store.channelOpeningConfigEnabled && !effectivePaused,
             channelOpeningConfigEnabled: store.channelOpeningConfigEnabled,
-            channelOpeningPaused: store.channelOpeningPaused,
+            channelOpeningPaused: effectivePaused,
             changed: false,
             action: null,
           });
