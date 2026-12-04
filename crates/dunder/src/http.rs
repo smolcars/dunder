@@ -1289,6 +1289,11 @@ async fn handle_channel_request(
         }
     };
 
+    // Tell the payment worker now, not only once the invoice exists: if this handler is
+    // dropped below (the wallet closed the connection), the invoice may still be created
+    // and paid, and the worker must already be watching the request.
+    state.payment_wake.notify_one();
+
     // Only after the row is committed, create the hold invoice on lnd.
     // On failure or timeout, leave the row intact so M3 can reconcile its state with lnd.
     let hold_invoice = match state

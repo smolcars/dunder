@@ -37,7 +37,7 @@ Each milestone below is one pull request. Tick items off in the pull request tha
 ## M3. Payment handling
 
 - [x] The one function that advances a request, driven by lnd's invoice state
-- [x] Startup pass and a one-second poll both call it, one request at a time, using `ListInvoices` (`pending_only = true`) with `LookupInvoice` fallback (no invoice subscription)
+- [x] Startup pass and a one-second poll both call it, one request at a time, using `ListInvoices` (`pending_only = true`) with `LookupInvoice` fallback (M4.1 changed when a pass runs)
 - [x] Checks while the payment is held; cancel on failure
 - [x] Add the two held-payment checks M2's shared check leaves out: no pending channel with the wallet, enough blocks left on every part
 - [x] Cancel a `registered` request lnd has no invoice for once its expiry plus the lnd call timeout and a 5 s margin has passed; fill in the payment request and lnd add index of a row whose invoice lnd has but Dunder did not save
@@ -62,8 +62,8 @@ This is where funds move. Port the original's logic with care.
 
 ## M4.1. Invoice subscription
 
-- [x] One `SubscribeSingleInvoice` stream per unpaid sale invoice (`registered` or `settling`): opened when the invoice is created and at startup, closed when the request ends. An event only wakes the payment pass; the pass still reads lnd and decides
-- [x] The one-second poll becomes a slow fallback timer; a dropped stream is re-opened
+- [x] One `SubscribeSingleInvoice` stream per unpaid sale invoice (`registered` or `settling`), at most 32, on a connection of their own: opened when the invoice is created and at startup, closed when the request ends. An event only wakes the payment pass; the pass still reads lnd and decides
+- [x] The timer is 30 seconds (and at most half of `invoice.maxHoldSecs`) when every active request is waiting on a live stream, and one second otherwise; a dropped stream is re-opened
 - [x] End-to-end: a held payment is handled without waiting for the timer; handling still works after the streams drop
 
 ## M5. Node policy

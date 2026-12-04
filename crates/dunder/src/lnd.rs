@@ -359,6 +359,12 @@ pub struct HtlcFinalResolution {
 #[derive(Clone)]
 pub struct Lnd {
     client: LndClient,
+    /// A second connection, used only for long-lived streams. Each open stream holds one
+    /// of a connection's HTTP/2 stream slots for as long as it lives; keeping them off the
+    /// connection that settles payments and opens channels means they cannot use up its
+    /// slots, whatever limit the endpoint in front of lnd advertises. Behind a pointer: an
+    /// `LndClient` is large, and `Lnd` is carried by value in every call's future.
+    stream_client: Arc<LndClient>,
     call_timeout: Duration,
     fee_estimate_address: Arc<OnceCell<String>>,
 }
@@ -396,19 +402,31 @@ impl Lnd {
         let macaroon_hex = hex::encode(&macaroon_bytes);
         let call_timeout = Duration::from_secs(config.call_timeout_secs);
 
-        let connect_result = tokio::time::timeout(
-            call_timeout,
-            lnd_grpc_rust::connect(cert_hex, macaroon_hex, config.grpc_address.clone()),
-        )
-        .await
-        .map_err(|_| LndError::Timeout {
-            method: "connect",
-            timeout: call_timeout,
-        })?;
-
-        let client = connect_result.map_err(|err| LndError::Connect(err.to_string()))?;
+        // Each connect is boxed: its future is large, and this one is polled inside the
+        // caller's.
+        let connect = || {
+            Box::pin(async {
+                tokio::time::timeout(
+                    call_timeout,
+                    lnd_grpc_rust::connect(
+                        cert_hex.clone(),
+                        macaroon_hex.clone(),
+                        config.grpc_address.clone(),
+                    ),
+                )
+                .await
+                .map_err(|_| LndError::Timeout {
+                    method: "connect",
+                    timeout: call_timeout,
+                })?
+                .map_err(|err| LndError::Connect(err.to_string()))
+            })
+        };
+        let client = connect().await?;
+        let stream_client = Arc::new(connect().await?);
         Ok(Self {
             client,
+            stream_client,
             call_timeout,
             fee_estimate_address: Arc::new(OnceCell::new()),
         })
@@ -814,7 +832,7 @@ impl Lnd {
     where
         F: FnMut(),
     {
-        let mut client = self.client.clone();
+        let mut client = LndClient::clone(&self.stream_client);
         let req = SubscribeSingleInvoiceRequest {
             r_hash: payment_hash.to_vec(),
         };

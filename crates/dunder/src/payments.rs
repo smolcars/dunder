@@ -59,6 +59,23 @@ impl Default for PaymentWorkerTimings {
     }
 }
 
+impl PaymentWorkerTimings {
+    /// Keeps the slow timer within half of `invoice.maxHoldSecs`.
+    ///
+    /// The slow timer is what notices a held payment when a stream that looked alive did
+    /// not report it. A payment noticed only after its hold limit would be cancelled
+    /// although nothing was wrong with it, so it must be noticed well inside the limit.
+    #[must_use]
+    pub fn bounded_by_hold_limit(self, max_hold_secs: u64) -> Self {
+        Self {
+            slow_poll_interval: self
+                .slow_poll_interval
+                .min(Duration::from_secs(max_hold_secs) / 2),
+            ..self
+        }
+    }
+}
+
 /// Summary of a single payment-handling pass, used by [`next_poll_interval`] to choose
 /// between the fast and slow poll intervals.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -768,6 +785,7 @@ pub async fn run_worker(
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     let mut streams = InvoiceStreams::new();
+    let timings = timings.bounded_by_hold_limit(config.invoice.max_hold_secs);
 
     loop {
         let pass = tokio::select! {
@@ -2031,6 +2049,20 @@ mod tests {
                 },
             ),
         ];
+
+        // The slow timer stays well inside the hold limit, whatever it was set to.
+        assert_eq!(
+            timings.bounded_by_hold_limit(60).slow_poll_interval,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            timings.bounded_by_hold_limit(10).slow_poll_interval,
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            timings.bounded_by_hold_limit(1).slow_poll_interval,
+            Duration::from_millis(500)
+        );
 
         for (label, summary) in fast_cases {
             assert_eq!(

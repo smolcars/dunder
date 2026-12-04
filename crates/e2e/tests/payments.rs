@@ -116,8 +116,9 @@ const SLOWED_FAST_POLL_INTERVAL: Duration = Duration::from_secs(4);
 fn stream_driven_payment_timings() -> PaymentWorkerTimings {
     PaymentWorkerTimings {
         fast_poll_interval: DEFAULT_FAST_POLL_INTERVAL,
-        // Set very long so scenarios pass only when SubscribeSingleInvoice streams and
-        // wakes actually drive the payment worker.
+        // Set very long so that no scenario can pass by leaning on the slow timer. (Dunder
+        // caps it at half of `invoice.maxHoldSecs`, which is still longer than any wait in
+        // this test.)
         slow_poll_interval: Duration::from_secs(3600),
     }
 }
@@ -863,10 +864,12 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             open_payreq,
         ));
 
-        // Reaching `settled` takes two passes: one settles the held payment, the next sees
-        // lnd report it settled. On the timer alone they are a fast interval apart, so
-        // getting there sooner means the re-opened stream woke the worker for each.
+        // Going from `registered` to `settled` takes two passes: one settles the held
+        // payment, the next sees lnd report it settled. On the timer alone the second
+        // starts a fast interval after the first, so a shorter gap means the re-opened
+        // stream woke the worker. Only Dunder's own two passes are timed, not the payer.
         let settled_after = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut last_registered = Instant::now();
             loop {
                 let hash = open_hash.clone();
                 let state: String = app
@@ -881,16 +884,19 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
                     .await
                     .expect("read scenario 5 state");
                 if state == "settled" || state == "opened" {
-                    return pay5_started.elapsed();
+                    return last_registered.elapsed();
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                if state == "registered" {
+                    last_registered = Instant::now();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("scenario 5 request never settled");
         assert!(
-            settled_after < SLOWED_FAST_POLL_INTERVAL - Duration::from_secs(1),
-            "scenario 5: settled after {settled_after:?}; the invoice stream did not wake the worker"
+            settled_after < SLOWED_FAST_POLL_INTERVAL / 2,
+            "scenario 5: {settled_after:?} from registered to settled; the invoice stream did not wake the worker"
         );
 
         let pay5_status = tokio::time::timeout(Duration::from_secs(20), pay5_task)
@@ -904,7 +910,7 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             .await
             .expect("scenario 5 settled, final, and opened after stream drop");
         eprintln!(
-            "scenario 5 (after stream drop): settled in {settled_after:?}, opened in {:?}, state={state5}",
+            "scenario 5 (after stream drop): registered to settled in {settled_after:?}, opened {:?} after paying, state={state5}",
             pay5_started.elapsed()
         );
         assert_eq!(state5, "opened");
