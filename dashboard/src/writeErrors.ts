@@ -3,8 +3,21 @@
  * (`docs/admin-api.md`, "Error codes"), plus the standard message for uncertain write outcomes.
  */
 
+export type UnknownOutcomePage = "overview" | "request" | "open-attempt" | "admins";
+
 export const UNKNOWN_OUTCOME_MESSAGE =
-  "It is not known whether this was recorded. Check the state and the recorded actions below before doing anything else.";
+  "It is not known whether this was recorded. Dunder may still be working on it for up to about 45 seconds. Do not repeat the action before checking.";
+
+const UNKNOWN_CHECK_WHERE: Readonly<Record<UnknownOutcomePage, string>> = {
+  overview: "Check the channel opening status on the overview before doing anything else.",
+  request: "Check the request's state and its recorded actions below before doing anything else.",
+  "open-attempt": "Check the attempt's state and channels below before doing anything else.",
+  admins: "Check the list of admins below before doing anything else.",
+};
+
+export function formatUnknownOutcomeMessage(page: UnknownOutcomePage): string {
+  return `${UNKNOWN_OUTCOME_MESSAGE} ${UNKNOWN_CHECK_WHERE[page]}`;
+}
 
 /**
  * Plain-language sentence for each error code documented in `docs/admin-api.md`.
@@ -13,6 +26,9 @@ export const UNKNOWN_OUTCOME_MESSAGE =
  */
 export const WRITE_ERROR_SENTENCES: Readonly<Record<string, string>> = {
   INVALID_REQUEST: "Dunder refused the request because one or more fields were invalid.",
+  ACTING_ADMIN_REQUIRED:
+    "The acting admin header was missing or malformed. Nothing was recorded.",
+  ACTING_ADMIN_MISMATCH: "This browser is now signed in as another admin. Nothing was recorded.",
   UNAUTHORIZED: "Your session has expired or was revoked. Log in again.",
   INVALID_LOGIN_TOKEN: "This login challenge expired or Dunder restarted.",
   ADMIN_API_DISABLED: "The admin API is disabled because publicDomain does not use https://.",
@@ -28,11 +44,11 @@ export const WRITE_ERROR_SENTENCES: Readonly<Record<string, string>> = {
   PENDING_PAYMENT_PARTS:
     "One or more payment parts are still pending; wait until every part is final.",
   ACTIVE_OPEN_ATTEMPT:
-    "This request has an active or opened channel open attempt, so the action was refused.",
+    "This request has an active or opened channel open attempt that blocks this action. Nothing was recorded.",
   CHANNEL_EXISTS_FOR_REQUEST:
-    "A channel carrying an open attempt's memo for this request exists on lnd; nothing was refunded.",
+    "A channel carrying an open attempt's memo for this request exists on lnd; nothing was recorded.",
   UNEXPLAINED_WALLET_CHANNEL:
-    "A channel with this wallet appeared since a sent open attempt and is not explained by its baselines or acknowledgements. Inspect the open attempt and acknowledge unrelated channels first.",
+    "Dunder could not rule out an earlier sent open attempt: either a channel with this wallet is not explained by its baselines or acknowledgements (or lacks a channel point), or a stored baseline could not be read. Nothing was recorded. Inspect the open attempt; acknowledging unrelated channels helps only when the channel is unexplained and the baselines are readable.",
   OPEN_ATTEMPTS_CHANGED:
     "The request's open attempts changed while Dunder checked lnd. Nothing was recorded; check the request and try again.",
   REFUND_AMOUNT_EXCEEDS_RECEIVED:
@@ -53,7 +69,7 @@ export const WRITE_ERROR_SENTENCES: Readonly<Record<string, string>> = {
   CHANNEL_CARRIES_ATTEMPT_MEMO:
     "That channel carries this attempt's memo; use Mark opened instead of Acknowledge channel.",
   CHANNEL_MATCHES_ATTEMPT:
-    "That closing or closed channel matches this attempt's capacity and opener and is not recorded elsewhere, so Dunder refused to acknowledge it as unrelated.",
+    "That closing or closed channel has no attempt memo, matches this attempt's capacity, was opened by Dunder (or an unknown opener), and is not recorded on another attempt, so Dunder refused to acknowledge it as unrelated.",
   CHANNEL_ALREADY_ACKNOWLEDGED:
     "That channel was already acknowledged as not belonging to this attempt.",
   CHANNEL_POINT_ALREADY_RECORDED:

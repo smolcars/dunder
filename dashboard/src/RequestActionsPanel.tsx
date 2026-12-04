@@ -12,18 +12,23 @@ import {
   type CancelSettlingResponse,
   type RefundRequestResponse,
   type RequestDetailResponse,
+  type RequestState,
   type ReturnToSettledResponse,
   cancelSettlingRequest,
   refundRequest,
   returnRequestToSettled,
 } from "./api.ts";
+import { requestStateTone } from "./badges.ts";
 import type { ReceivedStatement } from "./received.ts";
+import { SubmissionTracker } from "./submissionToken.ts";
 import { validateRequiredNote } from "./validation.ts";
+import { formatUnknownOutcomeMessage } from "./writeErrors.ts";
 import {
   ActingAdminLine,
   NoteField,
   type PageWriteNotice,
   RefusalAlert,
+  createConfirmDelay,
   focusOnMount,
 } from "./WriteFeedback.tsx";
 import {
@@ -42,6 +47,10 @@ export interface RequestActionsPanelProps {
   readonly detail: RequestDetailResponse;
   readonly receivedSummary: ReceivedStatement;
   readonly actingAdmin: AdminIdentity;
+  readonly unknownLocked: boolean;
+  readonly loading: boolean;
+  readonly onActingAdminMismatch: () => void;
+  readonly onSendingChange?: (sending: boolean) => void;
   readonly onOutcome: (notice: PageWriteNotice) => void;
   readonly onReload: () => void;
 }
@@ -50,14 +59,28 @@ type RequestActionKind = "refund" | "return-to-settled" | "cancel-settling";
 
 interface RequestActionDraft {
   readonly kind: RequestActionKind;
+  readonly openedRequestState: RequestState;
   readonly amountSatInput: string;
   readonly note: string;
 }
 
 type RequestActionPayload =
-  | { readonly kind: "refund"; readonly amountMsat: number; readonly note: string }
-  | { readonly kind: "return-to-settled"; readonly note: string }
-  | { readonly kind: "cancel-settling"; readonly note: string };
+  | {
+      readonly kind: "refund";
+      readonly amountMsat: number;
+      readonly note: string;
+      readonly actingAdmin: AdminIdentity;
+    }
+  | {
+      readonly kind: "return-to-settled";
+      readonly note: string;
+      readonly actingAdmin: AdminIdentity;
+    }
+  | {
+      readonly kind: "cancel-settling";
+      readonly note: string;
+      readonly actingAdmin: AdminIdentity;
+    };
 
 type RequestActionResult =
   | RefundRequestResponse
@@ -71,9 +94,11 @@ type RequestActionFormState = WriteFormState<
 >;
 
 export function RequestActionsPanel(props: RequestActionsPanelProps) {
-  let disposed = false;
   let activeRequestId: number | null = null;
   let currentForm: RequestActionFormState | null = null;
+
+  const confirmDelay = createConfirmDelay();
+  const submissions = new SubmissionTracker();
 
   const [formState, setFormStateSignal] = createSignal<RequestActionFormState | null>(null);
   const [amountError, setAmountError] = createSignal<string | null>(null);
@@ -82,33 +107,78 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
   const setForm = (next: RequestActionFormState | null): void => {
     currentForm = next;
     setFormStateSignal(next);
+    props.onSendingChange?.(next?.phase === "sending");
   };
 
   onSettled(() => () => {
-    disposed = true;
+    confirmDelay.dispose();
+    submissions.dispose();
+    props.onSendingChange?.(false);
   });
 
-  // Throw away any open form immediately when switching to another request id.
+  // Throw away any open form immediately when switching to another request id, and close an
+  // open form with a notice when a reload of the same request changes its state or makes the
+  // action no longer offered.
   createEffect(
-    () => props.detail.request.id,
-    (id) => {
+    () => props.detail,
+    (detail) => {
+      const id = detail.request.id;
       if (activeRequestId !== null && id !== activeRequestId) {
+        submissions.invalidate();
+        confirmDelay.clear();
         setAmountError(null);
         setNoteError(null);
         setForm(null);
+        activeRequestId = id;
+        return;
       }
       activeRequestId = id;
+
+      if (
+        currentForm !== null &&
+        (currentForm.phase === "editing" ||
+          currentForm.phase === "refused" ||
+          currentForm.phase === "reviewing")
+      ) {
+        const { kind, openedRequestState } = currentForm.draft;
+        const avail = getRequestActionsAvailability(detail);
+        const stillOffered =
+          kind === "refund"
+            ? avail.refund?.offered === true
+            : kind === "return-to-settled"
+              ? avail.returnToSettled?.offered === true
+              : avail.cancelSettling?.offered === true;
+        if (detail.request.state !== openedRequestState || !stillOffered) {
+          submissions.invalidate();
+          confirmDelay.clear();
+          setAmountError(null);
+          setNoteError(null);
+          setForm(null);
+          props.onOutcome({
+            kind: "closed",
+            badge: "Form closed",
+            subject: `Request #${id}`,
+            summary: "The request changed while the form was open. Nothing was sent.",
+          });
+        }
+      }
     },
   );
 
   const availability = createMemo(() => getRequestActionsAvailability(props.detail));
 
   const openAction = (kind: RequestActionKind): void => {
+    if (props.unknownLocked) {
+      return;
+    }
+    submissions.invalidate();
+    confirmDelay.clear();
     setAmountError(null);
     setNoteError(null);
     setForm(
       createEditingState<RequestActionDraft>({
         kind,
+        openedRequestState: props.detail.request.state,
         amountSatInput: "",
         note: "",
       }),
@@ -119,6 +189,8 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
     if (currentForm?.phase === "sending") {
       return;
     }
+    submissions.invalidate();
+    confirmDelay.clear();
     setAmountError(null);
     setNoteError(null);
     setForm(null);
@@ -215,38 +287,73 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
 
     let payload: RequestActionPayload;
     if (draft.kind === "refund") {
-      payload = { kind: "refund", amountMsat: parsedAmountMsat, note: noteCheck.value };
+      payload = {
+        kind: "refund",
+        amountMsat: parsedAmountMsat,
+        note: noteCheck.value,
+        actingAdmin: props.actingAdmin,
+      };
     } else if (draft.kind === "return-to-settled") {
-      payload = { kind: "return-to-settled", note: noteCheck.value };
+      payload = {
+        kind: "return-to-settled",
+        note: noteCheck.value,
+        actingAdmin: props.actingAdmin,
+      };
     } else {
-      payload = { kind: "cancel-settling", note: noteCheck.value };
+      payload = {
+        kind: "cancel-settling",
+        note: noteCheck.value,
+        actingAdmin: props.actingAdmin,
+      };
     }
 
+    confirmDelay.start();
     setForm(enterReview(currentForm, payload));
   };
 
-  const handleConfirmSend = async (): Promise<void> => {
-    if (currentForm === null) {
+  const handleConfirmSend = async (event: MouseEvent): Promise<void> => {
+    if (currentForm === null || props.loading) {
+      return;
+    }
+    if (!confirmDelay.allowClick(event.detail)) {
       return;
     }
     const started = beginSend(currentForm);
     if (!started.accepted) {
       return;
     }
+    const token = submissions.begin();
+    if (token === null) {
+      return;
+    }
+    confirmDelay.clear();
     setForm(started.nextState);
     const submittedRequestId = props.detail.request.id;
     const payload = started.payload;
 
     let outcome;
     if (payload.kind === "refund") {
-      outcome = await refundRequest(submittedRequestId, payload.amountMsat, payload.note);
+      outcome = await refundRequest(
+        submittedRequestId,
+        payload.amountMsat,
+        payload.note,
+        payload.actingAdmin.pubkey,
+      );
     } else if (payload.kind === "return-to-settled") {
-      outcome = await returnRequestToSettled(submittedRequestId, payload.note);
+      outcome = await returnRequestToSettled(
+        submittedRequestId,
+        payload.note,
+        payload.actingAdmin.pubkey,
+      );
     } else {
-      outcome = await cancelSettlingRequest(submittedRequestId, payload.note);
+      outcome = await cancelSettlingRequest(
+        submittedRequestId,
+        payload.note,
+        payload.actingAdmin.pubkey,
+      );
     }
 
-    if (disposed || activeRequestId !== submittedRequestId) {
+    if (!submissions.isCurrent(token) || activeRequestId !== submittedRequestId) {
       return;
     }
     if (outcome.kind === "unauthorized") {
@@ -272,7 +379,8 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
           kind: "done",
           badge: "Recorded",
           subject: `Request #${submittedRequestId}`,
-          summary: "Returned from review to settled. The channel worker has been woken.",
+          summary:
+            "Returned from review to settled. The request is released for payout; Dunder will open the channel when the channel worker next runs and its guards allow it (not while channel opening is paused or disabled in config).",
           actionId: outcome.data.action.id,
         });
       } else {
@@ -280,7 +388,7 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
           kind: "done",
           badge: "Recorded",
           subject: `Request #${submittedRequestId}`,
-          summary: "Settling request cancelled.",
+          summary: "Settling request cancelled. No channel will be opened for this request.",
           actionId: outcome.data.action.id,
         });
       }
@@ -288,6 +396,11 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
       return;
     }
     if (outcome.kind === "refused") {
+      if (outcome.code === "ACTING_ADMIN_MISMATCH") {
+        setForm(null);
+        props.onActingAdminMismatch();
+        return;
+      }
       setForm(
         finishSendRefused(currentForm!, {
           httpStatus: outcome.httpStatus,
@@ -298,14 +411,14 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
       );
       return;
     }
-    // Unknown outcome: close the form, show notice without retry, and reload from server.
+    // Unknown outcome: close the form, show page-specific notice and lock forms until Load again.
     finishSendUnknown(currentForm!, outcome.message);
     setForm(null);
     props.onOutcome({
       kind: "unknown",
       badge: "Outcome not known",
       subject: `Request #${submittedRequestId}`,
-      summary: outcome.message,
+      summary: formatUnknownOutcomeMessage("request"),
     });
     props.onReload();
   };
@@ -351,6 +464,7 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
                   <button
                     type="button"
                     class="btn btn-sm"
+                    disabled={props.unknownLocked}
                     data-open-action="refund"
                     onClick={() => openAction("refund")}
                   >
@@ -361,6 +475,7 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
                   <button
                     type="button"
                     class="btn btn-sm"
+                    disabled={props.unknownLocked}
                     data-open-action="return-to-settled"
                     onClick={() => openAction("return-to-settled")}
                   >
@@ -371,6 +486,7 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
                   <button
                     type="button"
                     class="btn btn-sm"
+                    disabled={props.unknownLocked}
                     data-open-action="cancel-settling"
                     onClick={() => openAction("cancel-settling")}
                   >
@@ -579,8 +695,9 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
 
                       <Show when={payload().kind === "return-to-settled"}>
                         <p class="review-consequence">
-                          Dunder will open a channel for this request and pay out as soon as the
-                          channel worker runs. This cannot be undone.
+                          This releases the request for payout. Dunder will open a channel when
+                          the channel worker next runs and its guards allow it (not while channel
+                          opening is paused or disabled in config). This cannot be undone.
                         </p>
                         <div class="inline-warning-box">
                           <div>
@@ -604,6 +721,12 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
                         <dt>Request ID</dt>
                         <dd class="mono">
                           #{props.detail.request.id} ({props.detail.request.kind})
+                        </dd>
+                        <dt>Current state</dt>
+                        <dd>
+                          <span class={["status-pill", requestStateTone(props.detail.request.state)]}>
+                            {props.detail.request.state}
+                          </span>
                         </dd>
                         <dt>Wallet public key</dt>
                         <dd class="mono">{props.detail.request.pubkey}</dd>
@@ -662,7 +785,7 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
                         <dd class="wrap-text">{payload().note}</dd>
                       </dl>
 
-                      <ActingAdminLine admin={props.actingAdmin} />
+                      <ActingAdminLine admin={payload().actingAdmin} />
 
                       <div class="form-actions">
                         <button
@@ -671,6 +794,7 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
                           disabled={isSending()}
                           onClick={() => {
                             if (currentForm !== null) {
+                              confirmDelay.clear();
                               setForm(backToEditing(currentForm));
                             }
                           }}
@@ -680,9 +804,9 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
                         <button
                           type="button"
                           class="btn btn-sm btn-danger"
-                          disabled={isSending()}
+                          disabled={isSending() || props.loading || confirmDelay.coolingDown()}
                           data-confirm={payload().kind}
-                          onClick={() => void handleConfirmSend()}
+                          onClick={(e) => void handleConfirmSend(e)}
                         >
                           {isSending()
                             ? "Sending…"

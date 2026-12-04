@@ -12,6 +12,42 @@ const utf8Encoder = new TextEncoder();
 /** Matches Unicode General Category Control (Cc: U+0000–U+001F, U+007F–U+009F), same as Rust `char::is_control`. */
 const CONTROL_CHAR_RE = /\p{Cc}/u;
 
+/**
+ * Returns true for every Unicode `White_Space` code point (all 25 are in the BMP), matching
+ * Rust's `char::is_whitespace` / `str::trim`.
+ *
+ * Unlike JavaScript's `String.prototype.trim()`, this strips U+0085 (NEXT LINE) and keeps
+ * U+FEFF (ZERO WIDTH NO-BREAK SPACE / BOM).
+ */
+function isRustWhitespaceCodeUnit(code: number): boolean {
+  return (
+    (code >= 0x0009 && code <= 0x000d) ||
+    code === 0x0020 ||
+    code === 0x0085 ||
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+/** Trims leading and trailing Unicode `White_Space` characters exactly as Rust's `str::trim` does. */
+export function trimLikeRust(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isRustWhitespaceCodeUnit(value.charCodeAt(start))) {
+    start += 1;
+  }
+  while (end > start && isRustWhitespaceCodeUnit(value.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+}
+
 export function utf8ByteLength(value: string): number {
   return utf8Encoder.encode(value).length;
 }
@@ -41,7 +77,7 @@ export type PubkeyValidationResult =
  * characters.
  */
 export function validateRequiredNote(raw: string): NoteValidationResult {
-  const trimmed = raw.trim();
+  const trimmed = trimLikeRust(raw);
   const bytes = utf8ByteLength(trimmed);
   if (trimmed.length === 0) {
     return { ok: false, error: "Note is required.", bytes: 0 };
@@ -69,7 +105,7 @@ export function validateRequiredNote(raw: string): NoteValidationResult {
  * `validate_optional_action_note` on the server.
  */
 export function validateOptionalNote(raw: string): OptionalNoteValidationResult {
-  const trimmed = raw.trim();
+  const trimmed = trimLikeRust(raw);
   const bytes = utf8ByteLength(trimmed);
   if (hasControlChars(raw)) {
     return {
@@ -96,7 +132,7 @@ export function validateOptionalNote(raw: string): OptionalNoteValidationResult 
  * characters.
  */
 export function validateAdminName(raw: string): NameValidationResult {
-  const trimmed = raw.trim();
+  const trimmed = trimLikeRust(raw);
   const bytes = utf8ByteLength(trimmed);
   if (trimmed.length === 0) {
     return { ok: false, error: "Admin name is required.", bytes: 0 };

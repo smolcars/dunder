@@ -24,14 +24,17 @@ import {
 } from "./refresh.ts";
 import { CopyButton } from "./CopyButton.tsx";
 import { openAttemptsHash, requestsHash } from "./router.ts";
+import { SubmissionTracker } from "./submissionToken.ts";
 import { formatClockTime } from "./time.ts";
 import { validateOptionalNote } from "./validation.ts";
+import { formatUnknownOutcomeMessage } from "./writeErrors.ts";
 import {
   ActingAdminLine,
   NoteField,
   type PageWriteNotice,
   RefusalAlert,
   WriteOutcomeBanner,
+  createConfirmDelay,
   focusOnMount,
 } from "./WriteFeedback.tsx";
 import {
@@ -58,6 +61,7 @@ interface NodeLoadError {
 export interface OverviewViewProps {
   readonly actingAdmin: AdminIdentity;
   readonly onSessionUpdated: (session: SessionResponse) => void;
+  readonly onActingAdminMismatch: () => void;
 }
 
 interface SwitchDraft {
@@ -68,6 +72,7 @@ interface SwitchDraft {
 interface SwitchPayload {
   readonly paused: boolean;
   readonly note: string | null;
+  readonly actingAdmin: AdminIdentity;
 }
 
 type SwitchFormState = WriteFormState<SwitchDraft, SwitchPayload, SetChannelOpeningResponse>;
@@ -107,6 +112,11 @@ export function OverviewView(props: OverviewViewProps) {
   const [switchForm, setSwitchFormSignal] = createSignal<SwitchFormState | null>(null);
   const [noteError, setNoteError] = createSignal<string | null>(null);
   const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(null);
+  const [unknownLocked, setUnknownLocked] = createSignal(false);
+  const [reloadingAfterUnknown, setReloadingAfterUnknown] = createSignal(false);
+
+  const confirmDelay = createConfirmDelay();
+  const submissions = new SubmissionTracker();
 
   const setSwitchForm = (next: SwitchFormState | null): void => {
     currentSwitchForm = next;
@@ -119,11 +129,12 @@ export function OverviewView(props: OverviewViewProps) {
   // When the last load started, on both clocks; `null` before the first.
   let lastLoadStart: ClockReading | null = null;
   let loadSeq = 0;
+  let pendingUnknownUnlockSeq: number | null = null;
   let inFlight = false;
   let disposed = false;
   let activeAbort: AbortController | null = null;
 
-  const loadAll = async (force = false): Promise<void> => {
+  const loadAll = async (force = false, unlockUnknownOnOverviewOk = false): Promise<void> => {
     if (disposed) {
       return;
     }
@@ -135,6 +146,10 @@ export function OverviewView(props: OverviewViewProps) {
       activeAbort = null;
     }
     const seq = ++loadSeq;
+    if (unlockUnknownOnOverviewOk) {
+      pendingUnknownUnlockSeq = seq;
+      setReloadingAfterUnknown(true);
+    }
     inFlight = true;
     lastLoadStart = readClocks();
     setRefreshing(true);
@@ -193,12 +208,21 @@ export function OverviewView(props: OverviewViewProps) {
         setOverview(loaded);
         setOverviewError(null);
         setOverviewUpdated(formatClockTime(new Date()));
+        if (pendingUnknownUnlockSeq === seq) {
+          pendingUnknownUnlockSeq = null;
+          setUnknownLocked(false);
+          setReloadingAfterUnknown(false);
+        }
       },
       (reason: unknown) => {
         const failed = failure(reason, "Failed to load overview from Dunder.");
         if (isCurrentLoad() && failed !== null) {
           setOverview(null);
           setOverviewError(failed.message);
+        }
+        if (isCurrentLoad() && pendingUnknownUnlockSeq === seq) {
+          pendingUnknownUnlockSeq = null;
+          setReloadingAfterUnknown(false);
         }
       },
     );
@@ -230,6 +254,11 @@ export function OverviewView(props: OverviewViewProps) {
   };
 
   const openSwitchForm = (targetPaused: boolean): void => {
+    if (unknownLocked()) {
+      return;
+    }
+    submissions.invalidate();
+    confirmDelay.clear();
     setNoteError(null);
     setSwitchForm(createEditingState<SwitchDraft>({ paused: targetPaused, note: "" }));
   };
@@ -238,6 +267,8 @@ export function OverviewView(props: OverviewViewProps) {
     if (currentSwitchForm?.phase === "sending") {
       return;
     }
+    submissions.invalidate();
+    confirmDelay.clear();
     setNoteError(null);
     setSwitchForm(null);
   };
@@ -267,27 +298,37 @@ export function OverviewView(props: OverviewViewProps) {
       return;
     }
     setNoteError(null);
+    confirmDelay.start();
     setSwitchForm(
       enterReview(currentSwitchForm, {
         paused: currentSwitchForm.draft.paused,
         note: checked.value,
+        actingAdmin: props.actingAdmin,
       }),
     );
   };
 
-  const handleConfirmSwitch = async (): Promise<void> => {
+  const handleConfirmSwitch = async (event: MouseEvent): Promise<void> => {
     if (currentSwitchForm === null) {
+      return;
+    }
+    if (!confirmDelay.allowClick(event.detail)) {
       return;
     }
     const started = beginSend(currentSwitchForm);
     if (!started.accepted) {
       return;
     }
+    const token = submissions.begin();
+    if (token === null) {
+      return;
+    }
+    confirmDelay.clear();
     setSwitchForm(started.nextState);
-    const { paused, note } = started.payload;
+    const { paused, note, actingAdmin } = started.payload;
 
-    const outcome = await setChannelOpening(paused, note);
-    if (disposed) {
+    const outcome = await setChannelOpening(paused, note, actingAdmin.pubkey);
+    if (!submissions.isCurrent(token)) {
       return;
     }
     if (outcome.kind === "unauthorized") {
@@ -303,8 +344,13 @@ export function OverviewView(props: OverviewViewProps) {
           badge: "Already so",
           subject: "Channel opening",
           summary: data.channelOpeningPaused
-            ? "Channel opening was already paused; nothing was recorded."
-            : "Channel opening was already running; nothing was recorded.",
+            ? "The runtime pause was already on; nothing was recorded."
+            : "The runtime pause was already off; nothing was recorded.",
+          detail: !data.channelOpeningConfigEnabled
+            ? data.channelOpeningPaused
+              ? "Channel opening is also disabled in the config file (channel.openingEnabled = false)."
+              : "Channel opening stays off because the config file disables it (channel.openingEnabled = false)."
+            : null,
         });
       } else {
         setWriteNotice({
@@ -312,19 +358,25 @@ export function OverviewView(props: OverviewViewProps) {
           badge: "Recorded",
           subject: "Channel opening",
           summary: data.channelOpeningPaused
-            ? "Channel opening paused at runtime."
-            : "Channel opening resumed at runtime.",
+            ? "Runtime pause turned on. New requests will be refused and settled requests will wait until resumed."
+            : "Runtime pause turned off.",
           actionId: data.action?.id ?? null,
-          detail:
-            !data.channelOpeningPaused && !data.channelOpeningConfigEnabled
-              ? "Channel opening remains off because channel.openingEnabled is false in config."
-              : null,
+          detail: !data.channelOpeningPaused
+            ? !data.channelOpeningConfigEnabled
+              ? "Channel opening stays off because the config file disables it (channel.openingEnabled = false)."
+              : "Dunder can accept new requests and open channels for waiting settled requests."
+            : null,
         });
       }
       void loadAll(true);
       return;
     }
     if (outcome.kind === "refused") {
+      if (outcome.code === "ACTING_ADMIN_MISMATCH") {
+        setSwitchForm(null);
+        props.onActingAdminMismatch();
+        return;
+      }
       setSwitchForm(
         finishSendRefused(currentSwitchForm!, {
           httpStatus: outcome.httpStatus,
@@ -335,14 +387,15 @@ export function OverviewView(props: OverviewViewProps) {
       );
       return;
     }
-    // Unknown outcome: close the form, show notice without retry, and reload from server.
+    // Unknown outcome: close the form, lock forms until explicit Load again succeeds, and reload.
     finishSendUnknown(currentSwitchForm!, outcome.message);
     setSwitchForm(null);
+    setUnknownLocked(true);
     setWriteNotice({
       kind: "unknown",
       badge: "Outcome not known",
       subject: paused ? "Pause channel opening" : "Resume channel opening",
-      summary: outcome.message,
+      summary: formatUnknownOutcomeMessage("overview"),
     });
     void loadAll(true);
   };
@@ -404,6 +457,8 @@ export function OverviewView(props: OverviewViewProps) {
 
     return () => {
       disposed = true;
+      confirmDelay.dispose();
+      submissions.dispose();
       clearInterval(intervalId);
       if (activeAbort !== null) {
         activeAbort.abort();
@@ -489,7 +544,16 @@ export function OverviewView(props: OverviewViewProps) {
         <div class="warnings-stack">
           <WriteOutcomeBanner
             notice={writeNotice()}
-            onDismiss={() => setWriteNotice(null)}
+            onDismiss={unknownLocked() ? undefined : () => setWriteNotice(null)}
+            onLoadAgain={
+              unknownLocked()
+                ? () => {
+                    noteInput();
+                    void loadAll(true, true);
+                  }
+                : undefined
+            }
+            loadingAgain={reloadingAfterUnknown()}
           />
         </div>
       </Show>
@@ -609,7 +673,7 @@ export function OverviewView(props: OverviewViewProps) {
                     >
                       {payload().paused
                         ? "New register and purchase requests will be refused, held payments will be cancelled (including a settling payment whose settle has not yet begun), and already-settled requests will wait until resumed. A settle or channel open already under way can still finish. The pause survives restarts."
-                        : "Resuming clears the runtime pause switch. Dunder will accept new requests and open channels for settled requests that are waiting."}
+                        : "Resuming clears the runtime pause switch. When channel.openingEnabled is true in config, Dunder will accept new requests and open channels for waiting settled requests (subject to the channel worker's guards)."}
                     </p>
 
                     <Show
@@ -639,7 +703,7 @@ export function OverviewView(props: OverviewViewProps) {
                       </dd>
                     </dl>
 
-                    <ActingAdminLine admin={props.actingAdmin} />
+                    <ActingAdminLine admin={payload().actingAdmin} />
 
                     <div class="form-actions">
                       <button
@@ -648,6 +712,7 @@ export function OverviewView(props: OverviewViewProps) {
                         disabled={isSending()}
                         onClick={() => {
                           if (currentSwitchForm !== null) {
+                            confirmDelay.clear();
                             setSwitchForm(backToEditing(currentSwitchForm));
                           }
                         }}
@@ -657,9 +722,9 @@ export function OverviewView(props: OverviewViewProps) {
                       <button
                         type="button"
                         class={["btn", "btn-sm", payload().paused ? "btn-danger" : "btn-primary"]}
-                        disabled={isSending()}
+                        disabled={isSending() || confirmDelay.coolingDown()}
                         data-confirm="channel-opening"
-                        onClick={() => void handleConfirmSwitch()}
+                        onClick={(e) => void handleConfirmSwitch(e)}
                       >
                         {isSending()
                           ? "Sending…"
@@ -825,7 +890,7 @@ export function OverviewView(props: OverviewViewProps) {
                   <button
                     type="button"
                     class="btn btn-sm"
-                    disabled={switchForm() !== null}
+                    disabled={switchForm() !== null || unknownLocked()}
                     data-open-action="channel-opening"
                     onClick={() => openSwitchForm(!ov().channelOpeningPaused)}
                   >
@@ -900,7 +965,7 @@ export function OverviewView(props: OverviewViewProps) {
                   <dd>{ov().channelOpeningConfigEnabled ? "Enabled" : "Disabled"}</dd>
                   <dt>Runtime pause</dt>
                   <dd>
-                    {ov().channelOpeningPaused ? "Paused" : "Running"}
+                    {ov().channelOpeningPaused ? "On (paused)" : "Off"}
                     <Show when={!ov().channelOpeningConfigEnabled && ov().channelOpeningPaused}>
                       {" "}
                       <span class="panel-meta">

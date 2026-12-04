@@ -41,6 +41,35 @@ const UTF8_DECODER = new TextDecoder();
 const CONTROL_CHAR_RE = /\p{Cc}/u;
 const CHANNEL_POINT_RE = /^[0-9a-f]{64}:(0|[1-9]\d*)$/;
 const PUBKEY_RE = /^0[23][0-9a-f]{64}$/;
+const LOWER_HEX_66_RE = /^[0-9a-f]{66}$/;
+
+function isRustWhitespaceCodeUnit(code: number): boolean {
+  return (
+    (code >= 0x0009 && code <= 0x000d) ||
+    code === 0x0020 ||
+    code === 0x0085 ||
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function trimLikeRust(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isRustWhitespaceCodeUnit(value.charCodeAt(start))) {
+    start += 1;
+  }
+  while (end > start && isRustWhitespaceCodeUnit(value.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+}
 
 interface FixtureReq {
   readonly url?: string;
@@ -182,7 +211,7 @@ function validateRequiredNoteServer(raw: unknown): string | null {
   if (typeof raw !== "string") {
     return null;
   }
-  const trimmed = raw.trim();
+  const trimmed = trimLikeRust(raw);
   if (trimmed.length === 0 || CONTROL_CHAR_RE.test(trimmed)) {
     return null;
   }
@@ -199,7 +228,7 @@ function validateOptionalNoteServer(raw: unknown): { ok: true; value: string | n
   if (typeof raw !== "string" || CONTROL_CHAR_RE.test(raw)) {
     return { ok: false };
   }
-  const trimmed = raw.trim();
+  const trimmed = trimLikeRust(raw);
   if (trimmed.length === 0) {
     return { ok: true, value: null };
   }
@@ -213,7 +242,7 @@ function validateAdminNameServer(raw: unknown): string | null {
   if (typeof raw !== "string") {
     return null;
   }
-  const trimmed = raw.trim();
+  const trimmed = trimLikeRust(raw);
   if (trimmed.length === 0 || CONTROL_CHAR_RE.test(trimmed)) {
     return null;
   }
@@ -954,6 +983,36 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
   const initialNow = Math.floor(Date.now() / 1000);
   const sessionCreatedAt = initialNow - 1200;
   const store = createFixtureStore(initialNow, mode);
+  let sessionAdmin = { pubkey: ADMIN_PUBKEY, name: "Alice" };
+  let attemptGetCount = 0;
+  let request51GetCount = 0;
+
+  const checkActingAdminHeader = (req: FixtureReq, res: HeaderWriter): boolean => {
+    // In `acting-admin-mismatch` mode, another tab signed in as Bob after this tab loaded Alice.
+    if (mode === "acting-admin-mismatch" && sessionAdmin.pubkey === ADMIN_PUBKEY) {
+      sessionAdmin = { pubkey: ADMIN_BOB_PUBKEY, name: "Bob" };
+    }
+    const raw = req.headers["dunder-acting-admin"];
+    if (typeof raw !== "string" || !LOWER_HEX_66_RE.test(raw)) {
+      sendError(
+        res,
+        400,
+        "ACTING_ADMIN_REQUIRED",
+        "Header Dunder-Acting-Admin must be present once with 66 lower-case hexadecimal characters.",
+      );
+      return false;
+    }
+    if (raw !== sessionAdmin.pubkey) {
+      sendError(
+        res,
+        409,
+        "ACTING_ADMIN_MISMATCH",
+        "Acting admin does not match the authenticated session.",
+      );
+      return false;
+    }
+    return true;
+  };
 
   const maybeInjectWriteFault = async (
     req: FixtureReq,
@@ -1061,8 +1120,8 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
       sendJson(httpRes, 200, {
         status: "OK",
         admin: {
-          pubkey: ADMIN_PUBKEY,
-          name: "Alice",
+          pubkey: sessionAdmin.pubkey,
+          name: sessionAdmin.name,
         },
         createdAt: sessionCreatedAt,
         lastSeenAt: now,
@@ -1132,6 +1191,9 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
         sendError(httpRes, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
         return;
       }
+      if (!checkActingAdminHeader(httpReq, httpRes)) {
+        return;
+      }
       void (async () => {
         const body = await readJsonObjectBody(httpReq, httpRes, ["paused", "note"]);
         if (!body) {
@@ -1173,8 +1235,8 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
         store.channelOpeningPaused = targetPaused;
         const action: FixtureAction = {
           id: store.nextActionId++,
-          adminPubkey: ADMIN_PUBKEY,
-          adminName: "Alice",
+          adminPubkey: sessionAdmin.pubkey,
+          adminName: sessionAdmin.name,
           action: targetPaused ? "pause_channel_opening" : "resume_channel_opening",
           requestId: null,
           attemptId: null,
@@ -1204,6 +1266,9 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
     if (reqActionMatch) {
       if (method !== "POST") {
         sendError(httpRes, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        return;
+      }
+      if (!checkActingAdminHeader(httpReq, httpRes)) {
         return;
       }
       const id = Number.parseInt(reqActionMatch[1]!, 10);
@@ -1288,8 +1353,8 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
           reqRow.updatedAt = now;
           const action: FixtureAction = {
             id: store.nextActionId++,
-            adminPubkey: ADMIN_PUBKEY,
-            adminName: "Alice",
+            adminPubkey: sessionAdmin.pubkey,
+            adminName: sessionAdmin.name,
             action: "refund_request",
             requestId: id,
             attemptId: null,
@@ -1329,8 +1394,8 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
           reqRow.updatedAt = now;
           const action: FixtureAction = {
             id: store.nextActionId++,
-            adminPubkey: ADMIN_PUBKEY,
-            adminName: "Alice",
+            adminPubkey: sessionAdmin.pubkey,
+            adminName: sessionAdmin.name,
             action: "return_to_settled",
             requestId: id,
             attemptId: null,
@@ -1353,8 +1418,8 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
         reqRow.updatedAt = now;
         const action: FixtureAction = {
           id: store.nextActionId++,
-          adminPubkey: ADMIN_PUBKEY,
-          adminName: "Alice",
+          adminPubkey: sessionAdmin.pubkey,
+          adminName: sessionAdmin.name,
           action: "cancel_settling_request",
           requestId: id,
           attemptId: null,
@@ -1376,6 +1441,9 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
     if (attemptActionMatch) {
       if (method !== "POST") {
         sendError(httpRes, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        return;
+      }
+      if (!checkActingAdminHeader(httpReq, httpRes)) {
         return;
       }
       const attemptId = attemptActionMatch[1]!;
@@ -1464,8 +1532,8 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
           }
           acks.push({
             channelPoint,
-            adminPubkey: ADMIN_PUBKEY,
-            adminName: "Alice",
+            adminPubkey: sessionAdmin.pubkey,
+            adminName: sessionAdmin.name,
             note,
             createdAt: now,
           });
@@ -1473,8 +1541,8 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
           ch.judgement = "acknowledged";
           const action: FixtureAction = {
             id: store.nextActionId++,
-            adminPubkey: ADMIN_PUBKEY,
-            adminName: "Alice",
+            adminPubkey: sessionAdmin.pubkey,
+            adminName: sessionAdmin.name,
             action: "acknowledge_channel",
             requestId: attempt.requestId,
             attemptId,
@@ -1528,8 +1596,8 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
         parentReq.updatedAt = now;
         const action: FixtureAction = {
           id: store.nextActionId++,
-          adminPubkey: ADMIN_PUBKEY,
-          adminName: "Alice",
+          adminPubkey: sessionAdmin.pubkey,
+          adminName: sessionAdmin.name,
           action: "mark_attempt_opened",
           requestId: attempt.requestId,
           attemptId,
@@ -1556,6 +1624,9 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
         return;
       }
       if (method === "POST") {
+        if (!checkActingAdminHeader(httpReq, httpRes)) {
+          return;
+        }
         void (async () => {
           const body = await readJsonObjectBody(httpReq, httpRes, ["pubkey", "name"]);
           if (!body) {
@@ -1616,6 +1687,9 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
         sendError(httpRes, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
         return;
       }
+      if (!checkActingAdminHeader(httpReq, httpRes)) {
+        return;
+      }
       const targetPubkey = pathname.slice("/admin/api/admins/".length);
       void (async () => {
         const body = await readJsonObjectBody(httpReq, httpRes, [], true);
@@ -1646,8 +1720,13 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
           return;
         }
         store.admins.splice(idx, 1);
-        if (targetPubkey === ADMIN_PUBKEY) {
+        if (targetPubkey === sessionAdmin.pubkey) {
           loggedOut = true;
+          // In `self-remove-401-race`, hold the DELETE answer briefly after revoking the
+          // session so a concurrent GET (admins list or session deadline) answers 401 first.
+          if (mode === "self-remove-401-race") {
+            await new Promise((r) => setTimeout(r, 450));
+          }
         }
         sendJson(httpRes, 200, { status: "OK", pubkey: targetPubkey });
       })();
@@ -1691,6 +1770,14 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
       if (!reqRow) {
         sendError(httpRes, 404, "NOT_FOUND", "Request not found.");
         return;
+      }
+      if (mode === "request-reload-changed" && id === 51) {
+        request51GetCount += 1;
+        if (request51GetCount >= 2) {
+          reqRow.state = "opened";
+          reqRow.channelPoint = CP_OPENED_B;
+          reqRow.openedAt = now;
+        }
       }
 
       const custom = store.htlcsByRequestId.get(id);
@@ -1771,6 +1858,10 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
       if (!attempt) {
         sendError(httpRes, 404, "NOT_FOUND", "Open attempt not found.");
         return;
+      }
+      if (mode === "attempt-reload-lnd-down" && id === ATTEMPT_UNKNOWN_ID) {
+        attemptGetCount += 1;
+        store.lndDown = attemptGetCount >= 2;
       }
       const parentReq = store.requests.find((r) => r.id === attempt.requestId);
       const requestState = parentReq ? parentReq.state : "settled";

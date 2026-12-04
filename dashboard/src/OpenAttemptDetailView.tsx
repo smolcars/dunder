@@ -34,14 +34,17 @@ import {
   requestDetailHash,
 } from "./router.ts";
 import { RequestGuard } from "./stale.ts";
+import { SubmissionTracker } from "./submissionToken.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
 import { validateRequiredNote } from "./validation.ts";
+import { formatUnknownOutcomeMessage } from "./writeErrors.ts";
 import {
   ActingAdminLine,
   NoteField,
   type PageWriteNotice,
   RefusalAlert,
   WriteOutcomeBanner,
+  createConfirmDelay,
   focusOnMount,
 } from "./WriteFeedback.tsx";
 import {
@@ -60,6 +63,7 @@ export interface OpenAttemptDetailViewProps {
   /** Called after a load has succeeded: the server has counted it as activity. */
   readonly onLoaded: () => void;
   readonly actingAdmin: AdminIdentity;
+  readonly onActingAdminMismatch: () => void;
   readonly id: string;
 }
 
@@ -77,6 +81,7 @@ interface ChannelActionPayload {
   readonly channelPoint: string;
   readonly channel: ObservedChannelJudgement;
   readonly note: string;
+  readonly actingAdmin: AdminIdentity;
 }
 
 type ChannelActionResult = AcknowledgeChannelResponse | MarkAttemptOpenedResponse;
@@ -151,11 +156,16 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
   const [reloadTick, setReloadTick] = createSignal(0);
   const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(null);
   const [noteError, setNoteError] = createSignal<string | null>(null);
+  const [unknownLocked, setUnknownLocked] = createSignal(false);
+  const [reloadingAfterUnknown, setReloadingAfterUnknown] = createSignal(false);
 
-  let disposed = false;
   let activeAttemptId: string | null = null;
   let currentForm: ChannelActionFormState | null = null;
+  let unlockNextLoad = false;
   const [formState, setFormStateSignal] = createSignal<ChannelActionFormState | null>(null);
+
+  const confirmDelay = createConfirmDelay();
+  const submissions = new SubmissionTracker();
 
   const setForm = (next: ChannelActionFormState | null): void => {
     currentForm = next;
@@ -166,7 +176,8 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
   let lastLoadedKey: string | null = null;
 
   onSettled(() => () => {
-    disposed = true;
+    confirmDelay.dispose();
+    submissions.dispose();
     guard.dispose();
   });
 
@@ -175,17 +186,97 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
     () => props.id,
     (id) => {
       if (activeAttemptId !== null && id !== activeAttemptId) {
+        submissions.invalidate();
+        confirmDelay.clear();
         setWriteNotice(null);
         setNoteError(null);
+        setUnknownLocked(false);
+        setReloadingAfterUnknown(false);
+        unlockNextLoad = false;
         setForm(null);
       }
       activeAttemptId = id;
     },
   );
 
+  // Brings an open non-sending channel form in step with the latest loaded detail.
+  // Used both after every reload and when a write ends as `refused`.
+  const reconcileFormWithDetail = (
+    resp: OpenAttemptDetailResponse,
+    id: string,
+    refusalDetail?: string,
+  ): void => {
+    if (currentForm === null || currentForm.phase === "sending") {
+      return;
+    }
+    const target =
+      currentForm.phase === "editing" || currentForm.phase === "refused"
+        ? currentForm.draft
+        : currentForm.phase === "reviewing"
+          ? currentForm.payload
+          : null;
+    if (target === null) {
+      return;
+    }
+
+    if (!resp.lndAvailable) {
+      submissions.invalidate();
+      confirmDelay.clear();
+      setNoteError(null);
+      setForm(null);
+      setWriteNotice({
+        kind: "closed",
+        badge: "Form closed",
+        subject: `Open attempt ${shortenMiddle(id)}`,
+        summary: `Nothing was sent. lnd could not be reached, so channel ${target.channelPoint} could not be checked again, and the form for it was closed.`,
+        detail: refusalDetail ?? null,
+      });
+      return;
+    }
+
+    const fresh = resp.channels.find((c) => c.channelPoint === target.channelPoint);
+    const offered =
+      fresh === undefined
+        ? false
+        : target.kind === "acknowledge"
+          ? getChannelRowActions(resp, fresh).acknowledge
+          : getChannelRowActions(resp, fresh).markOpened;
+    if (fresh === undefined || !offered) {
+      submissions.invalidate();
+      confirmDelay.clear();
+      setNoteError(null);
+      setForm(null);
+      setWriteNotice({
+        kind: "closed",
+        badge: "Form closed",
+        subject: `Open attempt ${shortenMiddle(id)}`,
+        summary:
+          fresh === undefined
+            ? `Nothing was sent. lnd no longer lists channel ${target.channelPoint} for this wallet, so the form for it was closed.`
+            : `Nothing was sent. What Dunder and lnd report changed, and "${target.kind === "acknowledge" ? "Acknowledge channel" : "Mark opened"}" no longer applies to channel ${target.channelPoint}, so the form for it was closed. See the current rows below.`,
+        detail: refusalDetail ?? null,
+      });
+      return;
+    }
+
+    if (currentForm.phase === "editing" || currentForm.phase === "refused") {
+      setForm(updateDraft(currentForm, { ...currentForm.draft, channel: fresh }));
+    } else if (currentForm.phase === "reviewing") {
+      // Replacing the row shown in the review step restarts the 600 ms confirm delay.
+      confirmDelay.start();
+      setForm({
+        phase: "reviewing",
+        draft: { ...currentForm.draft, channel: fresh },
+        payload: { ...currentForm.payload, channel: fresh },
+      });
+    }
+  };
+
   const runLoad = async (id: string): Promise<void> => {
     const key = `attempt:${id}`;
     const { stamp, signal } = guard.begin(key);
+    const unlockThisLoad = unlockNextLoad;
+    unlockNextLoad = false;
     if (key !== lastLoadedKey) {
       setData(null);
       setLoadedAt(null);
@@ -204,49 +295,11 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
       setError(null);
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
-
-      // A form or review step open for a channel shows that channel's row. After a load it
-      // shows the row lnd reports now, and it stays open only while the action is still one
-      // this page would offer for that row: the review step must never show a row as
-      // current that is not, nor ask for confirmation of an action that no longer applies.
-      if (currentForm !== null && currentForm.phase !== "sending") {
-        const target =
-          currentForm.phase === "editing" || currentForm.phase === "refused"
-            ? currentForm.draft
-            : currentForm.phase === "reviewing"
-              ? currentForm.payload
-              : null;
-        if (target !== null) {
-          const fresh = resp.channels.find((c) => c.channelPoint === target.channelPoint);
-          const offered =
-            fresh === undefined
-              ? false
-              : target.kind === "acknowledge"
-                ? getChannelRowActions(resp, fresh).acknowledge
-                : getChannelRowActions(resp, fresh).markOpened;
-          if (fresh === undefined || !offered) {
-            setNoteError(null);
-            setForm(null);
-            setWriteNotice({
-              kind: "closed",
-              badge: "Form closed",
-              subject: `Open attempt ${shortenMiddle(id)}`,
-              summary:
-                fresh === undefined
-                  ? `Nothing was sent. lnd no longer lists channel ${target.channelPoint} for this wallet, so the form for it was closed.`
-                  : `Nothing was sent. What Dunder and lnd report changed, and "${target.kind === "acknowledge" ? "Acknowledge channel" : "Mark opened"}" no longer applies to channel ${target.channelPoint}, so the form for it was closed. See the current rows below.`,
-            });
-          } else if (currentForm.phase === "editing" || currentForm.phase === "refused") {
-            setForm(updateDraft(currentForm, { ...currentForm.draft, channel: fresh }));
-          } else if (currentForm.phase === "reviewing") {
-            setForm({
-              phase: "reviewing",
-              draft: { ...currentForm.draft, channel: fresh },
-              payload: { ...currentForm.payload, channel: fresh },
-            });
-          }
-        }
+      if (unlockThisLoad) {
+        setUnknownLocked(false);
+        setReloadingAfterUnknown(false);
       }
+      reconcileFormWithDetail(resp, id);
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
         return;
@@ -257,6 +310,14 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
         setData(null);
         setLoadedAt(null);
         setError(message);
+        if (currentForm !== null && currentForm.phase !== "sending") {
+          confirmDelay.clear();
+          setNoteError(null);
+          setForm(null);
+        }
+      }
+      if (unlockThisLoad) {
+        setReloadingAfterUnknown(false);
       }
       setLoading(false);
     }
@@ -278,9 +339,11 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
     kind: ChannelActionKind,
     channel: ObservedChannelJudgement,
   ): void => {
-    if (channel.channelPoint === null || currentForm?.phase === "sending") {
+    if (channel.channelPoint === null || currentForm?.phase === "sending" || unknownLocked()) {
       return;
     }
+    submissions.invalidate();
+    confirmDelay.clear();
     setNoteError(null);
     setForm(
       createEditingState<ChannelActionDraft>({
@@ -296,6 +359,8 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
     if (currentForm?.phase === "sending") {
       return;
     }
+    submissions.invalidate();
+    confirmDelay.clear();
     setNoteError(null);
     setForm(null);
   };
@@ -323,24 +388,34 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
       return;
     }
     setNoteError(null);
+    confirmDelay.start();
     setForm(
       enterReview(currentForm, {
         kind: currentForm.draft.kind,
         channelPoint: currentForm.draft.channelPoint,
         channel: currentForm.draft.channel,
         note: checked.value,
+        actingAdmin: props.actingAdmin,
       }),
     );
   };
 
-  const handleConfirmSend = async (): Promise<void> => {
-    if (currentForm === null) {
+  const handleConfirmSend = async (event: MouseEvent): Promise<void> => {
+    if (currentForm === null || loading()) {
+      return;
+    }
+    if (!confirmDelay.allowClick(event.detail)) {
       return;
     }
     const started = beginSend(currentForm);
     if (!started.accepted) {
       return;
     }
+    const token = submissions.begin();
+    if (token === null) {
+      return;
+    }
+    confirmDelay.clear();
     setForm(started.nextState);
     const submittedAttemptId = props.id;
     const submittedRequestId = data()?.requestId ?? null;
@@ -348,10 +423,21 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
 
     const outcome =
       payload.kind === "acknowledge"
-        ? await acknowledgeChannel(submittedAttemptId, payload.channelPoint, payload.note)
-        : await markAttemptOpened(submittedAttemptId, payload.channelPoint, payload.note);
+        ? await acknowledgeChannel(
+            submittedAttemptId,
+            payload.channelPoint,
+            payload.note,
+            payload.actingAdmin.pubkey,
+          )
+        : await markAttemptOpened(
+            submittedAttemptId,
+            payload.channelPoint,
+            payload.note,
+            payload.actingAdmin.pubkey,
+            submittedRequestId ?? undefined,
+          );
 
-    if (disposed || activeAttemptId !== submittedAttemptId) {
+    if (!submissions.isCurrent(token) || activeAttemptId !== submittedAttemptId) {
       return;
     }
     if (outcome.kind === "unauthorized") {
@@ -374,7 +460,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
             kind: "done",
             badge: "Recorded",
             subject: `Open attempt ${shortenMiddle(submittedAttemptId)}`,
-            summary: `Acknowledged channel ${payload.channelPoint} as not opened by this attempt. The channel worker has been woken.`,
+            summary: `Acknowledged channel ${payload.channelPoint} as not opened by this attempt. Dunder treats this channel as explained for this attempt; if the channel was opened by this attempt, Dunder may open another channel for the same payment.`,
             actionId: ackData.action?.id ?? null,
           });
         }
@@ -386,8 +472,8 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
           subject: `Open attempt ${shortenMiddle(submittedAttemptId)}`,
           summary:
             submittedRequestId !== null
-              ? `Marked attempt and Request #${submittedRequestId} as opened with channel ${payload.channelPoint}.`
-              : `Marked attempt as opened with channel ${payload.channelPoint}.`,
+              ? `Marked attempt and Request #${submittedRequestId} as opened with channel ${payload.channelPoint}. The payout is recorded as made and Dunder will not open another channel for this request.`
+              : `Marked attempt as opened with channel ${payload.channelPoint}. The payout is recorded as made and Dunder will not open another channel for this request.`,
           actionId: markData.action.id,
         });
       }
@@ -395,6 +481,11 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
       return;
     }
     if (outcome.kind === "refused") {
+      if (outcome.code === "ACTING_ADMIN_MISMATCH") {
+        setForm(null);
+        props.onActingAdminMismatch();
+        return;
+      }
       setForm(
         finishSendRefused(currentForm!, {
           httpStatus: outcome.httpStatus,
@@ -403,16 +494,25 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
           reason: outcome.reason,
         }),
       );
+      const latest = data();
+      if (latest !== null) {
+        reconcileFormWithDetail(
+          latest,
+          submittedAttemptId,
+          `Previous send was refused (${outcome.code}): ${outcome.reason}`,
+        );
+      }
       return;
     }
-    // Unknown outcome: close form, show notice without retry, and reload.
+    // Unknown outcome: close form, lock forms until Load again succeeds, and reload.
     finishSendUnknown(currentForm!, outcome.message);
     setForm(null);
+    setUnknownLocked(true);
     setWriteNotice({
       kind: "unknown",
       badge: "Outcome not known",
       subject: `Open attempt ${shortenMiddle(submittedAttemptId)}`,
-      summary: outcome.message,
+      summary: formatUnknownOutcomeMessage("open-attempt"),
     });
     setReloadTick((n) => n + 1);
   };
@@ -447,7 +547,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
           <button
             type="button"
             class="btn btn-sm"
-            disabled={loading()}
+            disabled={loading() || formState()?.phase === "sending"}
             onClick={() => setReloadTick((n) => n + 1)}
           >
             {loading() ? "Loading…" : "Refresh"}
@@ -458,7 +558,17 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
       <Show when={writeNotice()}>
         <WriteOutcomeBanner
           notice={writeNotice()}
-          onDismiss={() => setWriteNotice(null)}
+          onDismiss={unknownLocked() ? undefined : () => setWriteNotice(null)}
+          onLoadAgain={
+            unknownLocked()
+              ? () => {
+                  unlockNextLoad = true;
+                  setReloadingAfterUnknown(true);
+                  setReloadTick((n) => n + 1);
+                }
+              : undefined
+          }
+          loadingAgain={reloadingAfterUnknown()}
         />
       </Show>
 
@@ -818,7 +928,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                                   </button>
                                 </div>
 
-                                <ActingAdminLine admin={props.actingAdmin} />
+                                <ActingAdminLine admin={payload().actingAdmin} />
 
                                 <div class="form-actions">
                                   <button
@@ -827,6 +937,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                                     disabled={isSending()}
                                     onClick={() => {
                                       if (currentForm !== null) {
+                                        confirmDelay.clear();
                                         setForm(backToEditing(currentForm));
                                       }
                                     }}
@@ -836,9 +947,11 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                                   <button
                                     type="button"
                                     class="btn btn-sm btn-danger"
-                                    disabled={isSending()}
+                                    disabled={
+                                      isSending() || loading() || confirmDelay.coolingDown()
+                                    }
                                     data-confirm={payload().kind}
-                                    onClick={() => void handleConfirmSend()}
+                                    onClick={(e) => void handleConfirmSend(e)}
                                   >
                                     {isSending()
                                       ? "Sending…"
@@ -1132,7 +1245,9 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                                             <button
                                               type="button"
                                               class="btn btn-xs"
-                                              disabled={formState()?.phase === "sending"}
+                                              disabled={
+                                                formState()?.phase === "sending" || unknownLocked()
+                                              }
                                               data-open-action="acknowledge"
                                               data-channel-point={ch.channelPoint ?? ""}
                                               onClick={() => openChannelAction("acknowledge", ch)}
@@ -1144,7 +1259,9 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                                             <button
                                               type="button"
                                               class="btn btn-xs"
-                                              disabled={formState()?.phase === "sending"}
+                                              disabled={
+                                                formState()?.phase === "sending" || unknownLocked()
+                                              }
                                               data-open-action="mark-opened"
                                               data-channel-point={ch.channelPoint ?? ""}
                                               onClick={() => openChannelAction("mark-opened", ch)}

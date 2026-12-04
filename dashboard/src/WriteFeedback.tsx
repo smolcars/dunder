@@ -1,9 +1,59 @@
-import { Show, createEffect } from "solid-js";
+import { Show, createEffect, createSignal } from "solid-js";
 
 import type { AdminIdentity } from "./api.ts";
+import { CONFIRM_DELAY_MS, ConfirmStepGate } from "./confirmGuard.ts";
 import { shortenMiddle } from "./ids.ts";
-import { MAX_ACTION_NOTE_BYTES, utf8ByteLength } from "./validation.ts";
+import { MAX_ACTION_NOTE_BYTES, trimLikeRust, utf8ByteLength } from "./validation.ts";
 import type { WriteRefusal } from "./writeState.ts";
+
+export interface ConfirmDelayController {
+  readonly coolingDown: () => boolean;
+  readonly start: () => void;
+  readonly clear: () => void;
+  readonly allowClick: (detail: number) => boolean;
+  readonly dispose: () => void;
+}
+
+/**
+ * Coordinates the shared 600 ms confirm guard (`ConfirmStepGate`) with a visual disabled timer.
+ * The timestamp check in `allowClick` is the authority; the timer only drives the disabled look.
+ */
+export function createConfirmDelay(): ConfirmDelayController {
+  const gate = new ConfirmStepGate();
+  const [coolingDown, setCoolingDown] = createSignal(false);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const clear = (): void => {
+    clearTimer();
+    gate.clear();
+    setCoolingDown(false);
+  };
+
+  const start = (): void => {
+    clearTimer();
+    gate.markShown();
+    setCoolingDown(true);
+    timer = setTimeout(() => {
+      timer = null;
+      setCoolingDown(false);
+    }, CONFIRM_DELAY_MS);
+  };
+
+  return {
+    coolingDown,
+    start,
+    clear,
+    allowClick: (detail: number) => gate.allowClick(detail),
+    dispose: clear,
+  };
+}
 
 /**
  * Moves keyboard focus to a newly mounted review panel or outcome notice once Solid has
@@ -33,6 +83,8 @@ export interface PageWriteNotice {
 export function WriteOutcomeBanner(props: {
   readonly notice: PageWriteNotice | null;
   readonly onDismiss?: () => void;
+  readonly onLoadAgain?: () => void;
+  readonly loadingAgain?: boolean;
 }) {
   let bannerEl: HTMLDivElement | undefined;
 
@@ -82,7 +134,18 @@ export function WriteOutcomeBanner(props: {
               {(detail) => <div class="outcome-detail">{detail()}</div>}
             </Show>
           </div>
-          <Show when={props.onDismiss !== undefined}>
+          <Show when={props.onLoadAgain !== undefined}>
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              data-unknown-reload="true"
+              disabled={props.loadingAgain === true}
+              onClick={() => props.onLoadAgain?.()}
+            >
+              {props.loadingAgain === true ? "Loading…" : "Load again"}
+            </button>
+          </Show>
+          <Show when={props.onDismiss !== undefined && props.onLoadAgain === undefined}>
             <button
               type="button"
               class="btn btn-xs"
@@ -134,6 +197,19 @@ export function ActingAdminLine(props: { readonly admin: AdminIdentity }) {
   );
 }
 
+export function ActingAdminLogLine(props: { readonly admin: AdminIdentity }) {
+  return (
+    <p class="review-actor">
+      Acting as <strong>{props.admin.name}</strong>{" "}
+      <span class="mono panel-meta" title={props.admin.pubkey}>
+        ({shortenMiddle(props.admin.pubkey)})
+      </span>
+      . Admin changes are written to Dunder&apos;s server log with this key and do not appear on
+      the Actions page.
+    </p>
+  );
+}
+
 export function NoteField(props: {
   readonly id: string;
   readonly label: string;
@@ -145,7 +221,7 @@ export function NoteField(props: {
   readonly onInput: (value: string) => void;
   readonly onEnter: () => void;
 }) {
-  const bytes = () => utf8ByteLength(props.value.trim());
+  const bytes = () => utf8ByteLength(trimLikeRust(props.value));
   const overLimit = () => bytes() > MAX_ACTION_NOTE_BYTES;
 
   return (

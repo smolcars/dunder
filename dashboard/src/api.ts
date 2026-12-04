@@ -593,25 +593,44 @@ export function parseRetryAfterHeader(raw: string | null): number | null {
   return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
-let unauthorizedHandler: (() => void) | null = null;
+export const ACTING_ADMIN_HEADER = "Dunder-Acting-Admin";
 
-export function setUnauthorizedHandler(handler: (() => void) | null): void {
+let sessionEpochProvider: () => number = () => 0;
+
+export function setSessionEpochProvider(provider: (() => number) | null): void {
+  sessionEpochProvider = provider ?? (() => 0);
+}
+
+let unauthorizedHandler: ((requestEpoch: number) => void) | null = null;
+
+export function setUnauthorizedHandler(handler: ((requestEpoch: number) => void) | null): void {
   unauthorizedHandler = handler;
 }
 
 export interface ApiRequestOptions {
   readonly method?: "GET" | "POST" | "DELETE";
   readonly body?: Record<string, unknown>;
+  readonly headers?: Readonly<Record<string, string>>;
   readonly signal?: AbortSignal;
+  /** Override the default request timeout (defaults to `REQUEST_TIMEOUT_MS` for reads). */
+  readonly timeoutMs?: number;
+  /** When true, only HTTP 200 is accepted as success; any other 2xx throws `INVALID_RESPONSE`. */
+  readonly requireHttp200?: boolean;
   /** Set false when probing session state on startup so it doesn't recursively notify. */
   readonly notifyUnauthorized?: boolean;
 }
 
 /**
- * How long one request may take, answer body included. Dunder itself answers a slow lnd
- * with `503` after 20 seconds, so a request still open after this is stuck somewhere.
+ * How long a read request may take, answer body included. Dunder itself answers a slow lnd
+ * with `503` after 20 seconds, so a read still open after this is stuck somewhere.
  */
 export const REQUEST_TIMEOUT_MS = 30_000;
+
+/**
+ * How long a write request may take, answer body included. Set above Dunder's 45-second
+ * overall `REQUEST_TIMEOUT` so the client does not give up while the server may still commit.
+ */
+export const WRITE_REQUEST_TIMEOUT_MS = 50_000;
 
 type Body = Record<string, unknown>;
 
@@ -1010,6 +1029,8 @@ export async function apiRequest<T>(
   options: ApiRequestOptions = {},
 ): Promise<T> {
   const method = options.method ?? "GET";
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const requestEpoch = sessionEpochProvider();
 
   // The request's own deadline, joined with the caller's signal.
   const controller = new AbortController();
@@ -1017,7 +1038,7 @@ export async function apiRequest<T>(
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, REQUEST_TIMEOUT_MS);
+  }, timeoutMs);
   const callerSignal = options.signal;
   const onCallerAbort = (): void => controller.abort();
   if (callerSignal !== undefined) {
@@ -1031,7 +1052,7 @@ export async function apiRequest<T>(
     new ApiError(
       0,
       "TIMEOUT",
-      `No answer within ${REQUEST_TIMEOUT_MS / 1000} seconds. Check that Dunder is running.`,
+      `No answer within ${timeoutMs / 1000} seconds. Check that Dunder is running.`,
     );
 
   const init: RequestInit = {
@@ -1041,8 +1062,13 @@ export async function apiRequest<T>(
     signal: controller.signal,
   };
   if (method !== "GET") {
-    init.headers = { "Content-Type": "application/json" };
+    init.headers = {
+      ...(options.headers ?? {}),
+      "Content-Type": "application/json",
+    };
     init.body = JSON.stringify(options.body ?? {});
+  } else if (options.headers !== undefined) {
+    init.headers = { ...options.headers };
   }
 
   let response: Response;
@@ -1114,9 +1140,13 @@ export async function apiRequest<T>(
       options.notifyUnauthorized !== false &&
       unauthorizedHandler !== null
     ) {
-      unauthorizedHandler();
+      unauthorizedHandler(requestEpoch);
     }
     throw error;
+  }
+
+  if (options.requireHttp200 === true && response.status !== 200) {
+    throw new ApiError(response.status, "INVALID_RESPONSE", notFromDunder(response));
   }
 
   if (!isRecord(parsed) || parsed["status"] !== "OK") {
@@ -1416,27 +1446,44 @@ export function classifyWriteError(
   };
 }
 
-export interface ApiWriteOptions {
+export interface ApiWriteOptions<T = unknown> {
   readonly method: "POST" | "DELETE";
   readonly body?: Record<string, unknown>;
+  /** 66-character lower-case hex pubkey of the admin shown in the review step. */
+  readonly actingAdmin: string;
+  /** Verifies that a 200 OK body matches the target and requested state of this write. */
+  readonly matchesExpected?: (data: T) => boolean;
+  /** Set false when the caller handles 401 itself (self-removal). */
+  readonly notifyUnauthorized?: boolean;
 }
 
 /**
  * Sends a single operator write request and classifies its answer into `done`, `refused`,
- * `unknown`, or `unauthorized`. Never retries, and intentionally accepts no caller abort
- * signal so navigating away does not cancel an in-flight write that the server acts on anyway.
+ * `unknown`, or `unauthorized`. Never retries, accepts no caller abort signal (so navigating
+ * away does not cancel an in-flight write that the server acts on anyway), requires HTTP 200
+ * with the expected target/state, carries `Dunder-Acting-Admin`, and uses the 50 s write
+ * timeout.
  */
 export async function apiWrite<T>(
   path: string,
   hasShape: (body: Body) => boolean,
-  options: ApiWriteOptions,
+  options: ApiWriteOptions<T>,
 ): Promise<WriteOutcome<T>> {
   try {
     const data = await apiRequest<T>(path, hasShape, {
       method: options.method,
       body: options.body ?? {},
-      notifyUnauthorized: true,
+      headers: { [ACTING_ADMIN_HEADER]: options.actingAdmin },
+      timeoutMs: WRITE_REQUEST_TIMEOUT_MS,
+      requireHttp200: true,
+      notifyUnauthorized: options.notifyUnauthorized ?? true,
     });
+    if (options.matchesExpected !== undefined && !options.matchesExpected(data)) {
+      return {
+        kind: "unknown",
+        message: UNKNOWN_OUTCOME_MESSAGE,
+      };
+    }
     return { kind: "done", data };
   } catch (err) {
     return classifyWriteError(err);
@@ -1446,12 +1493,26 @@ export async function apiWrite<T>(
 export function setChannelOpening(
   paused: boolean,
   note: string | null,
+  actingAdmin: string,
 ): Promise<WriteOutcome<SetChannelOpeningResponse>> {
   const body: Record<string, unknown> = note === null ? { paused } : { paused, note };
+  const expectedAction = paused ? "pause_channel_opening" : "resume_channel_opening";
   return apiWrite<SetChannelOpeningResponse>(
     "/admin/api/channel-opening",
     responseShapes.setChannelOpening,
-    { method: "POST", body },
+    {
+      method: "POST",
+      body,
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.channelOpeningPaused === paused &&
+        data.channelOpeningEnabled ===
+          (data.channelOpeningConfigEnabled && !data.channelOpeningPaused) &&
+        (!data.changed ||
+          (data.action !== null &&
+            data.action.action === expectedAction &&
+            data.action.adminPubkey === actingAdmin)),
+    },
   );
 }
 
@@ -1459,6 +1520,7 @@ export function refundRequest(
   id: number,
   amountMsat: number,
   note: string,
+  actingAdmin: string,
 ): Promise<WriteOutcome<RefundRequestResponse>> {
   if (!Number.isSafeInteger(id) || id < 1) {
     return Promise.resolve({
@@ -1481,13 +1543,25 @@ export function refundRequest(
   return apiWrite<RefundRequestResponse>(
     `/admin/api/requests/${id}/refund`,
     responseShapes.refundRequest,
-    { method: "POST", body: { note, amountMsat } },
+    {
+      method: "POST",
+      body: { note, amountMsat },
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.request.id === id &&
+        data.request.state === "refunded" &&
+        data.action.action === "refund_request" &&
+        data.action.requestId === id &&
+        data.action.amountMsat === amountMsat &&
+        data.action.adminPubkey === actingAdmin,
+    },
   );
 }
 
 export function returnRequestToSettled(
   id: number,
   note: string,
+  actingAdmin: string,
 ): Promise<WriteOutcome<ReturnToSettledResponse>> {
   if (!Number.isSafeInteger(id) || id < 1) {
     return Promise.resolve({
@@ -1501,13 +1575,24 @@ export function returnRequestToSettled(
   return apiWrite<ReturnToSettledResponse>(
     `/admin/api/requests/${id}/return-to-settled`,
     responseShapes.returnToSettled,
-    { method: "POST", body: { note } },
+    {
+      method: "POST",
+      body: { note },
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.request.id === id &&
+        data.request.state === "settled" &&
+        data.action.action === "return_to_settled" &&
+        data.action.requestId === id &&
+        data.action.adminPubkey === actingAdmin,
+    },
   );
 }
 
 export function cancelSettlingRequest(
   id: number,
   note: string,
+  actingAdmin: string,
 ): Promise<WriteOutcome<CancelSettlingResponse>> {
   if (!Number.isSafeInteger(id) || id < 1) {
     return Promise.resolve({
@@ -1521,7 +1606,17 @@ export function cancelSettlingRequest(
   return apiWrite<CancelSettlingResponse>(
     `/admin/api/requests/${id}/cancel-settling`,
     responseShapes.cancelSettling,
-    { method: "POST", body: { note } },
+    {
+      method: "POST",
+      body: { note },
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.request.id === id &&
+        data.request.state === "cancelled" &&
+        data.action.action === "cancel_settling_request" &&
+        data.action.requestId === id &&
+        data.action.adminPubkey === actingAdmin,
+    },
   );
 }
 
@@ -1529,6 +1624,7 @@ export function acknowledgeChannel(
   attemptId: string,
   channelPoint: string,
   note: string,
+  actingAdmin: string,
 ): Promise<WriteOutcome<AcknowledgeChannelResponse>> {
   if (!/^[0-9a-f]{32}$/.test(attemptId)) {
     return Promise.resolve({
@@ -1542,7 +1638,20 @@ export function acknowledgeChannel(
   return apiWrite<AcknowledgeChannelResponse>(
     `/admin/api/open-attempts/${attemptId}/acknowledge-channel`,
     responseShapes.acknowledgeChannel,
-    { method: "POST", body: { channelPoint, note } },
+    {
+      method: "POST",
+      body: { channelPoint, note },
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.attemptId === attemptId &&
+        data.channelPoint === channelPoint &&
+        (!data.changed ||
+          (data.action !== null &&
+            data.action.action === "acknowledge_channel" &&
+            data.action.attemptId === attemptId &&
+            data.action.channelPoint === channelPoint &&
+            data.action.adminPubkey === actingAdmin)),
+    },
   );
 }
 
@@ -1550,6 +1659,8 @@ export function markAttemptOpened(
   attemptId: string,
   channelPoint: string,
   note: string,
+  actingAdmin: string,
+  expectedRequestId?: number,
 ): Promise<WriteOutcome<MarkAttemptOpenedResponse>> {
   if (!/^[0-9a-f]{32}$/.test(attemptId)) {
     return Promise.resolve({
@@ -1563,7 +1674,24 @@ export function markAttemptOpened(
   return apiWrite<MarkAttemptOpenedResponse>(
     `/admin/api/open-attempts/${attemptId}/mark-opened`,
     responseShapes.markAttemptOpened,
-    { method: "POST", body: { channelPoint, note } },
+    {
+      method: "POST",
+      body: { channelPoint, note },
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.openAttempt.id === attemptId &&
+        data.openAttempt.state === "opened" &&
+        data.openAttempt.channelPoint === channelPoint &&
+        data.request.id === data.openAttempt.requestId &&
+        (expectedRequestId === undefined || data.request.id === expectedRequestId) &&
+        data.request.state === "opened" &&
+        data.request.channelPoint === channelPoint &&
+        data.action.action === "mark_attempt_opened" &&
+        data.action.attemptId === attemptId &&
+        data.action.requestId === data.openAttempt.requestId &&
+        data.action.channelPoint === channelPoint &&
+        data.action.adminPubkey === actingAdmin,
+    },
   );
 }
 
@@ -1577,14 +1705,21 @@ export function getAdmins(signal?: AbortSignal): Promise<AdminsListResponse> {
 export function addAdmin(
   pubkey: string,
   name: string,
+  actingAdmin: string,
 ): Promise<WriteOutcome<AddAdminResponse>> {
   return apiWrite<AddAdminResponse>("/admin/api/admins", responseShapes.addAdmin, {
     method: "POST",
     body: { pubkey, name },
+    actingAdmin,
+    matchesExpected: (data) => data.admin.pubkey === pubkey && data.admin.name === name,
   });
 }
 
-export function removeAdmin(pubkey: string): Promise<WriteOutcome<DeleteAdminResponse>> {
+export function removeAdmin(
+  pubkey: string,
+  actingAdmin: string,
+  notifyUnauthorized = true,
+): Promise<WriteOutcome<DeleteAdminResponse>> {
   if (!/^[0-9a-f]{66}$/.test(pubkey)) {
     return Promise.resolve({
       kind: "refused",
@@ -1597,6 +1732,12 @@ export function removeAdmin(pubkey: string): Promise<WriteOutcome<DeleteAdminRes
   return apiWrite<DeleteAdminResponse>(
     `/admin/api/admins/${pubkey}`,
     responseShapes.deleteAdmin,
-    { method: "DELETE", body: {} },
+    {
+      method: "DELETE",
+      body: {},
+      actingAdmin,
+      notifyUnauthorized,
+      matchesExpected: (data) => data.pubkey === pubkey,
+    },
   );
 }

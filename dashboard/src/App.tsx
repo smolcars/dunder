@@ -9,6 +9,7 @@ import {
   classifyApiError,
   getSession,
   logout,
+  setSessionEpochProvider,
   setUnauthorizedHandler,
 } from "./api.ts";
 import { LoginView } from "./LoginView.tsx";
@@ -20,6 +21,7 @@ import { RequestDetailView } from "./RequestDetailView.tsx";
 import { RequestsView } from "./RequestsView.tsx";
 import { type DashboardRoute, parseHashRoute } from "./router.ts";
 import { judgeSessionAnswer } from "./session.ts";
+import { type SelfRemovalOutcomeKind, SessionAuthGuard } from "./sessionGuard.ts";
 import { Shell } from "./Shell.tsx";
 import { StatisticsView } from "./StatisticsView.tsx";
 
@@ -36,35 +38,52 @@ export function App() {
   );
   const [loggingOut, setLoggingOut] = createSignal(false);
   const [logoutError, setLogoutError] = createSignal<string | null>(null);
+  const [sessionNotice, setSessionNotice] = createSignal<string | null>(null);
 
-  // Counts the sessions this page has shown, so an answer about an earlier one is dropped.
-  let sessionEpoch = 0;
+  // Tracks the session epoch and any in-flight self-removal so a late `401` cannot touch a
+  // newer session or clobber the self-removal outcome.
+  const sessionGuard = new SessionAuthGuard();
   let deadlinesRequest: AbortController | null = null;
 
   // Called wherever the session on screen ends or is replaced.
   const nextSessionEpoch = (): number => {
-    sessionEpoch += 1;
     deadlinesRequest?.abort();
     deadlinesRequest = null;
-    return sessionEpoch;
+    return sessionGuard.advanceEpoch();
   };
 
-  const showSessionEnded = (): void => {
-    nextSessionEpoch();
+  const showUnauthenticated = (notice: string): void => {
+    deadlinesRequest?.abort();
+    deadlinesRequest = null;
     setLogoutError(null);
-    setAuth({
-      kind: "unauthenticated",
-      notice: "Your session expired or was revoked. Log in again.",
-    });
+    setSessionNotice(null);
+    setAuth({ kind: "unauthenticated", notice });
   };
 
-  const showSelfRemoved = (): void => {
-    nextSessionEpoch();
-    setLogoutError(null);
-    setAuth({
-      kind: "unauthenticated",
-      notice: "You removed your own admin key and have been signed out.",
-    });
+  const handleUnauthorizedForEpoch = (requestEpoch: number): void => {
+    const notice = sessionGuard.handleUnauthorized(requestEpoch);
+    if (notice !== null) {
+      showUnauthenticated(notice);
+    }
+  };
+
+  const handleSelfRemovalStart = (): number => sessionGuard.beginSelfRemoval();
+
+  const handleSelfRemovalFinish = (
+    requestEpoch: number,
+    outcomeKind: SelfRemovalOutcomeKind,
+  ): boolean => {
+    const notice = sessionGuard.finishSelfRemoval(requestEpoch, outcomeKind);
+    if (notice !== null) {
+      showUnauthenticated(notice);
+      return true;
+    }
+    return false;
+  };
+
+  const handleActingAdminMismatch = (): void => {
+    setSessionNotice("This browser is now signed in as another admin. Nothing was recorded.");
+    void checkSession();
   };
 
   const checkSession = async (): Promise<void> => {
@@ -73,21 +92,24 @@ export function App() {
     setAuth({ kind: "checking" });
     try {
       const session = await getSession(undefined, false);
-      if (epoch !== sessionEpoch) {
+      if (epoch !== sessionGuard.currentEpoch()) {
         return;
       }
       setAuth({ kind: "authenticated", session });
     } catch (err) {
-      if (epoch !== sessionEpoch) {
+      if (epoch !== sessionGuard.currentEpoch()) {
         return;
       }
       if (err instanceof ApiError) {
         const action = classifyApiError(err);
         if (action.kind === "unauthorized") {
-          setAuth({ kind: "unauthenticated", notice: null });
+          const carried = sessionNotice();
+          setSessionNotice(null);
+          setAuth({ kind: "unauthenticated", notice: carried });
           return;
         }
         if (action.kind === "config_error") {
+          setSessionNotice(null);
           setAuth({
             kind: "config_error",
             title: action.title,
@@ -95,9 +117,11 @@ export function App() {
           });
           return;
         }
+        setSessionNotice(null);
         setAuth({ kind: "unauthenticated", notice: action.message });
         return;
       }
+      setSessionNotice(null);
       setAuth({
         kind: "unauthenticated",
         notice: "Could not verify session with Dunder.",
@@ -106,7 +130,8 @@ export function App() {
   };
 
   onSettled(() => {
-    setUnauthorizedHandler(showSessionEnded);
+    setSessionEpochProvider(() => sessionGuard.currentEpoch());
+    setUnauthorizedHandler(handleUnauthorizedForEpoch);
 
     const onHashChange = (): void => {
       setRoute(parseHashRoute(window.location.hash));
@@ -116,6 +141,7 @@ export function App() {
     void checkSession();
 
     return () => {
+      setSessionEpochProvider(null);
       setUnauthorizedHandler(null);
       window.removeEventListener("hashchange", onHashChange);
     };
@@ -124,6 +150,7 @@ export function App() {
   const handleAuthenticated = (resp: LoginCompleteAuthenticatedResponse): void => {
     nextSessionEpoch();
     setLogoutError(null);
+    setSessionNotice(null);
     setAuth({
       kind: "authenticated",
       session: {
@@ -172,12 +199,14 @@ export function App() {
     deadlinesRequest?.abort();
     const controller = new AbortController();
     deadlinesRequest = controller;
-    const epoch = sessionEpoch;
+    const epoch = sessionGuard.currentEpoch();
     // This request can outlive the session it was sent under (the views' own requests are
     // aborted when the signed-in view goes; this one belongs to no view). So its answers,
     // Dunder's "no session" answer included, count only while that session is on screen:
-    // a late one must not sign a new login out.
-    const stillCurrent = (): boolean => epoch === sessionEpoch && !controller.signal.aborted;
+    // a late one must not sign a new login out, and a `401` while self-removal is in flight
+    // is routed through `sessionGuard`.
+    const stillCurrent = (): boolean =>
+      epoch === sessionGuard.currentEpoch() && !controller.signal.aborted;
     getSession(controller.signal, false).then(
       (session) => {
         if (stillCurrent()) {
@@ -192,7 +221,7 @@ export function App() {
           err instanceof ApiError &&
           classifyApiError(err).kind === "unauthorized"
         ) {
-          showSessionEnded();
+          handleUnauthorizedForEpoch(epoch);
         }
       },
     );
@@ -224,6 +253,7 @@ export function App() {
     setLoggingOut(false);
     if (ended) {
       nextSessionEpoch();
+      setSessionNotice(null);
       setAuth({ kind: "unauthenticated", notice: "Logged out." });
     } else {
       setLogoutError(`Log out is not confirmed: you may still be signed in. ${failure}`);
@@ -250,9 +280,9 @@ export function App() {
     return r.view === "requests" ? r : null;
   });
 
-  const requestDetailRoute = createMemo(() => {
+  const requestDetailId = createMemo(() => {
     const r = route();
-    return r.view === "request-detail" ? r : null;
+    return r.view === "request-detail" ? r.id : null;
   });
 
   const openAttemptsRoute = createMemo(() => {
@@ -260,9 +290,9 @@ export function App() {
     return r.view === "open-attempts" ? r : null;
   });
 
-  const openAttemptDetailRoute = createMemo(() => {
+  const openAttemptDetailId = createMemo(() => {
     const r = route();
-    return r.view === "open-attempt-detail" ? r : null;
+    return r.view === "open-attempt-detail" ? r.id : null;
   });
 
   const actionsRoute = createMemo(() => {
@@ -334,6 +364,28 @@ export function App() {
             loggingOut={loggingOut()}
             onLogout={() => void handleLogout()}
           >
+            <Show when={sessionNotice()}>
+              {(msg) => (
+                <div class="warnings-stack">
+                  <div
+                    class="alert alert-danger"
+                    role="alert"
+                    data-notice="acting-admin-mismatch"
+                  >
+                    <span class="badge">Session changed</span>
+                    <span class="alert-body">{msg()}</span>
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      onClick={() => setSessionNotice(null)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
+            </Show>
+
             <Show when={logoutError()}>
               {(msg) => (
                 <div class="warnings-stack">
@@ -350,6 +402,7 @@ export function App() {
                 <OverviewView
                   actingAdmin={session().admin}
                   onSessionUpdated={adoptSession}
+                  onActingAdminMismatch={handleActingAdminMismatch}
                 />
               </Match>
               <Match when={requestsRoute()}>
@@ -362,12 +415,13 @@ export function App() {
                   />
                 )}
               </Match>
-              <Match when={requestDetailRoute()}>
-                {(r) => (
+              <Match when={requestDetailId()} keyed>
+                {(id) => (
                   <RequestDetailView
-                    id={r().id}
+                    id={id}
                     actingAdmin={session().admin}
                     onLoaded={refreshSessionDeadlines}
+                    onActingAdminMismatch={handleActingAdminMismatch}
                   />
                 )}
               </Match>
@@ -380,12 +434,13 @@ export function App() {
                   />
                 )}
               </Match>
-              <Match when={openAttemptDetailRoute()}>
-                {(r) => (
+              <Match when={openAttemptDetailId()} keyed>
+                {(id) => (
                   <OpenAttemptDetailView
-                    id={r().id}
+                    id={id}
                     actingAdmin={session().admin}
                     onLoaded={refreshSessionDeadlines}
+                    onActingAdminMismatch={handleActingAdminMismatch}
                   />
                 )}
               </Match>
@@ -402,7 +457,9 @@ export function App() {
                 <AdminsView
                   actingAdmin={session().admin}
                   onLoaded={refreshSessionDeadlines}
-                  onSelfRemoved={showSelfRemoved}
+                  onActingAdminMismatch={handleActingAdminMismatch}
+                  onSelfRemovalStart={handleSelfRemovalStart}
+                  onSelfRemovalFinish={handleSelfRemovalFinish}
                 />
               </Match>
               <Match when={notFoundRoute()}>

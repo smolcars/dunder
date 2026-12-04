@@ -23,6 +23,7 @@ export interface RequestDetailViewProps {
   /** Called after a load has succeeded: the server has counted it as activity. */
   readonly onLoaded: () => void;
   readonly actingAdmin: AdminIdentity;
+  readonly onActingAdminMismatch: () => void;
   readonly id: number;
 }
 
@@ -33,19 +34,26 @@ export function RequestDetailView(props: RequestDetailViewProps) {
   const [loadedAt, setLoadedAt] = createSignal<string | null>(null);
   const [reloadTick, setReloadTick] = createSignal(0);
   const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(null);
+  const [unknownLocked, setUnknownLocked] = createSignal(false);
+  const [reloadingAfterUnknown, setReloadingAfterUnknown] = createSignal(false);
+  const [sendingWrite, setSendingWrite] = createSignal(false);
 
   const guard = new RequestGuard();
   let lastLoadedKey: string | null = null;
   let lastNoticeId: number | null = null;
+  let unlockNextLoad = false;
 
   onSettled(() => () => guard.dispose());
 
-  // Never keep a notice from one request when moving to another request.
+  // Never keep a notice or lock from one request when moving to another request.
   createEffect(
     () => props.id,
     (id) => {
       if (lastNoticeId !== null && id !== lastNoticeId) {
         setWriteNotice(null);
+        setUnknownLocked(false);
+        setReloadingAfterUnknown(false);
+        unlockNextLoad = false;
       }
       lastNoticeId = id;
     },
@@ -54,6 +62,8 @@ export function RequestDetailView(props: RequestDetailViewProps) {
   const runLoad = async (id: number): Promise<void> => {
     const key = `request:${id}`;
     const { stamp, signal } = guard.begin(key);
+    const unlockThisLoad = unlockNextLoad;
+    unlockNextLoad = false;
     if (key !== lastLoadedKey) {
       setData(null);
       setLoadedAt(null);
@@ -72,6 +82,10 @@ export function RequestDetailView(props: RequestDetailViewProps) {
       setError(null);
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
+      if (unlockThisLoad) {
+        setUnknownLocked(false);
+        setReloadingAfterUnknown(false);
+      }
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
         return;
@@ -82,6 +96,9 @@ export function RequestDetailView(props: RequestDetailViewProps) {
         setData(null);
         setLoadedAt(null);
         setError(message);
+      }
+      if (unlockThisLoad) {
+        setReloadingAfterUnknown(false);
       }
       setLoading(false);
     }
@@ -135,7 +152,7 @@ export function RequestDetailView(props: RequestDetailViewProps) {
           <button
             type="button"
             class="btn btn-sm"
-            disabled={loading()}
+            disabled={loading() || sendingWrite()}
             onClick={() => setReloadTick((n) => n + 1)}
           >
             {loading() ? "Loading…" : "Refresh"}
@@ -146,7 +163,17 @@ export function RequestDetailView(props: RequestDetailViewProps) {
       <Show when={writeNotice()}>
         <WriteOutcomeBanner
           notice={writeNotice()}
-          onDismiss={() => setWriteNotice(null)}
+          onDismiss={unknownLocked() ? undefined : () => setWriteNotice(null)}
+          onLoadAgain={
+            unknownLocked()
+              ? () => {
+                  unlockNextLoad = true;
+                  setReloadingAfterUnknown(true);
+                  setReloadTick((n) => n + 1);
+                }
+              : undefined
+          }
+          loadingAgain={reloadingAfterUnknown()}
         />
       </Show>
 
@@ -251,7 +278,16 @@ export function RequestDetailView(props: RequestDetailViewProps) {
                       detail={detail()}
                       receivedSummary={summary()}
                       actingAdmin={props.actingAdmin}
-                      onOutcome={(notice) => setWriteNotice(notice)}
+                      unknownLocked={unknownLocked()}
+                      loading={loading()}
+                      onActingAdminMismatch={props.onActingAdminMismatch}
+                      onSendingChange={setSendingWrite}
+                      onOutcome={(notice) => {
+                        if (notice.kind === "unknown") {
+                          setUnknownLocked(true);
+                        }
+                        setWriteNotice(notice);
+                      }}
                       onReload={() => setReloadTick((n) => n + 1)}
                     />
                   )}

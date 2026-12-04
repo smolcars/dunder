@@ -2,16 +2,25 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  ACTING_ADMIN_HEADER,
   ApiError,
+  REQUEST_TIMEOUT_MS,
+  WRITE_REQUEST_TIMEOUT_MS,
+  acknowledgeChannel,
+  apiRequest,
   apiWrite,
   classifyApiError,
   isRawBaseline,
+  markAttemptOpened,
   parseRetryAfterHeader,
   refundRequest,
+  removeAdmin,
   responseShapes,
   setChannelOpening,
+  setSessionEpochProvider,
   setUnauthorizedHandler,
 } from "../src/api.ts";
+import { formatUnknownOutcomeMessage } from "../src/writeErrors.ts";
 
 const PUBKEY = "02" + "a".repeat(64);
 const ADMIN_PUBKEY = "03" + "b".repeat(64);
@@ -770,6 +779,7 @@ describe("apiWrite outcome classification", () => {
     } finally {
       globalThis.fetch = orig;
       setUnauthorizedHandler(null);
+      setSessionEpochProvider(null);
     }
   }
 
@@ -780,15 +790,22 @@ describe("apiWrite outcome classification", () => {
     });
   }
 
-  it("classifies 200 valid shape as done", async () => {
+  it("classifies 200 valid shape as done and sends Dunder-Acting-Admin header", async () => {
+    let seenHeader: string | null = null;
     await withMockFetch(
-      (async () => jsonResponse(200, { status: "OK", pubkey: ADMIN_PUBKEY })) as typeof fetch,
+      (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = init?.headers as Record<string, string> | undefined;
+        seenHeader = headers?.[ACTING_ADMIN_HEADER] ?? null;
+        return jsonResponse(200, { status: "OK", pubkey: ADMIN_PUBKEY });
+      }) as typeof fetch,
       async () => {
         const out = await apiWrite("/admin/api/admins/" + ADMIN_PUBKEY, responseShapes.deleteAdmin, {
           method: "DELETE",
           body: {},
+          actingAdmin: ADMIN_PUBKEY,
         });
         assert.equal(out.kind, "done");
+        assert.equal(seenHeader, ADMIN_PUBKEY);
       },
     );
   });
@@ -796,8 +813,10 @@ describe("apiWrite outcome classification", () => {
   it("classifies Dunder 400, 403, 404, 409, 413, 415, 429 and 503 LND_UNAVAILABLE as refused", async () => {
     const cases: readonly [number, string, string][] = [
       [400, "INVALID_REQUEST", "Bad body"],
+      [400, "ACTING_ADMIN_REQUIRED", "Missing header"],
       [403, "FORBIDDEN", "Origin mismatch"],
       [404, "NOT_FOUND", "Missing"],
+      [409, "ACTING_ADMIN_MISMATCH", "Different admin"],
       [409, "LAST_ADMIN", "Cannot remove last admin"],
       [409, "UNKNOWN_FUTURE_CODE", "Something specific from a newer Dunder"],
       [413, "PAYLOAD_TOO_LARGE", "Too large"],
@@ -812,6 +831,7 @@ describe("apiWrite outcome classification", () => {
           const out = await apiWrite("/admin/api/test", responseShapes.ok, {
             method: "POST",
             body: {},
+            actingAdmin: ADMIN_PUBKEY,
           });
           assert.equal(out.kind, "refused", `expected ${status} ${code} to be refused`);
           if (out.kind === "refused") {
@@ -829,8 +849,10 @@ describe("apiWrite outcome classification", () => {
     }
   });
 
-  it("classifies 500, 502, 504, non-Dunder 503, non-JSON, wrong-shape 200, and network errors as unknown", async () => {
+  it("classifies 500, 502, 504, non-Dunder 503, non-JSON, wrong-shape 200, non-200 2xx, and network errors as unknown", async () => {
     const responses: readonly [string, () => Promise<Response>][] = [
+      ["202 well-formed body", async () => jsonResponse(202, { status: "OK", pubkey: ADMIN_PUBKEY })],
+      ["201 well-formed body", async () => jsonResponse(201, { status: "OK", pubkey: ADMIN_PUBKEY })],
       ["500 Dunder", async () => jsonResponse(500, { status: "ERROR", code: "INTERNAL_ERROR", reason: "boom" })],
       ["504 Dunder", async () => jsonResponse(504, { status: "ERROR", code: "REQUEST_TIMEOUT", reason: "timeout" })],
       ["502 proxy HTML", async () => new Response("<html>Bad Gateway</html>", { status: 502 })],
@@ -850,59 +872,179 @@ describe("apiWrite outcome classification", () => {
         const out = await apiWrite("/admin/api/test", responseShapes.deleteAdmin, {
           method: "POST",
           body: {},
+          actingAdmin: ADMIN_PUBKEY,
         });
         assert.equal(out.kind, "unknown", `expected ${label} to be unknown`);
       });
     }
   });
 
-  it("triggers unauthorized handler on Dunder 401 UNAUTHORIZED, and treats proxy 401 as unknown", async () => {
-    let called = 0;
+  it("treats a 200 naming a different target or opposite state as unknown", async () => {
+    const otherAdmin = "02" + "9".repeat(64);
+    const otherAttempt = "9".repeat(32);
+
+    // removeAdmin: 200 naming another admin key -> unknown
     await withMockFetch(
-      (async () =>
-        jsonResponse(401, {
-          status: "ERROR",
-          code: "UNAUTHORIZED",
-          reason: "Authentication required.",
-        })) as typeof fetch,
+      (async () => jsonResponse(200, { status: "OK", pubkey: otherAdmin })) as typeof fetch,
       async () => {
-        setUnauthorizedHandler(() => {
-          called += 1;
-        });
-        const out = await apiWrite("/admin/api/test", responseShapes.ok, {
-          method: "POST",
-          body: {},
-        });
-        assert.equal(out.kind, "unauthorized");
-        assert.equal(called, 1);
+        const out = await removeAdmin(ADMIN_PUBKEY, ADMIN_PUBKEY);
+        assert.equal(out.kind, "unknown");
       },
     );
 
-    called = 0;
+    // refundRequest: 200 naming a different request id -> unknown
     await withMockFetch(
-      (async () => new Response("Unauthorized", { status: 401 })) as typeof fetch,
+      (async () =>
+        jsonResponse(200, {
+          status: "OK",
+          request: { ...SAMPLE_REQUEST, id: 99, state: "refunded" },
+          receivedMsat: 5_000_000,
+          action: { ...SAMPLE_ACTION, requestId: 99, amountMsat: 5_000_000 },
+        })) as typeof fetch,
       async () => {
-        setUnauthorizedHandler(() => {
-          called += 1;
-        });
-        const out = await apiWrite("/admin/api/test", responseShapes.ok, {
-          method: "POST",
-          body: {},
-        });
+        const out = await refundRequest(42, 5_000_000, "refunded", ADMIN_PUBKEY);
         assert.equal(out.kind, "unknown");
-        assert.equal(called, 0);
+      },
+    );
+
+    // acknowledgeChannel: 200 naming a different attempt id -> unknown
+    await withMockFetch(
+      (async () =>
+        jsonResponse(200, {
+          status: "OK",
+          attemptId: otherAttempt,
+          channelPoint: CHANNEL_POINT,
+          changed: false,
+          action: null,
+        })) as typeof fetch,
+      async () => {
+        const out = await acknowledgeChannel(ATTEMPT_ID, CHANNEL_POINT, "unrelated", ADMIN_PUBKEY);
+        assert.equal(out.kind, "unknown");
+      },
+    );
+
+    // markAttemptOpened: 200 naming a different channel point -> unknown
+    await withMockFetch(
+      (async () =>
+        jsonResponse(200, {
+          status: "OK",
+          openAttempt: { ...SAMPLE_ATTEMPT, state: "opened", channelPoint: "d".repeat(64) + ":0" },
+          request: { ...SAMPLE_REQUEST, state: "opened", channelPoint: "d".repeat(64) + ":0" },
+          action: {
+            ...SAMPLE_ACTION,
+            action: "mark_attempt_opened",
+            attemptId: ATTEMPT_ID,
+            channelPoint: "d".repeat(64) + ":0",
+            amountMsat: null,
+          },
+        })) as typeof fetch,
+      async () => {
+        const out = await markAttemptOpened(ATTEMPT_ID, CHANNEL_POINT, "opened", ADMIN_PUBKEY, 42);
+        assert.equal(out.kind, "unknown");
+      },
+    );
+
+    // setChannelOpening: 200 returning the opposite paused state -> unknown
+    await withMockFetch(
+      (async () =>
+        jsonResponse(200, {
+          status: "OK",
+          channelOpeningEnabled: true,
+          channelOpeningConfigEnabled: true,
+          channelOpeningPaused: false,
+          changed: false,
+          action: null,
+        })) as typeof fetch,
+      async () => {
+        const out = await setChannelOpening(true, null, ADMIN_PUBKEY);
+        assert.equal(out.kind, "unknown");
       },
     );
   });
 
-  it("sends exact JSON bodies for refundRequest (integer amountMsat) and setChannelOpening (absent blank note)", async () => {
-    const captured: { url: string; method: string; body: string }[] = [];
+  it("triggers unauthorized handler with the request's starting session epoch, and treats proxy 401 as unknown", async () => {
+    const seenEpochs: number[] = [];
+    let currentEpoch = 3;
+    await withMockFetch(
+      (async () => {
+        // Epoch advances while the request is in flight.
+        currentEpoch = 4;
+        return jsonResponse(401, {
+          status: "ERROR",
+          code: "UNAUTHORIZED",
+          reason: "Authentication required.",
+        });
+      }) as typeof fetch,
+      async () => {
+        setSessionEpochProvider(() => currentEpoch);
+        setUnauthorizedHandler((reqEpoch) => {
+          seenEpochs.push(reqEpoch);
+        });
+        const out = await apiWrite("/admin/api/test", responseShapes.ok, {
+          method: "POST",
+          body: {},
+          actingAdmin: ADMIN_PUBKEY,
+        });
+        assert.equal(out.kind, "unauthorized");
+        assert.deepEqual(seenEpochs, [3]);
+
+        // Also check reads carry their starting epoch.
+        currentEpoch = 7;
+        let readFailed = false;
+        try {
+          await apiRequest("/admin/api/overview", responseShapes.overview, { method: "GET" });
+        } catch (err) {
+          readFailed = err instanceof ApiError;
+        }
+        assert.equal(readFailed, true);
+        assert.deepEqual(seenEpochs, [3, 7]);
+      },
+    );
+
+    seenEpochs.length = 0;
+    await withMockFetch(
+      (async () => new Response("Unauthorized", { status: 401 })) as typeof fetch,
+      async () => {
+        setUnauthorizedHandler((reqEpoch) => {
+          seenEpochs.push(reqEpoch);
+        });
+        const out = await apiWrite("/admin/api/test", responseShapes.ok, {
+          method: "POST",
+          body: {},
+          actingAdmin: ADMIN_PUBKEY,
+        });
+        assert.equal(out.kind, "unknown");
+        assert.deepEqual(seenEpochs, []);
+      },
+    );
+  });
+
+  it("uses a 50 s write timeout (> 45 s server timeout) and 30 s read timeout, and page-specific unknown messages", () => {
+    assert.equal(REQUEST_TIMEOUT_MS, 30_000);
+    assert.equal(WRITE_REQUEST_TIMEOUT_MS, 50_000);
+    assert.ok(WRITE_REQUEST_TIMEOUT_MS > 45_000);
+
+    for (const page of ["overview", "open-attempt", "admins"] as const) {
+      const msg = formatUnknownOutcomeMessage(page);
+      assert.match(msg, /45 seconds/);
+      assert.doesNotMatch(msg, /recorded actions below/i);
+    }
+    const reqMsg = formatUnknownOutcomeMessage("request");
+    assert.match(reqMsg, /45 seconds/);
+    assert.match(reqMsg, /recorded actions below/i);
+  });
+
+  it("sends exact JSON bodies and Dunder-Acting-Admin for refundRequest and setChannelOpening", async () => {
+    const captured: { url: string; method: string; body: string; actingAdmin: string | null }[] =
+      [];
     await withMockFetch(
       (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = init?.headers as Record<string, string> | undefined;
         captured.push({
           url: String(input),
           method: init?.method ?? "GET",
           body: String(init?.body ?? ""),
+          actingAdmin: headers?.[ACTING_ADMIN_HEADER] ?? null,
         });
         if (String(input).endsWith("/refund")) {
           return jsonResponse(200, {
@@ -918,17 +1060,25 @@ describe("apiWrite outcome classification", () => {
           channelOpeningConfigEnabled: true,
           channelOpeningPaused: true,
           changed: true,
-          action: { ...SAMPLE_ACTION, action: "pause_channel_opening", requestId: null, amountMsat: null, note: null },
+          action: {
+            ...SAMPLE_ACTION,
+            action: "pause_channel_opening",
+            requestId: null,
+            amountMsat: null,
+            note: null,
+          },
         });
       }) as typeof fetch,
       async () => {
-        const refOut = await refundRequest(42, 1_234_567_891, "paid back");
+        const refOut = await refundRequest(42, 1_234_567_891, "paid back", ADMIN_PUBKEY);
         assert.equal(refOut.kind, "done");
         assert.equal(captured[0]?.body, '{"note":"paid back","amountMsat":1234567891}');
+        assert.equal(captured[0]?.actingAdmin, ADMIN_PUBKEY);
 
-        const pauseOut = await setChannelOpening(true, null);
+        const pauseOut = await setChannelOpening(true, null, ADMIN_PUBKEY);
         assert.equal(pauseOut.kind, "done");
         assert.equal(captured[1]?.body, '{"paused":true}');
+        assert.equal(captured[1]?.actingAdmin, ADMIN_PUBKEY);
       },
     );
   });

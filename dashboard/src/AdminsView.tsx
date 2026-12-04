@@ -13,20 +13,25 @@ import {
 import { CopyButton } from "./CopyButton.tsx";
 import { shortenMiddle } from "./ids.ts";
 import { describeLoadError } from "./loadError.ts";
+import type { SelfRemovalOutcomeKind } from "./sessionGuard.ts";
 import { RequestGuard } from "./stale.ts";
+import { SubmissionTracker } from "./submissionToken.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
 import {
   MAX_ADMIN_NAME_BYTES,
   formatPubkeyGroups,
+  trimLikeRust,
   utf8ByteLength,
   validateAdminName,
   validateAdminPubkey,
 } from "./validation.ts";
+import { formatUnknownOutcomeMessage } from "./writeErrors.ts";
 import {
-  ActingAdminLine,
+  ActingAdminLogLine,
   type PageWriteNotice,
   RefusalAlert,
   WriteOutcomeBanner,
+  createConfirmDelay,
   focusOnMount,
 } from "./WriteFeedback.tsx";
 import {
@@ -45,8 +50,12 @@ export interface AdminsViewProps {
   readonly actingAdmin: AdminIdentity;
   /** Called after a load has succeeded: the server has counted it as activity. */
   readonly onLoaded: () => void;
-  /** Called when the signed-in admin removes their own key and Dunder returns 200 OK. */
-  readonly onSelfRemoved: () => void;
+  readonly onActingAdminMismatch: () => void;
+  readonly onSelfRemovalStart: () => number;
+  readonly onSelfRemovalFinish: (
+    requestEpoch: number,
+    outcomeKind: SelfRemovalOutcomeKind,
+  ) => boolean;
 }
 
 interface AddAdminDraft {
@@ -57,11 +66,17 @@ interface AddAdminDraft {
 interface AddAdminPayload {
   readonly pubkey: string;
   readonly name: string;
+  readonly actingAdmin: AdminIdentity;
+}
+
+interface RemoveAdminPayload {
+  readonly target: AdminRecord;
+  readonly actingAdmin: AdminIdentity;
 }
 
 type AddAdminFormState = WriteFormState<AddAdminDraft, AddAdminPayload, AddAdminResponse>;
 
-type RemoveAdminFormState = WriteFormState<AdminRecord, AdminRecord, DeleteAdminResponse>;
+type RemoveAdminFormState = WriteFormState<AdminRecord, RemoveAdminPayload, DeleteAdminResponse>;
 
 export function AdminsView(props: AdminsViewProps) {
   const [data, setData] = createSignal<AdminsListResponse | null>(null);
@@ -70,8 +85,10 @@ export function AdminsView(props: AdminsViewProps) {
   const [loadedAt, setLoadedAt] = createSignal<string | null>(null);
   const [reloadTick, setReloadTick] = createSignal(0);
   const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(null);
+  const [unknownLocked, setUnknownLocked] = createSignal(false);
+  const [reloadingAfterUnknown, setReloadingAfterUnknown] = createSignal(false);
 
-  let disposed = false;
+  let unlockNextLoad = false;
   let currentAddForm: AddAdminFormState | null = null;
   const [addForm, setAddFormSignal] = createSignal<AddAdminFormState | null>(null);
   const [pubkeyError, setPubkeyError] = createSignal<string | null>(null);
@@ -79,6 +96,11 @@ export function AdminsView(props: AdminsViewProps) {
 
   let currentRemoveForm: RemoveAdminFormState | null = null;
   const [removeForm, setRemoveFormSignal] = createSignal<RemoveAdminFormState | null>(null);
+
+  const addConfirmDelay = createConfirmDelay();
+  const removeConfirmDelay = createConfirmDelay();
+  const addSubmissions = new SubmissionTracker();
+  const removeSubmissions = new SubmissionTracker();
 
   const setAddForm = (next: AddAdminFormState | null): void => {
     currentAddForm = next;
@@ -93,12 +115,17 @@ export function AdminsView(props: AdminsViewProps) {
   const guard = new RequestGuard();
 
   onSettled(() => () => {
-    disposed = true;
+    addConfirmDelay.dispose();
+    removeConfirmDelay.dispose();
+    addSubmissions.dispose();
+    removeSubmissions.dispose();
     guard.dispose();
   });
 
   const runLoad = async (): Promise<void> => {
     const { stamp, signal } = guard.begin("admins");
+    const unlockThisLoad = unlockNextLoad;
+    unlockNextLoad = false;
     setError(null);
     setLoading(true);
 
@@ -112,6 +139,10 @@ export function AdminsView(props: AdminsViewProps) {
       setError(null);
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
+      if (unlockThisLoad) {
+        setUnknownLocked(false);
+        setReloadingAfterUnknown(false);
+      }
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
         return;
@@ -121,6 +152,9 @@ export function AdminsView(props: AdminsViewProps) {
         setData(null);
         setLoadedAt(null);
         setError(message);
+      }
+      if (unlockThisLoad) {
+        setReloadingAfterUnknown(false);
       }
       setLoading(false);
     }
@@ -139,9 +173,13 @@ export function AdminsView(props: AdminsViewProps) {
   // --- Add admin flow ---
 
   const openAddForm = (): void => {
-    if (isAnySending()) {
+    if (isAnySending() || unknownLocked()) {
       return;
     }
+    addSubmissions.invalidate();
+    removeSubmissions.invalidate();
+    addConfirmDelay.clear();
+    removeConfirmDelay.clear();
     setRemoveForm(null);
     setPubkeyError(null);
     setNameError(null);
@@ -152,6 +190,8 @@ export function AdminsView(props: AdminsViewProps) {
     if (currentAddForm?.phase === "sending") {
       return;
     }
+    addSubmissions.invalidate();
+    addConfirmDelay.clear();
     setPubkeyError(null);
     setNameError(null);
     setAddForm(null);
@@ -194,27 +234,37 @@ export function AdminsView(props: AdminsViewProps) {
       return;
     }
 
+    addConfirmDelay.start();
     setAddForm(
       enterReview(currentAddForm, {
         pubkey: pubkeyCheck.value,
         name: nameCheck.value,
+        actingAdmin: props.actingAdmin,
       }),
     );
   };
 
-  const handleConfirmAdd = async (): Promise<void> => {
+  const handleConfirmAdd = async (event: MouseEvent): Promise<void> => {
     if (currentAddForm === null) {
+      return;
+    }
+    if (!addConfirmDelay.allowClick(event.detail)) {
       return;
     }
     const started = beginSend(currentAddForm);
     if (!started.accepted) {
       return;
     }
+    const token = addSubmissions.begin();
+    if (token === null) {
+      return;
+    }
+    addConfirmDelay.clear();
     setAddForm(started.nextState);
     const payload = started.payload;
 
-    const outcome = await addAdmin(payload.pubkey, payload.name);
-    if (disposed) {
+    const outcome = await addAdmin(payload.pubkey, payload.name, payload.actingAdmin.pubkey);
+    if (!addSubmissions.isCurrent(token)) {
       return;
     }
     if (outcome.kind === "unauthorized") {
@@ -225,14 +275,19 @@ export function AdminsView(props: AdminsViewProps) {
       setAddForm(null);
       setWriteNotice({
         kind: "done",
-        badge: "Recorded",
+        badge: "Added",
         subject: "Admins",
-        summary: `Added admin "${outcome.data.admin.name}" (${shortenMiddle(outcome.data.admin.pubkey)}).`,
+        summary: `Added admin "${outcome.data.admin.name}" (${shortenMiddle(outcome.data.admin.pubkey)}). Written to Dunder's server log.`,
       });
       setReloadTick((n) => n + 1);
       return;
     }
     if (outcome.kind === "refused") {
+      if (outcome.code === "ACTING_ADMIN_MISMATCH") {
+        setAddForm(null);
+        props.onActingAdminMismatch();
+        return;
+      }
       setAddForm(
         finishSendRefused(currentAddForm!, {
           httpStatus: outcome.httpStatus,
@@ -245,11 +300,12 @@ export function AdminsView(props: AdminsViewProps) {
     }
     finishSendUnknown(currentAddForm!, outcome.message);
     setAddForm(null);
+    setUnknownLocked(true);
     setWriteNotice({
       kind: "unknown",
       badge: "Outcome not known",
       subject: `Add admin "${payload.name}"`,
-      summary: outcome.message,
+      summary: formatUnknownOutcomeMessage("admins"),
     });
     setReloadTick((n) => n + 1);
   };
@@ -257,37 +313,59 @@ export function AdminsView(props: AdminsViewProps) {
   // --- Remove admin flow ---
 
   const openRemoveReview = (admin: AdminRecord): void => {
-    if (isAnySending()) {
+    if (isAnySending() || unknownLocked()) {
       return;
     }
+    addSubmissions.invalidate();
+    removeSubmissions.invalidate();
+    addConfirmDelay.clear();
     setAddForm(null);
     setPubkeyError(null);
     setNameError(null);
     const editing = createEditingState<AdminRecord>(admin);
-    setRemoveForm(enterReview(editing, admin));
+    removeConfirmDelay.start();
+    setRemoveForm(enterReview(editing, { target: admin, actingAdmin: props.actingAdmin }));
   };
 
   const closeRemoveForm = (): void => {
     if (currentRemoveForm?.phase === "sending") {
       return;
     }
+    removeSubmissions.invalidate();
+    removeConfirmDelay.clear();
     setRemoveForm(null);
   };
 
-  const handleConfirmRemove = async (): Promise<void> => {
+  const handleConfirmRemove = async (event: MouseEvent): Promise<void> => {
     if (currentRemoveForm === null) {
+      return;
+    }
+    if (!removeConfirmDelay.allowClick(event.detail)) {
       return;
     }
     const started = beginSend(currentRemoveForm);
     if (!started.accepted) {
       return;
     }
+    const token = removeSubmissions.begin();
+    if (token === null) {
+      return;
+    }
+    removeConfirmDelay.clear();
     setRemoveForm(started.nextState);
-    const target = started.payload;
-    const isSelf = target.pubkey === props.actingAdmin.pubkey;
+    const { target, actingAdmin } = started.payload;
+    const isSelf = target.pubkey === actingAdmin.pubkey;
+    const selfRemovalEpoch = isSelf ? props.onSelfRemovalStart() : null;
 
-    const outcome = await removeAdmin(target.pubkey);
-    if (disposed) {
+    const outcome = await removeAdmin(target.pubkey, actingAdmin.pubkey, !isSelf);
+    if (selfRemovalEpoch !== null) {
+      // Always settle self-removal tracking even if the view was disposed while in flight.
+      const transitioned = props.onSelfRemovalFinish(selfRemovalEpoch, outcome.kind);
+      if (transitioned) {
+        return;
+      }
+    }
+    if (!removeSubmissions.isCurrent(token)) {
       return;
     }
     if (outcome.kind === "unauthorized") {
@@ -296,20 +374,21 @@ export function AdminsView(props: AdminsViewProps) {
     if (outcome.kind === "done") {
       finishSendDone(currentRemoveForm!, outcome.data);
       setRemoveForm(null);
-      if (isSelf) {
-        props.onSelfRemoved();
-        return;
-      }
       setWriteNotice({
         kind: "done",
         badge: "Removed",
         subject: "Admins",
-        summary: `Removed admin "${target.name}" (${shortenMiddle(target.pubkey)}). All active sessions for that key were revoked.`,
+        summary: `Removed admin "${target.name}" (${shortenMiddle(target.pubkey)}). All active sessions for that key were revoked and the change was written to Dunder's server log.`,
       });
       setReloadTick((n) => n + 1);
       return;
     }
     if (outcome.kind === "refused") {
+      if (outcome.code === "ACTING_ADMIN_MISMATCH") {
+        setRemoveForm(null);
+        props.onActingAdminMismatch();
+        return;
+      }
       setRemoveForm(
         finishSendRefused(currentRemoveForm!, {
           httpStatus: outcome.httpStatus,
@@ -322,11 +401,12 @@ export function AdminsView(props: AdminsViewProps) {
     }
     finishSendUnknown(currentRemoveForm!, outcome.message);
     setRemoveForm(null);
+    setUnknownLocked(true);
     setWriteNotice({
       kind: "unknown",
       badge: "Outcome not known",
       subject: `Remove admin "${target.name}"`,
-      summary: outcome.message,
+      summary: formatUnknownOutcomeMessage("admins"),
     });
     setReloadTick((n) => n + 1);
   };
@@ -344,7 +424,7 @@ export function AdminsView(props: AdminsViewProps) {
           <button
             type="button"
             class="btn btn-primary btn-sm"
-            disabled={addForm() !== null || isAnySending()}
+            disabled={addForm() !== null || isAnySending() || unknownLocked()}
             data-open-action="add-admin"
             onClick={openAddForm}
           >
@@ -353,7 +433,7 @@ export function AdminsView(props: AdminsViewProps) {
           <button
             type="button"
             class="btn btn-sm"
-            disabled={loading()}
+            disabled={loading() || isAnySending()}
             onClick={() => setReloadTick((n) => n + 1)}
           >
             {loading() ? "Loading…" : "Refresh"}
@@ -364,7 +444,17 @@ export function AdminsView(props: AdminsViewProps) {
       <Show when={writeNotice()}>
         <WriteOutcomeBanner
           notice={writeNotice()}
-          onDismiss={() => setWriteNotice(null)}
+          onDismiss={unknownLocked() ? undefined : () => setWriteNotice(null)}
+          onLoadAgain={
+            unknownLocked()
+              ? () => {
+                  unlockNextLoad = true;
+                  setReloadingAfterUnknown(true);
+                  setReloadTick((n) => n + 1);
+                }
+              : undefined
+          }
+          loadingAgain={reloadingAfterUnknown()}
         />
       </Show>
 
@@ -376,7 +466,7 @@ export function AdminsView(props: AdminsViewProps) {
               {(() => {
                 const draft = () =>
                   (form() as Extract<AddAdminFormState, { phase: "editing" | "refused" }>).draft;
-                const nameBytes = () => utf8ByteLength(draft().name.trim());
+                const nameBytes = () => utf8ByteLength(trimLikeRust(draft().name));
                 return (
                   <div
                     ref={focusOnMount}
@@ -505,7 +595,7 @@ export function AdminsView(props: AdminsViewProps) {
                       <dd class="mono">{payload().pubkey}</dd>
                     </dl>
 
-                    <ActingAdminLine admin={props.actingAdmin} />
+                    <ActingAdminLogLine admin={payload().actingAdmin} />
 
                     <div class="form-actions">
                       <button
@@ -514,6 +604,7 @@ export function AdminsView(props: AdminsViewProps) {
                         disabled={isSending()}
                         onClick={() => {
                           if (currentAddForm !== null) {
+                            addConfirmDelay.clear();
                             setAddForm(backToEditing(currentAddForm));
                           }
                         }}
@@ -523,9 +614,9 @@ export function AdminsView(props: AdminsViewProps) {
                       <button
                         type="button"
                         class="btn btn-sm btn-danger"
-                        disabled={isSending()}
+                        disabled={isSending() || addConfirmDelay.coolingDown()}
                         data-confirm="add-admin"
-                        onClick={() => void handleConfirmAdd()}
+                        onClick={(e) => void handleConfirmAdd(e)}
                       >
                         {isSending() ? "Sending…" : `Add admin "${payload().name}"`}
                       </button>
@@ -571,11 +662,12 @@ export function AdminsView(props: AdminsViewProps) {
 
             <Show when={form().phase === "reviewing" || form().phase === "sending"}>
               {(() => {
-                const target = () =>
+                const payload = () =>
                   (form() as Extract<RemoveAdminFormState, { phase: "reviewing" | "sending" }>)
                     .payload;
+                const target = () => payload().target;
                 const isSending = () => form().phase === "sending";
-                const isSelf = () => target().pubkey === props.actingAdmin.pubkey;
+                const isSelf = () => target().pubkey === payload().actingAdmin.pubkey;
                 return (
                   <div
                     ref={focusOnMount}
@@ -609,7 +701,7 @@ export function AdminsView(props: AdminsViewProps) {
                       <dd class="mono">{target().pubkey}</dd>
                     </dl>
 
-                    <ActingAdminLine admin={props.actingAdmin} />
+                    <ActingAdminLogLine admin={payload().actingAdmin} />
 
                     <div class="form-actions">
                       <button
@@ -623,9 +715,9 @@ export function AdminsView(props: AdminsViewProps) {
                       <button
                         type="button"
                         class="btn btn-sm btn-danger"
-                        disabled={isSending()}
+                        disabled={isSending() || removeConfirmDelay.coolingDown()}
                         data-confirm="remove-admin"
-                        onClick={() => void handleConfirmRemove()}
+                        onClick={(e) => void handleConfirmRemove(e)}
                       >
                         {isSending()
                           ? "Sending…"
@@ -716,7 +808,7 @@ export function AdminsView(props: AdminsViewProps) {
                                 <button
                                   type="button"
                                   class="btn btn-xs"
-                                  disabled={isAnySending()}
+                                  disabled={isAnySending() || unknownLocked()}
                                   data-open-action="remove-admin"
                                   data-admin-pubkey={adm.pubkey}
                                   onClick={() => openRemoveReview(adm)}

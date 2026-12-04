@@ -3,6 +3,8 @@ import { describe, it } from "node:test";
 
 import {
   formatPubkeyGroups,
+  trimLikeRust,
+  utf8ByteLength,
   validateAdminName,
   validateAdminPubkey,
   validateOptionalNote,
@@ -79,6 +81,80 @@ describe("note and admin name validation (UTF-8 bytes)", () => {
     assert.equal(validateAdminName(exact100 + "b").ok, false);
     assert.equal(validateAdminName("   ").ok, false);
     assert.equal(validateAdminName("Alice\nBob").ok, false);
+  });
+
+  it("trims exactly as Rust str::trim does (keeps U+FEFF, strips U+0085) and counts UTF-8 bytes on the result", () => {
+    // U+FEFF (3 UTF-8 bytes) is NOT Rust White_Space, so Rust keeps it at both ends.
+    const withBom = "\uFEFFAlice\uFEFF";
+    assert.equal(trimLikeRust(withBom), withBom);
+    assert.equal(utf8ByteLength(trimLikeRust(withBom)), 11);
+
+    const nameBom = validateAdminName(withBom);
+    assert.equal(nameBom.ok, true);
+    if (nameBom.ok) {
+      assert.equal(nameBom.value, withBom);
+      assert.equal(nameBom.bytes, 11);
+    }
+
+    const noteBom = validateRequiredNote(withBom);
+    assert.equal(noteBom.ok, true);
+    if (noteBom.ok) {
+      assert.equal(noteBom.value, withBom);
+      assert.equal(noteBom.bytes, 11);
+    }
+
+    // U+0085 (NEL) IS Rust White_Space, so Rust str::trim strips it at both ends before
+    // validate_action_note / validate_admin_name run their control-char check.
+    const withNel = "\u0085Alice\u0085";
+    assert.equal(trimLikeRust(withNel), "Alice");
+    assert.equal(utf8ByteLength(trimLikeRust(withNel)), 5);
+
+    const nameNel = validateAdminName(withNel);
+    assert.equal(nameNel.ok, true);
+    if (nameNel.ok) {
+      assert.equal(nameNel.value, "Alice");
+      assert.equal(nameNel.bytes, 5);
+    }
+
+    const noteNel = validateRequiredNote(withNel);
+    assert.equal(noteNel.ok, true);
+    if (noteNel.ok) {
+      assert.equal(noteNel.value, "Alice");
+      assert.equal(noteNel.bytes, 5);
+    }
+
+    // Optional note checks raw.chars().any(char::is_control) BEFORE trimming on the server,
+    // and U+0085 is Cc (control), so validateOptionalNote refuses it at the ends too.
+    assert.equal(validateOptionalNote(withNel).ok, false);
+    // Optional note with U+FEFF (Cf, not Cc) keeps U+FEFF and counts its 3 UTF-8 bytes each.
+    const optBom = validateOptionalNote(withBom);
+    assert.equal(optBom.ok, true);
+    if (optBom.ok) {
+      assert.equal(optBom.value, withBom);
+      assert.equal(optBom.bytes, 11);
+    }
+
+    // Boundary check: 498 ASCII bytes + U+FEFF at start = 501 UTF-8 bytes -> refused (unlike JS trim)
+    const overWithBom = "\uFEFF" + "a".repeat(498);
+    const overRes = validateRequiredNote(overWithBom);
+    assert.equal(overRes.ok, false);
+    if (!overRes.ok) {
+      assert.equal(overRes.bytes, 501);
+    }
+
+    // Verify trimLikeRust agrees with Unicode White_Space across the full Unicode scalar range.
+    for (let cp = 0; cp <= 0x10ffff; cp += 1) {
+      if (cp >= 0xd800 && cp <= 0xdfff) {
+        continue;
+      }
+      const ch = String.fromCodePoint(cp);
+      const isUnicodeWhiteSpace = /^\p{White_Space}$/u.test(ch);
+      assert.equal(
+        trimLikeRust(ch) === "",
+        isUnicodeWhiteSpace,
+        `mismatch for U+${cp.toString(16).toUpperCase().padStart(4, "0")}`,
+      );
+    }
   });
 });
 
