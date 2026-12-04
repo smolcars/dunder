@@ -101,10 +101,6 @@ impl TcpProxy {
     }
 }
 
-/// Fast timer used after the restart in scenario 4: long enough that two passes the timer
-/// started cannot be mistaken for two passes an invoice stream woke.
-const SLOWED_FAST_POLL_INTERVAL: Duration = Duration::from_secs(4);
-
 fn stream_driven_payment_timings() -> PaymentWorkerTimings {
     PaymentWorkerTimings {
         fast_poll_interval: DEFAULT_FAST_POLL_INTERVAL,
@@ -265,8 +261,9 @@ async fn wait_for_cancelled(
 ///    payment is cancelled and the payer refunded. A new registration is refused (409).
 /// 3. Wallet offline -> held invoice cancelled, payer refunded, no `request_htlc` rows.
 /// 4. Dunder shuts down and restarts while a payment is held -> advances to `settled` and final.
-/// 5. Active gRPC stream is dropped while an invoice is unpaid -> stream reconnects and a
-///    subsequent payment is still settled and opened without waiting for the 1-hour slow timer.
+/// 5. Dunder's connections to lnd are dropped while an invoice is unpaid -> the stream is
+///    re-opened, and its message about a later payment wakes the worker long before the slow
+///    timer would.
 #[tokio::test]
 async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
     let nodes = [
@@ -756,15 +753,10 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         assert_eq!(balance_while_held, balance_after_3);
 
         // Start Dunder again on the same database -> startup pass settles the held payment.
-        // From here on the fast timer is slow too, so that scenario 5 can tell a pass that
-        // an invoice stream woke from one that the timer started.
         let app = App::start_with_timings(
             config.clone(),
             ChannelTimings::default(),
-            PaymentWorkerTimings {
-                fast_poll_interval: SLOWED_FAST_POLL_INTERVAL,
-                ..payment_timings
-            },
+            payment_timings,
         )
         .await
         .expect("restart dunder on same database");
@@ -850,8 +842,13 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         })
         .await
         .expect("no invoice stream message after the connection was dropped");
-        // Let the pass that message woke finish, so the worker is waiting again.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The stream is live again. Whether or not its message woke the worker, within one
+        // fast interval a pass has seen that and gone back to the slow timer: this request
+        // is the only active one, and it is waiting on a live stream.
+        tokio::time::sleep(payment_timings.fast_poll_interval + Duration::from_secs(1)).await;
+        let slow_timer = payment_timings
+            .bounded_by_hold_limit(config.invoice.max_hold_secs)
+            .slow_poll_interval;
         let messages_before_payment = app.lnd().invoice_stream_messages();
 
         let amount5_sat = 40_000u64;
@@ -862,12 +859,11 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             open_payreq,
         ));
 
-        // Going from `registered` to `settled` takes two passes: one settles the held
-        // payment, the next sees lnd report it settled. On the timer alone the second
-        // starts a fast interval after the first, so a shorter gap means the re-opened
-        // stream woke the worker. Only Dunder's own two passes are timed, not the payer.
-        let settled_after = tokio::time::timeout(Duration::from_secs(20), async {
-            let mut last_registered = Instant::now();
+        // The worker is on the slow timer, which is most of `slow_timer` away. The request
+        // can leave `registered` sooner only if the stream's message about the held
+        // payment woke the worker. The limit is a third of the slow timer: far more than a
+        // payment and a pass take, far less than the timer has left.
+        let noticed_after = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let hash = open_hash.clone();
                 let state: String = app
@@ -881,24 +877,21 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
                     })
                     .await
                     .expect("read scenario 5 state");
-                if state == "settled" || state == "opened" {
-                    return last_registered.elapsed();
-                }
-                if state == "registered" {
-                    last_registered = Instant::now();
+                if state != "registered" {
+                    return pay5_started.elapsed();
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("scenario 5 request never settled");
+        .expect("scenario 5: the held payment was not noticed");
         assert!(
             app.lnd().invoice_stream_messages() > messages_before_payment,
             "scenario 5: the re-opened stream reported nothing about the payment"
         );
         assert!(
-            settled_after < SLOWED_FAST_POLL_INTERVAL / 2,
-            "scenario 5: {settled_after:?} from registered to settled; the invoice stream did not wake the worker"
+            noticed_after < slow_timer / 3,
+            "scenario 5: payment noticed after {noticed_after:?}; the invoice stream did not wake the worker"
         );
 
         let pay5_status = tokio::time::timeout(Duration::from_secs(20), pay5_task)
@@ -912,7 +905,7 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             .await
             .expect("scenario 5 settled, final, and opened after stream drop");
         eprintln!(
-            "scenario 5 (after stream drop): registered to settled in {settled_after:?}, opened {:?} after paying, state={state5}",
+            "scenario 5 (after stream drop): payment noticed after {noticed_after:?}, opened after {:?}, state={state5}",
             pay5_started.elapsed()
         );
         assert_eq!(state5, "opened");
