@@ -17,10 +17,9 @@ use dunder::{App, AppError, AppHandle};
 use futures_core::Stream;
 use lnd_grpc_rust::lnrpc::channel_point::FundingTxid;
 use lnd_grpc_rust::lnrpc::{
-    AddressType, ChannelAcceptRequest, ChannelAcceptResponse, ConnectPeerRequest, GenSeedRequest,
-    GetInfoRequest, InitWalletRequest, LightningAddress, ListChannelsRequest, ListUnspentRequest,
-    NewAddressRequest, OpenChannelRequest, PendingChannelsRequest, SignMessageRequest,
-    WalletBalanceRequest,
+    AddressType, ChannelAcceptRequest, ChannelAcceptResponse, ConnectPeerRequest, GetInfoRequest,
+    LightningAddress, ListChannelsRequest, ListUnspentRequest, NewAddressRequest,
+    OpenChannelRequest, PendingChannelsRequest, SignMessageRequest, WalletBalanceRequest,
 };
 use lnd_grpc_rust::{LndClient, LndClientError, LndNodeClients, LndNodeConfig};
 use serde_json::{Value, json};
@@ -29,8 +28,8 @@ use spawn_lnd::{
     ContainerRole, ContainerSpec, DEFAULT_BITCOIN_WALLET_NAME, DEFAULT_BITCOIND_IMAGE,
     DEFAULT_CHANNEL_CONFIRMATION_BLOCKS, DEFAULT_FUNDING_CONFIRMATION_BLOCKS,
     DEFAULT_GENERATE_ADDRESS, DockerClient, LND_ADMIN_MACAROON_PATH, LND_GRPC_PORT, LND_P2P_PORT,
-    LND_TLS_CERT_PATH, LND_WALLET_PASSWORD, LndDaemon, ManagedNetwork, NetworkSpec, NodeConfig,
-    SpawnError, managed_container_labels,
+    LND_TLS_CERT_PATH, LndDaemon, ManagedNetwork, NetworkSpec, NodeConfig, SpawnError,
+    managed_container_labels,
 };
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -870,9 +869,9 @@ struct LndNodeSpawnSpec {
     target_height: u64,
 }
 
-/// Spawns one LND node and initializes its wallet with per-attempt timeouts on every gRPC
-/// call so a half-open connection during LND's WalletUnlocker -> Lightning transition cannot
-/// wedge startup indefinitely (unlike `spawn_lnd::LndDaemon::spawn`, which has no RPC timeout).
+/// Spawns one LND node (`--noseedbackup` auto-initializes the wallet) and waits for chain
+/// sync with per-attempt timeouts on every Docker/gRPC call so a half-open connection during
+/// startup cannot wedge the test indefinitely.
 async fn spawn_regtest_lnd_node(
     docker: &DockerClient,
     bitcoind: &BitcoinCore,
@@ -935,7 +934,28 @@ async fn spawn_regtest_lnd_node(
 
     let deadline = Instant::now() + Duration::from_secs(90);
 
-    // 1. Wait for TLS cert.
+    // 1. With `--noseedbackup`, LND auto-initializes its wallet without serving WalletUnlocker
+    //    and writes `tls.cert` before `admin.macaroon`. Poll for `admin.macaroon` first, then
+    //    read `tls.cert` once.
+    let macaroon_bytes = loop {
+        match tokio::time::timeout(
+            STARTUP_ATTEMPT_TIMEOUT,
+            docker.copy_file_from_container(&container_id, LND_ADMIN_MACAROON_PATH),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) if !bytes.is_empty() => break bytes,
+            _ if Instant::now() < deadline => tokio::time::sleep(CLUSTER_POLL_INTERVAL).await,
+            _ => {
+                let logs = docker.container_logs(&container_id).await.ok();
+                return Err(format!(
+                    "LND {alias} did not write {LND_ADMIN_MACAROON_PATH}; logs: {logs:?}"
+                ));
+            }
+        }
+    };
+    let macaroon_hex = dunder::hex::encode(&macaroon_bytes);
+
     let cert_bytes = loop {
         match tokio::time::timeout(
             STARTUP_ATTEMPT_TIMEOUT,
@@ -955,99 +975,66 @@ async fn spawn_regtest_lnd_node(
     };
     let cert_hex = dunder::hex::encode(&cert_bytes);
 
-    // 2. Initialize wallet via WalletUnlocker with per-attempt timeouts.
-    let macaroon_hex = loop {
-        let attempt = async {
-            let mut client =
-                lnd_grpc_rust::connect(cert_hex.clone(), String::new(), rpc_socket.clone())
-                    .await
-                    .map_err(|e| format!("connect WalletUnlocker: {e}"))?;
-            let seed = client
-                .wallet_unlocker()
-                .gen_seed(GenSeedRequest {
-                    aezeed_passphrase: Vec::new(),
-                    seed_entropy: Vec::new(),
-                })
-                .await
-                .map_err(|e| format!("GenSeed: {e}"))?
-                .into_inner()
-                .cipher_seed_mnemonic;
-            let resp = client
-                .wallet_unlocker()
-                .init_wallet(InitWalletRequest {
-                    wallet_password: LND_WALLET_PASSWORD.to_vec(),
-                    cipher_seed_mnemonic: seed,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|e| format!("InitWallet: {e}"))?
-                .into_inner();
-            Ok::<_, String>(dunder::hex::encode(&resp.admin_macaroon))
-        };
-        let last_init_err = match tokio::time::timeout(STARTUP_ATTEMPT_TIMEOUT, attempt).await {
-            Ok(Ok(mac)) if !mac.is_empty() => break mac,
-            Ok(Ok(_)) => "InitWallet returned empty admin macaroon".to_string(),
-            Ok(Err(err)) => {
-                // If an earlier timed-out InitWallet actually succeeded on lnd, read the macaroon.
-                if let Ok(Ok(mac_bytes)) = tokio::time::timeout(
-                    STARTUP_ATTEMPT_TIMEOUT,
-                    docker.copy_file_from_container(&container_id, LND_ADMIN_MACAROON_PATH),
-                )
-                .await
-                    && !mac_bytes.is_empty()
-                {
-                    break dunder::hex::encode(&mac_bytes);
-                }
-                err
-            }
-            Err(_) => {
-                if let Ok(Ok(mac_bytes)) = tokio::time::timeout(
-                    STARTUP_ATTEMPT_TIMEOUT,
-                    docker.copy_file_from_container(&container_id, LND_ADMIN_MACAROON_PATH),
-                )
-                .await
-                    && !mac_bytes.is_empty()
-                {
-                    break dunder::hex::encode(&mac_bytes);
-                }
-                "WalletUnlocker attempt timed out".to_string()
-            }
-        };
-        if Instant::now() >= deadline {
-            let logs = docker.container_logs(&container_id).await.ok();
-            return Err(format!(
-                "LND {alias} wallet init failed: {last_init_err}; logs: {logs:?}"
-            ));
-        }
-        tokio::time::sleep(CLUSTER_POLL_INTERVAL).await;
-    };
-
-    // 3. Connect authenticated Lightning client and wait until synced to target_height.
+    // 2. Connect authenticated Lightning client once and poll GetInfo until synced.
+    let mut cached_client: Option<LndClient> = None;
     let (client, public_key) = loop {
-        let attempt = async {
-            let mut client =
-                lnd_grpc_rust::connect(cert_hex.clone(), macaroon_hex.clone(), rpc_socket.clone())
-                    .await
-                    .map_err(|e| format!("connect Lightning: {e}"))?;
-            let info = client
-                .lightning()
-                .get_info(GetInfoRequest {})
+        let mut client = match cached_client.take() {
+            Some(c) => c,
+            None => {
+                let connect_res = tokio::time::timeout(
+                    STARTUP_ATTEMPT_TIMEOUT,
+                    lnd_grpc_rust::connect(
+                        cert_hex.clone(),
+                        macaroon_hex.clone(),
+                        rpc_socket.clone(),
+                    ),
+                )
                 .await
-                .map_err(|e| format!("GetInfo: {e}"))?
-                .into_inner();
-            Ok::<_, String>((client, info))
-        };
-        let last_sync_err = match tokio::time::timeout(STARTUP_ATTEMPT_TIMEOUT, attempt).await {
-            Ok(Ok((client, info)))
-                if info.synced_to_chain && u64::from(info.block_height) >= target_height =>
-            {
-                break (client, info.identity_pubkey);
+                .map(|r| r.map_err(|e| e.to_string()));
+                match connect_res {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(err_msg)) => {
+                        if Instant::now() >= deadline {
+                            let logs = docker.container_logs(&container_id).await.ok();
+                            return Err(format!(
+                                "LND {alias} connect failed: {err_msg}; logs: {logs:?}"
+                            ));
+                        }
+                        tokio::time::sleep(CLUSTER_POLL_INTERVAL).await;
+                        continue;
+                    }
+                    Err(_) => {
+                        if Instant::now() >= deadline {
+                            let logs = docker.container_logs(&container_id).await.ok();
+                            return Err(format!(
+                                "LND {alias} connect attempt timed out; logs: {logs:?}"
+                            ));
+                        }
+                        tokio::time::sleep(CLUSTER_POLL_INTERVAL).await;
+                        continue;
+                    }
+                }
             }
-            Ok(Ok((_, info))) => format!(
-                "synced_to_chain={} block_height={} (need >= {target_height})",
-                info.synced_to_chain, info.block_height
-            ),
-            Ok(Err(err)) => err,
+        };
+
+        let last_sync_err = match tokio::time::timeout(
+            STARTUP_ATTEMPT_TIMEOUT,
+            client.lightning().get_info(GetInfoRequest {}),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                let info = resp.into_inner();
+                if info.synced_to_chain && u64::from(info.block_height) >= target_height {
+                    break (client, info.identity_pubkey);
+                }
+                cached_client = Some(client);
+                format!(
+                    "synced_to_chain={} block_height={} (need >= {target_height})",
+                    info.synced_to_chain, info.block_height
+                )
+            }
+            Ok(Err(err)) => format!("GetInfo: {err}"),
             Err(_) => "GetInfo attempt timed out".to_string(),
         };
         if Instant::now() >= deadline {
@@ -1124,17 +1111,29 @@ async fn spawn_cluster_inner(
     let bitcoind =
         spawn_regtest_bitcoind(&docker, &cluster_id, &network.name, &bitcoind_ip).await?;
 
-    set_phase("preparing bitcoind mining wallet");
-    bitcoind
-        .rpc
-        .ensure_wallet(DEFAULT_BITCOIN_WALLET_NAME)
-        .await?;
-    let mining_addr = bitcoind.wallet_rpc.get_new_address().await?;
-    bitcoind
-        .rpc
-        .generate_to_address(INITIAL_MINING_BLOCKS, &mining_addr)
-        .await?;
-    let target_height = bitcoind.rpc.get_blockchain_info().await?.blocks;
+    // Overlap initial mining (height 0 -> INITIAL_MINING_BLOCKS) with LND container creation
+    // and auto-wallet initialization: bitcoind is already answering RPC, and each LND node
+    // waits until `block_height >= INITIAL_MINING_BLOCKS` before reporting ready.
+    let mine_bitcoind = bitcoind.clone();
+    let mine_task = tokio::spawn(async move {
+        mine_bitcoind
+            .rpc
+            .ensure_wallet(DEFAULT_BITCOIN_WALLET_NAME)
+            .await?;
+        let mining_addr = mine_bitcoind.wallet_rpc.get_new_address().await?;
+        mine_bitcoind
+            .rpc
+            .generate_to_address(INITIAL_MINING_BLOCKS, &mining_addr)
+            .await?;
+        let height = mine_bitcoind.rpc.get_blockchain_info().await?.blocks;
+        if height < INITIAL_MINING_BLOCKS {
+            return Err(
+                format!("bitcoind height {height} below expected {INITIAL_MINING_BLOCKS}").into(),
+            );
+        }
+        Ok::<_, BoxError>(())
+    });
+    let target_height = INITIAL_MINING_BLOCKS;
 
     let node_order: Vec<String> = nodes.iter().map(|n| n.alias.clone()).collect();
     {
@@ -1188,17 +1187,23 @@ async fn spawn_cluster_inner(
                 clients.insert(alias, client);
             }
             Ok(Err(err)) => {
+                mine_task.abort();
                 spawn_set.abort_all();
                 while spawn_set.join_next().await.is_some() {}
                 return Err(err.into());
             }
             Err(err) => {
+                mine_task.abort();
                 spawn_set.abort_all();
                 while spawn_set.join_next().await.is_some() {}
                 return Err(format!("LND spawn task panicked: {err}").into());
             }
         }
     }
+
+    mine_task
+        .await
+        .map_err(|err| format!("initial mining task failed: {err}"))??;
 
     Ok(TestCluster {
         docker,
