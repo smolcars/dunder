@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/dunder",
+    "crates/e2e",
 ]
 default-members = ["crates/dunder"]
 
