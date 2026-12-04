@@ -59,12 +59,20 @@ pub fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
     resp
 }
 
+/// Endpoints that work without a session: the login flow and logout.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum AdminRoute<'a> {
+enum PublicRoute {
     LoginStart,
     LoginCallback,
     LoginComplete,
     Logout,
+}
+
+/// Endpoints that need a logged-in admin. They are only reachable through
+/// [`dispatch_authenticated`], which takes the session as an argument, so a route added
+/// here cannot be served without one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionRoute<'a> {
     Session,
     Overview,
     RequestsList,
@@ -76,66 +84,68 @@ enum AdminRoute<'a> {
     AdminDelete(&'a str),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdminRoute<'a> {
+    Public(PublicRoute),
+    Session(SessionRoute<'a>),
+}
+
 impl<'a> AdminRoute<'a> {
     fn match_exact(raw_path: &'a str) -> Option<Self> {
-        match raw_path {
-            PATH_LOGIN_START => Some(Self::LoginStart),
-            PATH_LOGIN => Some(Self::LoginCallback),
-            PATH_LOGIN_COMPLETE => Some(Self::LoginComplete),
-            PATH_LOGOUT => Some(Self::Logout),
-            PATH_SESSION => Some(Self::Session),
-            PATH_OVERVIEW => Some(Self::Overview),
-            PATH_REQUESTS => Some(Self::RequestsList),
-            PATH_OPEN_ATTEMPTS => Some(Self::OpenAttemptsList),
-            PATH_PENDING_CHANNELS => Some(Self::PendingChannels),
-            PATH_ADMINS => Some(Self::Admins),
+        let route = match raw_path {
+            PATH_LOGIN_START => Self::Public(PublicRoute::LoginStart),
+            PATH_LOGIN => Self::Public(PublicRoute::LoginCallback),
+            PATH_LOGIN_COMPLETE => Self::Public(PublicRoute::LoginComplete),
+            PATH_LOGOUT => Self::Public(PublicRoute::Logout),
+            PATH_SESSION => Self::Session(SessionRoute::Session),
+            PATH_OVERVIEW => Self::Session(SessionRoute::Overview),
+            PATH_REQUESTS => Self::Session(SessionRoute::RequestsList),
+            PATH_OPEN_ATTEMPTS => Self::Session(SessionRoute::OpenAttemptsList),
+            PATH_PENDING_CHANNELS => Self::Session(SessionRoute::PendingChannels),
+            PATH_ADMINS => Self::Session(SessionRoute::Admins),
             _ => {
+                let one_segment = |rest: &'a str| !rest.is_empty() && !rest.contains('/');
                 if let Some(rest) = raw_path.strip_prefix(PATH_REQUESTS_PREFIX) {
-                    return (!rest.is_empty() && !rest.contains('/'))
-                        .then_some(Self::RequestDetail(rest));
+                    return one_segment(rest)
+                        .then_some(Self::Session(SessionRoute::RequestDetail(rest)));
                 }
                 if let Some(rest) = raw_path.strip_prefix(PATH_OPEN_ATTEMPTS_PREFIX) {
-                    return (!rest.is_empty() && !rest.contains('/'))
-                        .then_some(Self::OpenAttemptDetail(rest));
+                    return one_segment(rest)
+                        .then_some(Self::Session(SessionRoute::OpenAttemptDetail(rest)));
                 }
                 if let Some(rest) = raw_path.strip_prefix(PATH_ADMINS_PREFIX) {
-                    return (!rest.is_empty() && !rest.contains('/'))
-                        .then_some(Self::AdminDelete(rest));
+                    return one_segment(rest)
+                        .then_some(Self::Session(SessionRoute::AdminDelete(rest)));
                 }
-                None
+                return None;
             }
-        }
+        };
+        Some(route)
     }
 
     fn allows(&self, method: &Method) -> bool {
-        match self {
-            Self::LoginStart | Self::LoginComplete | Self::Logout => *method == Method::POST,
-            Self::LoginCallback
-            | Self::Session
-            | Self::Overview
-            | Self::RequestsList
-            | Self::RequestDetail(_)
-            | Self::OpenAttemptsList
-            | Self::OpenAttemptDetail(_)
-            | Self::PendingChannels => *method == Method::GET,
-            Self::Admins => *method == Method::GET || *method == Method::POST,
-            Self::AdminDelete(_) => *method == Method::DELETE,
-        }
+        self.allow_header()
+            .split(", ")
+            .any(|allowed| allowed == method.as_str())
     }
 
     const fn allow_header(&self) -> &'static str {
         match self {
-            Self::LoginStart | Self::LoginComplete | Self::Logout => "POST",
-            Self::LoginCallback
-            | Self::Session
-            | Self::Overview
-            | Self::RequestsList
-            | Self::RequestDetail(_)
-            | Self::OpenAttemptsList
-            | Self::OpenAttemptDetail(_)
-            | Self::PendingChannels => "GET",
-            Self::Admins => "GET, POST",
-            Self::AdminDelete(_) => "DELETE",
+            Self::Public(
+                PublicRoute::LoginStart | PublicRoute::LoginComplete | PublicRoute::Logout,
+            ) => "POST",
+            Self::Public(PublicRoute::LoginCallback)
+            | Self::Session(
+                SessionRoute::Session
+                | SessionRoute::Overview
+                | SessionRoute::RequestsList
+                | SessionRoute::RequestDetail(_)
+                | SessionRoute::OpenAttemptsList
+                | SessionRoute::OpenAttemptDetail(_)
+                | SessionRoute::PendingChannels,
+            ) => "GET",
+            Self::Session(SessionRoute::Admins) => "GET, POST",
+            Self::Session(SessionRoute::AdminDelete(_)) => "DELETE",
         }
     }
 }
@@ -187,108 +197,58 @@ pub(crate) async fn dispatch_admin_request(
     }
 
     match route {
-        AdminRoute::LoginStart => handle_login_start(state, client_key, req).await,
-        AdminRoute::LoginCallback => handle_login_callback(state, req.uri().query()).await,
-        AdminRoute::LoginComplete => handle_login_complete(state, peer_addr, req).await,
-        AdminRoute::Logout => handle_logout(state, req).await,
-        AdminRoute::Session => {
-            if let Err(resp) = reject_unexpected_query(req.uri().query()) {
-                return resp;
-            }
+        AdminRoute::Public(PublicRoute::LoginStart) => {
+            handle_login_start(state, client_key, req).await
+        }
+        AdminRoute::Public(PublicRoute::LoginCallback) => {
+            handle_login_callback(state, req.uri().query()).await
+        }
+        AdminRoute::Public(PublicRoute::LoginComplete) => {
+            handle_login_complete(state, peer_addr, req).await
+        }
+        AdminRoute::Public(PublicRoute::Logout) => handle_logout(state, req).await,
+        AdminRoute::Session(route) => {
             let session = match require_admin_session(state, req.headers()).await {
                 Ok(s) => s,
                 Err(resp) => return resp,
             };
-            handle_session(session)
+            dispatch_authenticated(state, session, route, req).await
         }
-        AdminRoute::Overview => {
-            if let Err(resp) = reject_unexpected_query(req.uri().query()) {
-                return resp;
-            }
-            let _session = match require_admin_session(state, req.headers()).await {
-                Ok(s) => s,
-                Err(resp) => return resp,
-            };
-            handle_overview(state).await
-        }
-        AdminRoute::RequestsList => {
-            let query = req.uri().query().map(str::to_string);
-            let _session = match require_admin_session(state, req.headers()).await {
-                Ok(s) => s,
-                Err(resp) => return resp,
-            };
-            handle_list_requests(state, query.as_deref()).await
-        }
-        AdminRoute::RequestDetail(id_str) => {
-            if let Err(resp) = reject_unexpected_query(req.uri().query()) {
-                return resp;
-            }
-            let _session = match require_admin_session(state, req.headers()).await {
-                Ok(s) => s,
-                Err(resp) => return resp,
-            };
-            handle_request_detail(state, id_str).await
-        }
-        AdminRoute::OpenAttemptsList => {
-            let query = req.uri().query().map(str::to_string);
-            let _session = match require_admin_session(state, req.headers()).await {
-                Ok(s) => s,
-                Err(resp) => return resp,
-            };
-            handle_list_open_attempts(state, query.as_deref()).await
-        }
-        AdminRoute::OpenAttemptDetail(id_str) => {
-            if let Err(resp) = reject_unexpected_query(req.uri().query()) {
-                return resp;
-            }
-            let _session = match require_admin_session(state, req.headers()).await {
-                Ok(s) => s,
-                Err(resp) => return resp,
-            };
-            handle_open_attempt_detail(state, id_str).await
-        }
-        AdminRoute::PendingChannels => {
-            if let Err(resp) = reject_unexpected_query(req.uri().query()) {
-                return resp;
-            }
-            let _session = match require_admin_session(state, req.headers()).await {
-                Ok(s) => s,
-                Err(resp) => return resp,
-            };
-            handle_pending_channels(state).await
-        }
-        AdminRoute::Admins if *req.method() == Method::GET => {
-            if let Err(resp) = reject_unexpected_query(req.uri().query()) {
-                return resp;
-            }
-            let _session = match require_admin_session(state, req.headers()).await {
-                Ok(s) => s,
-                Err(resp) => return resp,
-            };
-            handle_list_admins(state).await
-        }
-        AdminRoute::Admins => {
-            if let Err(resp) = reject_unexpected_query(req.uri().query()) {
-                return resp;
-            }
-            let session = match require_admin_session(state, req.headers()).await {
-                Ok(s) => s,
-                Err(resp) => return resp,
-            };
+    }
+}
+
+/// Serves an endpoint for a logged-in admin.
+async fn dispatch_authenticated(
+    state: &HttpState,
+    session: AdminSession,
+    route: SessionRoute<'_>,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let takes_query = matches!(
+        route,
+        SessionRoute::RequestsList | SessionRoute::OpenAttemptsList
+    );
+    if !takes_query && let Err(resp) = reject_unexpected_query(req.uri().query()) {
+        return resp;
+    }
+
+    match route {
+        SessionRoute::Session => handle_session(session),
+        SessionRoute::Overview => handle_overview(state).await,
+        SessionRoute::RequestsList => handle_list_requests(state, req.uri().query()).await,
+        SessionRoute::RequestDetail(id_str) => handle_request_detail(state, id_str).await,
+        SessionRoute::OpenAttemptsList => handle_list_open_attempts(state, req.uri().query()).await,
+        SessionRoute::OpenAttemptDetail(id_str) => handle_open_attempt_detail(state, id_str).await,
+        SessionRoute::PendingChannels => handle_pending_channels(state).await,
+        SessionRoute::Admins if *req.method() == Method::GET => handle_list_admins(state).await,
+        SessionRoute::Admins => {
             let body = match read_request_body(req).await {
                 Ok(b) => b,
                 Err(resp) => return resp,
             };
             handle_add_admin(state, &session, &body).await
         }
-        AdminRoute::AdminDelete(pubkey) => {
-            if let Err(resp) = reject_unexpected_query(req.uri().query()) {
-                return resp;
-            }
-            let session = match require_admin_session(state, req.headers()).await {
-                Ok(s) => s,
-                Err(resp) => return resp,
-            };
+        SessionRoute::AdminDelete(pubkey) => {
             let body = match read_request_body(req).await {
                 Ok(b) => b,
                 Err(resp) => return resp,
@@ -1867,19 +1827,19 @@ mod tests {
     fn admin_routes_match_exact_paths_and_reject_traversal() {
         assert_eq!(
             AdminRoute::match_exact("/admin/api/login/start"),
-            Some(AdminRoute::LoginStart)
+            Some(AdminRoute::Public(PublicRoute::LoginStart))
         );
         assert_eq!(
             AdminRoute::match_exact("/admin/api/login"),
-            Some(AdminRoute::LoginCallback)
+            Some(AdminRoute::Public(PublicRoute::LoginCallback))
         );
         assert_eq!(
             AdminRoute::match_exact("/admin/api/login/complete"),
-            Some(AdminRoute::LoginComplete)
+            Some(AdminRoute::Public(PublicRoute::LoginComplete))
         );
         assert_eq!(
             AdminRoute::match_exact("/admin/api/requests/42"),
-            Some(AdminRoute::RequestDetail("42"))
+            Some(AdminRoute::Session(SessionRoute::RequestDetail("42")))
         );
         assert_eq!(AdminRoute::match_exact("/admin/api/requests/"), None);
         assert_eq!(
@@ -1888,5 +1848,22 @@ mod tests {
         );
         assert_eq!(AdminRoute::match_exact("/admin/api/admins/"), None);
         assert_eq!(AdminRoute::match_exact("/admin/api/admins/a/b"), None);
+
+        // Only the login flow and logout are reachable without a session.
+        for path in [
+            "/admin/api/session",
+            "/admin/api/overview",
+            "/admin/api/requests",
+            "/admin/api/open-attempts",
+            "/admin/api/open-attempts/00000000000000000000000000000000",
+            "/admin/api/pending-channels",
+            "/admin/api/admins",
+            "/admin/api/admins/02aa",
+        ] {
+            assert!(
+                matches!(AdminRoute::match_exact(path), Some(AdminRoute::Session(_))),
+                "{path} must need a session"
+            );
+        }
     }
 }

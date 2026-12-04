@@ -58,7 +58,7 @@ impl From<DbError> for AdminCliError {
 /// Adds an admin via CLI (`dunder --config <path> admin add <pubkey> <name>`).
 ///
 /// Opens the database without taking the daemon's `.lock` file so it can run alongside a
-/// live Dunder process (creating and migrating the database if it does not exist yet).
+/// live Dunder process. The database must exist already: start Dunder once first.
 pub fn cli_add_admin(db_path: &Path, pubkey: &str, name: &str) -> Result<Admin, AdminCliError> {
     if !lnurl::is_valid_compressed_pubkey_hex(pubkey) {
         return Err(AdminCliError::InvalidPubkey(pubkey.to_string()));
@@ -67,7 +67,7 @@ pub fn cli_add_admin(db_path: &Path, pubkey: &str, name: &str) -> Result<Admin, 
         return Err(AdminCliError::InvalidName);
     };
 
-    let mut conn = Db::open_for_admin_cli(db_path, true)?;
+    let mut conn = Db::open_for_admin_cli(db_path)?;
     match db::insert_admin(&mut conn, pubkey, trimmed_name, time::unix_now_secs())? {
         InsertAdminOutcome::Inserted(admin) => Ok(admin),
         InsertAdminOutcome::AlreadyExists => Err(AdminCliError::AlreadyExists(pubkey.to_string())),
@@ -81,7 +81,7 @@ pub fn cli_remove_admin(db_path: &Path, pubkey: &str) -> Result<(), AdminCliErro
     if !hex::is_lower_hex(pubkey, 66) {
         return Err(AdminCliError::InvalidPubkey(pubkey.to_string()));
     }
-    let mut conn = Db::open_for_admin_cli(db_path, false)?;
+    let mut conn = Db::open_for_admin_cli(db_path)?;
     match db::remove_admin(&mut conn, pubkey, false)? {
         RemoveAdminOutcome::Removed => Ok(()),
         RemoveAdminOutcome::NotFound => Err(AdminCliError::NotFound(pubkey.to_string())),
@@ -96,7 +96,7 @@ pub fn cli_list_admins(db_path: &Path) -> Result<Vec<Admin>, AdminCliError> {
     if !db_path.exists() {
         return Ok(Vec::new());
     }
-    let conn = Db::open_for_admin_cli(db_path, false)?;
+    let conn = Db::open_for_admin_cli(db_path)?;
     Ok(db::list_admins(&conn, 1_000)?)
 }
 

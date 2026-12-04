@@ -243,6 +243,8 @@ Why two tokens instead of a cookie or `k1` alone:
 - A page on a sibling subdomain (or a plain-HTTP response on the same registrable domain) can plant a non-`__Host-` cookie in the victim's browser; if a cookie linked the login start and completion, an attacker could pre-plant a cookie and hijack the approved login. Returning the browser `token` only in the same-origin JSON response (with no CORS on `/admin/api/`) prevents any other origin from reading it.
 - Separating `token` from `k1` means someone who can see the login QR code learns only `k1` and cannot call `login/complete` to steal the session even after the admin approves `k1` with their wallet.
 
+What the flow does not protect against: an admin who approves a login they did not start. Someone can start a login in their own browser, show its QR code to an admin (on a look-alike page, or in a message) and, if the admin scans and approves it, complete the login themselves. This is a property of LNURL-auth with a QR code, and the original had it too. The wallet shows the domain it is logging in to, which here is the real one, so that does not help. What limits it: a pending login lives 5 minutes, and an admin should only scan a code on a page they opened themselves.
+
 ### Sessions
 
 - The session cookie is `__Host-dunder_session` with `Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=43200` and no `Domain` attribute. `Secure` is always on with no switch to disable it.
@@ -259,7 +261,7 @@ Why two tokens instead of a cookie or `k1` alone:
 
 ### Bootstrapping the first admin
 
-The first admin can only be created from the command line on the host running Dunder: `dunder --config <path> admin add <pubkey> <name>` (alongside `admin remove <pubkey>` and `admin list`). These commands operate only on the `admin` table (and cascade to `admin_session`) and do **not** take Dunder's `.lock` file; SQLite WAL mode and `busy_timeout` serialize them safely alongside a running Dunder process so an operator can inspect the logged pubkey from a first login attempt and add or revoke admins without stopping live payment handling.
+The first admin can only be created from the command line on the host running Dunder: `dunder --config <path> admin add <pubkey> <name>` (alongside `admin remove <pubkey>` and `admin list`). These commands operate only on the `admin` table (and cascade to `admin_session`) and do **not** take Dunder's `.lock` file; SQLite WAL mode and `busy_timeout` serialize them safely alongside a running Dunder process so an operator can inspect the logged pubkey from a first login attempt and add or revoke admins without stopping live payment handling. They never create or migrate the database: only the daemon, holding the lock, does that, so the commands refuse a database that does not exist yet or is not at the current schema (start Dunder once first).
 
 Via the HTTP API (`POST /admin/api/admins`, `DELETE /admin/api/admins/<pubkey>`), every change is logged at `info` level with the acting admin's key, and removing the last remaining admin is refused (`409 LAST_ADMIN`).
 

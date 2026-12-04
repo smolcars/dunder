@@ -54,7 +54,7 @@ cargo build --release
 
 ### Managing admins
 
-The first admin can only be added from the command line. These commands work on the `databasePath` configured in `config.json` and can run safely beside a running Dunder process (they do not acquire Dunder's `.lock` file and rely on SQLite WAL locking):
+The first admin can only be added from the command line. These commands work on the `databasePath` configured in `config.json` and can run safely beside a running Dunder process (they do not acquire Dunder's `.lock` file and rely on SQLite WAL locking). The database must already exist: start Dunder once first.
 
 ```sh
 ./target/release/dunder --config config.json admin add <66-hex-pubkey> "<name>"

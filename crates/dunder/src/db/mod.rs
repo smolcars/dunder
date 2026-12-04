@@ -168,27 +168,30 @@ impl Db {
         })
     }
 
-    /// Opens (or creates) a SQLite connection for short-lived `dunder admin` CLI commands
-    /// without acquiring the daemon's `.lock` file.
+    /// Opens the existing database for a short-lived `dunder admin` command, without taking
+    /// the daemon's `.lock` file.
     ///
-    /// These commands only touch the `admin` table (and cascade to `admin_session`), so
-    /// SQLite's own WAL locking and `busy_timeout` serialize them safely alongside a
-    /// running Dunder process.
-    pub fn open_for_admin_cli(path: &Path, create_if_missing: bool) -> Result<Connection, DbError> {
-        if !create_if_missing && !path.exists() {
-            return Err(DbError::Io {
-                path: path.to_path_buf(),
-                source: io::Error::new(io::ErrorKind::NotFound, "database file does not exist"),
+    /// These commands only touch the `admin` table (and, through the foreign key, a removed
+    /// admin's sessions), so SQLite's own locking and the busy timeout are enough beside a
+    /// running Dunder. Only the daemon, holding the lock, creates or migrates the database:
+    /// this refuses a database that does not exist or is not at the current schema.
+    pub fn open_for_admin_cli(path: &Path) -> Result<Connection, DbError> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA recursive_triggers = ON;",
+        )?;
+        let found = migrations::current_version(&conn)?;
+        if found != migrations::LATEST_SCHEMA_VERSION {
+            return Err(DbError::UnsupportedSchemaVersion {
+                found,
+                supported: migrations::LATEST_SCHEMA_VERSION,
             });
         }
-        prepare_database_file(path)?;
-        let canonical = fs::canonicalize(path).map_err(|source| DbError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        prepare_database_file(&canonical)?;
-        let mut conn = Connection::open(&canonical)?;
-        configure_and_migrate(&mut conn)?;
         migrations::verify_schema(&conn)?;
         Ok(conn)
     }
@@ -741,14 +744,11 @@ fn tighten_file_permissions(
 
 fn configure_and_migrate(conn: &mut Connection) -> Result<(), DbError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
-    let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-    if !journal_mode.eq_ignore_ascii_case("wal") {
-        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-    }
     conn.execute_batch(
         // recursive_triggers: without it, the row deletions done by `INSERT OR REPLACE`
         // would bypass the triggers that forbid deleting money records.
-        "PRAGMA synchronous = FULL;
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
          PRAGMA foreign_keys = ON;
          PRAGMA recursive_triggers = ON;",
     )?;

@@ -51,17 +51,6 @@ pub fn current_version(conn: &Connection) -> Result<i64, DbError> {
 }
 
 pub fn apply_all(conn: &mut Connection) -> Result<(), DbError> {
-    let initial = current_version(conn)?;
-    if initial == LATEST_SCHEMA_VERSION {
-        return Ok(());
-    }
-    if !(0..=LATEST_SCHEMA_VERSION).contains(&initial) {
-        return Err(DbError::UnsupportedSchemaVersion {
-            found: initial,
-            supported: LATEST_SCHEMA_VERSION,
-        });
-    }
-
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current = current_version(&tx)?;
     if !(0..=LATEST_SCHEMA_VERSION).contains(&current) {
