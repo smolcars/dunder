@@ -67,9 +67,14 @@ pub const MAX_CONCURRENT_CONNECTIONS_PER_PEER: usize = 16;
 /// Maximum time to wait for active HTTP connections to drain on shutdown.
 pub const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Cache TTL for public unauthenticated GET endpoints so each triggers at most
-/// one lnd call every 30 seconds.
+/// Cache TTL for successful public unauthenticated GET responses so each triggers
+/// at most one lnd call every 30 seconds.
 pub const PUBLIC_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Shorter cache TTL for public GET responses caused by an lnd error so a brief
+/// failure recovers quickly while still preventing public traffic from calling a
+/// failing lnd more than once every 3 seconds per endpoint.
+pub const PUBLIC_ERROR_CACHE_TTL: Duration = Duration::from_secs(3);
 
 /// Maximum UTF-8 byte length of the optional `description` field on `/api/v1/register`.
 pub const MAX_DESCRIPTION_BYTES: usize = 200;
@@ -114,7 +119,8 @@ struct HttpState {
     pubkey_limiter: FixedWindowLimiter<String>,
     replay_cache: ReplayCache,
     info_cache: SingleFlightCache<(), InfoResponse, CachedError>,
-    service_status_cache: SingleFlightCache<(), ServiceStatusResponse, CachedError>,
+    // `Ok` = all lnd calls succeeded (30 s TTL); `Err` = degraded by an lnd error (3 s TTL).
+    service_status_cache: SingleFlightCache<(), ServiceStatusResponse, ServiceStatusResponse>,
     estimate_fee_cache: SingleFlightCache<u32, FeeEstimate, CachedError>,
 }
 
@@ -214,9 +220,9 @@ pub async fn serve(
             MAX_RATE_LIMIT_ENTRIES,
         ),
         replay_cache: ReplayCache::new(MAX_REPLAY_ENTRIES),
-        info_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL),
-        service_status_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL),
-        estimate_fee_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL),
+        info_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
+        service_status_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
+        estimate_fee_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
         config,
         expected_domain,
         started_at_secs,
@@ -731,6 +737,7 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
 
             let receive_cap = fees::receive_channel_capacity_sat(&state.config.receive).ok();
             let purchase_min_cap = state.config.purchase.min_channel_capacity_sat;
+            let mut had_lnd_error = false;
 
             let receive_estimate = if state.config.receive.enabled {
                 match receive_cap {
@@ -740,6 +747,7 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
                             log::warn!(
                                 "GET /api/v1/service-status receive EstimateFee failed: {err}"
                             );
+                            had_lnd_error = true;
                             None
                         }
                     },
@@ -759,6 +767,7 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
                             log::warn!(
                                 "GET /api/v1/service-status purchase EstimateFee failed: {err}"
                             );
+                            had_lnd_error = true;
                             None
                         }
                     }
@@ -828,23 +837,18 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
                 },
             };
 
-            Ok::<_, CachedError>(ServiceStatusResponse {
+            let resp = ServiceStatusResponse {
                 status: "OK",
                 uri,
                 receive,
                 purchase,
-            })
+            };
+            if had_lnd_error { Err(resp) } else { Ok(resp) }
         })
         .await;
 
     match result {
-        Ok(resp) => json_response(StatusCode::OK, &resp),
-        Err(CachedError) => error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "SERVICE_UNAVAILABLE",
-            "Service status is temporarily unavailable.",
-            None,
-        ),
+        Ok(resp) | Err(resp) => json_response(StatusCode::OK, &resp),
     }
 }
 

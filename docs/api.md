@@ -26,7 +26,7 @@ Dunder serves plain HTTP and must run behind a TLS-terminating reverse proxy lis
 | Per-IP rate limit | Configured `limits.requestsPerIpPerMinute` per 60 s window (default 120). IPv6 is bucketed by `/64`; IPv4-mapped IPv6 counts as IPv4. Applies to every `/api/v1/` request. |
 | Per-wallet signed rate limit | Configured `limits.signedRequestsPerPubkeyPerMinute` per 60 s window (default 30) |
 | Unpaid requests per wallet | Configured `limits.maxUnpaidRequestsPerPubkey` active `registered` requests (default 5), counted until `expiresAt + lnd.callTimeoutSecs + 5 s` |
-| Public `GET` cache | 30 seconds per endpoint (and per `targetConf` on `/estimate-fee`) |
+| Public `GET` cache | 30 seconds on success, 3 seconds on lnd error, per endpoint (and per `targetConf` on `/estimate-fee`) |
 
 When a rate limit is exceeded, the response status is `429` with a `Retry-After` header in seconds.
 
@@ -99,7 +99,7 @@ Dunder calls lnd `VerifyMessage` on the exact UTF-8 bytes of `message` and check
 
 ### `GET /api/v1/info`
 
-Returns public connection details for Dunder's Lightning node. Cached for 30 seconds.
+Returns public connection details for Dunder's Lightning node. Cached for 30 seconds on success, 3 seconds on lnd error.
 
 Response (`200 OK`):
 
@@ -114,7 +114,7 @@ Response (`200 OK`):
 
 ### `GET /api/v1/service-status`
 
-Returns availability, limits, and fee quotes for both products. Cached for 30 seconds.
+Returns availability, limits, and fee quotes for both products. Cached for 30 seconds on success, 3 seconds when degraded by an lnd error.
 
 Response (`200 OK`):
 
@@ -146,7 +146,7 @@ Notes:
 
 ### `GET /api/v1/estimate-fee`
 
-Returns an on-chain fee estimate for a reference 100,000 sat Taproot output. Cached for 30 seconds per `targetConf`.
+Returns an on-chain fee estimate for a reference 100,000 sat Taproot output. Cached per `targetConf` for 30 seconds on success, 3 seconds on lnd error.
 
 Query parameter:
 
