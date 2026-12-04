@@ -1699,10 +1699,9 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
     let dunder_nomemo_cp = dunder_nomemo_cp.channel_point.clone();
 
     // Create a settled purchase request (capacity 100k) and a sent-then-cancelled attempt
-    // through the states the triggers allow (temporarily unpaused inside one blocking call
-    // only while inserting the attempt, or wait: reserve trigger checks paused=0, so create
-    // while unpaused? Even cleaner: resume, insert+cancel with updated_at=now so backoff
-    // holds off worker for 4s, or pause right after!).
+    // through the states the triggers allow. Reserving an attempt is refused while paused,
+    // so resume first; the attempt is cancelled with `updated_at = now`, and the backoff
+    // that follows keeps the worker from starting a new attempt before the admin acts.
     let resume_for_seed = ctx
         .http
         .post(format!("{base_url}/admin/api/channel-opening"))
@@ -1872,6 +1871,8 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
     assert_eq!(mark_json["action"]["channelPoint"], dunder_nomemo_cp);
 
     // Wait several worker poll intervals to confirm the worker opens nothing more for it.
+    // The attempt is `opened` now, so it no longer counts towards wallet1's backoff: only
+    // the request's `opened` state holds the worker back.
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(
         app.db()
