@@ -1,6 +1,7 @@
 pub mod client_ip;
 pub mod config;
 pub mod db;
+pub mod eligibility;
 pub mod fees;
 pub mod hex;
 pub mod lnd;
