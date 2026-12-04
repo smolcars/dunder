@@ -106,14 +106,14 @@ This is where funds move. Port the original's logic with care.
 
 ## M8. Operations and cutover
 
-- [ ] Restricted lnd macaroon: list the RPCs Dunder calls
+- [x] Restricted lnd macaroon: list the RPCs Dunder calls (`deploy/lnd-macaroon-permissions.txt`, proven by the end-to-end tests)
 - [ ] Update the protos in `lnd_grpc_rust` to lnd v0.21 (`outgoing_requested_node_id`), so the node policy can judge forwards addressed to a node
 - [ ] HTTP/2 keepalive on the stream connection to lnd (needs an option in `lnd_grpc_rust`), so a connection that goes quiet without closing is noticed by Dunder; see "Node policy" in docs/design.md
-- [ ] Dockerfile, and a workflow that builds the image and publishes it to the GitHub Container Registry (`ghcr.io`)
-- [ ] Deployment guide: `lnd.conf` notes, reverse proxy notes, and how to run Dunder both with Docker (the published image) and without it (the binary under a service manager)
-- [ ] Dependency audit in CI on a schedule, not on every push; the same job reports when `dashboard/.bun-version` is behind the latest Bun release
+- [x] Dockerfile, and a workflow that builds the image and publishes it to the GitHub Container Registry (`ghcr.io`)
+- [x] Deployment guide: `lnd.conf` notes, reverse proxy notes, and how to run Dunder both with Docker (the published image) and without it (the binary under a service manager)
+- [x] Dependency audit in CI on a schedule, not on every push; the same job reports when `dashboard/.bun-version` is behind the latest Bun release
 - [ ] Move the end-to-end harness's cluster start-up (`crates/e2e/src/lib.rs`: concurrent node start, time limits, cleanup that waits for Docker creates under way) into `spawn-lnd`, then delete the copy here
-- [ ] Cutover notes: pay out everything owed on the original instance, and ship the Blixt Wallet change, before switching
+- [x] Cutover notes: pay out everything owed on the original instance, and ship the Blixt Wallet change, before switching
 
 ## Open questions
 

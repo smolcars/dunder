@@ -1,0 +1,71 @@
+# Example Docker Compose stack running Dunder behind Caddy (TLS reverse proxy).
+#
+# Before starting:
+# 1. Replace the `dunder` image tag below with a released version tag or digest
+#    (e.g. `ghcr.io/<owner>/dunder:v0.1.0` or `...@sha256:...`). Do not use
+#    `edge` or `latest` in production.
+# 2. Place your config, lnd TLS certificate, and restricted macaroon in ./dunder-config/
+#    with ownership/permissions readable by UID 65532 (see docs/deployment.md).
+# 3. Put your domain name in ./Caddyfile and set `publicDomain` in config.json to match.
+# 4. In config.json set:
+#      "listenAddr": "0.0.0.0:8080"
+#      "databasePath": "/var/lib/dunder/dunder.db"
+#      "dashboard": { "dir": "/usr/share/dunder/dashboard" }
+#      "limits": { "trustedProxies": ["172.30.0.2"] }
+#
+# Dunder publishes no host ports; only Caddy exposes 80/443 and reaches Dunder
+# over the private `internal` network.
+
+services:
+  dunder:
+    image: ghcr.io/REPLACE_WITH_OWNER/dunder:REPLACE_WITH_VERSION_TAG
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    stop_grace_period: 15s
+    volumes:
+      - dunder-data:/var/lib/dunder
+      - ./dunder-config/config.json:/etc/dunder/config.json:ro
+      - ./dunder-config/tls.cert:/etc/dunder/tls.cert:ro
+      - ./dunder-config/dunder.macaroon:/etc/dunder/dunder.macaroon:ro
+    # Lets Dunder reach an lnd daemon listening on the host's Docker bridge IP
+    # via `host.docker.internal:10009`. If lnd runs in Docker instead, attach
+    # `dunder` to lnd's Docker network and use lnd's service name.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      internal:
+        ipv4_address: 172.30.0.3
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on:
+      - dunder
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      internal:
+        ipv4_address: 172.30.0.2
+
+networks:
+  internal:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  dunder-data:
+  caddy-data:
+  caddy-config:

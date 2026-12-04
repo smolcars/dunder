@@ -1,0 +1,436 @@
+# Deployment guide
+
+This guide walks through deploying Dunder alongside an existing `lnd` node, either with the published Docker image or directly from source under `systemd`.
+
+Dunder holds a macaroon for an `lnd` node with funds in it and a SQLite database recording who is owed a channel. Follow the isolation, file-permission, reverse-proxy, and backup steps carefully.
+
+## What you need
+
+- **lnd v0.21 or later** (tested against `v0.21.8-beta`), running on the **same host** as Dunder. Keeping Dunder and `lnd` on the same host keeps their clocks in step (wallet signatures are accepted within ±30 seconds) and avoids silent network drops on the HTLC interceptor stream (see [docs/design.md](design.md)).
+- **Confirmed on-chain funds in lnd's `default` wallet account across several UTXOs.** Channel opens spend only confirmed coins (`min_confs = 1`, `spend_unconfirmed = false`), so change from one channel open cannot fund the next until it confirms. Dunder also requires confirmed balance above `lnd`'s anchor reserve plus 10,000 sat per uncommitted or in-flight channel open.
+- **A domain name with HTTPS** terminated by a reverse proxy (Caddy, nginx, etc.). Dunder itself serves plain HTTP and refuses every `/admin/api/` request that did not arrive over HTTPS through a trusted proxy.
+
+## 1. Configure lnd
+
+### `lnd.conf` settings
+
+Dunder checks what it can at startup and refuses to start with a clear error if a required setting is missing.
+
+**Required:**
+
+- `store-final-htlc-resolutions=true` — checked at startup (`GetInfo.store_final_htlc_resolutions`); without it, Dunder cannot confirm via `LookupHtlcResolution` that every payment part is final before opening a channel.
+- `protocol.option-scid-alias=true` and `protocol.zero-conf=true` — required when `channel.zeroConf` is `true`; checked at startup (feature bits 46/47 and 50/51).
+- `protocol.simple-taproot-chans=true` — required when `channel.taproot` is `true`; checked at startup (staging feature bits 180/181). If `channel.taproot` is `false`, leave anchor channels enabled (do **not** set `protocol.no-anchors=true`; Dunder checks feature bits 22/23).
+
+**Leave off:**
+
+- `gc-canceled-invoices-on-startup` and `gc-canceled-invoices-on-the-fly` — Dunder reads cancelled invoices from `lnd` to confirm the payer was refunded before marking a request `cancelled`.
+- `requireinterceptor` — with this enabled, `lnd` stalls or fails every forward whenever Dunder is stopped, including payments to wallets' channels; without it, `lnd` forwards normally while Dunder is down.
+
+**Other lnd notes:**
+
+- Leave `max-commit-fee-rate-anchors` at its default (`10` sat/vB). If you raise it, raise `receive.extraChannelCapacitySat` as well (`281` sat per sat/vB plus `2,000` sat; see [docs/design.md](design.md)).
+- If Dunder connects to `lnd` over a Docker bridge IP or container hostname rather than `127.0.0.1`, ensure `lnd`'s `rpclisten` listens on that interface and `tlsextraip` / `tlsextradomain` includes the host in `lnd.grpcAddress` (then regenerate `tls.cert` if you change TLS SANs). Dunder verifies `lnd`'s TLS certificate strictly against `lnd.tlsCertPath` and `lnd.grpcAddress`.
+
+### Bake a restricted macaroon
+
+Never give Dunder `admin.macaroon`. Bake a restricted macaroon containing only the 19 RPC URIs listed in [deploy/lnd-macaroon-permissions.txt](../deploy/lnd-macaroon-permissions.txt) (the same file verified by the end-to-end test suite). Because every entry is a single RPC URI rather than a broad `entity:action` pair, `lnd` refuses calls Dunder never makes, including `SendCoins`, `SendPaymentV2`, and `CloseChannel`.
+
+```sh
+lncli bakemacaroon --save_to=/path/to/dunder.macaroon \
+  $(grep -Ev '^[[:space:]]*(#|$)' deploy/lnd-macaroon-permissions.txt)
+```
+
+(`uri:/routerrpc.Router/HtlcInterceptor` is only used when `nodePolicy.rejectPublicToPublicForwards` is `true`, and may be omitted if you keep that policy disabled.)
+
+Treat `dunder.macaroon` as a secret: anyone who holds it can settle hold invoices and open channels with pushed amounts from your node. Store it readable only by the Dunder user:
+
+- **Without Docker (`systemd`):** `/etc/dunder/dunder.macaroon`, owned by `root:dunder`, mode `0440`.
+- **With Docker:** a host file owned by `65532:65532` (mode `0400`) or `root:65532` (mode `0440`), bind-mounted read-only (`:ro`) into the container.
+
+## 2. Write the configuration file
+
+Start from [config.example.json](../config.example.json). Every section is summarised in [README.md](../README.md#configuration); Dunder validates the whole file at startup and rejects unknown keys so typos cannot go unnoticed.
+
+**Settings you must set for your node:**
+
+- `listenAddr`: bind to `127.0.0.1:8080` when running behind a reverse proxy on the same host, or `0.0.0.0:8080` inside a private Docker network (never publish port `8080` directly to the internet).
+- `publicDomain`: canonical public HTTPS URL, e.g. `"https://dunder.example.com"` (lower-case, no trailing slash, no explicit `:443`). With an `http://` URL, Dunder logs a warning and disables `/admin/api/`.
+- `databasePath`: path to the SQLite file (e.g. `"/var/lib/dunder/dunder.db"`). Relative paths resolve against the config file's directory.
+- `lnd.grpcAddress`, `lnd.tlsCertPath`, `lnd.macaroonPath`, `lnd.publicNodeAddress`: how Dunder connects to `lnd` and the `host:port` advertised to wallets in `/api/v1/info`.
+- `limits.trustedProxies`: IP address(es) or CIDR(s) of your reverse proxy (e.g. `["127.0.0.1"]` for a local proxy, or `["172.30.0.2"]` with [deploy/compose.yaml](../deploy/compose.yaml)).
+- `dashboard` (optional): set `"dashboard": { "dir": "/usr/share/dunder/dashboard" }` to serve the web dashboard at `/admin/`. Omit it to disable the static dashboard.
+
+**Settings that guard funds (review before going live):**
+
+- `channel.openingEnabled`: master on/off switch for accepting requests, settling payments, and opening channels. The admin dashboard's runtime pause switch can pause channel opening, but can never turn it on when `channel.openingEnabled` is `false`.
+- `onChainFee.maxFeeSat`, `onChainFee.maxFeeRateSatPerVbyte` (at least `2`; channel opens use `lnd`'s estimate plus 1 sat/vB), and `onChainFee.userFeePercent` (`0`–`100`).
+- `receive`: `enabled`, `maxPaymentSat`, `minPaymentFeeMultiplier` (at least `2`), and `extraChannelCapacitySat` (at least `10000` sat). `maxPaymentSat + extraChannelCapacitySat` must stay within `[20000, 16777215]` sat.
+- `purchase`: `enabled`, `minChannelCapacitySat` (at least `20000`), `maxChannelCapacitySat` (at most `16777215`), `baseFeeSat`, and `feeRatePpm`. The numbers in `config.example.json` are placeholders; set your own pricing before enabling `purchase`.
+- `invoice`: `expirySecs`, `finalCltvDelta`, `maxHoldSecs`, and `minHtlcExpiryBlocks` (at least `19`; `lnd` auto-cancels held HTLCs 18 blocks before expiry).
+- `limits`: `maxUnpaidRequestsPerPubkey`, `signedRequestsPerPubkeyPerMinute`, and `requestsPerIpPerMinute`.
+- `nodePolicy.rejectPublicToPublicForwards`: whether to register the HTLC interceptor that rejects forwards between two public channels.
+
+## 3. Reverse proxy
+
+**Dunder's HTTP port must not be reachable from the network except through your reverse proxy.**
+
+- With [deploy/compose.yaml](../deploy/compose.yaml), Dunder publishes no host ports and is reachable only by Caddy over the private `internal` Docker network.
+- With `docker run` or `systemd` on the host, bind `listenAddr` to `127.0.0.1:8080` so nothing outside the machine can connect directly to Dunder.
+
+What Dunder requires from the reverse proxy (see [docs/admin-api.md](admin-api.md#reverse-proxy-requirement)):
+
+1. **Terminate HTTPS** for `publicDomain` and forward requests to Dunder over plain HTTP.
+2. **Set `X-Forwarded-Proto: https` itself** on every HTTPS request and never pass through a client-supplied value. Every `/admin/api/` request (including `GET /admin/api/login` from admin Lightning wallets) is refused with `403 HTTPS_REQUIRED` unless the direct TCP peer is in `limits.trustedProxies` and sends a single `X-Forwarded-Proto: https` header.
+3. **Set `X-Forwarded-For`** with the client's IP address. When the direct TCP peer is in `limits.trustedProxies`, Dunder inspects `X-Forwarded-For` from right to left and rate-limits by the rightmost entry that is not itself a trusted proxy (IPv6 bucketed by `/64`).
+
+What breaks if proxy settings are wrong:
+
+- **Proxy IP missing from `limits.trustedProxies`**: every `/admin/api/` request fails with `403 HTTPS_REQUIRED`; Dunder ignores `X-Forwarded-For` and rate-limits all traffic under the proxy's own IP; and Dunder's 16-concurrent-connections-per-peer limit applies to the proxy itself.
+- **`X-Forwarded-Proto` missing, duplicated, or not `https`**: every `/admin/api/` request fails with `403 HTTPS_REQUIRED`.
+- **`X-Forwarded-For` missing or malformed from a trusted proxy**: Dunder falls back to the proxy's own IP, putting all users in one rate-limit bucket.
+
+### Caddy example
+
+Caddy automatically obtains TLS certificates, sets `X-Forwarded-Proto` and `X-Forwarded-For`, and strips untrusted client-supplied `X-Forwarded-*` headers by default (do not configure Caddy's `trusted_proxies` unless another proxy sits in front of Caddy).
+
+For [deploy/compose.yaml](../deploy/compose.yaml) (proxy to container `dunder:8080`):
+
+```caddyfile
+dunder.example.com {
+    reverse_proxy dunder:8080
+}
+```
+
+For a host-local Dunder bound to `127.0.0.1:8080` (with `"trustedProxies": ["127.0.0.1"]` in `config.json`):
+
+```caddyfile
+dunder.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+### nginx example
+
+For a host-local Dunder bound to `127.0.0.1:8080` (with `"trustedProxies": ["127.0.0.1"]` in `config.json`). Setting `X-Forwarded-Proto` to `$scheme` and `X-Forwarded-For` to `$remote_addr` replaces any headers sent by the client:
+
+```nginx
+server {
+    listen 80;
+    listen [::]:80;
+    server_name dunder.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name dunder.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/dunder.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/dunder.example.com/privkey.pem;
+
+    # Dunder rejects request bodies larger than 16 KiB with 413.
+    client_max_body_size 32k;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+
+        # Dunder's overall HTTP request timeout is 45 s.
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 15s;
+    }
+}
+```
+
+## 4. Running with Docker
+
+Published images are pushed to the GitHub Container Registry at `ghcr.io/<owner>/<repository>` (replace `<owner>/<repository>` with the repository path, in lower case). The image runs as fixed non-root user `65532:65532` on Debian 13 distroless with no shell, and includes the built admin dashboard at `/usr/share/dunder/dashboard` (owned by `root:root`, not writable by `65532`).
+
+**Always pin a release version tag (`vX.Y.Z`) or full image digest (`@sha256:...`).** Never run `edge` (unreleased `master` builds) or `latest` (a moving tag) in production: a moving tag can upgrade unexpectedly on recreate and makes rollbacks ambiguous.
+
+### Passing lnd's files to the container
+
+Never mount `lnd`'s entire data directory or `admin.macaroon` into Dunder. Copy only `tls.cert` (public) and bake `dunder.macaroon` into a dedicated config directory readable by UID `65532`:
+
+```sh
+install -d -m 0700 ./dunder-config
+cp /path/to/lnd/tls.cert ./dunder-config/tls.cert
+(umask 077 && lncli bakemacaroon --save_to=./dunder-config/dunder.macaroon \
+  $(grep -Ev '^[[:space:]]*(#|$)' deploy/lnd-macaroon-permissions.txt))
+cp config.example.json ./dunder-config/config.json
+# Edit ./dunder-config/config.json (see section 2)
+
+chown 65532:65532 ./dunder-config/config.json ./dunder-config/dunder.macaroon ./dunder-config/tls.cert
+chmod 0400 ./dunder-config/config.json ./dunder-config/dunder.macaroon
+chmod 0444 ./dunder-config/tls.cert
+```
+
+### Option A: Docker Compose behind Caddy
+
+[deploy/compose.yaml](../deploy/compose.yaml) runs Dunder and Caddy together on a private bridge network (`172.30.0.0/24`) with Dunder publishing no host ports:
+
+1. Copy [deploy/compose.yaml](../deploy/compose.yaml) to your deployment directory and replace the `dunder` image placeholder with a pinned release tag or digest.
+2. Put your domain in `./Caddyfile` (see the Caddy example above).
+3. In `./dunder-config/config.json`, set:
+   - `"listenAddr": "0.0.0.0:8080"`
+   - `"databasePath": "/var/lib/dunder/dunder.db"`
+   - `"dashboard": { "dir": "/usr/share/dunder/dashboard" }`
+   - `"limits": { "trustedProxies": ["172.30.0.2"] }` (Caddy's static IP in `deploy/compose.yaml`)
+   - `"lnd.grpcAddress"`: `"host.docker.internal:10009"` if `lnd` runs on the host and listens on the Docker bridge IP, or `"<lnd-service>:10009"` if you attach `dunder` to `lnd`'s Docker network.
+4. Start the stack:
+
+```sh
+docker compose up -d
+```
+
+### Option B: `docker run` behind an existing host reverse proxy
+
+If you already run Caddy or nginx on the host and `lnd` listens on the Docker bridge IP (or replace `-p 127.0.0.1:8080:8080` and `--add-host` with `--network host` and `"listenAddr": "127.0.0.1:8080"` to reach host `127.0.0.1:10009` directly without changing `lnd`'s TLS SANs):
+
+```sh
+docker volume create dunder-data
+
+docker run -d \
+  --name dunder \
+  --restart unless-stopped \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  --tmpfs /tmp:noexec,nosuid,size=16m \
+  --stop-timeout 15 \
+  -p 127.0.0.1:8080:8080 \
+  --add-host host.docker.internal:host-gateway \
+  -v dunder-data:/var/lib/dunder \
+  -v "$PWD/dunder-config/config.json:/etc/dunder/config.json:ro" \
+  -v "$PWD/dunder-config/tls.cert:/etc/dunder/tls.cert:ro" \
+  -v "$PWD/dunder-config/dunder.macaroon:/etc/dunder/dunder.macaroon:ro" \
+  ghcr.io/<owner>/<repository>:vX.Y.Z
+```
+
+What each mount does:
+
+- `dunder-data:/var/lib/dunder` — persistent writable volume holding `dunder.db`, its SQLite WAL sidecars (`-wal`, `-shm`), and `dunder.db.lock`. The image pre-creates `/var/lib/dunder` as `65532:65532` mode `0700`, so Docker initializes a fresh named volume with those permissions.
+- `/etc/dunder/config.json:ro` — Dunder's configuration file, read-only.
+- `/etc/dunder/tls.cert:ro` — `lnd`'s TLS certificate, read-only.
+- `/etc/dunder/dunder.macaroon:ro` — Dunder's restricted macaroon, read-only.
+
+### Admins, logs, stopping, and upgrading (Docker)
+
+**Managing admins** (safe while Dunder is running; Dunder must have started once to initialize the database):
+
+```sh
+# With docker run:
+docker exec dunder /usr/local/bin/dunder --config /etc/dunder/config.json admin add <66-hex-pubkey> "<name>"
+docker exec dunder /usr/local/bin/dunder --config /etc/dunder/config.json admin list
+docker exec dunder /usr/local/bin/dunder --config /etc/dunder/config.json admin remove <66-hex-pubkey>
+
+# With Docker Compose:
+docker compose exec dunder /usr/local/bin/dunder --config /etc/dunder/config.json admin add <66-hex-pubkey> "<name>"
+docker compose exec dunder /usr/local/bin/dunder --config /etc/dunder/config.json admin list
+```
+
+**Logs:** Dunder writes structured logs to stderr:
+
+```sh
+docker logs -f dunder
+# or
+docker compose logs -f dunder
+```
+
+**Stopping:** `docker stop dunder` (or `docker compose stop dunder`) sends `SIGTERM` directly to `/usr/local/bin/dunder` (PID 1). Dunder handles `SIGTERM`, drains active HTTP connections (up to 10 seconds), stops its background workers, closes the database cleanly, and exits with code `0`.
+
+**Upgrading:**
+
+1. Back up the database (see [The database](#6-the-database)).
+2. Pull the new pinned release tag or digest (`docker pull ghcr.io/<owner>/<repository>:vX.Y.Z`).
+3. Update the tag in `deploy/compose.yaml` (or your `docker run` command) and recreate the container (`docker compose up -d`, or `docker stop dunder && docker rm dunder` followed by `docker run ...` using the same `dunder-data` volume).
+4. Check `docker logs dunder` to confirm clean startup.
+
+## 5. Running without Docker
+
+### Build from source
+
+Install Rust matching [rust-toolchain.toml](../rust-toolchain.toml), `pkg-config`, and OpenSSL development headers (on Debian/Ubuntu: `apt-get install pkg-config libssl-dev`; `lnd_grpc_rust` bundles `protoc` and `rusqlite` bundles SQLite). To build the admin dashboard, also install Bun at the version in [dashboard/.bun-version](../dashboard/.bun-version).
+
+```sh
+# 1. Build the Rust binary
+cargo build --release --locked --bin dunder
+
+# 2. Build the admin dashboard (optional)
+cd dashboard
+test "$(bun --version)" = "$(cat .bun-version)"
+bun install --frozen-lockfile --ignore-scripts
+bun run build
+cd ..
+```
+
+### System user, directories, and permissions
+
+Create a dedicated system account with no login shell:
+
+```sh
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin dunder
+```
+
+Install the binary, read-only dashboard assets, config, and macaroon:
+
+```sh
+# Binary (root-owned, executable by all)
+sudo install -D -o root -g root -m 0755 target/release/dunder /usr/local/bin/dunder
+
+# Dashboard static files (root-owned, NOT writable by `dunder`)
+sudo rm -rf /usr/share/dunder/dashboard
+sudo install -d -o root -g root -m 0755 /usr/share/dunder/dashboard
+sudo cp -r dashboard/dist/. /usr/share/dunder/dashboard/
+sudo chown -R root:root /usr/share/dunder/dashboard
+sudo find /usr/share/dunder/dashboard -type d -exec chmod 0755 {} +
+sudo find /usr/share/dunder/dashboard -type f -exec chmod 0644 {} +
+
+# Config, TLS cert, and restricted macaroon (readable only by `dunder` and `root`, not writable by `dunder`)
+sudo install -d -o root -g dunder -m 0750 /etc/dunder
+sudo install -o root -g dunder -m 0640 config.example.json /etc/dunder/config.json
+sudo install -o root -g dunder -m 0640 /path/to/lnd/tls.cert /etc/dunder/tls.cert
+(umask 077 && lncli bakemacaroon --save_to=./dunder.macaroon \
+  $(grep -Ev '^[[:space:]]*(#|$)' deploy/lnd-macaroon-permissions.txt))
+sudo install -o root -g dunder -m 0440 ./dunder.macaroon /etc/dunder/dunder.macaroon
+rm -f ./dunder.macaroon
+
+# Database directory (owned exclusively by `dunder`, mode 0700; also enforced by systemd StateDirectory)
+sudo install -d -o dunder -g dunder -m 0700 /var/lib/dunder
+```
+
+Edit `/etc/dunder/config.json` (set `listenAddr` to `"127.0.0.1:8080"`, `databasePath` to `"/var/lib/dunder/dunder.db"`, `lnd.tlsCertPath` to `"/etc/dunder/tls.cert"`, `lnd.macaroonPath` to `"/etc/dunder/dunder.macaroon"`, `limits.trustedProxies` to `["127.0.0.1"]`, and optionally `"dashboard": { "dir": "/usr/share/dunder/dashboard" }`).
+
+Keep `/usr/share/dunder/dashboard` writable only by `root` (never `dunder`): whoever can modify files in that directory controls the code executed in an admin's browser with the admin's session.
+
+### Install and start the systemd unit
+
+[deploy/dunder.service](../deploy/dunder.service) runs Dunder as `dunder:dunder` with `ProtectSystem=strict`, `StateDirectory=dunder` (`0700`), `UMask=0077`, `NoNewPrivileges=yes`, empty capabilities, `MemoryDenyWriteExecute=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, and `TimeoutStopSec=15s`.
+
+```sh
+sudo install -o root -g root -m 0644 deploy/dunder.service /etc/systemd/system/dunder.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now dunder
+sudo systemctl status dunder
+```
+
+### Admins, logs, stopping, and upgrading (systemd)
+
+**Managing admins** (safe while Dunder is running; Dunder must have started once first):
+
+```sh
+sudo -u dunder /usr/local/bin/dunder --config /etc/dunder/config.json admin add <66-hex-pubkey> "<name>"
+sudo -u dunder /usr/local/bin/dunder --config /etc/dunder/config.json admin list
+sudo -u dunder /usr/local/bin/dunder --config /etc/dunder/config.json admin remove <66-hex-pubkey>
+```
+
+**Logs:**
+
+```sh
+sudo journalctl -u dunder -f
+```
+
+**Stopping:**
+
+```sh
+sudo systemctl stop dunder
+```
+
+**Upgrading:**
+
+1. Back up `/var/lib/dunder/dunder.db` (see [The database](#6-the-database)).
+2. Build the new binary and dashboard from the release tag (`cargo build --release --locked --bin dunder` and `bun run build`).
+3. Install the new binary and dashboard files with the ownership and permissions above.
+4. Restart Dunder (`sudo systemctl restart dunder`). Because Dunder loads dashboard static files into memory once at startup, a restart is required for dashboard updates as well.
+
+## 6. The database
+
+`/var/lib/dunder/dunder.db` is the single record of:
+
+- every channel request and its state (`registered`, `settling`, `settled`, `opened`, `cancelled`, `review`, `refunded`), including who is owed a channel and hold-invoice preimages;
+- every payment part's finality (`request_htlc`);
+- every channel open attempt and its channel baselines (`channel_open_attempt`);
+- admin accounts, SHA-256-hashed sessions, the append-only `admin_action` audit log, and the persisted runtime channel-opening pause switch (`runtime_setting`).
+
+Dunder creates and enforces mode `0600` on `dunder.db`, `dunder.db-wal`, `dunder.db-shm`, and `dunder.db.lock`. Only one Dunder process may use a database at a time (enforced by a file lock on `dunder.db.lock`).
+
+### Backing up while Dunder runs
+
+Dunder runs SQLite in WAL mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;`). **A plain file copy (`cp dunder.db ...`) while Dunder is running is not a valid backup**: it can capture a torn, corrupt file and miss committed transactions still in `dunder.db-wal`.
+
+Use SQLite's Online Backup API instead, and keep backup files mode `0600` (they contain hold-invoice preimages):
+
+```sh
+# Create a private backup directory once (without Docker):
+sudo install -d -o dunder -g dunder -m 0700 /var/backups/dunder
+
+# Online backup while Dunder is running:
+sudo -u dunder sh -c 'umask 077 && sqlite3 /var/lib/dunder/dunder.db ".backup /var/backups/dunder/dunder-$(date -u +%Y%m%dT%H%M%SZ).db"'
+```
+
+If you prefer a file copy (for example when using a Docker volume without `sqlite3` inside the distroless container), **stop Dunder first** so SQLite checkpoints the WAL and closes the database cleanly, copy the volume contents, and start Dunder again. (If you run `sqlite3` from the host against a bind-mounted or volume-backed database path while Dunder is running, ensure `sqlite3` runs on the same host and filesystem as the container so SQLite's POSIX locks coordinate properly.)
+
+### What restoring an old backup means
+
+Restoring an older copy of `dunder.db` rolls Dunder's memory back to an earlier point while `lnd` and the Bitcoin chain have moved on:
+
+- Requests settled after the backup are missing (Dunder will no longer know it owes those wallets a channel).
+- Channels opened or open attempts sent after the backup are missing or still shown as `settled` / `reserved` — restarting Dunder with channel opening enabled could attempt to open a second channel for a request that was already paid out, or fail to recognise a channel from an attempt whose baseline was lost.
+- Manual refunds and runtime pause changes recorded after the backup are lost.
+
+[docs/design.md](design.md) does not define an automated post-restore reconciliation procedure. If you ever have to restore an older backup, keep `"openingEnabled": false` in `config.json` (and do not resume channel opening) until you have manually compared `lnd`'s invoices and channels against the restored database.
+
+## 7. Checking it works
+
+### Startup logs
+
+A healthy startup prints lines matching:
+
+```text
+INFO  dunder loaded admin dashboard from /usr/share/dunder/dashboard (3 files, ... bytes)
+INFO  dunder opening database at /var/lib/dunder/dunder.db
+INFO  dunder connecting to lnd at ...
+INFO  dunder connected to lnd pubkey=02... alias="..." version=0.21.8-beta ... synced_to_chain=true ...
+INFO  dunder verified lnd store-final-htlc-resolutions=true
+INFO  dunder verified lnd channel features (zero_conf=... taproot=... opening_enabled=true config_opening_enabled=true runtime_paused=false)
+INFO  dunder HTTP server listening on ...
+INFO  dunder starting node policy HTLC interceptor (rejecting public-to-public forwards)
+```
+
+### External HTTP checks
+
+From outside the host, query the public wallet endpoints through your reverse proxy:
+
+```sh
+curl -fsS https://dunder.example.com/api/v1/info
+curl -fsS https://dunder.example.com/api/v1/service-status
+```
+
+Both should return `200 OK` with `"status":"OK"`, your node's identity pubkey and URI, and the expected product availability and fee quotes. Also verify from an external machine that connecting directly to port `8080` on your host's public IP is refused or dropped.
+
+### Signing in to the dashboard
+
+1. Open `https://dunder.example.com/admin/` in a browser.
+2. Scan the LNURL-auth QR code with your admin Lightning wallet. Because no admin exists yet, Dunder refuses the login and logs your wallet's linking public key at `info` level (`Public key 02... is not an admin.`).
+3. Add that 66-hex public key with `admin add <pubkey> "<name>"` (via `docker exec` / `docker compose exec` or `sudo -u dunder /usr/local/bin/dunder ...`).
+4. Reload the login page and scan the new QR code to sign in. Confirm that the overview page loads node status and request counts (if the reverse proxy's `X-Forwarded-Proto: https` or `limits.trustedProxies` is misconfigured, `/admin/api/` calls will return `403 HTTPS_REQUIRED`).
+
+## 8. Cutover from the original Dunder
+
+This Rust rewrite is **not** a drop-in replacement for [hsjoberg/dunder-lsp](https://github.com/hsjoberg/dunder-lsp):
+
+- **New database schema:** Dunder uses a new SQLite schema and does **not** read or migrate the original TypeScript Dunder's database.
+- **New wallet API:** all wallet endpoints moved under `/api/v1/` and require signed requests (see [docs/api.md](api.md)); the old signature format was dropped.
+
+Before switching traffic from an original Dunder instance to this version:
+
+1. **Ship the Blixt Wallet update** supporting the `/api/v1/` wallet API.
+2. **Drain the original instance:** disable new channel sales on the original instance and pay out (or otherwise settle) every channel owed in the original database so zero debt remains there.
+3. **Deploy this Dunder** with a fresh database and restricted macaroon, verify startup logs and admin login, and then switch your reverse proxy and domain to it.
