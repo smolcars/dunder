@@ -120,13 +120,14 @@ impl ChannelOpeningSwitch {
 
     /// Takes the gate that keeps a settle and a change of the pause flag apart.
     ///
-    /// The payment worker holds it from before it reads a preimage until it has started
-    /// its settle call to lnd; it does not hold it while it waits for lnd's answer. A
-    /// change of the pause flag holds it across its commit. So a pause either commits
-    /// before the preimage is read, and that read then returns nothing, or it commits
-    /// after the call was started: no settle call is started once a pause has committed,
-    /// and a pause never waits for lnd. The guard is owned so that the database job can
-    /// keep it when the request that started the job goes away.
+    /// The payment worker holds it from before it reads a preimage until it has begun
+    /// its settle call to lnd; it does not hold it while the gRPC client connects or
+    /// while lnd answers. A change of the pause flag holds it across its commit. So a
+    /// pause either commits before the preimage is read, and that read then returns
+    /// nothing, or it commits after the call was begun: no settle is begun once a pause
+    /// has committed, and a pause never waits for lnd. A call begun just before a pause
+    /// can still reach lnd after the pause has answered. The guard is owned so that the
+    /// database job can keep it when the request that started the job goes away.
     pub async fn lock_settle_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.settle_gate).lock_owned().await
     }

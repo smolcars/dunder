@@ -1209,9 +1209,9 @@ async fn settle_if_settling(
 /// gate across its commit. The read returns nothing unless the row is `settling` and the
 /// stored pause flag is off, so a pause that committed first stops the settle here: the
 /// request stays `settling`, and the next pass sees the switch off and cancels the held
-/// payment. A pause that commits later finds the call already started; such a call cannot
-/// be taken back, and the gate is not held while lnd answers, so a pause never waits for
-/// lnd.
+/// payment. A pause that commits later finds the call already begun. Such a call is not
+/// taken back and can reach lnd after the pause has answered: the gate is not held while
+/// the gRPC client connects or lnd answers, so that a pause never waits for lnd.
 pub(crate) async fn settle_unless_paused<F, Fut>(
     db: &Db,
     opening_switch: &ChannelOpeningSwitch,
@@ -1229,7 +1229,8 @@ where
     let Some(preimage) = db.get_settling_preimage(request_id).await? else {
         return Ok(());
     };
-    // Start the call under the gate: its first poll hands the request to the gRPC client.
+    // Begin the call under the gate. With a connection in place the first poll hands the
+    // request to it; without one, the client connects first and sends afterwards.
     let mut call = pin!(send(preimage));
     let first_poll = poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
     drop(settle_gate);

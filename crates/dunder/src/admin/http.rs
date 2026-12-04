@@ -2048,9 +2048,9 @@ struct ChannelOpeningResponse {
 ///
 /// The settle gate is held across the commit (see
 /// [`crate::ChannelOpeningSwitch::lock_settle_gate`]): the payment worker holds it while it
-/// reads a preimage and starts its settle call, so no settle call is started once a pause
-/// has committed. The worker does not hold it while lnd answers, so the wait here is
-/// short. The guard moves into the database job, which keeps it until the write has
+/// reads a preimage and begins its settle call, so no settle is begun once a pause has
+/// committed. The worker does not hold it while the gRPC client connects or lnd answers,
+/// so the wait here is short, and a call begun just before can still reach lnd afterwards. The guard moves into the database job, which keeps it until the write has
 /// committed or been refused even if this request goes away meanwhile.
 async fn set_channel_opening(
     db: &crate::db::Db,
@@ -3182,11 +3182,11 @@ mod tests {
         );
     }
 
-    /// A pause and the start of a settle call exclude each other: no settle call is started
-    /// once a pause has committed, whichever of the two comes first, and a pause does not
-    /// wait for lnd to answer a call that was started before it.
+    /// A pause and the beginning of a settle exclude each other: no settle is begun once a
+    /// pause has committed, whichever of the two comes first, and a pause does not wait
+    /// for lnd to answer a call that was begun before it.
     #[tokio::test]
-    async fn no_settle_call_starts_after_a_pause_and_a_pause_never_waits_for_lnd() {
+    async fn no_settle_is_begun_after_a_pause_and_a_pause_never_waits_for_lnd() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use crate::ChannelOpeningSwitch;
