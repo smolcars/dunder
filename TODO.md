@@ -91,7 +91,7 @@ This is where funds move. Port the original's logic with care.
 
 - [x] Static dashboard serving from memory at startup (`dashboard.dir`, strict path/extension/symlink/size checks, CSP and security headers, per-IP rate limiting)
 - [x] `GET /admin/api/node` endpoint (lnd `GetInfo` + `default`-account `WalletBalance`, cached with `SingleFlightCache`)
-- [x] SolidJS 2 and Vite dashboard project (`dashboard/`), minimal pinned packages (`npm ci --ignore-scripts`), hand-written LNURL-auth QR encoder, login view, shell, overview page (warnings, requests by state, node status and on-chain balance), and idle-safe auto-refresh
+- [x] SolidJS 2 and Vite dashboard project (`dashboard/`), minimal pinned packages (`bun install --frozen-lockfile --ignore-scripts`), hand-written LNURL-auth QR encoder, login view, shell, overview page (warnings, requests by state, node status and on-chain balance), and idle-safe auto-refresh
 - [x] CI workflow for the dashboard (`.github/workflows/dashboard.yml`), run only when its files change
 
 ### M7b. Lists, detail views, actions, charts, and admin management

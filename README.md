@@ -55,7 +55,7 @@ Dunder is in development and has not been released.
 - **lnd** v0.21 or later, set up as described in [Setting up lnd](#setting-up-lnd). Dunder is tested against v0.21.8.
 - **A reverse proxy** that terminates TLS. Dunder itself serves plain HTTP.
 - **Docker**, only if you want to run the end-to-end tests.
-- **Node.js** 24 (see [dashboard/.nvmrc](dashboard/.nvmrc)), only if you want to build the admin dashboard.
+- **Bun** (the version in [dashboard/.bun-version](dashboard/.bun-version)), only if you want to build the admin dashboard. Node.js and npm are not needed.
 
 SQLite is built in; there is no database server to install.
 
@@ -156,8 +156,8 @@ To build the web dashboard and serve it from Dunder at `/admin/`:
 
 ```sh
 cd dashboard
-npm ci --ignore-scripts
-npm run build
+bun install --frozen-lockfile --ignore-scripts
+bun run build
 ```
 
 Then add `"dashboard": { "dir": "./dashboard/dist" }` (or the absolute path to `dist`) to `config.json` and start Dunder. The example config leaves it out, so Dunder runs without the dashboard until you add it. Dunder loads the directory into memory once at startup; restart Dunder after rebuilding the dashboard.
@@ -174,10 +174,10 @@ cargo test                                    # unit tests
 cargo test -p dunder-e2e                      # end-to-end tests, needs Docker
 
 # Dashboard (in dashboard/)
-npm ci --ignore-scripts                       # install pinned packages
-npm run typecheck                             # TypeScript type check
-npm test                                      # unit tests (Node 24 built-in runner)
-npm run build                                 # production static build
+bun install --frozen-lockfile --ignore-scripts  # install pinned packages
+bun run typecheck                             # TypeScript type check
+bun test                                      # unit tests
+bun run build                                 # production static build
 ```
 
 The end-to-end tests start real `bitcoind` and `lnd` nodes in Docker and run whole sales against them, including attempts to get paid twice or to get a channel without paying.

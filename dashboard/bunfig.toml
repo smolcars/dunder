@@ -1,0 +1,3 @@
+# Run package binaries (vite, tsc) on Bun itself, so building the dashboard needs no Node.js.
+[run]
+bun = true
