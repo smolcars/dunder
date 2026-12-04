@@ -44,7 +44,7 @@ Every `POST` endpoint requires a request signed with the wallet's Lightning node
 }
 ```
 
-Unknown fields and duplicate JSON keys are rejected at every level (outer body, inner `message`, and `data`).
+The outer body, the inner `message` and `data` must each be a JSON object; an array or any other value is rejected. Unknown fields and duplicate JSON keys are rejected at every level.
 
 ### Inner `message` JSON
 

@@ -116,6 +116,9 @@ CREATE TABLE channel_open_attempt (
 
     CHECK (state != 'opened' OR (channel_point IS NOT NULL AND length(trim(channel_point)) > 0)),
     CHECK (state = 'opened' OR channel_point IS NULL),
+    -- An attempt whose result is unknown says why. With the rule that a set failure_kind
+    -- never changes, a cancelled attempt without one was never sent to lnd.
+    CHECK (state != 'unknown' OR failure_kind IS NOT NULL),
     FOREIGN KEY (request_id, pubkey, capacity_sat, push_sat)
         REFERENCES channel_request (id, pubkey, capacity_sat, push_sat)
 ) STRICT;

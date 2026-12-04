@@ -2799,10 +2799,38 @@ mod tests {
 
             // While the attempt is reserved, sent, or unknown, request cannot move to refunded or review.
             for active_state in ["reserved", "sent", "unknown"] {
+                // An unknown attempt must say why (table CHECK).
+                if active_state == "unknown" {
+                    assert!(
+                        conn.execute(
+                            "UPDATE channel_open_attempt SET state = 'unknown' WHERE id = ?1",
+                            params![active_attempt.id],
+                        )
+                        .is_err()
+                    );
+                }
                 conn.execute(
-                    "UPDATE channel_open_attempt SET state = ?1 WHERE id = ?2",
+                    "UPDATE channel_open_attempt
+                     SET state = ?1,
+                         failure_kind = CASE WHEN ?1 = 'unknown' THEN 'ambiguous' END
+                     WHERE id = ?2",
                     params![active_state, active_attempt.id],
                 )?;
+                // The refund record itself is refused, so the state change has nothing to
+                // stand on.
+                let refund_err = conn
+                    .execute(
+                        "INSERT INTO admin_action (
+                            admin_pubkey, admin_name, action, request_id, amount_msat, note, created_at
+                         ) VALUES (?1, 'Test Admin', 'refund_request', ?2, 0, 'test', 1700000200)",
+                        params![sample_pubkey('e'), settled_id],
+                    )
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    refund_err.contains("open attempt is active or opened"),
+                    "attempt {active_state}: {refund_err}"
+                );
                 let plain = TransitionDetails {
                     now: 1_700_000_200,
                     ..Default::default()
