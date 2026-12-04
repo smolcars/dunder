@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 
 use crate::hex;
 use crate::rate_limit::{FixedWindowLimiter, RateLimitExceeded, ReplayCache, ReplayError};
+use crate::time;
 
 /// Maximum UTF-8 byte length of the signed `message` JSON string (4 KiB).
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024;
@@ -119,6 +120,7 @@ pub struct ParsedSignedRequest<T> {
     pub message: String,
     pub signature: String,
     pub pubkey: String,
+    pub timestamp: i64,
     pub data: T,
 }
 
@@ -129,16 +131,31 @@ pub struct VerifiedSignedRequest<T> {
     pub data: T,
 }
 
+/// Returns true if `timestamp` is not earlier than `process_started_at_secs` and is within
+/// ±[`MAX_TIMESTAMP_SKEW_SECS`] of `now_secs`.
+pub fn is_timestamp_acceptable(
+    timestamp: i64,
+    now_secs: i64,
+    process_started_at_secs: i64,
+) -> bool {
+    if timestamp < process_started_at_secs {
+        return false;
+    }
+    (i128::from(now_secs) - i128::from(timestamp)).abs() <= i128::from(MAX_TIMESTAMP_SKEW_SECS)
+}
+
 /// Parses and validates a signed request body before any lnd call (steps 1-3):
 ///
 /// 1. Outer shape, unknown/duplicate fields, `message`/`signature` sizes, 66-hex `pubkey`.
-/// 2. Inner message `endpoint`, `domain` (lower-case), `timestamp` (±30 s), `nonce` (16..=128 printable ASCII).
+/// 2. Inner message `endpoint`, `domain` (lower-case), `timestamp` (±30 s and not before
+///    `process_started_at_secs`), `nonce` (16..=128 printable ASCII).
 /// 3. Endpoint `data` deserialization (with `deny_unknown_fields` and duplicate-key rejection).
 pub fn parse_signed_request<T: DeserializeOwned>(
     body: &[u8],
     expected_endpoint: &str,
     expected_domain: &str,
     now_secs: i64,
+    process_started_at_secs: i64,
 ) -> Result<ParsedSignedRequest<T>, SignedRequestError> {
     // 1. Shape and sizes.
     let raw_body: RawSignedBody =
@@ -170,8 +187,7 @@ pub fn parse_signed_request<T: DeserializeOwned>(
     if header.domain.to_ascii_lowercase() != expected_domain {
         return Err(SignedRequestError::InvalidDomain);
     }
-    let skew = (i128::from(now_secs) - i128::from(header.timestamp)).abs();
-    if skew > i128::from(MAX_TIMESTAMP_SKEW_SECS) {
+    if !is_timestamp_acceptable(header.timestamp, now_secs, process_started_at_secs) {
         return Err(SignedRequestError::TimestampOutOfRange);
     }
     if header.nonce.len() < MIN_NONCE_LEN
@@ -189,6 +205,7 @@ pub fn parse_signed_request<T: DeserializeOwned>(
         message: raw_body.message,
         signature: raw_body.signature,
         pubkey: raw_body.pubkey,
+        timestamp: header.timestamp,
         data: parsed_msg.data,
     })
 }
@@ -206,29 +223,95 @@ pub fn replay_digest(pubkey: &str, message: &str) -> [u8; 32] {
 /// (steps 4b, 5, and 6):
 ///
 /// 4b. The recovered pubkey must equal the claimed `pubkey` (lnd's `valid` flag is ignored).
-/// 5. Atomically checks and inserts the replay digest (`sha256(pubkey || 0x00 || message)`).
-/// 6. Enforces the per-pubkey rate limit.
+/// 5. Enforces freshness and the per-pubkey rate limit before touching the replay table, so
+///    a rate-limited wallet cannot consume replay slots.
+/// 6. Atomically re-checks freshness against current wall-clock time and inserts the replay
+///    digest (`sha256(pubkey || 0x00 || message)`) until `timestamp + 30 s + margin`.
 pub fn complete_verification<T>(
     parsed: ParsedSignedRequest<T>,
     recovered_pubkey: &str,
     replay_cache: &ReplayCache,
     pubkey_limiter: &FixedWindowLimiter<String>,
-    now: Instant,
+    process_started_at_secs: i64,
 ) -> Result<VerifiedSignedRequest<T>, SignedRequestError> {
     if recovered_pubkey.is_empty() || recovered_pubkey != parsed.pubkey {
         return Err(SignedRequestError::SignatureMismatch);
     }
 
+    // Reject stale or pre-start timestamps before consuming pubkey rate-limit quota.
+    if !is_timestamp_acceptable(
+        parsed.timestamp,
+        time::unix_now_secs(),
+        process_started_at_secs,
+    ) {
+        return Err(SignedRequestError::TimestampOutOfRange);
+    }
+
+    // Enforce the per-pubkey limit before storing the digest so one key can hold at most
+    // its per-minute limit of live digests.
+    pubkey_limiter
+        .check_at(parsed.pubkey.clone(), Instant::now())
+        .map_err(SignedRequestError::PubkeyRateLimited)?;
+
     let digest = replay_digest(&parsed.pubkey, &parsed.message);
-    match replay_cache.check_and_insert_at(digest, now) {
+    match replay_cache.consume_now(
+        digest,
+        parsed.timestamp,
+        MAX_TIMESTAMP_SKEW_SECS,
+        process_started_at_secs,
+    ) {
         Ok(()) => {}
+        Err(ReplayError::TimestampOutOfRange) => {
+            return Err(SignedRequestError::TimestampOutOfRange);
+        }
         Err(ReplayError::Replayed) => return Err(SignedRequestError::Replayed),
         Err(ReplayError::TableFull) => return Err(SignedRequestError::ReplayCacheFull),
     }
 
+    Ok(VerifiedSignedRequest {
+        pubkey: parsed.pubkey,
+        data: parsed.data,
+    })
+}
+
+/// Deterministic variant of [`complete_verification`] taking explicit clocks for tests.
+#[cfg(test)]
+pub fn complete_verification_at<T>(
+    parsed: ParsedSignedRequest<T>,
+    recovered_pubkey: &str,
+    replay_cache: &ReplayCache,
+    pubkey_limiter: &FixedWindowLimiter<String>,
+    now_instant: Instant,
+    now_secs: i64,
+    process_started_at_secs: i64,
+) -> Result<VerifiedSignedRequest<T>, SignedRequestError> {
+    if recovered_pubkey.is_empty() || recovered_pubkey != parsed.pubkey {
+        return Err(SignedRequestError::SignatureMismatch);
+    }
+
+    if !is_timestamp_acceptable(parsed.timestamp, now_secs, process_started_at_secs) {
+        return Err(SignedRequestError::TimestampOutOfRange);
+    }
+
     pubkey_limiter
-        .check_at(parsed.pubkey.clone(), now)
+        .check_at(parsed.pubkey.clone(), now_instant)
         .map_err(SignedRequestError::PubkeyRateLimited)?;
+
+    let digest = replay_digest(&parsed.pubkey, &parsed.message);
+    match replay_cache.consume_at(
+        digest,
+        parsed.timestamp,
+        MAX_TIMESTAMP_SKEW_SECS,
+        process_started_at_secs,
+        now_secs,
+    ) {
+        Ok(()) => {}
+        Err(ReplayError::TimestampOutOfRange) => {
+            return Err(SignedRequestError::TimestampOutOfRange);
+        }
+        Err(ReplayError::Replayed) => return Err(SignedRequestError::Replayed),
+        Err(ReplayError::TableFull) => return Err(SignedRequestError::ReplayCacheFull),
+    }
 
     Ok(VerifiedSignedRequest {
         pubkey: parsed.pubkey,
@@ -247,6 +330,7 @@ mod tests {
     const TEST_DOMAIN: &str = "dunder.example.com";
     const TEST_ENDPOINT: &str = "/api/v1/register";
     const NOW: i64 = 1_731_628_800;
+    const STARTED_AT: i64 = NOW - 100;
 
     fn sample_pubkey() -> String {
         format!("02{}", "a".repeat(64))
@@ -287,9 +371,16 @@ mod tests {
         for ts in [NOW - 30, NOW, NOW + 30] {
             let msg = make_message(TEST_ENDPOINT, "Dunder.Example.COM", ts, "0123456789abcdef");
             let body = make_body(&msg, "zbase32signature", &pk);
-            let parsed =
-                parse_signed_request::<TestData>(&body, TEST_ENDPOINT, TEST_DOMAIN, NOW).unwrap();
+            let parsed = parse_signed_request::<TestData>(
+                &body,
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW,
+                STARTED_AT,
+            )
+            .unwrap();
             assert_eq!(parsed.pubkey, pk);
+            assert_eq!(parsed.timestamp, ts);
             assert_eq!(parsed.data.amount_sat, 100_000);
         }
     }
@@ -305,7 +396,13 @@ mod tests {
             &pk,
         );
         assert_eq!(
-            parse_signed_request::<TestData>(&wrong_ep, TEST_ENDPOINT, TEST_DOMAIN, NOW),
+            parse_signed_request::<TestData>(
+                &wrong_ep,
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW,
+                STARTED_AT
+            ),
             Err(SignedRequestError::InvalidEndpoint)
         );
 
@@ -315,7 +412,13 @@ mod tests {
             &pk,
         );
         assert_eq!(
-            parse_signed_request::<TestData>(&wrong_domain, TEST_ENDPOINT, TEST_DOMAIN, NOW),
+            parse_signed_request::<TestData>(
+                &wrong_domain,
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW,
+                STARTED_AT
+            ),
             Err(SignedRequestError::InvalidDomain)
         );
 
@@ -327,7 +430,13 @@ mod tests {
                 &pk,
             );
             assert_eq!(
-                parse_signed_request::<TestData>(&stale, TEST_ENDPOINT, TEST_DOMAIN, NOW),
+                parse_signed_request::<TestData>(
+                    &stale,
+                    TEST_ENDPOINT,
+                    TEST_DOMAIN,
+                    NOW,
+                    STARTED_AT
+                ),
                 Err(SignedRequestError::TimestampOutOfRange)
             );
         }
@@ -340,7 +449,13 @@ mod tests {
                 &pk,
             );
             assert_eq!(
-                parse_signed_request::<TestData>(&body, TEST_ENDPOINT, TEST_DOMAIN, NOW),
+                parse_signed_request::<TestData>(
+                    &body,
+                    TEST_ENDPOINT,
+                    TEST_DOMAIN,
+                    NOW,
+                    STARTED_AT
+                ),
                 Err(SignedRequestError::InvalidNonce)
             );
         }
@@ -363,7 +478,8 @@ mod tests {
                 outer_extra.as_bytes(),
                 TEST_ENDPOINT,
                 TEST_DOMAIN,
-                NOW
+                NOW,
+                STARTED_AT,
             ),
             Err(SignedRequestError::MalformedBody)
         );
@@ -383,7 +499,8 @@ mod tests {
                 &make_body(&inner_extra, "sig", &pk),
                 TEST_ENDPOINT,
                 TEST_DOMAIN,
-                NOW
+                NOW,
+                STARTED_AT,
             ),
             Err(SignedRequestError::MalformedMessage)
         );
@@ -402,7 +519,8 @@ mod tests {
                 &make_body(&data_extra, "sig", &pk),
                 TEST_ENDPOINT,
                 TEST_DOMAIN,
-                NOW
+                NOW,
+                STARTED_AT,
             ),
             Err(SignedRequestError::InvalidData)
         );
@@ -414,7 +532,13 @@ mod tests {
             r#"{{"message":{escaped_msg},"signature":"sig","pubkey":"{pk}","pubkey":"{pk}"}}"#
         );
         assert_eq!(
-            parse_signed_request::<TestData>(dup_outer.as_bytes(), TEST_ENDPOINT, TEST_DOMAIN, NOW),
+            parse_signed_request::<TestData>(
+                dup_outer.as_bytes(),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW,
+                STARTED_AT,
+            ),
             Err(SignedRequestError::MalformedBody)
         );
 
@@ -427,7 +551,8 @@ mod tests {
                 &make_body(&dup_inner, "sig", &pk),
                 TEST_ENDPOINT,
                 TEST_DOMAIN,
-                NOW
+                NOW,
+                STARTED_AT,
             ),
             Err(SignedRequestError::MalformedMessage)
         );
@@ -441,7 +566,8 @@ mod tests {
                 &make_body(&dup_data, "sig", &pk),
                 TEST_ENDPOINT,
                 TEST_DOMAIN,
-                NOW
+                NOW,
+                STARTED_AT,
             ),
             Err(SignedRequestError::InvalidData)
         );
@@ -453,7 +579,8 @@ mod tests {
                 &make_body(&dup_opt_data, "sig", &pk),
                 TEST_ENDPOINT,
                 TEST_DOMAIN,
-                NOW
+                NOW,
+                STARTED_AT,
             ),
             Err(SignedRequestError::InvalidData)
         );
@@ -465,7 +592,8 @@ mod tests {
                 &make_body(&big_msg, "sig", &pk),
                 TEST_ENDPOINT,
                 TEST_DOMAIN,
-                NOW
+                NOW,
+                STARTED_AT,
             ),
             Err(SignedRequestError::MessageSize)
         );
@@ -477,7 +605,8 @@ mod tests {
                 &make_body(&valid_msg, "sig", &upper_pk),
                 TEST_ENDPOINT,
                 TEST_DOMAIN,
-                NOW
+                NOW,
+                STARTED_AT,
             ),
             Err(SignedRequestError::InvalidPubkey)
         );
@@ -487,7 +616,7 @@ mod tests {
     fn rejects_mismatched_recovered_pubkey_replay_and_full_replay_table() {
         let pk = sample_pubkey();
         let other_pk = format!("03{}", "b".repeat(64));
-        let replay = ReplayCache::new(Duration::from_secs(62), 1);
+        let replay = ReplayCache::new(1);
         let limiter = FixedWindowLimiter::new(30, Duration::from_secs(60), 100);
         let t0 = Instant::now();
 
@@ -497,22 +626,42 @@ mod tests {
             TEST_ENDPOINT,
             TEST_DOMAIN,
             NOW,
+            STARTED_AT,
         )
         .unwrap();
 
         // Recovered pubkey differs from claimed pubkey -> rejected (and NOT recorded in replay table).
         assert_eq!(
-            complete_verification(parsed1.clone(), &other_pk, &replay, &limiter, t0),
+            complete_verification_at(
+                parsed1.clone(),
+                &other_pk,
+                &replay,
+                &limiter,
+                t0,
+                NOW,
+                STARTED_AT
+            ),
             Err(SignedRequestError::SignatureMismatch)
         );
+        assert_eq!(replay.len(), 0);
 
         // Matching pubkey succeeds once.
-        let verified = complete_verification(parsed1.clone(), &pk, &replay, &limiter, t0).unwrap();
+        let verified =
+            complete_verification_at(parsed1.clone(), &pk, &replay, &limiter, t0, NOW, STARTED_AT)
+                .unwrap();
         assert_eq!(verified.pubkey, pk);
 
         // Exact same message replayed -> rejected.
         assert_eq!(
-            complete_verification(parsed1, &pk, &replay, &limiter, t0 + Duration::from_secs(1)),
+            complete_verification_at(
+                parsed1,
+                &pk,
+                &replay,
+                &limiter,
+                t0 + Duration::from_secs(1),
+                NOW + 1,
+                STARTED_AT,
+            ),
             Err(SignedRequestError::Replayed)
         );
 
@@ -523,11 +672,175 @@ mod tests {
             TEST_ENDPOINT,
             TEST_DOMAIN,
             NOW,
+            STARTED_AT,
         )
         .unwrap();
         assert_eq!(
-            complete_verification(parsed2, &pk, &replay, &limiter, t0 + Duration::from_secs(2)),
+            complete_verification_at(
+                parsed2,
+                &pk,
+                &replay,
+                &limiter,
+                t0 + Duration::from_secs(2),
+                NOW + 2,
+                STARTED_AT,
+            ),
             Err(SignedRequestError::ReplayCacheFull)
         );
+    }
+
+    #[test]
+    fn rejects_message_that_became_stale_before_consume() {
+        let pk = sample_pubkey();
+        let replay = ReplayCache::new(10);
+        let limiter = FixedWindowLimiter::new(30, Duration::from_secs(60), 100);
+        let t0 = Instant::now();
+
+        let msg = make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "nonce-slow-lnd-001");
+        // Fresh when parsed at NOW.
+        let parsed = parse_signed_request::<TestData>(
+            &make_body(&msg, "sig", &pk),
+            TEST_ENDPOINT,
+            TEST_DOMAIN,
+            NOW,
+            STARTED_AT,
+        )
+        .unwrap();
+
+        // By the time VerifyMessage returns (NOW + 31), the message is stale and must be refused
+        // without consuming a replay slot.
+        assert_eq!(
+            complete_verification_at(
+                parsed,
+                &pk,
+                &replay,
+                &limiter,
+                t0 + Duration::from_secs(31),
+                NOW + 31,
+                STARTED_AT,
+            ),
+            Err(SignedRequestError::TimestampOutOfRange)
+        );
+        assert_eq!(replay.len(), 0);
+    }
+
+    #[test]
+    fn rejects_message_dated_before_process_start() {
+        let pk = sample_pubkey();
+        let replay = ReplayCache::new(10);
+        let limiter = FixedWindowLimiter::new(30, Duration::from_secs(60), 100);
+        let t0 = Instant::now();
+
+        // Within ±30 s of NOW, but 1 s before the process started.
+        let process_started = NOW - 5;
+        let pre_start_ts = process_started - 1;
+        let msg = make_message(
+            TEST_ENDPOINT,
+            TEST_DOMAIN,
+            pre_start_ts,
+            "nonce-pre-start-01",
+        );
+        let body = make_body(&msg, "sig", &pk);
+
+        assert_eq!(
+            parse_signed_request::<TestData>(
+                &body,
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW,
+                process_started
+            ),
+            Err(SignedRequestError::TimestampOutOfRange)
+        );
+
+        // Even if parsed under an earlier start time, complete_verification also refuses it.
+        let parsed =
+            parse_signed_request::<TestData>(&body, TEST_ENDPOINT, TEST_DOMAIN, NOW, pre_start_ts)
+                .unwrap();
+        assert_eq!(
+            complete_verification_at(parsed, &pk, &replay, &limiter, t0, NOW, process_started),
+            Err(SignedRequestError::TimestampOutOfRange)
+        );
+        assert_eq!(replay.len(), 0);
+
+        // Exactly at process_started is accepted.
+        let at_start_msg = make_message(
+            TEST_ENDPOINT,
+            TEST_DOMAIN,
+            process_started,
+            "nonce-at-start-001",
+        );
+        assert!(
+            parse_signed_request::<TestData>(
+                &make_body(&at_start_msg, "sig", &pk),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW,
+                process_started,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn pubkey_rate_limit_rejection_leaves_replay_table_unchanged() {
+        let pk = sample_pubkey();
+        let replay = ReplayCache::new(10);
+        let limiter = FixedWindowLimiter::new(1, Duration::from_secs(60), 100);
+        let t0 = Instant::now();
+
+        let msg1 = make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "nonce-rate-limit-1");
+        let parsed1 = parse_signed_request::<TestData>(
+            &make_body(&msg1, "sig1", &pk),
+            TEST_ENDPOINT,
+            TEST_DOMAIN,
+            NOW,
+            STARTED_AT,
+        )
+        .unwrap();
+        assert!(
+            complete_verification_at(parsed1, &pk, &replay, &limiter, t0, NOW, STARTED_AT).is_ok()
+        );
+        assert_eq!(replay.len(), 1);
+
+        // Second request hits the per-pubkey limit (1/min) and must not insert into replay_cache.
+        let msg2 = make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "nonce-rate-limit-2");
+        let parsed2 = parse_signed_request::<TestData>(
+            &make_body(&msg2, "sig2", &pk),
+            TEST_ENDPOINT,
+            TEST_DOMAIN,
+            NOW,
+            STARTED_AT,
+        )
+        .unwrap();
+        assert!(matches!(
+            complete_verification_at(
+                parsed2.clone(),
+                &pk,
+                &replay,
+                &limiter,
+                t0 + Duration::from_secs(1),
+                NOW + 1,
+                STARTED_AT,
+            ),
+            Err(SignedRequestError::PubkeyRateLimited(_))
+        ));
+        assert_eq!(replay.len(), 1);
+
+        // Using a fresh limiter confirms msg2's digest was never stored in replay_cache.
+        let fresh_limiter = FixedWindowLimiter::new(10, Duration::from_secs(60), 100);
+        assert!(
+            complete_verification_at(
+                parsed2,
+                &pk,
+                &replay,
+                &fresh_limiter,
+                t0 + Duration::from_secs(2),
+                NOW + 2,
+                STARTED_AT,
+            )
+            .is_ok()
+        );
+        assert_eq!(replay.len(), 2);
     }
 }

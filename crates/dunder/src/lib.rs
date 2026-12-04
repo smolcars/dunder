@@ -147,6 +147,7 @@ impl App {
         log::info!("HTTP server listening on {listen_addr}");
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let started_at_secs = time::unix_now_secs();
         let server_db = db.clone();
         let server_lnd = lnd.clone();
         let server_node_info = node_info.clone();
@@ -157,6 +158,7 @@ impl App {
                 server_node_info,
                 server_db,
                 server_lnd,
+                started_at_secs,
                 shutdown_rx,
             )
             .await;

@@ -3,18 +3,32 @@ use std::hash::Hash;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::time;
+
 /// Maximum number of tracked keys in an in-memory IP or pubkey rate-limit table.
-pub const MAX_RATE_LIMIT_ENTRIES: usize = 100_000;
+///
+/// Rough upper bound when completely full: ~50-65 MiB for the IP limiter
+/// (`ClientKey` + `WindowEntry`) and ~130-160 MiB for the pubkey limiter
+/// (66-byte heap `String` + `WindowEntry`).
+pub const MAX_RATE_LIMIT_ENTRIES: usize = 1_000_000;
 
 /// Fixed rate-limit window duration (60 seconds).
 pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
 /// Maximum number of digests kept in the signed-request replay table.
-pub const MAX_REPLAY_ENTRIES: usize = 100_000;
+///
+/// Rough upper bound when completely full: ~50-65 MiB (32-byte digest + 8-byte
+/// expiry timestamp plus hash-table overhead). Together with the two rate-limit
+/// tables, worst-case memory is bounded to roughly ~250-300 MiB.
+pub const MAX_REPLAY_ENTRIES: usize = 1_000_000;
 
-/// Retention duration for a consumed signed-request digest:
-/// 30 s ahead + 30 s behind + 2 s rounding margin = 62 s.
-pub const REPLAY_RETENTION: Duration = Duration::from_secs(62);
+/// Safety margin kept past `timestamp + MAX_TIMESTAMP_SKEW_SECS` so a digest
+/// never expires while its message could still pass the freshness check.
+pub const REPLAY_EXPIRY_MARGIN_SECS: i64 = 2;
+
+/// Worst-case retention duration in seconds for a message dated 30 s ahead
+/// (`30 + 30 + 2`), used for `Retry-After` when the replay table is full.
+pub const REPLAY_RETRY_AFTER_SECS: u64 = 62;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimitExceeded {
@@ -97,58 +111,126 @@ impl<K: Eq + Hash> FixedWindowLimiter<K> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayError {
+    TimestampOutOfRange,
     Replayed,
     TableFull,
 }
 
-/// Bounded in-memory replay cache with atomic check-and-insert.
+/// Bounded in-memory replay cache with atomic freshness check and digest insertion.
 ///
-/// When full after dropping expired entries, fails closed by refusing the
-/// request and never clears unexpired digests.
+/// Each digest is retained until `message_timestamp + max_skew_secs + REPLAY_EXPIRY_MARGIN_SECS`
+/// (in Unix seconds, matching the timestamp freshness clock), so a digest can never expire
+/// while its signed message is still acceptable. When full after dropping expired entries,
+/// fails closed by refusing the request and never clears unexpired digests.
 pub struct ReplayCache {
-    retention: Duration,
     max_entries: usize,
-    entries: Mutex<HashMap<[u8; 32], Instant>>,
+    entries: Mutex<HashMap<[u8; 32], i64>>,
 }
 
 impl ReplayCache {
-    pub fn new(retention: Duration, max_entries: usize) -> Self {
+    pub fn new(max_entries: usize) -> Self {
         Self {
-            retention,
             max_entries,
             entries: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Atomically checks whether `digest` was already consumed and records it if not.
-    pub fn check_and_insert(&self, digest: [u8; 32]) -> Result<(), ReplayError> {
-        self.check_and_insert_at(digest, Instant::now())
-    }
-
-    pub fn check_and_insert_at(&self, digest: [u8; 32], now: Instant) -> Result<(), ReplayError> {
+    /// Acquires the cache lock, reads the current Unix time, verifies timestamp freshness
+    /// and process-start bound, and atomically records `digest`.
+    pub fn consume_now(
+        &self,
+        digest: [u8; 32],
+        message_timestamp_secs: i64,
+        max_skew_secs: i64,
+        min_timestamp_secs: i64,
+    ) -> Result<(), ReplayError> {
         let mut map = self.entries.lock().unwrap_or_else(|poisoned| {
             log::warn!("recovering from poisoned replay-cache mutex");
             poisoned.into_inner()
         });
-
-        if let Some(&expires_at) = map.get(&digest) {
-            if expires_at > now {
-                return Err(ReplayError::Replayed);
-            }
-            map.insert(digest, now + self.retention);
-            return Ok(());
-        }
-
-        if map.len() >= self.max_entries {
-            map.retain(|_, &mut expires_at| expires_at > now);
-            if map.len() >= self.max_entries {
-                return Err(ReplayError::TableFull);
-            }
-        }
-
-        map.insert(digest, now + self.retention);
-        Ok(())
+        let now_secs = time::unix_now_secs();
+        consume_locked(
+            &mut map,
+            self.max_entries,
+            digest,
+            message_timestamp_secs,
+            max_skew_secs,
+            min_timestamp_secs,
+            now_secs,
+        )
     }
+
+    /// Deterministic variant of [`Self::consume_now`] for callers supplying `now_secs`.
+    pub fn consume_at(
+        &self,
+        digest: [u8; 32],
+        message_timestamp_secs: i64,
+        max_skew_secs: i64,
+        min_timestamp_secs: i64,
+        now_secs: i64,
+    ) -> Result<(), ReplayError> {
+        let mut map = self.entries.lock().unwrap_or_else(|poisoned| {
+            log::warn!("recovering from poisoned replay-cache mutex");
+            poisoned.into_inner()
+        });
+        consume_locked(
+            &mut map,
+            self.max_entries,
+            digest,
+            message_timestamp_secs,
+            max_skew_secs,
+            min_timestamp_secs,
+            now_secs,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+fn consume_locked(
+    map: &mut HashMap<[u8; 32], i64>,
+    max_entries: usize,
+    digest: [u8; 32],
+    message_timestamp_secs: i64,
+    max_skew_secs: i64,
+    min_timestamp_secs: i64,
+    now_secs: i64,
+) -> Result<(), ReplayError> {
+    if message_timestamp_secs < min_timestamp_secs {
+        return Err(ReplayError::TimestampOutOfRange);
+    }
+    let skew = (i128::from(now_secs) - i128::from(message_timestamp_secs)).abs();
+    if skew > i128::from(max_skew_secs) {
+        return Err(ReplayError::TimestampOutOfRange);
+    }
+
+    let expires_at_secs = message_timestamp_secs
+        .saturating_add(max_skew_secs)
+        .saturating_add(REPLAY_EXPIRY_MARGIN_SECS);
+
+    if let Some(&existing_expires_at) = map.get(&digest) {
+        if existing_expires_at > now_secs {
+            return Err(ReplayError::Replayed);
+        }
+        map.insert(digest, expires_at_secs);
+        return Ok(());
+    }
+
+    if map.len() >= max_entries {
+        map.retain(|_, &mut exp| exp > now_secs);
+        if map.len() >= max_entries {
+            return Err(ReplayError::TableFull);
+        }
+    }
+
+    map.insert(digest, expires_at_secs);
+    Ok(())
 }
 
 fn ceil_secs(dur: Duration) -> u64 {
@@ -189,35 +271,42 @@ mod tests {
 
     #[test]
     fn replay_cache_rejects_duplicates_and_fails_closed_when_full() {
-        let cache = ReplayCache::new(Duration::from_secs(62), 2);
-        let t0 = Instant::now();
+        let cache = ReplayCache::new(2);
+        let t0: i64 = 1_731_628_800;
+        let min_ts: i64 = t0 - 100;
+        let skew: i64 = 30;
         let d1 = [1u8; 32];
         let d2 = [2u8; 32];
         let d3 = [3u8; 32];
 
-        assert_eq!(cache.check_and_insert_at(d1, t0), Ok(()));
+        // d1 has timestamp t0 -> retained until t0 + 32.
+        assert_eq!(cache.consume_at(d1, t0, skew, min_ts, t0), Ok(()));
         assert_eq!(
-            cache.check_and_insert_at(d1, t0 + Duration::from_secs(1)),
+            cache.consume_at(d1, t0, skew, min_ts, t0 + 1),
             Err(ReplayError::Replayed)
         );
-        assert_eq!(
-            cache.check_and_insert_at(d2, t0 + Duration::from_secs(1)),
-            Ok(())
-        );
+        // d2 has timestamp t0 + 30 -> retained until t0 + 62.
+        assert_eq!(cache.consume_at(d2, t0 + 30, skew, min_ts, t0 + 1), Ok(()));
         // Full of active digests: fail closed, and never drop d1/d2.
         assert_eq!(
-            cache.check_and_insert_at(d3, t0 + Duration::from_secs(2)),
+            cache.consume_at(d3, t0 + 2, skew, min_ts, t0 + 2),
             Err(ReplayError::TableFull)
         );
+        // At t0 + 30 (last acceptable second for d1), d1 is still rejected as Replayed.
         assert_eq!(
-            cache.check_and_insert_at(d1, t0 + Duration::from_secs(61)),
+            cache.consume_at(d1, t0, skew, min_ts, t0 + 30),
             Err(ReplayError::Replayed)
         );
-
-        // After 62 s, d1 expires and d3 can be inserted.
+        // At t0 + 31, d1 is stale (outside skew window) -> TimestampOutOfRange.
         assert_eq!(
-            cache.check_and_insert_at(d3, t0 + Duration::from_secs(62)),
-            Ok(())
+            cache.consume_at(d1, t0, skew, min_ts, t0 + 31),
+            Err(ReplayError::TimestampOutOfRange)
+        );
+        // At t0 + 32, d1 has expired from the table and d3 can be inserted; d2 is still live.
+        assert_eq!(cache.consume_at(d3, t0 + 32, skew, min_ts, t0 + 32), Ok(()));
+        assert_eq!(
+            cache.consume_at(d2, t0 + 30, skew, min_ts, t0 + 60),
+            Err(ReplayError::Replayed)
         );
     }
 }

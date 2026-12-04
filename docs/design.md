@@ -150,7 +150,7 @@ Dunder's lnd macaroon also gets smaller: `CloseChannel` and `BumpForceCloseFee` 
 
 - **Channel-open safety.** The open is reserved in the database, marked as sent, then sent to lnd. Each channel carries a memo naming its attempt. An open whose result is unknown is never retried blind: Dunder looks for the memo and compares the peer's channels against a baseline taken before the open, and only releases the attempt after lnd's own funding timeout has passed.
 - **Guards before an open.** Kill switch, on-chain fee ceiling, on-chain balance minus lnd's anchor reserve, no other pending channel to the same peer, backoff after failures, one active attempt per wallet.
-- **Signed wallet requests.** The signed message covers the endpoint, Dunder's domain, a timestamp (accepted within 30 seconds) and a nonce (accepted once).
+- **Signed wallet requests.** The signed message covers the endpoint, Dunder's domain, a timestamp (accepted within 30 seconds and not earlier than process start) and a nonce (accepted once). Because the replay table lives in memory, a message dated in the future (a wallet clock that runs ahead) and used in the seconds before a restart could be used once more after it; the result is one more unpaid request for the same wallet, bounded by the unpaid-request cap.
 - **Rate limits.** Per wallet pubkey, per client IP (behind a trusted proxy), and a cap on unpaid requests per wallet.
 - **Admin dashboard.** Login with LNURL-auth, lists of requests and open attempts, a warning for owed payouts.
 

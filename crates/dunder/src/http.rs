@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -30,7 +30,7 @@ use crate::lnd::{HoldInvoiceParams, Lnd, LndError, NodeInfo};
 use crate::preimage::Preimage;
 use crate::rate_limit::{
     FixedWindowLimiter, MAX_RATE_LIMIT_ENTRIES, MAX_REPLAY_ENTRIES, RATE_LIMIT_WINDOW,
-    REPLAY_RETENTION, ReplayCache,
+    REPLAY_RETRY_AFTER_SECS, ReplayCache,
 };
 use crate::signed_request::{self, SignedRequestError, VerifiedSignedRequest};
 use crate::time;
@@ -94,6 +94,7 @@ struct CachedError;
 struct HttpState {
     config: Config,
     expected_domain: String,
+    started_at_secs: i64,
     node_info: NodeInfo,
     db: Db,
     lnd: Lnd,
@@ -114,6 +115,7 @@ pub async fn serve(
     node_info: NodeInfo,
     db: Db,
     lnd: Lnd,
+    started_at_secs: i64,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     let expected_domain = config.public_domain_host().unwrap_or_default();
@@ -134,12 +136,13 @@ pub async fn serve(
             RATE_LIMIT_WINDOW,
             MAX_RATE_LIMIT_ENTRIES,
         ),
-        replay_cache: ReplayCache::new(REPLAY_RETENTION, MAX_REPLAY_ENTRIES),
+        replay_cache: ReplayCache::new(MAX_REPLAY_ENTRIES),
         info_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL),
         service_status_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL),
         estimate_fee_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL),
         config,
         expected_domain,
+        started_at_secs,
         node_info,
         db,
         lnd,
@@ -816,6 +819,7 @@ where
         endpoint,
         &state.expected_domain,
         time::unix_now_secs(),
+        state.started_at_secs,
     )
     .map_err(signed_request_error_response)?;
 
@@ -858,7 +862,7 @@ where
         &verified.pubkey,
         &state.replay_cache,
         &state.pubkey_limiter,
-        Instant::now(),
+        state.started_at_secs,
     )
     .map_err(signed_request_error_response)
 }
@@ -1280,7 +1284,7 @@ fn signed_request_error_response(err: SignedRequestError) -> Response<Full<Bytes
             StatusCode::SERVICE_UNAVAILABLE,
             "SERVICE_UNAVAILABLE",
             "Server is temporarily busy. Please try again shortly.",
-            Some(REPLAY_RETENTION.as_secs()),
+            Some(REPLAY_RETRY_AFTER_SECS),
         ),
         SignedRequestError::PubkeyRateLimited(exceeded) => error_response(
             StatusCode::TOO_MANY_REQUESTS,

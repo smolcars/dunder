@@ -16,9 +16,9 @@ All wallet endpoints live under `/api/v1/`.
 | Max request body size | 16 KiB (`413` if larger) |
 | Max signed `message` size | 4 KiB |
 | Max `signature` size | 1 KiB |
-| Signed timestamp skew | ±30 seconds from server time |
+| Signed timestamp skew | ±30 seconds from server time, and not earlier than process start |
 | Signed `nonce` length | 16 to 128 printable ASCII characters (`0x20`–`0x7E`) |
-| Replay protection window | 62 seconds per `(pubkey, message)` |
+| Replay protection window | Until `timestamp + 32` seconds per `(pubkey, message)` |
 | Max `description` length (`/register`) | 200 UTF-8 bytes |
 | Per-IP rate limit | Configured `limits.requestsPerIpPerMinute` per 60 s window (default 120). IPv6 is bucketed by `/64`; IPv4-mapped IPv6 counts as IPv4. Applies to every `/api/v1/` request. |
 | Per-wallet signed rate limit | Configured `limits.signedRequestsPerPubkeyPerMinute` per 60 s window (default 30) |
@@ -62,7 +62,7 @@ The `message` string is the exact UTF-8 JSON text passed to `SignMessage`:
 
 - `endpoint`: exact path being called (e.g. `"/api/v1/register"`).
 - `domain`: lower-case host (with `:port`, if any) of Dunder's configured `publicDomain`, without scheme or path.
-- `timestamp`: current Unix time in seconds (must be within ±30 seconds of Dunder's clock).
+- `timestamp`: current Unix time in seconds (must be within ±30 seconds of Dunder's clock and not earlier than when Dunder started).
 - `nonce`: fresh random string, 16 to 128 printable ASCII characters. Each `(pubkey, message)` pair is accepted only once.
 - `data`: endpoint-specific payload object.
 
@@ -268,7 +268,7 @@ All errors have the shape:
 | `400` | `INVALID_REQUEST` | Malformed JSON, missing/unknown/duplicate field, invalid query parameter, oversize signed `message`/`signature`/`description`, invalid `pubkey`, or invalid `nonce`. |
 | `400` | `INVALID_ENDPOINT` | `message.endpoint` does not match the called path. |
 | `400` | `INVALID_DOMAIN` | `message.domain` does not match Dunder's configured `publicDomain`. |
-| `400` | `TIMESTAMP_OUT_OF_RANGE` | `message.timestamp` differs from server time by more than 30 seconds. |
+| `400` | `TIMESTAMP_OUT_OF_RANGE` | `message.timestamp` differs from server time by more than 30 seconds or predates server start. |
 | `400` | `AMOUNT_OUT_OF_RANGE` | Requested `amountSat` on `/register` is below the current minimum or above `receive.maxPaymentSat`. |
 | `400` | `CAPACITY_OUT_OF_RANGE` | Requested `capacitySat` on `/purchase` is outside `[purchase.minChannelCapacitySat, purchase.maxChannelCapacitySat]`. |
 | `400` | `PEER_NOT_CONNECTED` | Wallet is not currently connected to Dunder's Lightning node as a peer. |
