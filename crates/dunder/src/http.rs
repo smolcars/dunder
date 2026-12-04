@@ -21,16 +21,14 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
-use crate::admin::{
-    self, MAX_PENDING_LOGINS, MAX_PENDING_LOGINS_PER_CLIENT, PENDING_LOGIN_TTL, PendingLoginStore,
-};
+use crate::admin::{self, LOGIN_TTL_SECS, LoginApprovalStore, MAX_LOGIN_APPROVALS};
 use crate::cache::SingleFlightCache;
 use crate::channels::{self, ChannelTimings};
 use crate::client_ip::{self, ClientKey, TrustedProxies};
 use crate::config::Config;
 use crate::db::{
-    Db, InsertRequestOutcome, NewChannelRequest, OpenAttemptState, RequestKind, RequestState,
-    WalletRequestSummary,
+    AdminOverview, Db, InsertRequestOutcome, NewChannelRequest, OpenAttemptState, RequestKind,
+    RequestState, WalletRequestSummary,
 };
 use crate::eligibility::{self, EligibilityError};
 use crate::fees::{self, ChannelTerms, FeeError, FeeEstimate};
@@ -82,6 +80,10 @@ pub const PUBLIC_CACHE_TTL: Duration = Duration::from_secs(30);
 /// failure recovers quickly while still preventing public traffic from calling a
 /// failing lnd more than once every 3 seconds per endpoint.
 pub const PUBLIC_ERROR_CACHE_TTL: Duration = Duration::from_secs(3);
+
+/// Cache TTL for `GET /admin/api/overview` counts so repeated dashboard loads do not
+/// repeatedly scan `channel_request` on the SQLite connection shared with the payment worker.
+pub const ADMIN_OVERVIEW_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// Maximum UTF-8 byte length of the optional `description` field on `/api/v1/register`.
 pub const MAX_DESCRIPTION_BYTES: usize = 200;
@@ -148,6 +150,7 @@ pub(crate) struct HttpState {
     pub(crate) config: Config,
     pub(crate) expected_domain: String,
     pub(crate) expected_origin: String,
+    pub(crate) admin_api_enabled: bool,
     /// When this process started serving, on the monotonic clock.
     started: Instant,
     node_info: NodeInfo,
@@ -157,7 +160,7 @@ pub(crate) struct HttpState {
     channel_wake: Arc<Notify>,
     payment_wake: Arc<Notify>,
     pub(crate) trusted_proxies: TrustedProxies,
-    pub(crate) pending_logins: PendingLoginStore,
+    pub(crate) login_approvals: LoginApprovalStore,
     ip_limiter: FixedWindowLimiter<ClientKey>,
     pubkey_limiter: FixedWindowLimiter<String>,
     replay_cache: ReplayCache,
@@ -165,6 +168,7 @@ pub(crate) struct HttpState {
     // `Ok` = all lnd calls succeeded (30 s TTL); `Err` = degraded by an lnd error (3 s TTL).
     service_status_cache: SingleFlightCache<(), ServiceStatusResponse, ServiceStatusResponse>,
     estimate_fee_cache: SingleFlightCache<u32, FeeEstimate, CachedError>,
+    pub(crate) admin_overview_cache: SingleFlightCache<(), AdminOverview, ()>,
 }
 
 type PeerCounts = Arc<Mutex<HashMap<ClientKey, usize>>>;
@@ -261,6 +265,7 @@ pub struct ServeConfig {
     pub channel_wake: Arc<Notify>,
     pub payment_wake: Arc<Notify>,
     pub started: Instant,
+    pub login_secret: [u8; 32],
 }
 
 /// Starts the HTTP server on `listener` and runs until `shutdown_rx` fires,
@@ -279,9 +284,17 @@ pub async fn serve(
         channel_wake,
         payment_wake,
         started,
+        login_secret,
     } = serve_cfg;
     let expected_domain = config.public_domain_host().unwrap_or_default();
     let expected_origin = config.public_origin().unwrap_or_default();
+    let admin_api_enabled = config.is_https_public_origin();
+    if !admin_api_enabled {
+        log::warn!(
+            "admin API is disabled because publicDomain ({}) does not use https",
+            config.public_domain
+        );
+    }
     let trusted_proxies = TrustedProxies::from_config(&config.limits.trusted_proxies)
         .unwrap_or_else(|err| {
             log::error!("failed to parse validated trustedProxies ({err}); trusting no proxies");
@@ -303,14 +316,12 @@ pub async fn serve(
         info_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
         service_status_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
         estimate_fee_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
-        pending_logins: PendingLoginStore::new(
-            MAX_PENDING_LOGINS,
-            MAX_PENDING_LOGINS_PER_CLIENT,
-            PENDING_LOGIN_TTL,
-        ),
+        admin_overview_cache: SingleFlightCache::new(ADMIN_OVERVIEW_CACHE_TTL, Duration::ZERO),
+        login_approvals: LoginApprovalStore::new(login_secret, MAX_LOGIN_APPROVALS, LOGIN_TTL_SECS),
         config,
         expected_domain,
         expected_origin,
+        admin_api_enabled,
         started,
         node_info,
         db,
@@ -511,7 +522,7 @@ async fn dispatch_request(
 ) -> Response<Full<Bytes>> {
     // Per-IP rate limit applies to every `/api/v1/` and `/admin/api/` request before
     // reading the body, verifying any signature, or calling lnd.
-    let client_key = if is_wallet_api || is_admin_api {
+    if is_wallet_api || is_admin_api {
         let xff_values: Vec<&[u8]> = req
             .headers()
             .get_all("x-forwarded-for")
@@ -529,15 +540,11 @@ async fn dispatch_request(
                 Some(exceeded.retry_after_secs),
             );
         }
-        Some(key)
-    } else {
-        None
-    };
+    }
 
     if is_admin_api {
-        let key = client_key.unwrap_or_else(|| ClientKey::from_ip(peer_addr.ip()));
         return Box::pin(admin::http::dispatch_admin_request(
-            &state, peer_addr, key, req, raw_path,
+            &state, peer_addr, req, raw_path,
         ))
         .await;
     }

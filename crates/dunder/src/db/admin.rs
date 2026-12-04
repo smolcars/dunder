@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
     ChannelOpenAttempt, DbError, HtlcResolution, OpenAttemptState, RequestKind, RequestState,
@@ -34,6 +34,17 @@ pub enum RemoveAdminOutcome {
     Removed,
     NotFound,
     LastAdmin,
+}
+
+/// Result of an admin write executed through [`with_authenticated_admin_tx`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminWriteOutcome<T> {
+    /// The acting session was missing, its admin was removed, or either timeout elapsed
+    /// before the write transaction began; nothing was written.
+    Unauthorized,
+    /// The session was valid at the start of the `BEGIN IMMEDIATE` transaction and the
+    /// write committed.
+    Done(T),
 }
 
 /// Authenticated admin session loaded from `admin_session JOIN admin`.
@@ -97,7 +108,9 @@ pub struct AdminRequestHtlc {
 pub struct AdminRequestDetail {
     pub request: AdminChannelRequest,
     pub htlcs: Vec<AdminRequestHtlc>,
+    pub htlcs_truncated: bool,
     pub open_attempts: Vec<ChannelOpenAttempt>,
+    pub open_attempts_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,15 +179,14 @@ pub fn list_admins(conn: &Connection, limit: usize) -> Result<Vec<Admin>, DbErro
     Ok(out)
 }
 
-/// Inserts a new admin inside `BEGIN IMMEDIATE`, returning `AlreadyExists` if `pubkey`
-/// is already present.
-pub fn insert_admin(
-    conn: &mut Connection,
+/// Inserts a new admin inside an existing `BEGIN IMMEDIATE` transaction, returning
+/// `AlreadyExists` if `pubkey` is already present.
+pub fn insert_admin_in_tx(
+    tx: &Transaction<'_>,
     pubkey: &str,
     name: &str,
     now: i64,
 ) -> Result<InsertAdminOutcome, DbError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let exists: Option<i64> = tx
         .query_row(
             "SELECT 1 FROM admin WHERE pubkey = ?1",
@@ -189,7 +201,6 @@ pub fn insert_admin(
         "INSERT INTO admin (pubkey, name, created_at) VALUES (?1, ?2, ?3)",
         params![pubkey, name, now],
     )?;
-    tx.commit()?;
     Ok(InsertAdminOutcome::Inserted(Admin {
         pubkey: pubkey.to_string(),
         name: name.to_string(),
@@ -197,16 +208,32 @@ pub fn insert_admin(
     }))
 }
 
-/// Removes `pubkey` from `admin` inside `BEGIN IMMEDIATE` (cascading to `admin_session`).
+/// Inserts a new admin inside `BEGIN IMMEDIATE`, returning `AlreadyExists` if `pubkey`
+/// is already present.
+pub fn insert_admin(
+    conn: &mut Connection,
+    pubkey: &str,
+    name: &str,
+    now: i64,
+) -> Result<InsertAdminOutcome, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let outcome = insert_admin_in_tx(&tx, pubkey, name, now)?;
+    if matches!(outcome, InsertAdminOutcome::Inserted(_)) {
+        tx.commit()?;
+    }
+    Ok(outcome)
+}
+
+/// Removes `pubkey` from `admin` inside an existing `BEGIN IMMEDIATE` transaction
+/// (cascading to `admin_session`).
 ///
 /// When `keep_at_least_one` is true, refuses with [`RemoveAdminOutcome::LastAdmin`] if
 /// deleting `pubkey` would leave zero admins.
-pub fn remove_admin(
-    conn: &mut Connection,
+pub fn remove_admin_in_tx(
+    tx: &Transaction<'_>,
     pubkey: &str,
     keep_at_least_one: bool,
 ) -> Result<RemoveAdminOutcome, DbError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let exists: Option<i64> = tx
         .query_row(
             "SELECT 1 FROM admin WHERE pubkey = ?1",
@@ -224,8 +251,81 @@ pub fn remove_admin(
         }
     }
     tx.execute("DELETE FROM admin WHERE pubkey = ?1", params![pubkey])?;
-    tx.commit()?;
     Ok(RemoveAdminOutcome::Removed)
+}
+
+/// Removes `pubkey` from `admin` inside `BEGIN IMMEDIATE` (cascading to `admin_session`).
+///
+/// When `keep_at_least_one` is true, refuses with [`RemoveAdminOutcome::LastAdmin`] if
+/// deleting `pubkey` would leave zero admins.
+pub fn remove_admin(
+    conn: &mut Connection,
+    pubkey: &str,
+    keep_at_least_one: bool,
+) -> Result<RemoveAdminOutcome, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let outcome = remove_admin_in_tx(&tx, pubkey, keep_at_least_one)?;
+    if outcome == RemoveAdminOutcome::Removed {
+        tx.commit()?;
+    }
+    Ok(outcome)
+}
+
+fn load_admin_session(
+    conn: &Connection,
+    token_hash: &str,
+) -> Result<Option<AdminSession>, DbError> {
+    conn.query_row(
+        "SELECT s.pubkey, a.name, s.created_at, s.last_seen_at, s.expires_at
+         FROM admin_session s
+         INNER JOIN admin a ON a.pubkey = s.pubkey
+         WHERE s.token_hash = ?1",
+        params![token_hash],
+        |row| {
+            Ok(AdminSession {
+                pubkey: row.get(0)?,
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+                last_seen_at: row.get(3)?,
+                expires_at: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+fn session_is_active_at(session: &AdminSession, now: i64) -> bool {
+    let idle_cutoff = now.saturating_sub(SESSION_IDLE_TIMEOUT_SECS);
+    now < session.expires_at && session.last_seen_at > idle_cutoff
+}
+
+/// Executes an admin write inside a single `BEGIN IMMEDIATE` transaction after re-verifying
+/// that `token_hash` still names an active session belonging to an existing admin within
+/// both timeouts at `now`.
+///
+/// If the session was deleted, its admin was removed, or either timeout elapsed while the
+/// request was in flight, the closure is not called, nothing is written, and
+/// [`AdminWriteOutcome::Unauthorized`] is returned.
+pub fn with_authenticated_admin_tx<T, F>(
+    conn: &mut Connection,
+    token_hash: &str,
+    now: i64,
+    write: F,
+) -> Result<AdminWriteOutcome<T>, DbError>
+where
+    F: FnOnce(&Transaction<'_>, &AdminSession) -> Result<T, DbError>,
+{
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(session) = load_admin_session(&tx, token_hash)? else {
+        return Ok(AdminWriteOutcome::Unauthorized);
+    };
+    if !session_is_active_at(&session, now) {
+        return Ok(AdminWriteOutcome::Unauthorized);
+    }
+    let result = write(&tx, &session)?;
+    tx.commit()?;
+    Ok(AdminWriteOutcome::Done(result))
 }
 
 fn delete_expired_sessions(conn: &Connection, now: i64) -> Result<(), DbError> {
@@ -282,50 +382,34 @@ pub fn create_admin_session(
 /// - The owning admin still exists (`INNER JOIN admin`).
 /// - Absolute expiry (`now < expires_at`) and idle expiry
 ///   (`now < last_seen_at + SESSION_IDLE_TIMEOUT_SECS`).
-/// - `last_seen_at` is written at most once every [`SESSION_TOUCH_INTERVAL_SECS`] seconds
-///   so reads within that window perform no database writes.
+/// - `last_seen_at` is written only when `refresh_last_seen` is true (a request proven to
+///   come from our own origin) and at most once every [`SESSION_TOUCH_INTERVAL_SECS`]
+///   seconds so reads within that window perform no database writes.
 /// - Expired session rows are swept whenever a session row is touched or an expired row is
 ///   encountered.
 pub fn authenticate_admin_session(
     conn: &mut Connection,
     token_hash: &str,
     now: i64,
+    refresh_last_seen: bool,
 ) -> Result<Option<AdminSession>, DbError> {
-    let session: Option<AdminSession> = conn
-        .query_row(
-            "SELECT s.pubkey, a.name, s.created_at, s.last_seen_at, s.expires_at
-             FROM admin_session s
-             INNER JOIN admin a ON a.pubkey = s.pubkey
-             WHERE s.token_hash = ?1",
-            params![token_hash],
-            |row| {
-                Ok(AdminSession {
-                    pubkey: row.get(0)?,
-                    name: row.get(1)?,
-                    created_at: row.get(2)?,
-                    last_seen_at: row.get(3)?,
-                    expires_at: row.get(4)?,
-                })
-            },
-        )
-        .optional()?;
-
-    let Some(mut session) = session else {
+    let Some(mut session) = load_admin_session(conn, token_hash)? else {
         return Ok(None);
     };
 
     let idle_cutoff = now.saturating_sub(SESSION_IDLE_TIMEOUT_SECS);
-    if now >= session.expires_at || session.last_seen_at <= idle_cutoff {
+    if !session_is_active_at(&session, now) {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         delete_expired_sessions(&tx, now)?;
         tx.commit()?;
         return Ok(None);
     }
 
-    if now
-        >= session
-            .last_seen_at
-            .saturating_add(SESSION_TOUCH_INTERVAL_SECS)
+    if refresh_last_seen
+        && now
+            >= session
+                .last_seen_at
+                .saturating_add(SESSION_TOUCH_INTERVAL_SECS)
     {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated = tx.execute(
@@ -553,13 +637,16 @@ pub fn get_admin_request_detail(
         return Ok(None);
     };
 
-    let htlcs = list_admin_request_htlcs(conn, request_id, max_htlcs)?;
-    let open_attempts = list_request_open_attempts(conn, request_id, max_attempts)?;
+    let (htlcs, htlcs_truncated) = list_admin_request_htlcs(conn, request_id, max_htlcs)?;
+    let (open_attempts, open_attempts_truncated) =
+        list_request_open_attempts(conn, request_id, max_attempts)?;
 
     Ok(Some(AdminRequestDetail {
         request,
         htlcs,
+        htlcs_truncated,
         open_attempts,
+        open_attempts_truncated,
     }))
 }
 
@@ -567,8 +654,8 @@ fn list_admin_request_htlcs(
     conn: &Connection,
     request_id: i64,
     limit: usize,
-) -> Result<Vec<AdminRequestHtlc>, DbError> {
-    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+) -> Result<(Vec<AdminRequestHtlc>, bool), DbError> {
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare(
         "SELECT chan_id, htlc_index, amount_msat, expiry_height, resolution, offchain
          FROM request_htlc
@@ -576,7 +663,7 @@ fn list_admin_request_htlcs(
          ORDER BY chan_id ASC, htlc_index ASC
          LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![request_id, limit_i64], |row| {
+    let rows = stmt.query_map(params![request_id, fetch_limit], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -629,15 +716,19 @@ fn list_admin_request_htlcs(
             offchain,
         });
     }
-    Ok(out)
+    let truncated = out.len() > limit;
+    if truncated {
+        out.truncate(limit);
+    }
+    Ok((out, truncated))
 }
 
 fn list_request_open_attempts(
     conn: &Connection,
     request_id: i64,
     limit: usize,
-) -> Result<Vec<ChannelOpenAttempt>, DbError> {
-    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+) -> Result<(Vec<ChannelOpenAttempt>, bool), DbError> {
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare(
         "SELECT id, request_id, pubkey, state, capacity_sat, push_sat,
                 zero_conf, taproot, baseline_open_channel_points,
@@ -648,12 +739,16 @@ fn list_request_open_attempts(
          ORDER BY created_at DESC, id DESC
          LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![request_id, limit_i64], decode_open_attempt_row)?;
+    let rows = stmt.query_map(params![request_id, fetch_limit], decode_open_attempt_row)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row??);
     }
-    Ok(out)
+    let truncated = out.len() > limit;
+    if truncated {
+        out.truncate(limit);
+    }
+    Ok((out, truncated))
 }
 
 const ADMIN_OPEN_ATTEMPT_SELECT: &str =
@@ -851,9 +946,13 @@ mod tests {
             assert_eq!(created.idle_expires_at(), t0 + SESSION_IDLE_TIMEOUT_SECS);
 
             // Within 60 s: valid, and last_seen_at is NOT written.
-            let within_min =
-                authenticate_admin_session(conn, &tok1, t0 + SESSION_TOUCH_INTERVAL_SECS - 1)?
-                    .unwrap();
+            let within_min = authenticate_admin_session(
+                conn,
+                &tok1,
+                t0 + SESSION_TOUCH_INTERVAL_SECS - 1,
+                true,
+            )?
+            .unwrap();
             assert_eq!(within_min.last_seen_at, t0);
             let stored_last_seen: i64 = conn.query_row(
                 "SELECT last_seen_at FROM admin_session WHERE token_hash = ?1",
@@ -862,9 +961,9 @@ mod tests {
             )?;
             assert_eq!(stored_last_seen, t0);
 
-            // At +60 s: valid, and last_seen_at IS updated.
+            // At +60 s: valid, and last_seen_at IS updated when refresh_last_seen = true.
             let t_touch = t0 + SESSION_TOUCH_INTERVAL_SECS;
-            let touched = authenticate_admin_session(conn, &tok1, t_touch)?.unwrap();
+            let touched = authenticate_admin_session(conn, &tok1, t_touch, true)?.unwrap();
             assert_eq!(touched.last_seen_at, t_touch);
             let stored_last_seen: i64 = conn.query_row(
                 "SELECT last_seen_at FROM admin_session WHERE token_hash = ?1",
@@ -875,13 +974,14 @@ mod tests {
 
             // At t_touch + idle_timeout - 1: still valid.
             let just_before_idle = t_touch + SESSION_IDLE_TIMEOUT_SECS - 1;
-            let still_ok = authenticate_admin_session(conn, &tok1, just_before_idle)?.unwrap();
+            let still_ok =
+                authenticate_admin_session(conn, &tok1, just_before_idle, true)?.unwrap();
             assert_eq!(still_ok.last_seen_at, just_before_idle);
 
             // At idle_timeout after last_seen_at: expired and swept from DB.
             let at_idle_expiry = just_before_idle + SESSION_IDLE_TIMEOUT_SECS;
             assert_eq!(
-                authenticate_admin_session(conn, &tok1, at_idle_expiry)?,
+                authenticate_admin_session(conn, &tok1, at_idle_expiry, true)?,
                 None
             );
             let remaining: i64 =
@@ -894,21 +994,22 @@ mod tests {
             // Keep session alive in 20-minute steps up to near_abs.
             let mut cursor_t = t0 + 1_200;
             while cursor_t <= near_abs {
-                assert!(authenticate_admin_session(conn, &tok1, cursor_t)?.is_some());
+                assert!(authenticate_admin_session(conn, &tok1, cursor_t, true)?.is_some());
                 cursor_t += 1_200;
             }
-            let just_before_abs = authenticate_admin_session(conn, &tok1, near_abs)?.unwrap();
+            let just_before_abs = authenticate_admin_session(conn, &tok1, near_abs, true)?.unwrap();
             assert_eq!(
                 just_before_abs.idle_expires_at(),
                 just_before_abs.expires_at
             );
             // At exact absolute expiry, rejected even though last_seen_at was only 10 s ago.
             assert_eq!(
-                authenticate_admin_session(conn, &tok1, t0 + SESSION_ABSOLUTE_TIMEOUT_SECS)?,
+                authenticate_admin_session(conn, &tok1, t0 + SESSION_ABSOLUTE_TIMEOUT_SECS, true,)?,
                 None
             );
 
-            // Removing an admin cascades to admin_session and rejects active sessions at once.
+            // Removing an admin cascades to admin_session and rejects active sessions at once,
+            // even if the same admin pubkey is added again afterwards.
             assert!(matches!(
                 insert_admin(conn, &other_pk, "Bob", t0)?,
                 InsertAdminOutcome::Inserted(_)
@@ -918,13 +1019,174 @@ mod tests {
                 remove_admin(conn, &other_pk, true)?,
                 RemoveAdminOutcome::Removed
             );
-            assert_eq!(authenticate_admin_session(conn, &tok2, t0 + 5)?, None);
+            assert_eq!(authenticate_admin_session(conn, &tok2, t0 + 5, true)?, None);
             let session_rows: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM admin_session WHERE pubkey = ?1",
                 params![&other_pk],
                 |r| r.get(0),
             )?;
             assert_eq!(session_rows, 0);
+            assert!(matches!(
+                insert_admin(conn, &other_pk, "Bob Re-added", t0 + 6)?,
+                InsertAdminOutcome::Inserted(_)
+            ));
+            assert_eq!(authenticate_admin_session(conn, &tok2, t0 + 7, true)?, None);
+            let session_rows_after_readd: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM admin_session WHERE pubkey = ?1",
+                params![&other_pk],
+                |r| r.get(0),
+            )?;
+            assert_eq!(session_rows_after_readd, 0);
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn non_refreshing_auth_leaves_last_seen_unchanged_until_session_idles_out() {
+        let db = Db::open_in_memory().unwrap();
+        let admin_pk = sample_pk('a');
+        let tok = sample_hash('9');
+        let t0: i64 = 1_731_628_800;
+
+        db.with_conn(|conn| {
+            assert!(matches!(
+                insert_admin(conn, &admin_pk, "Alice", t0)?,
+                InsertAdminOutcome::Inserted(_)
+            ));
+            assert!(create_admin_session(conn, &tok, &admin_pk, t0)?.is_some());
+
+            // Non-refreshing reads at +60 s, +600 s, +1200 s, and +1799 s all succeed
+            // while leaving last_seen_at pinned at t0.
+            for offset in [
+                SESSION_TOUCH_INTERVAL_SECS,
+                600,
+                1_200,
+                SESSION_IDLE_TIMEOUT_SECS - 1,
+            ] {
+                let s = authenticate_admin_session(conn, &tok, t0 + offset, false)?.unwrap();
+                assert_eq!(s.last_seen_at, t0);
+                let stored: i64 = conn.query_row(
+                    "SELECT last_seen_at FROM admin_session WHERE token_hash = ?1",
+                    params![&tok],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(stored, t0);
+            }
+
+            // At idle timeout, the session expires and is swept despite the non-refreshing
+            // requests that kept arriving.
+            assert_eq!(
+                authenticate_admin_session(conn, &tok, t0 + SESSION_IDLE_TIMEOUT_SECS, false)?,
+                None
+            );
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM admin_session WHERE token_hash = ?1",
+                params![&tok],
+                |r| r.get(0),
+            )?;
+            assert_eq!(remaining, 0);
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn authenticated_admin_write_helper_rechecks_session_inside_write_tx() {
+        let db = Db::open_in_memory().unwrap();
+        let admin_a = sample_pk('a');
+        let admin_b = sample_pk('b');
+        let admin_c = sample_pk('c');
+        let admin_d = sample_pk('d');
+        let tok_a = sample_hash('1');
+        let tok_b = sample_hash('2');
+        let t0: i64 = 1_731_628_800;
+
+        db.with_conn(|conn| {
+            assert!(matches!(
+                insert_admin(conn, &admin_a, "Alice", t0)?,
+                InsertAdminOutcome::Inserted(_)
+            ));
+            assert!(create_admin_session(conn, &tok_a, &admin_a, t0)?.is_some());
+
+            // 1. Valid session commits the write.
+            let ok = with_authenticated_admin_tx(conn, &tok_a, t0 + 5, |tx, session| {
+                assert_eq!(session.pubkey, admin_a);
+                insert_admin_in_tx(tx, &admin_b, "Bob", t0 + 5)
+            })?;
+            assert!(matches!(
+                ok,
+                AdminWriteOutcome::Done(InsertAdminOutcome::Inserted(_))
+            ));
+            assert!(is_admin(conn, &admin_b)?);
+
+            // 2. Session deleted between early check and write -> refused, nothing written.
+            assert!(delete_admin_session(conn, &tok_a, t0 + 6)?);
+            let mut ran = false;
+            let after_logout = with_authenticated_admin_tx(conn, &tok_a, t0 + 7, |tx, _| {
+                ran = true;
+                insert_admin_in_tx(tx, &admin_c, "Charlie", t0 + 7)
+            })?;
+            assert_eq!(after_logout, AdminWriteOutcome::Unauthorized);
+            assert!(!ran);
+            assert!(!is_admin(conn, &admin_c)?);
+
+            // 3. Admin removed between early check and write -> refused, nothing written.
+            assert!(create_admin_session(conn, &tok_b, &admin_b, t0 + 10)?.is_some());
+            assert_eq!(
+                remove_admin(conn, &admin_b, true)?,
+                RemoveAdminOutcome::Removed
+            );
+            let after_remove = with_authenticated_admin_tx(conn, &tok_b, t0 + 11, |tx, _| {
+                ran = true;
+                insert_admin_in_tx(tx, &admin_c, "Charlie", t0 + 11)
+            })?;
+            assert_eq!(after_remove, AdminWriteOutcome::Unauthorized);
+            assert!(!ran);
+            assert!(!is_admin(conn, &admin_c)?);
+
+            // 4. Session expired (idle and absolute) between early check and write ->
+            // refused, nothing written.
+            assert!(create_admin_session(conn, &tok_a, &admin_a, t0 + 20)?.is_some());
+            let idle_expired = with_authenticated_admin_tx(
+                conn,
+                &tok_a,
+                t0 + 20 + SESSION_IDLE_TIMEOUT_SECS,
+                |tx, _| {
+                    ran = true;
+                    insert_admin_in_tx(tx, &admin_c, "Charlie", t0 + 20 + SESSION_IDLE_TIMEOUT_SECS)
+                },
+            )?;
+            assert_eq!(idle_expired, AdminWriteOutcome::Unauthorized);
+            assert!(!ran);
+            assert!(!is_admin(conn, &admin_c)?);
+
+            // Keep session active near absolute limit, then let absolute limit expire.
+            let near_abs = t0 + 20 + SESSION_ABSOLUTE_TIMEOUT_SECS - 10;
+            let mut cursor_t = t0 + 20 + 1_200;
+            while cursor_t <= near_abs {
+                assert!(authenticate_admin_session(conn, &tok_a, cursor_t, true)?.is_some());
+                cursor_t += 1_200;
+            }
+            let abs_expired = with_authenticated_admin_tx(
+                conn,
+                &tok_a,
+                t0 + 20 + SESSION_ABSOLUTE_TIMEOUT_SECS,
+                |tx, _| {
+                    ran = true;
+                    insert_admin_in_tx(
+                        tx,
+                        &admin_d,
+                        "Dave",
+                        t0 + 20 + SESSION_ABSOLUTE_TIMEOUT_SECS,
+                    )
+                },
+            )?;
+            assert_eq!(abs_expired, AdminWriteOutcome::Unauthorized);
+            assert!(!ran);
+            assert!(!is_admin(conn, &admin_d)?);
 
             Ok(())
         })
@@ -993,25 +1255,64 @@ mod tests {
             settle_request_with_htlcs(
                 conn,
                 req1_id,
-                &[NewRequestHtlc {
-                    chan_id: 100,
-                    htlc_index: 1,
-                    amount_msat: 100_000_000,
-                    expiry_height: 850_000,
-                }],
+                &[
+                    NewRequestHtlc {
+                        chan_id: 100,
+                        htlc_index: 1,
+                        amount_msat: 60_000_000,
+                        expiry_height: 850_000,
+                    },
+                    NewRequestHtlc {
+                        chan_id: 101,
+                        htlc_index: 2,
+                        amount_msat: 40_000_000,
+                        expiry_height: 850_000,
+                    },
+                ],
                 t0 + 2,
             )?;
             crate::db::apply_htlc_resolutions(
                 conn,
                 req1_id,
-                &[crate::db::HtlcResolutionUpdate {
-                    chan_id: 100,
-                    htlc_index: 1,
-                    resolution: HtlcResolution::Settled,
-                    offchain: true,
-                }],
+                &[
+                    crate::db::HtlcResolutionUpdate {
+                        chan_id: 100,
+                        htlc_index: 1,
+                        resolution: HtlcResolution::Settled,
+                        offchain: true,
+                    },
+                    crate::db::HtlcResolutionUpdate {
+                        chan_id: 101,
+                        htlc_index: 2,
+                        resolution: HtlcResolution::Settled,
+                        offchain: true,
+                    },
+                ],
                 t0 + 3,
             )?;
+            let prior_attempt_id = "99".repeat(16);
+            insert_channel_open_attempt(
+                conn,
+                &NewChannelOpenAttempt {
+                    id: prior_attempt_id.clone(),
+                    request_id: req1_id,
+                    pubkey: wallet_a.clone(),
+                    capacity_sat: 1_010_000,
+                    push_sat: 95_000,
+                    zero_conf: true,
+                    taproot: true,
+                    baseline_open_channel_points: "[]".to_string(),
+                    baseline_closed_channel_points: "[]".to_string(),
+                    created_at: t0 + 3,
+                },
+            )?;
+            assert!(crate::db::cancel_open_attempt(
+                conn,
+                &prior_attempt_id,
+                OpenAttemptState::Reserved,
+                Some("peer disconnected before send"),
+                t0 + 3,
+            )?);
             let attempt_id = "aa".repeat(16);
             insert_channel_open_attempt(
                 conn,
@@ -1094,12 +1395,26 @@ mod tests {
             assert_eq!(p2.requests[0].id, req1_id);
             assert_eq!(p2.next_before_id, None);
 
-            // Detail returns HTLC offchain flag and open attempt.
+            // Detail returns HTLC offchain flags, open attempts, and accurate truncation flags.
             let detail = get_admin_request_detail(conn, req1_id, 100, 100)?.unwrap();
-            assert_eq!(detail.htlcs.len(), 1);
+            assert_eq!(detail.htlcs.len(), 2);
+            assert!(!detail.htlcs_truncated);
             assert_eq!(detail.htlcs[0].offchain, Some(true));
-            assert_eq!(detail.open_attempts.len(), 1);
+            assert_eq!(detail.open_attempts.len(), 2);
+            assert!(!detail.open_attempts_truncated);
             assert_eq!(detail.open_attempts[0].id, attempt_id);
+
+            let truncated = get_admin_request_detail(conn, req1_id, 1, 1)?.unwrap();
+            assert_eq!(truncated.htlcs.len(), 1);
+            assert!(truncated.htlcs_truncated);
+            assert_eq!(truncated.open_attempts.len(), 1);
+            assert!(truncated.open_attempts_truncated);
+
+            let exact = get_admin_request_detail(conn, req1_id, 2, 2)?.unwrap();
+            assert_eq!(exact.htlcs.len(), 2);
+            assert!(!exact.htlcs_truncated);
+            assert_eq!(exact.open_attempts.len(), 2);
+            assert!(!exact.open_attempts_truncated);
 
             Ok(())
         })

@@ -1284,9 +1284,13 @@ impl Lnd {
         })
     }
 
-    /// Queries `PendingChannels` and returns a structured summary for the admin dashboard.
-    pub async fn pending_channels_summary(&self) -> Result<PendingChannelsSummary, LndError> {
-        let resp = self.pending_channels().await?;
+    /// Queries `PendingChannels` with a caller-chosen deadline and returns a structured
+    /// summary for the admin dashboard.
+    pub async fn pending_channels_summary(
+        &self,
+        deadline: Duration,
+    ) -> Result<PendingChannelsSummary, LndError> {
+        let resp = self.pending_channels_with_deadline(deadline).await?;
 
         let pending_open_channels = resp
             .pending_open_channels
@@ -1361,9 +1365,16 @@ impl Lnd {
     async fn pending_channels(
         &self,
     ) -> Result<lnd_grpc_rust::lnrpc::PendingChannelsResponse, LndError> {
+        self.pending_channels_with_deadline(self.call_timeout).await
+    }
+
+    async fn pending_channels_with_deadline(
+        &self,
+        deadline: Duration,
+    ) -> Result<lnd_grpc_rust::lnrpc::PendingChannelsResponse, LndError> {
         let mut client = self.client.clone();
         Ok(self
-            .with_timeout("PendingChannels", async move {
+            .with_deadline("PendingChannels", deadline, async move {
                 client
                     .lightning()
                     .clone()

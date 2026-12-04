@@ -297,6 +297,11 @@ impl Config {
             .map(|(scheme, authority)| format!("{scheme}://{authority}"))
     }
 
+    /// Returns true iff `publicDomain` uses the `https` scheme.
+    pub fn is_https_public_origin(&self) -> bool {
+        matches!(parse_http_origin(&self.public_domain), Ok(("https", _)))
+    }
+
     /// Validates all fields and returns every detected error together.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let mut errors = Vec::new();

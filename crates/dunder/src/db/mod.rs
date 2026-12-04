@@ -15,11 +15,12 @@ use crate::preimage::Preimage;
 
 pub use admin::{
     Admin, AdminChannelRequest, AdminOpenAttemptsPage, AdminOverview, AdminRequestDetail,
-    AdminRequestHtlc, AdminRequestsPage, AdminSession, InsertAdminOutcome, OpenAttemptCursor,
-    RemoveAdminOutcome, SESSION_ABSOLUTE_TIMEOUT_SECS, SESSION_IDLE_TIMEOUT_SECS,
-    SESSION_TOUCH_INTERVAL_SECS, authenticate_admin_session, create_admin_session,
-    delete_admin_session, get_admin_overview, get_admin_request_detail, insert_admin, is_admin,
-    list_admin_open_attempts, list_admin_requests, list_admins, remove_admin,
+    AdminRequestHtlc, AdminRequestsPage, AdminSession, AdminWriteOutcome, InsertAdminOutcome,
+    OpenAttemptCursor, RemoveAdminOutcome, SESSION_ABSOLUTE_TIMEOUT_SECS,
+    SESSION_IDLE_TIMEOUT_SECS, SESSION_TOUCH_INTERVAL_SECS, authenticate_admin_session,
+    create_admin_session, delete_admin_session, get_admin_overview, get_admin_request_detail,
+    insert_admin, insert_admin_in_tx, is_admin, list_admin_open_attempts, list_admin_requests,
+    list_admins, remove_admin, remove_admin_in_tx, with_authenticated_admin_tx,
 };
 pub use migrations::LATEST_SCHEMA_VERSION;
 pub use state::{FailureKind, HtlcResolution, OpenAttemptState, RequestKind, RequestState};
@@ -530,24 +531,20 @@ impl Db {
         self.call(move |conn| list_admins(conn, limit)).await
     }
 
-    /// Inserts a new admin into the `admin` table.
-    pub async fn insert_admin(
+    /// Executes an admin write inside a single `BEGIN IMMEDIATE` transaction after
+    /// re-verifying that `token_hash` still names an active session belonging to an
+    /// existing admin within both timeouts at `now`.
+    pub async fn with_authenticated_admin_tx<T, F>(
         &self,
-        pubkey: String,
-        name: String,
+        token_hash: String,
         now: i64,
-    ) -> Result<InsertAdminOutcome, DbError> {
-        self.call(move |conn| insert_admin(conn, &pubkey, &name, now))
-            .await
-    }
-
-    /// Removes an admin from the `admin` table (cascading to `admin_session`).
-    pub async fn remove_admin(
-        &self,
-        pubkey: String,
-        keep_at_least_one: bool,
-    ) -> Result<RemoveAdminOutcome, DbError> {
-        self.call(move |conn| remove_admin(conn, &pubkey, keep_at_least_one))
+        write: F,
+    ) -> Result<AdminWriteOutcome<T>, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Transaction<'_>, &AdminSession) -> Result<T, DbError> + Send + 'static,
+    {
+        self.call(move |conn| with_authenticated_admin_tx(conn, &token_hash, now, write))
             .await
     }
 
@@ -563,12 +560,16 @@ impl Db {
     }
 
     /// Authenticates an admin session by SHA-256 `token_hash` at `now`.
+    ///
+    /// Updates `last_seen_at` only when `refresh_last_seen` is true (and at most once per
+    /// minute).
     pub async fn authenticate_admin_session(
         &self,
         token_hash: String,
         now: i64,
+        refresh_last_seen: bool,
     ) -> Result<Option<AdminSession>, DbError> {
-        self.call(move |conn| authenticate_admin_session(conn, &token_hash, now))
+        self.call(move |conn| authenticate_admin_session(conn, &token_hash, now, refresh_last_seen))
             .await
     }
 

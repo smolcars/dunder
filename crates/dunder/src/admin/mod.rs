@@ -7,10 +7,7 @@ use std::path::Path;
 use crate::db::{self, Admin, Db, DbError, InsertAdminOutcome, RemoveAdminOutcome};
 use crate::{hex, lnurl, time};
 
-pub use auth::{
-    MAX_PENDING_LOGINS, MAX_PENDING_LOGINS_PER_CLIENT, PENDING_LOGIN_TTL, PendingLoginStore,
-    SESSION_COOKIE_NAME,
-};
+pub use auth::{LOGIN_TTL_SECS, LoginApprovalStore, MAX_LOGIN_APPROVALS, SESSION_COOKIE_NAME};
 
 #[derive(Debug)]
 pub enum AdminCliError {
@@ -91,11 +88,8 @@ pub fn cli_remove_admin(db_path: &Path, pubkey: &str) -> Result<(), AdminCliErro
 
 /// Lists all configured admins via CLI (`dunder --config <path> admin list`).
 ///
-/// Returns an empty list if the database file has not been created yet.
+/// The database must exist already: start Dunder once first.
 pub fn cli_list_admins(db_path: &Path) -> Result<Vec<Admin>, AdminCliError> {
-    if !db_path.exists() {
-        return Ok(Vec::new());
-    }
     let conn = Db::open_for_admin_cli(db_path)?;
     Ok(db::list_admins(&conn, 1_000)?)
 }
@@ -156,7 +150,7 @@ mod tests {
         cli_remove_admin(&db_path, &pk).unwrap();
         assert!(
             live_db
-                .authenticate_admin_session(tok_hash, now + 1)
+                .authenticate_admin_session(tok_hash, now + 1, true)
                 .await
                 .unwrap()
                 .is_none()
@@ -164,5 +158,29 @@ mod tests {
 
         live_db.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_admin_commands_fail_when_database_does_not_exist() {
+        let dir = std::env::temp_dir().join(format!(
+            "dunder-admin-missing-{}",
+            crate::random::random_hex::<8>().unwrap()
+        ));
+        let missing_db = dir.join("missing.db");
+        let pk = random_compressed_pubkey_hex();
+
+        assert!(matches!(
+            cli_list_admins(&missing_db),
+            Err(AdminCliError::Db(_))
+        ));
+        assert!(matches!(
+            cli_add_admin(&missing_db, &pk, "Operator"),
+            Err(AdminCliError::Db(_))
+        ));
+        assert!(matches!(
+            cli_remove_admin(&missing_db, &pk),
+            Err(AdminCliError::Db(_))
+        ));
+        assert!(!missing_db.exists());
     }
 }

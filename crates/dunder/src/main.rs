@@ -36,6 +36,12 @@ where
 
     while let Some(arg) = iter.next() {
         let arg = arg.as_ref();
+        // Once the command and subcommand (`admin add|remove|list`) have been parsed,
+        // every remaining argument is positional (so e.g. an admin name may start with `-`).
+        if positionals.len() >= 2 {
+            positionals.push(arg.to_string());
+            continue;
+        }
         match arg {
             "-h" | "--help" => return Ok(CliAction::Help),
             "-c" | "--config" => {
@@ -289,6 +295,27 @@ mod tests {
                 }
             })
         );
+        // Arguments after the subcommand are positional, so names starting with `-` work.
+        for dash_name in ["-Alice", "--help", "-c", "-"] {
+            assert_eq!(
+                parse_args([
+                    "dunder",
+                    "--config",
+                    "/tmp/c.json",
+                    "admin",
+                    "add",
+                    "02abc",
+                    dash_name
+                ]),
+                Ok(CliAction::Admin {
+                    config_path: PathBuf::from("/tmp/c.json"),
+                    command: AdminCommand::Add {
+                        pubkey: "02abc".to_string(),
+                        name: dash_name.to_string(),
+                    }
+                })
+            );
+        }
         assert_eq!(
             parse_args(["dunder", "-c", "/tmp/c.json", "admin", "remove", "02abc"]),
             Ok(CliAction::Admin {

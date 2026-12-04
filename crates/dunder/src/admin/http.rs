@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
@@ -7,14 +8,15 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::admin::auth::{
-    CrossSiteError, PollLoginOutcome, StartLoginError, build_clear_session_cookie_header,
-    build_session_cookie_header, check_same_origin, extract_session_cookie, hash_session_token,
+    CompleteLoginOutcome, CrossSiteError, FetchSiteDecision, MAX_LOGIN_APPROVALS,
+    RecordApprovalError, build_clear_session_cookie_header, build_session_cookie_header,
+    check_authenticated_fetch_site, check_same_origin, extract_session_cookie, hash_session_token,
     is_https_via_trusted_proxy, validate_admin_name,
 };
-use crate::client_ip::ClientKey;
 use crate::db::{
-    Admin, AdminChannelRequest, AdminOverview, AdminRequestHtlc, AdminSession, ChannelOpenAttempt,
-    InsertAdminOutcome, OpenAttemptCursor, OpenAttemptState, RemoveAdminOutcome, RequestState,
+    Admin, AdminChannelRequest, AdminOverview, AdminRequestHtlc, AdminSession, AdminWriteOutcome,
+    ChannelOpenAttempt, InsertAdminOutcome, OpenAttemptCursor, OpenAttemptState,
+    RemoveAdminOutcome, RequestState, insert_admin_in_tx, remove_admin_in_tx,
 };
 use crate::http::{
     HttpState, error_response, internal_error_response, json_response, read_request_body,
@@ -46,6 +48,11 @@ pub const MAX_PAGE_LIMIT: usize = 100;
 const MAX_REQUEST_DETAIL_HTLCS: usize = 500;
 const MAX_REQUEST_DETAIL_ATTEMPTS: usize = 100;
 const MAX_ADMINS_LIST: usize = 1_000;
+
+/// Short deadline for the admin `PendingChannels` RPC so a slow lnd degrades cleanly to
+/// `200 OK` with `lndAvailable: false` even when `lnd.callTimeoutSecs` exceeds the HTTP
+/// request timeout.
+const ADMIN_PENDING_CHANNELS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Returns true for paths under `/admin/api/`.
 pub fn is_admin_api_path(raw_path: &str) -> bool {
@@ -104,7 +111,8 @@ impl<'a> AdminRoute<'a> {
             PATH_PENDING_CHANNELS => Self::Session(SessionRoute::PendingChannels),
             PATH_ADMINS => Self::Session(SessionRoute::Admins),
             _ => {
-                let one_segment = |rest: &'a str| !rest.is_empty() && !rest.contains('/');
+                let one_segment =
+                    |rest: &'a str| !rest.is_empty() && !rest.contains('/') && !rest.contains('%');
                 if let Some(rest) = raw_path.strip_prefix(PATH_REQUESTS_PREFIX) {
                     return one_segment(rest)
                         .then_some(Self::Session(SessionRoute::RequestDetail(rest)));
@@ -150,14 +158,53 @@ impl<'a> AdminRoute<'a> {
     }
 }
 
+fn admin_api_disabled_response() -> Response<Full<Bytes>> {
+    error_response(
+        StatusCode::FORBIDDEN,
+        "ADMIN_API_DISABLED",
+        "Admin API is disabled because publicDomain is not configured with https.",
+        None,
+    )
+}
+
+fn https_required_response() -> Response<Full<Bytes>> {
+    error_response(
+        StatusCode::FORBIDDEN,
+        "HTTPS_REQUIRED",
+        "Admin API requires HTTPS via a trusted proxy.",
+        None,
+    )
+}
+
+fn check_admin_https(
+    peer_ip: std::net::IpAddr,
+    headers: &hyper::HeaderMap,
+    trusted_proxies: &crate::client_ip::TrustedProxies,
+) -> Result<(), Response<Full<Bytes>>> {
+    if !is_https_via_trusted_proxy(peer_ip, headers, trusted_proxies) {
+        return Err(https_required_response());
+    }
+    Ok(())
+}
+
+/// Authenticated admin identity plus the SHA-256 hash of the session cookie so write
+/// handlers can re-verify the session inside the write's `BEGIN IMMEDIATE` transaction.
+struct AuthenticatedAdmin {
+    session: AdminSession,
+    token_hash: String,
+}
+
 /// Dispatches an `/admin/api/` request after the per-IP rate limit has already passed.
 pub(crate) async fn dispatch_admin_request(
     state: &HttpState,
     peer_addr: SocketAddr,
-    client_key: ClientKey,
     req: Request<Incoming>,
     raw_path: &str,
 ) -> Response<Full<Bytes>> {
+    if !state.admin_api_enabled {
+        return admin_api_disabled_response();
+    }
+
     let Some(route) = AdminRoute::match_exact(raw_path) else {
         return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", None);
     };
@@ -172,6 +219,10 @@ pub(crate) async fn dispatch_admin_request(
         if let Ok(val) = HeaderValue::from_str(route.allow_header()) {
             resp.headers_mut().insert(ALLOW, val);
         }
+        return resp;
+    }
+
+    if let Err(resp) = check_admin_https(peer_addr.ip(), req.headers(), &state.trusted_proxies) {
         return resp;
     }
 
@@ -197,22 +248,31 @@ pub(crate) async fn dispatch_admin_request(
     }
 
     match route {
-        AdminRoute::Public(PublicRoute::LoginStart) => {
-            handle_login_start(state, client_key, req).await
-        }
+        AdminRoute::Public(PublicRoute::LoginStart) => handle_login_start(state, req).await,
         AdminRoute::Public(PublicRoute::LoginCallback) => {
             handle_login_callback(state, req.uri().query()).await
         }
-        AdminRoute::Public(PublicRoute::LoginComplete) => {
-            handle_login_complete(state, peer_addr, req).await
-        }
+        AdminRoute::Public(PublicRoute::LoginComplete) => handle_login_complete(state, req).await,
         AdminRoute::Public(PublicRoute::Logout) => handle_logout(state, req).await,
         AdminRoute::Session(route) => {
-            let session = match require_admin_session(state, req.headers()).await {
-                Ok(s) => s,
+            let refresh_last_seen =
+                match check_authenticated_fetch_site(req.method(), req.headers()) {
+                    FetchSiteDecision::AllowAndRefresh => true,
+                    FetchSiteDecision::AllowWithoutRefresh => false,
+                    FetchSiteDecision::Refuse => {
+                        return error_response(
+                            StatusCode::FORBIDDEN,
+                            "FORBIDDEN",
+                            "Cross-site request not allowed.",
+                            None,
+                        );
+                    }
+                };
+            let auth = match require_admin_session(state, req.headers(), refresh_last_seen).await {
+                Ok(a) => a,
                 Err(resp) => return resp,
             };
-            dispatch_authenticated(state, session, route, req).await
+            dispatch_authenticated(state, auth, route, req).await
         }
     }
 }
@@ -220,7 +280,7 @@ pub(crate) async fn dispatch_admin_request(
 /// Serves an endpoint for a logged-in admin.
 async fn dispatch_authenticated(
     state: &HttpState,
-    session: AdminSession,
+    auth: AuthenticatedAdmin,
     route: SessionRoute<'_>,
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
@@ -233,7 +293,7 @@ async fn dispatch_authenticated(
     }
 
     match route {
-        SessionRoute::Session => handle_session(session),
+        SessionRoute::Session => handle_session(auth.session),
         SessionRoute::Overview => handle_overview(state).await,
         SessionRoute::RequestsList => handle_list_requests(state, req.uri().query()).await,
         SessionRoute::RequestDetail(id_str) => handle_request_detail(state, id_str).await,
@@ -246,7 +306,7 @@ async fn dispatch_authenticated(
                 Ok(b) => b,
                 Err(resp) => return resp,
             };
-            handle_add_admin(state, &session, &body).await
+            handle_add_admin(state, &auth, &body).await
         }
         SessionRoute::AdminDelete(pubkey) => {
             let body = match read_request_body(req).await {
@@ -256,7 +316,7 @@ async fn dispatch_authenticated(
             if let Err(resp) = parse_optional_empty_json(&body) {
                 return resp;
             }
-            handle_delete_admin(state, &session, pubkey).await
+            handle_delete_admin(state, &auth, pubkey).await
         }
     }
 }
@@ -295,7 +355,8 @@ fn parse_optional_empty_json(body: &[u8]) -> Result<(), Response<Full<Bytes>>> {
 async fn require_admin_session(
     state: &HttpState,
     headers: &hyper::HeaderMap,
-) -> Result<AdminSession, Response<Full<Bytes>>> {
+    refresh_last_seen: bool,
+) -> Result<AuthenticatedAdmin, Response<Full<Bytes>>> {
     let cookie_values = headers.get_all(COOKIE).iter().map(HeaderValue::as_bytes);
     let Some(token_hex) = extract_session_cookie(cookie_values) else {
         return Err(unauthorized_response());
@@ -303,10 +364,13 @@ async fn require_admin_session(
     let token_hash = hash_session_token(token_hex);
     match state
         .db
-        .authenticate_admin_session(token_hash, time::unix_now_secs())
+        .authenticate_admin_session(token_hash.clone(), time::unix_now_secs(), refresh_last_seen)
         .await
     {
-        Ok(Some(session)) => Ok(session),
+        Ok(Some(session)) => Ok(AuthenticatedAdmin {
+            session,
+            token_hash,
+        }),
         Ok(None) => Err(unauthorized_response()),
         Err(err) => {
             log::error!("failed to authenticate admin session: {err}");
@@ -335,6 +399,10 @@ struct Lud04ErrorResponse<'a> {
     reason: &'a str,
 }
 
+/// Single LUD-04 refusal reason returned for every client-side callback failure other than
+/// a valid signature from a key that is not a configured admin.
+const LUD04_REFUSAL_REASON: &str = "Invalid LNURL-auth request.";
+
 fn lud04_error(status: StatusCode, reason: &str) -> Response<Full<Bytes>> {
     json_response(
         status,
@@ -352,14 +420,11 @@ struct LoginStartResponse {
     lnurl: String,
     k1: String,
     token: String,
-    expires_in_secs: u64,
+    expires_at: i64,
+    expires_in_secs: i64,
 }
 
-async fn handle_login_start(
-    state: &HttpState,
-    client_key: ClientKey,
-    req: Request<Incoming>,
-) -> Response<Full<Bytes>> {
+async fn handle_login_start(state: &HttpState, req: Request<Incoming>) -> Response<Full<Bytes>> {
     if let Err(resp) = reject_unexpected_query(req.uri().query()) {
         return resp;
     }
@@ -371,17 +436,26 @@ async fn handle_login_start(
         return resp;
     }
 
-    let (k1, token) = match (random::random_hex::<32>(), random::random_hex::<32>()) {
-        (Ok(k1), Ok(token)) => (k1, token),
-        (Err(err), _) | (_, Err(err)) => {
-            log::error!("failed to generate random LNURL-auth tokens: {err}");
+    let token_bytes = match random::random_bytes::<32>() {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            log::error!("failed to generate random LNURL-auth browser token: {err}");
             return internal_error_response();
         }
     };
+    let challenge = match state.login_approvals.start_challenge(&token_bytes) {
+        Ok(c) => c,
+        Err(err) => {
+            log::error!("failed to derive LNURL-auth challenge: {err}");
+            return internal_error_response();
+        }
+    };
+    let k1 = hex::encode(&challenge.k1);
+    let token = hex::encode(&token_bytes);
 
     let callback_url = format!(
-        "https://{}/admin/api/login?tag=login&k1={k1}&action=login",
-        state.expected_domain
+        "{}/admin/api/login?tag=login&k1={k1}&action=login",
+        state.expected_origin
     );
     let lnurl_encoded = match lnurl::encode_lnurl(&callback_url) {
         Ok(encoded) => encoded,
@@ -391,24 +465,6 @@ async fn handle_login_start(
         }
     };
 
-    if let Err(err) = state
-        .pending_logins
-        .start(client_key, k1.clone(), token.clone())
-    {
-        let reason = match err {
-            StartLoginError::TooManyForClient => {
-                "Too many logins in progress from this client. Try again later."
-            }
-            StartLoginError::TooManyGlobal => "Too many logins in progress. Try again later.",
-        };
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "RATE_LIMITED",
-            reason,
-            Some(state.pending_logins.ttl_secs()),
-        );
-    }
-
     json_response(
         StatusCode::OK,
         &LoginStartResponse {
@@ -416,13 +472,13 @@ async fn handle_login_start(
             lnurl: lnurl_encoded,
             k1,
             token,
-            expires_in_secs: state.pending_logins.ttl_secs(),
+            expires_at: challenge.expires_at,
+            expires_in_secs: state.login_approvals.ttl_secs(),
         },
     )
 }
 
 struct ParsedLnurlCallback {
-    k1_hex: String,
     k1_bytes: [u8; 32],
     key_hex: String,
     key_bytes: [u8; 33],
@@ -505,7 +561,6 @@ fn parse_lnurl_callback_query(query: Option<&str>) -> Option<ParsedLnurlCallback
     let sig_der = hex::decode(sig_raw).ok()?;
 
     Some(ParsedLnurlCallback {
-        k1_hex: k1_raw.to_ascii_lowercase(),
         k1_bytes,
         key_hex: key_raw.to_ascii_lowercase(),
         key_bytes,
@@ -515,19 +570,11 @@ fn parse_lnurl_callback_query(query: Option<&str>) -> Option<ParsedLnurlCallback
 
 async fn handle_login_callback(state: &HttpState, query: Option<&str>) -> Response<Full<Bytes>> {
     let Some(parsed) = parse_lnurl_callback_query(query) else {
-        return lud04_error(StatusCode::BAD_REQUEST, "Invalid LNURL-auth request.");
+        return lud04_error(StatusCode::BAD_REQUEST, LUD04_REFUSAL_REASON);
     };
 
-    // Check for an active, unapproved pending login before running ECDSA verification.
-    if !state.pending_logins.has_unapproved_k1(&parsed.k1_hex) {
-        return lud04_error(
-            StatusCode::BAD_REQUEST,
-            "Login challenge is invalid or expired.",
-        );
-    }
-
     if !lnurl::verify_lnurl_auth_signature(&parsed.k1_bytes, &parsed.key_bytes, &parsed.sig_der) {
-        return lud04_error(StatusCode::BAD_REQUEST, "Invalid LNURL-auth signature.");
+        return lud04_error(StatusCode::BAD_REQUEST, LUD04_REFUSAL_REASON);
     }
 
     match state.db.is_admin(parsed.key_hex.clone()).await {
@@ -548,23 +595,26 @@ async fn handle_login_callback(state: &HttpState, query: Option<&str>) -> Respon
         }
     }
 
-    if !state
-        .pending_logins
-        .approve_k1(&parsed.k1_hex, parsed.key_hex)
+    if let Err(err) = state
+        .login_approvals
+        .record_approval(parsed.k1_bytes, parsed.key_hex)
     {
-        return lud04_error(
-            StatusCode::BAD_REQUEST,
-            "Login challenge is invalid or expired.",
-        );
+        if err == RecordApprovalError::CapacityReached {
+            log::warn!(
+                "admin LNURL-auth approval map is full (cap {MAX_LOGIN_APPROVALS}); refusing new approval"
+            );
+        }
+        return lud04_error(StatusCode::BAD_REQUEST, LUD04_REFUSAL_REASON);
     }
 
     json_response(StatusCode::OK, &Lud04OkResponse { status: "OK" })
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LoginCompleteBody {
     token: String,
+    expires_at: i64,
 }
 
 #[derive(Serialize)]
@@ -585,22 +635,25 @@ struct LoginCompleteAuthenticatedResponse {
     idle_expires_at: i64,
 }
 
-async fn handle_login_complete(
-    state: &HttpState,
-    peer_addr: SocketAddr,
-    req: Request<Incoming>,
-) -> Response<Full<Bytes>> {
+fn invalid_login_token_response() -> Response<Full<Bytes>> {
+    error_response(
+        StatusCode::UNAUTHORIZED,
+        "INVALID_LOGIN_TOKEN",
+        "Login token is invalid or expired.",
+        None,
+    )
+}
+
+fn decode_32_byte_lower_hex(raw: &str) -> Option<[u8; 32]> {
+    if !hex::is_lower_hex(raw, 64) {
+        return None;
+    }
+    hex::decode(raw).ok()?.try_into().ok()
+}
+
+async fn handle_login_complete(state: &HttpState, req: Request<Incoming>) -> Response<Full<Bytes>> {
     if let Err(resp) = reject_unexpected_query(req.uri().query()) {
         return resp;
-    }
-
-    if !is_https_via_trusted_proxy(peer_addr.ip(), req.headers(), &state.trusted_proxies) {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "HTTPS_REQUIRED",
-            "Admin login requires HTTPS via a trusted proxy.",
-            None,
-        );
     }
 
     let body = match read_request_body(req).await {
@@ -613,23 +666,21 @@ async fn handle_login_complete(
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "INVALID_REQUEST",
-                "Request body must be a JSON object with a token field.",
+                "Request body must be a JSON object with token and expiresAt fields.",
                 None,
             );
         }
     };
 
-    if !hex::is_lower_hex(&parsed.token, 64) {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "INVALID_LOGIN_TOKEN",
-            "Login token is invalid or expired.",
-            None,
-        );
-    }
+    let Some(token_bytes) = decode_32_byte_lower_hex(&parsed.token) else {
+        return invalid_login_token_response();
+    };
 
-    let approved_pubkey = match state.pending_logins.poll_or_take(&parsed.token) {
-        PollLoginOutcome::Pending => {
+    let approved_pubkey = match state
+        .login_approvals
+        .complete(&token_bytes, parsed.expires_at)
+    {
+        Ok(CompleteLoginOutcome::Pending) => {
             return json_response(
                 StatusCode::OK,
                 &LoginCompletePendingResponse {
@@ -638,15 +689,14 @@ async fn handle_login_complete(
                 },
             );
         }
-        PollLoginOutcome::UnknownOrExpired => {
-            return error_response(
-                StatusCode::UNAUTHORIZED,
-                "INVALID_LOGIN_TOKEN",
-                "Login token is invalid or expired.",
-                None,
-            );
+        Ok(CompleteLoginOutcome::InvalidOrExpired) => {
+            return invalid_login_token_response();
         }
-        PollLoginOutcome::Approved { pubkey } => pubkey,
+        Ok(CompleteLoginOutcome::Approved { pubkey }) => pubkey,
+        Err(err) => {
+            log::error!("failed to derive LNURL-auth challenge during login/complete: {err}");
+            return internal_error_response();
+        }
     };
 
     // Always mint a fresh 32-byte random session token; any cookie the browser already
@@ -806,12 +856,17 @@ struct OverviewResponse {
 }
 
 async fn handle_overview(state: &HttpState) -> Response<Full<Bytes>> {
-    let overview: AdminOverview = match state.db.get_admin_overview().await {
+    let overview: AdminOverview = match state
+        .admin_overview_cache
+        .get_or_load((), || async {
+            state.db.get_admin_overview().await.map_err(|err| {
+                log::error!("failed to load admin overview: {err}");
+            })
+        })
+        .await
+    {
         Ok(o) => o,
-        Err(err) => {
-            log::error!("failed to load admin overview: {err}");
-            return internal_error_response();
-        }
+        Err(()) => return internal_error_response(),
     };
 
     json_response(
@@ -990,7 +1045,9 @@ struct RequestDetailResponse {
     status: &'static str,
     request: AdminRequestDto,
     htlcs: Vec<AdminHtlcDto>,
+    htlcs_truncated: bool,
     open_attempts: Vec<AdminOpenAttemptDto>,
+    open_attempts_truncated: bool,
 }
 
 struct RequestsQuery {
@@ -1130,11 +1187,13 @@ async fn handle_request_detail(state: &HttpState, id_str: &str) -> Response<Full
             status: "OK",
             request: AdminRequestDto::from(detail.request),
             htlcs: detail.htlcs.into_iter().map(AdminHtlcDto::from).collect(),
+            htlcs_truncated: detail.htlcs_truncated,
             open_attempts: detail
                 .open_attempts
                 .into_iter()
                 .map(AdminOpenAttemptDto::from)
                 .collect(),
+            open_attempts_truncated: detail.open_attempts_truncated,
         },
     )
 }
@@ -1416,7 +1475,11 @@ struct PendingChannelsResponse {
 }
 
 async fn handle_pending_channels(state: &HttpState) -> Response<Full<Bytes>> {
-    match state.lnd.pending_channels_summary().await {
+    match state
+        .lnd
+        .pending_channels_summary(ADMIN_PENDING_CHANNELS_TIMEOUT)
+        .await
+    {
         Ok(PendingChannelsSummary {
             total_limbo_balance_sat,
             pending_open_channels,
@@ -1519,7 +1582,7 @@ struct AddAdminResponse {
 
 async fn handle_add_admin(
     state: &HttpState,
-    session: &AdminSession,
+    auth: &AuthenticatedAdmin,
     body: &[u8],
 ) -> Response<Full<Bytes>> {
     let parsed: AddAdminBody = match serde_json::from_slice(body) {
@@ -1552,21 +1615,23 @@ async fn handle_add_admin(
         );
     };
 
+    let pubkey = parsed.pubkey.clone();
+    let name = trimmed_name.to_string();
+    let now = time::unix_now_secs();
     match state
         .db
-        .insert_admin(
-            parsed.pubkey.clone(),
-            trimmed_name.to_string(),
-            time::unix_now_secs(),
-        )
+        .with_authenticated_admin_tx(auth.token_hash.clone(), now, move |tx, _| {
+            insert_admin_in_tx(tx, &pubkey, &name, now)
+        })
         .await
     {
-        Ok(InsertAdminOutcome::Inserted(admin)) => {
+        Ok(AdminWriteOutcome::Unauthorized) => unauthorized_response(),
+        Ok(AdminWriteOutcome::Done(InsertAdminOutcome::Inserted(admin))) => {
             log::info!(
                 "admin added pubkey={} name={:?} by={}",
                 admin.pubkey,
                 admin.name,
-                session.pubkey
+                auth.session.pubkey
             );
             json_response(
                 StatusCode::OK,
@@ -1576,7 +1641,7 @@ async fn handle_add_admin(
                 },
             )
         }
-        Ok(InsertAdminOutcome::AlreadyExists) => error_response(
+        Ok(AdminWriteOutcome::Done(InsertAdminOutcome::AlreadyExists)) => error_response(
             StatusCode::CONFLICT,
             "ADMIN_ALREADY_EXISTS",
             "An admin with this public key already exists.",
@@ -1598,7 +1663,7 @@ struct DeleteAdminResponse {
 
 async fn handle_delete_admin(
     state: &HttpState,
-    session: &AdminSession,
+    auth: &AuthenticatedAdmin,
     target_pubkey: &str,
 ) -> Response<Full<Bytes>> {
     if !hex::is_lower_hex(target_pubkey, 66) {
@@ -1610,12 +1675,21 @@ async fn handle_delete_admin(
         );
     }
 
-    match state.db.remove_admin(target_pubkey.to_string(), true).await {
-        Ok(RemoveAdminOutcome::Removed) => {
+    let target = target_pubkey.to_string();
+    let now = time::unix_now_secs();
+    match state
+        .db
+        .with_authenticated_admin_tx(auth.token_hash.clone(), now, move |tx, _| {
+            remove_admin_in_tx(tx, &target, true)
+        })
+        .await
+    {
+        Ok(AdminWriteOutcome::Unauthorized) => unauthorized_response(),
+        Ok(AdminWriteOutcome::Done(RemoveAdminOutcome::Removed)) => {
             log::info!(
                 "admin removed pubkey={} by={}",
                 target_pubkey,
-                session.pubkey
+                auth.session.pubkey
             );
             let mut resp = json_response(
                 StatusCode::OK,
@@ -1624,7 +1698,7 @@ async fn handle_delete_admin(
                     pubkey: target_pubkey.to_string(),
                 },
             );
-            if target_pubkey == session.pubkey {
+            if target_pubkey == auth.session.pubkey {
                 resp.headers_mut().append(
                     SET_COOKIE,
                     HeaderValue::from_static(build_clear_session_cookie_header()),
@@ -1632,10 +1706,10 @@ async fn handle_delete_admin(
             }
             resp
         }
-        Ok(RemoveAdminOutcome::NotFound) => {
+        Ok(AdminWriteOutcome::Done(RemoveAdminOutcome::NotFound)) => {
             error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Admin not found.", None)
         }
-        Ok(RemoveAdminOutcome::LastAdmin) => error_response(
+        Ok(AdminWriteOutcome::Done(RemoveAdminOutcome::LastAdmin)) => error_response(
             StatusCode::CONFLICT,
             "LAST_ADMIN",
             "Cannot remove the last admin.",
@@ -1750,7 +1824,9 @@ mod tests {
                 status: "OK",
                 request: AdminRequestDto::from(req),
                 htlcs: vec![AdminHtlcDto::from(htlc)],
+                htlcs_truncated: false,
                 open_attempts: vec![AdminOpenAttemptDto::from(attempt.clone())],
+                open_attempts_truncated: false,
             })
             .unwrap(),
             serde_json::to_value(&OpenAttemptsListResponse {
@@ -1846,8 +1922,14 @@ mod tests {
             AdminRoute::match_exact("/admin/api/requests/42/extra"),
             None
         );
+        assert_eq!(AdminRoute::match_exact("/admin/api/requests/4%32"), None);
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/open-attempts/00%30"),
+            None
+        );
         assert_eq!(AdminRoute::match_exact("/admin/api/admins/"), None);
         assert_eq!(AdminRoute::match_exact("/admin/api/admins/a/b"), None);
+        assert_eq!(AdminRoute::match_exact("/admin/api/admins/02%61a"), None);
 
         // Only the login flow and logout are reachable without a session.
         for path in [
@@ -1864,6 +1946,71 @@ mod tests {
                 matches!(AdminRoute::match_exact(path), Some(AdminRoute::Session(_))),
                 "{path} must need a session"
             );
+        }
+    }
+
+    #[test]
+    fn check_admin_https_refuses_untrusted_missing_http_and_duplicate_headers() {
+        use std::net::IpAddr;
+
+        use http_body_util::BodyExt;
+        use hyper::HeaderMap;
+        use hyper::header::HeaderName;
+
+        let proxies =
+            crate::client_ip::TrustedProxies::from_config(&["127.0.0.1".to_string()]).unwrap();
+        let trusted: IpAddr = "127.0.0.1".parse().unwrap();
+        let untrusted: IpAddr = "198.51.100.10".parse().unwrap();
+        let xfp = HeaderName::from_static("x-forwarded-proto");
+
+        let mut valid_h = HeaderMap::new();
+        valid_h.insert(xfp.clone(), HeaderValue::from_static("https"));
+        assert!(check_admin_https(trusted, &valid_h, &proxies).is_ok());
+
+        let assert_refused = |resp: Response<Full<Bytes>>| {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let bytes = futures_util_body_bytes(resp);
+            let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(val["status"], "ERROR");
+            assert_eq!(val["code"], "HTTPS_REQUIRED");
+        };
+
+        // Untrusted peer with X-Forwarded-Proto: https.
+        assert_refused(check_admin_https(untrusted, &valid_h, &proxies).unwrap_err());
+
+        // Trusted peer without header.
+        assert_refused(check_admin_https(trusted, &HeaderMap::new(), &proxies).unwrap_err());
+
+        // Trusted peer with http.
+        let mut http_h = HeaderMap::new();
+        http_h.insert(xfp.clone(), HeaderValue::from_static("http"));
+        assert_refused(check_admin_https(trusted, &http_h, &proxies).unwrap_err());
+
+        // Trusted peer with header twice.
+        let mut dup_h = valid_h.clone();
+        dup_h.append(xfp, HeaderValue::from_static("https"));
+        assert_refused(check_admin_https(trusted, &dup_h, &proxies).unwrap_err());
+
+        // Disabled admin API (http publicDomain) produces a clear 403 refusal.
+        let disabled = admin_api_disabled_response();
+        assert_eq!(disabled.status(), StatusCode::FORBIDDEN);
+        let disabled_val: serde_json::Value =
+            serde_json::from_slice(&futures_util_body_bytes(disabled)).unwrap();
+        assert_eq!(disabled_val["status"], "ERROR");
+        assert_eq!(disabled_val["code"], "ADMIN_API_DISABLED");
+
+        fn futures_util_body_bytes(resp: Response<Full<Bytes>>) -> Vec<u8> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec()
+            })
         }
     }
 }

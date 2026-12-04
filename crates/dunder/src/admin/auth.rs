@@ -1,25 +1,26 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
+use hyper::Method;
 use hyper::header::{CONTENT_TYPE, HeaderMap, ORIGIN};
+use openssl::hash::MessageDigest;
+use openssl::pkey::PKey;
+use openssl::sign::Signer;
 
-use crate::client_ip::{ClientKey, TrustedProxies};
+use crate::client_ip::TrustedProxies;
 use crate::db::SESSION_ABSOLUTE_TIMEOUT_SECS;
-use crate::hex;
+use crate::{hex, time};
 
 /// Session cookie name using the `__Host-` prefix (`Path=/`, `Secure`, no `Domain`).
 pub const SESSION_COOKIE_NAME: &str = "__Host-dunder_session";
 
-/// Lifetime of an in-memory pending LNURL-auth login (5 minutes).
-pub const PENDING_LOGIN_TTL: Duration = Duration::from_secs(5 * 60);
+/// Lifetime of an LNURL-auth login challenge and of a recorded wallet approval (5 minutes).
+pub const LOGIN_TTL_SECS: i64 = 5 * 60;
 
-/// Maximum number of concurrent pending logins across all clients.
-pub const MAX_PENDING_LOGINS: usize = 100;
-
-/// Maximum number of concurrent pending logins per client IP bucket (`ClientKey`).
-pub const MAX_PENDING_LOGINS_PER_CLIENT: usize = 5;
+/// Maximum number of active approval / used-challenge entries held in memory at once.
+/// Only a valid admin wallet signature can add an entry.
+pub const MAX_LOGIN_APPROVALS: usize = 1_000;
 
 /// Maximum UTF-8 byte length of an admin's display name.
 pub const MAX_ADMIN_NAME_BYTES: usize = 100;
@@ -170,6 +171,62 @@ fn is_json_content_type(raw: &str) -> bool {
     saw_param
 }
 
+/// Outcome of checking `Sec-Fetch-Site` on an authenticated admin request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchSiteDecision {
+    /// Request is proven to originate from our own origin (`GET` with
+    /// `Sec-Fetch-Site: same-origin`, or a non-`GET` that already passed the `Origin`
+    /// check): allow and refresh `last_seen_at`.
+    AllowAndRefresh,
+    /// Request is allowed (`GET` with `Sec-Fetch-Site: none` or header absent), but does
+    /// not prove same-origin and must not refresh `last_seen_at`.
+    AllowWithoutRefresh,
+    /// Request carried a disallowed `Sec-Fetch-Site` header (such as `same-site` or
+    /// `cross-site`, or duplicate/non-UTF-8 headers) and must be refused before session
+    /// lookup.
+    Refuse,
+}
+
+/// Checks `Sec-Fetch-Site` for an authenticated admin request before session lookup.
+///
+/// - Any present `Sec-Fetch-Site` value other than a single `same-origin` or `none`
+///   (including `same-site`, `cross-site`, duplicate headers, or non-UTF-8 bytes) returns
+///   [`FetchSiteDecision::Refuse`].
+/// - Non-`GET` requests have already passed [`check_same_origin`], so they refresh
+///   `last_seen_at` unless refused by `Sec-Fetch-Site`.
+/// - `GET` requests refresh `last_seen_at` only when `Sec-Fetch-Site: same-origin`.
+pub fn check_authenticated_fetch_site(method: &Method, headers: &HeaderMap) -> FetchSiteDecision {
+    let mut values = headers.get_all("sec-fetch-site").iter();
+    match values.next() {
+        None => {
+            if *method == Method::GET {
+                FetchSiteDecision::AllowWithoutRefresh
+            } else {
+                FetchSiteDecision::AllowAndRefresh
+            }
+        }
+        Some(first) => {
+            if values.next().is_some() {
+                return FetchSiteDecision::Refuse;
+            }
+            let Ok(raw) = first.to_str() else {
+                return FetchSiteDecision::Refuse;
+            };
+            match raw {
+                "same-origin" => FetchSiteDecision::AllowAndRefresh,
+                "none" => {
+                    if *method == Method::GET {
+                        FetchSiteDecision::AllowWithoutRefresh
+                    } else {
+                        FetchSiteDecision::AllowAndRefresh
+                    }
+                }
+                _ => FetchSiteDecision::Refuse,
+            }
+        }
+    }
+}
+
 /// Returns true iff the request arrived from a peer in `trusted_proxies` and carries a
 /// single `X-Forwarded-Proto: https` header.
 pub fn is_https_via_trusted_proxy(
@@ -193,192 +250,185 @@ pub fn is_https_via_trusted_proxy(
     proto_str.trim_ascii().eq_ignore_ascii_case("https")
 }
 
+/// Computes `k1 = HMAC-SHA256(secret, token || expires_at_be_bytes)` for stateless
+/// LNURL-auth login challenges.
+pub fn derive_login_k1(
+    secret: &[u8; 32],
+    token: &[u8; 32],
+    expires_at: i64,
+) -> Result<[u8; 32], openssl::error::ErrorStack> {
+    let key = PKey::hmac(secret)?;
+    let mut signer = Signer::new(MessageDigest::sha256(), &key)?;
+    signer.update(token)?;
+    signer.update(&expires_at.to_be_bytes())?;
+    let mut out = [0u8; 32];
+    let written = signer.sign(&mut out)?;
+    debug_assert_eq!(written, 32);
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StartLoginError {
-    TooManyGlobal,
-    TooManyForClient,
+pub struct LoginChallenge {
+    pub k1: [u8; 32],
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordApprovalError {
+    AlreadyUsedOrApproved,
+    CapacityReached,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PollLoginOutcome {
+pub enum CompleteLoginOutcome {
     Pending,
     Approved { pubkey: String },
-    UnknownOrExpired,
+    InvalidOrExpired,
 }
 
-struct PendingLogin {
-    k1: String,
-    client: ClientKey,
-    expires_at: Instant,
-    approved_pubkey: Option<String>,
+enum K1Entry {
+    /// Approved by an admin wallet at `approved_at` (Unix seconds), awaiting
+    /// `/admin/api/login/complete`. Dropped `ttl_secs` after `approved_at`.
+    Approved { pubkey: String, approved_at: i64 },
+    /// Already consumed by `/admin/api/login/complete`. Retained until the login's
+    /// `expires_at` so neither a replayed callback nor a second `complete` can reuse `k1`.
+    Used { expires_at: i64 },
 }
 
-struct PendingLoginInner {
-    by_token: HashMap<String, PendingLogin>,
-    /// Active (unapproved) `k1` -> `token`. Removed on approval or expiry so a `k1`
-    /// approves at most one login and cannot be reused.
-    by_k1: HashMap<String, String>,
-}
-
-/// Bounded in-memory store for LNURL-auth logins in progress.
+/// Stateless challenge deriver + bounded in-memory approval map for LNURL-auth logins.
 ///
-/// Each login has two independent 32-byte random secrets: `k1` (shown in the QR code and
-/// signed by the wallet) and `token` (returned only to the browser that started the login
-/// and used to poll `/admin/api/login/complete`). Expired entries are swept on each call.
-pub struct PendingLoginStore {
-    max_total: usize,
-    max_per_client: usize,
-    ttl: Duration,
-    inner: Mutex<PendingLoginInner>,
+/// Starting a login stores no server state: `k1` is `HMAC-SHA256(secret, token || expires_at)`
+/// using a random 32-byte in-memory secret generated at startup. Only a wallet callback
+/// bearing a valid secp256k1 signature from a configured admin can insert an entry into the
+/// map.
+pub struct LoginApprovalStore {
+    secret: [u8; 32],
+    max_entries: usize,
+    ttl_secs: i64,
+    entries: Mutex<HashMap<[u8; 32], K1Entry>>,
 }
 
-impl PendingLoginStore {
-    pub fn new(max_total: usize, max_per_client: usize, ttl: Duration) -> Self {
+impl LoginApprovalStore {
+    pub fn new(secret: [u8; 32], max_entries: usize, ttl_secs: i64) -> Self {
         Self {
-            max_total,
-            max_per_client,
-            ttl,
-            inner: Mutex::new(PendingLoginInner {
-                by_token: HashMap::new(),
-                by_k1: HashMap::new(),
-            }),
+            secret,
+            max_entries,
+            ttl_secs,
+            entries: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn ttl_secs(&self) -> u64 {
-        self.ttl.as_secs()
+    pub fn ttl_secs(&self) -> i64 {
+        self.ttl_secs
     }
 
-    pub fn start(
+    /// Derives a login challenge `(k1, expires_at)` without storing any state.
+    pub fn start_challenge(
         &self,
-        client: ClientKey,
-        k1: String,
-        token: String,
-    ) -> Result<(), StartLoginError> {
-        self.start_at(client, k1, token, Instant::now())
+        token: &[u8; 32],
+    ) -> Result<LoginChallenge, openssl::error::ErrorStack> {
+        self.start_challenge_at(token, time::unix_now_secs())
     }
 
-    pub fn start_at(
+    pub fn start_challenge_at(
         &self,
-        client: ClientKey,
-        k1: String,
-        token: String,
-        now: Instant,
-    ) -> Result<(), StartLoginError> {
-        let mut inner = self.lock();
-        sweep_locked(&mut inner, now);
+        token: &[u8; 32],
+        now: i64,
+    ) -> Result<LoginChallenge, openssl::error::ErrorStack> {
+        let expires_at = now.saturating_add(self.ttl_secs);
+        let k1 = derive_login_k1(&self.secret, token, expires_at)?;
+        Ok(LoginChallenge { k1, expires_at })
+    }
 
-        if inner.by_token.len() >= self.max_total {
-            return Err(StartLoginError::TooManyGlobal);
+    /// Records a verified admin wallet approval for `k1`.
+    ///
+    /// Refuses if `k1` is already approved or marked used, or if the approval map is full.
+    pub fn record_approval(&self, k1: [u8; 32], pubkey: String) -> Result<(), RecordApprovalError> {
+        self.record_approval_at(k1, pubkey, time::unix_now_secs())
+    }
+
+    pub fn record_approval_at(
+        &self,
+        k1: [u8; 32],
+        pubkey: String,
+        now: i64,
+    ) -> Result<(), RecordApprovalError> {
+        let mut entries = self.lock();
+        sweep_entries(&mut entries, self.ttl_secs, now);
+
+        if entries.contains_key(&k1) {
+            return Err(RecordApprovalError::AlreadyUsedOrApproved);
         }
-        let client_count = inner
-            .by_token
-            .values()
-            .filter(|entry| entry.client == client)
-            .count();
-        if client_count >= self.max_per_client {
-            return Err(StartLoginError::TooManyForClient);
+        if entries.len() >= self.max_entries {
+            return Err(RecordApprovalError::CapacityReached);
         }
 
-        let expires_at = now + self.ttl;
-        inner.by_k1.insert(k1.clone(), token.clone());
-        inner.by_token.insert(
-            token,
-            PendingLogin {
-                k1,
-                client,
-                expires_at,
-                approved_pubkey: None,
+        entries.insert(
+            k1,
+            K1Entry::Approved {
+                pubkey,
+                approved_at: now,
             },
         );
         Ok(())
     }
 
-    /// Returns true if `k1` belongs to an unexpired, not-yet-approved pending login.
-    pub fn has_unapproved_k1(&self, k1: &str) -> bool {
-        self.has_unapproved_k1_at(k1, Instant::now())
+    /// Checks whether `(token, expires_at)` has been approved by an admin wallet.
+    ///
+    /// Refuses if `expires_at` has passed or exceeds `now + ttl_secs`. Otherwise recomputes
+    /// `k1 = HMAC-SHA256(secret, token || expires_at)`:
+    /// - No entry: returns [`CompleteLoginOutcome::Pending`].
+    /// - Marked used: returns [`CompleteLoginOutcome::InvalidOrExpired`].
+    /// - Approved: marks `k1` as used until `expires_at` and returns
+    ///   [`CompleteLoginOutcome::Approved`].
+    pub fn complete(
+        &self,
+        token: &[u8; 32],
+        expires_at: i64,
+    ) -> Result<CompleteLoginOutcome, openssl::error::ErrorStack> {
+        self.complete_at(token, expires_at, time::unix_now_secs())
     }
 
-    pub fn has_unapproved_k1_at(&self, k1: &str, now: Instant) -> bool {
-        let mut inner = self.lock();
-        sweep_locked(&mut inner, now);
-        inner
-            .by_k1
-            .get(k1)
-            .and_then(|token| inner.by_token.get(token))
-            .is_some_and(|entry| entry.approved_pubkey.is_none() && entry.expires_at > now)
-    }
-
-    /// Atomically marks the pending login for `k1` as approved by `pubkey` and retires
-    /// `k1` so it can never be used again. Returns `false` if `k1` was unknown, expired,
-    /// or already used.
-    pub fn approve_k1(&self, k1: &str, pubkey: String) -> bool {
-        self.approve_k1_at(k1, pubkey, Instant::now())
-    }
-
-    pub fn approve_k1_at(&self, k1: &str, pubkey: String, now: Instant) -> bool {
-        let mut inner = self.lock();
-        sweep_locked(&mut inner, now);
-        let Some(token) = inner.by_k1.remove(k1) else {
-            return false;
-        };
-        let Some(entry) = inner.by_token.get_mut(&token) else {
-            return false;
-        };
-        if entry.approved_pubkey.is_some() || entry.expires_at <= now {
-            return false;
+    pub fn complete_at(
+        &self,
+        token: &[u8; 32],
+        expires_at: i64,
+        now: i64,
+    ) -> Result<CompleteLoginOutcome, openssl::error::ErrorStack> {
+        if expires_at <= now || expires_at > now.saturating_add(self.ttl_secs) {
+            return Ok(CompleteLoginOutcome::InvalidOrExpired);
         }
-        entry.approved_pubkey = Some(pubkey);
-        true
+
+        let k1 = derive_login_k1(&self.secret, token, expires_at)?;
+        let mut entries = self.lock();
+        sweep_entries(&mut entries, self.ttl_secs, now);
+
+        Ok(match entries.get_mut(&k1) {
+            None => CompleteLoginOutcome::Pending,
+            Some(K1Entry::Used { .. }) => CompleteLoginOutcome::InvalidOrExpired,
+            Some(slot) => {
+                let prev = std::mem::replace(slot, K1Entry::Used { expires_at });
+                match prev {
+                    K1Entry::Approved { pubkey, .. } => CompleteLoginOutcome::Approved { pubkey },
+                    K1Entry::Used { .. } => CompleteLoginOutcome::InvalidOrExpired,
+                }
+            }
+        })
     }
 
-    /// Checks a browser `token`. If still awaiting wallet approval, keeps it and returns
-    /// [`PollLoginOutcome::Pending`]. If approved, removes it atomically and returns
-    /// [`PollLoginOutcome::Approved`].
-    pub fn poll_or_take(&self, token: &str) -> PollLoginOutcome {
-        self.poll_or_take_at(token, Instant::now())
-    }
-
-    pub fn poll_or_take_at(&self, token: &str, now: Instant) -> PollLoginOutcome {
-        let mut inner = self.lock();
-        sweep_locked(&mut inner, now);
-        let Some(entry) = inner.by_token.get(token) else {
-            return PollLoginOutcome::UnknownOrExpired;
-        };
-        if entry.approved_pubkey.is_none() {
-            return PollLoginOutcome::Pending;
-        }
-        let Some(removed) = inner.by_token.remove(token) else {
-            return PollLoginOutcome::UnknownOrExpired;
-        };
-        inner.by_k1.remove(&removed.k1);
-        match removed.approved_pubkey {
-            Some(pubkey) => PollLoginOutcome::Approved { pubkey },
-            None => PollLoginOutcome::UnknownOrExpired,
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, PendingLoginInner> {
-        self.inner.lock().unwrap_or_else(|poisoned| {
-            log::warn!("recovering from poisoned pending-login mutex");
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], K1Entry>> {
+        self.entries.lock().unwrap_or_else(|poisoned| {
+            log::warn!("recovering from poisoned login-approval mutex");
             poisoned.into_inner()
         })
     }
 }
 
-fn sweep_locked(inner: &mut PendingLoginInner, now: Instant) {
-    let mut expired_k1s = Vec::new();
-    inner.by_token.retain(|_, entry| {
-        if entry.expires_at <= now {
-            expired_k1s.push(entry.k1.clone());
-            false
-        } else {
-            true
-        }
+fn sweep_entries(entries: &mut HashMap<[u8; 32], K1Entry>, ttl_secs: i64, now: i64) {
+    entries.retain(|_, entry| match entry {
+        K1Entry::Approved { approved_at, .. } => now < approved_at.saturating_add(ttl_secs),
+        K1Entry::Used { expires_at } => now < *expires_at,
     });
-    for k1 in expired_k1s {
-        inner.by_k1.remove(&k1);
-    }
 }
 
 #[cfg(test)]
@@ -388,10 +438,6 @@ mod tests {
     use hyper::header::{HeaderName, HeaderValue};
 
     use super::*;
-
-    fn client(ip: &str) -> ClientKey {
-        ClientKey::from_ip(ip.parse::<IpAddr>().unwrap())
-    }
 
     fn hex64(byte: u8) -> String {
         hex::encode(&[byte; 32])
@@ -527,6 +573,74 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_fetch_site_classifies_same_origin_non_refreshing_and_cross_site() {
+        let sfs = HeaderName::from_static("sec-fetch-site");
+        let with_header = |val: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(sfs.clone(), HeaderValue::from_str(val).unwrap());
+            h
+        };
+
+        // 1. Same-origin GET and non-GET (that passed Origin) are allowed and refresh.
+        assert_eq!(
+            check_authenticated_fetch_site(&Method::GET, &with_header("same-origin")),
+            FetchSiteDecision::AllowAndRefresh
+        );
+        for method in [Method::POST, Method::DELETE] {
+            assert_eq!(
+                check_authenticated_fetch_site(&method, &with_header("same-origin")),
+                FetchSiteDecision::AllowAndRefresh
+            );
+            assert_eq!(
+                check_authenticated_fetch_site(&method, &with_header("none")),
+                FetchSiteDecision::AllowAndRefresh
+            );
+            assert_eq!(
+                check_authenticated_fetch_site(&method, &HeaderMap::new()),
+                FetchSiteDecision::AllowAndRefresh
+            );
+        }
+
+        // 2. GET with Sec-Fetch-Site: none or absent is allowed without refreshing last_seen_at.
+        assert_eq!(
+            check_authenticated_fetch_site(&Method::GET, &with_header("none")),
+            FetchSiteDecision::AllowWithoutRefresh
+        );
+        assert_eq!(
+            check_authenticated_fetch_site(&Method::GET, &HeaderMap::new()),
+            FetchSiteDecision::AllowWithoutRefresh
+        );
+
+        // 3. Any other Sec-Fetch-Site value (same-site sibling subdomain, cross-site,
+        // unknown, empty, duplicate) is refused for both GET and non-GET.
+        for bad in [
+            "same-site",
+            "cross-site",
+            "SAME-ORIGIN",
+            "",
+            "same-origin, none",
+        ] {
+            assert_eq!(
+                check_authenticated_fetch_site(&Method::GET, &with_header(bad)),
+                FetchSiteDecision::Refuse,
+                "expected GET Sec-Fetch-Site={bad:?} to be refused"
+            );
+            assert_eq!(
+                check_authenticated_fetch_site(&Method::POST, &with_header(bad)),
+                FetchSiteDecision::Refuse,
+                "expected POST Sec-Fetch-Site={bad:?} to be refused"
+            );
+        }
+
+        let mut dup = with_header("same-origin");
+        dup.append(sfs, HeaderValue::from_static("same-origin"));
+        assert_eq!(
+            check_authenticated_fetch_site(&Method::GET, &dup),
+            FetchSiteDecision::Refuse
+        );
+    }
+
+    #[test]
     fn cookie_parser_extracts_valid_host_cookie_and_rejects_bad_or_duplicate() {
         let tok = hex64(0xab);
         let valid = format!("other=1; {SESSION_COOKIE_NAME}={tok}; theme=dark");
@@ -557,70 +671,224 @@ mod tests {
     }
 
     #[test]
-    fn pending_logins_enforce_single_use_k1_token_isolation_caps_and_expiry() {
-        let store = PendingLoginStore::new(3, 2, Duration::from_secs(300));
-        let t0 = Instant::now();
-        let c1 = client("203.0.113.1");
-        let c2 = client("203.0.113.2");
-        let c3 = client("203.0.113.3");
+    fn stateless_login_challenges_prevent_forgery_replay_cross_login_tampering_and_restart() {
+        let secret1 = [0x11u8; 32];
+        let secret2 = [0x22u8; 32];
+        let store = LoginApprovalStore::new(secret1, 10, LOGIN_TTL_SECS);
+        let t0: i64 = 1_731_628_800;
 
-        let k1_a = hex64(0x01);
-        let tok_a = hex64(0x11);
-        let k1_b = hex64(0x02);
-        let tok_b = hex64(0x12);
-        let k1_c = hex64(0x03);
-        let tok_c = hex64(0x13);
-        let k1_d = hex64(0x04);
-        let tok_d = hex64(0x14);
+        let tok_a = [0xaa; 32];
+        let tok_b = [0xbb; 32];
+        let never_issued_tok = [0xcc; 32];
 
-        // Per-client cap = 2.
-        assert_eq!(store.start_at(c1, k1_a.clone(), tok_a.clone(), t0), Ok(()));
-        assert_eq!(store.start_at(c1, k1_b.clone(), tok_b.clone(), t0), Ok(()));
+        // Starting logins stores nothing in the approval map.
+        let chal_a = store.start_challenge_at(&tok_a, t0).unwrap();
+        let chal_b = store.start_challenge_at(&tok_b, t0).unwrap();
+        assert_eq!(chal_a.expires_at, t0 + LOGIN_TTL_SECS);
+        assert_ne!(chal_a.k1, chal_b.k1);
+        assert!(store.lock().is_empty());
+
+        // 1. Completing with a token that was never issued can never succeed (stays pending).
         assert_eq!(
-            store.start_at(c1, k1_c.clone(), tok_c.clone(), t0),
-            Err(StartLoginError::TooManyForClient)
+            store
+                .complete_at(&never_issued_tok, t0 + LOGIN_TTL_SECS, t0)
+                .unwrap(),
+            CompleteLoginOutcome::Pending
         );
 
-        // Global cap = 3.
-        assert_eq!(store.start_at(c2, k1_c.clone(), tok_c.clone(), t0), Ok(()));
+        // Before wallet approval, login A is pending.
         assert_eq!(
-            store.start_at(c3, k1_d.clone(), tok_d.clone(), t0),
-            Err(StartLoginError::TooManyGlobal)
+            store
+                .complete_at(&tok_a, chal_a.expires_at, t0 + 5)
+                .unwrap(),
+            CompleteLoginOutcome::Pending
         );
 
-        // Approving k1_a approves only tok_a, never tok_b.
-        assert_eq!(store.poll_or_take_at(&tok_a, t0), PollLoginOutcome::Pending);
-        assert_eq!(store.poll_or_take_at(&tok_b, t0), PollLoginOutcome::Pending);
-        assert!(store.has_unapproved_k1_at(&k1_a, t0));
-        assert!(store.approve_k1_at(&k1_a, "pk-admin".to_string(), t0));
-
-        // Same k1 cannot approve a second time.
-        assert!(!store.has_unapproved_k1_at(&k1_a, t0));
-        assert!(!store.approve_k1_at(&k1_a, "pk-admin".to_string(), t0));
-
-        // tok_b is still pending (token of login B cannot complete login A).
-        assert_eq!(store.poll_or_take_at(&tok_b, t0), PollLoginOutcome::Pending);
-
-        // tok_a completes once and is consumed.
+        // Approve login A.
         assert_eq!(
-            store.poll_or_take_at(&tok_a, t0),
-            PollLoginOutcome::Approved {
+            store.record_approval_at(chal_a.k1, "pk-admin".to_string(), t0 + 10),
+            Ok(())
+        );
+        // Approving the same k1 again before complete is refused.
+        assert_eq!(
+            store.record_approval_at(chal_a.k1, "pk-admin".to_string(), t0 + 11),
+            Err(RecordApprovalError::AlreadyUsedOrApproved)
+        );
+
+        // Token and expiry of login B cannot complete login A.
+        assert_eq!(
+            store
+                .complete_at(&tok_b, chal_b.expires_at, t0 + 12)
+                .unwrap(),
+            CompleteLoginOutcome::Pending
+        );
+
+        // A changed expiry is refused (out-of-range -> InvalidOrExpired; in-range ->
+        // different HMAC k1 -> Pending, never Approved).
+        assert_eq!(
+            store
+                .complete_at(&tok_a, chal_a.expires_at + 1, t0)
+                .unwrap(),
+            CompleteLoginOutcome::InvalidOrExpired
+        );
+        assert_eq!(
+            store.complete_at(&tok_a, t0, t0).unwrap(),
+            CompleteLoginOutcome::InvalidOrExpired
+        );
+        assert_eq!(
+            store
+                .complete_at(&tok_a, chal_a.expires_at - 1, t0 + 12)
+                .unwrap(),
+            CompleteLoginOutcome::Pending
+        );
+
+        // 2. Completing once succeeds; completing twice is refused.
+        assert_eq!(
+            store
+                .complete_at(&tok_a, chal_a.expires_at, t0 + 15)
+                .unwrap(),
+            CompleteLoginOutcome::Approved {
                 pubkey: "pk-admin".to_string()
             }
         );
         assert_eq!(
-            store.poll_or_take_at(&tok_a, t0),
-            PollLoginOutcome::UnknownOrExpired
+            store
+                .complete_at(&tok_a, chal_a.expires_at, t0 + 16)
+                .unwrap(),
+            CompleteLoginOutcome::InvalidOrExpired
         );
 
-        // Expiry cleans up remaining entries and frees both global and per-client slots.
-        let after_ttl = t0 + Duration::from_secs(300);
-        assert!(!store.has_unapproved_k1_at(&k1_b, after_ttl));
-        assert!(!store.approve_k1_at(&k1_b, "pk-admin".to_string(), after_ttl));
+        // 3a. Replaying the old callback URL before the login's expiry is refused because
+        // k1 is marked used until expires_at.
         assert_eq!(
-            store.poll_or_take_at(&tok_b, after_ttl),
-            PollLoginOutcome::UnknownOrExpired
+            store.record_approval_at(chal_a.k1, "pk-admin".to_string(), chal_a.expires_at - 1),
+            Err(RecordApprovalError::AlreadyUsedOrApproved)
         );
-        assert_eq!(store.start_at(c1, k1_d, tok_d, after_ttl), Ok(()));
+        assert_eq!(
+            store
+                .complete_at(&tok_a, chal_a.expires_at, chal_a.expires_at - 1)
+                .unwrap(),
+            CompleteLoginOutcome::InvalidOrExpired
+        );
+
+        // 3b. Replaying the old callback URL after the login's expiry: even if the server
+        // records the signature again (the used mark was dropped at expires_at), completing
+        // with the original expires_at is refused as expired, and completing with a newer
+        // expires_at derives a different k1 so it never succeeds.
+        let after_exp = chal_a.expires_at + 10;
+        assert_eq!(
+            store.record_approval_at(chal_a.k1, "pk-admin".to_string(), after_exp),
+            Ok(())
+        );
+        assert_eq!(
+            store
+                .complete_at(&tok_a, chal_a.expires_at, after_exp)
+                .unwrap(),
+            CompleteLoginOutcome::InvalidOrExpired
+        );
+        assert_eq!(
+            store
+                .complete_at(&tok_a, after_exp + LOGIN_TTL_SECS, after_exp)
+                .unwrap(),
+            CompleteLoginOutcome::Pending
+        );
+
+        // 4. A callback for a k1 this server never issued cannot be completed by any token
+        // and expires after 5 minutes.
+        let foreign_k1 = [0x99; 32];
+        assert_eq!(
+            store.record_approval_at(foreign_k1, "pk-admin".to_string(), after_exp),
+            Ok(())
+        );
+        assert_eq!(
+            store
+                .complete_at(&never_issued_tok, after_exp + LOGIN_TTL_SECS, after_exp)
+                .unwrap(),
+            CompleteLoginOutcome::Pending
+        );
+        // After 5 minutes from approval, the foreign k1 entry is swept.
+        assert_eq!(
+            store.record_approval_at(
+                foreign_k1,
+                "pk-admin".to_string(),
+                after_exp + LOGIN_TTL_SECS,
+            ),
+            Ok(())
+        );
+
+        // 5. Completing after a restart (new secret) cannot succeed, even if the old
+        // callback URL is replayed against the restarted server.
+        let restarted = LoginApprovalStore::new(secret2, 10, LOGIN_TTL_SECS);
+        let chal_c = store.start_challenge_at(&tok_b, t0 + 20).unwrap();
+        assert_eq!(
+            restarted
+                .complete_at(&tok_b, chal_c.expires_at, t0 + 25)
+                .unwrap(),
+            CompleteLoginOutcome::Pending
+        );
+        assert_eq!(
+            restarted.record_approval_at(chal_c.k1, "pk-admin".to_string(), t0 + 25),
+            Ok(())
+        );
+        assert_eq!(
+            restarted
+                .complete_at(&tok_b, chal_c.expires_at, t0 + 26)
+                .unwrap(),
+            CompleteLoginOutcome::Pending
+        );
+    }
+
+    #[test]
+    fn login_approval_map_enforces_cap_and_drops_expired_entries() {
+        let store = LoginApprovalStore::new([0x33; 32], 2, LOGIN_TTL_SECS);
+        let t0: i64 = 1_731_628_800;
+
+        let tok1 = [0x01; 32];
+        let chal1 = store.start_challenge_at(&tok1, t0).unwrap();
+        let k1_2 = [0x02; 32];
+        let k1_3 = [0x03; 32];
+
+        // Fill up to cap = 2.
+        assert_eq!(
+            store.record_approval_at(chal1.k1, "pk-admin".to_string(), t0),
+            Ok(())
+        );
+        assert_eq!(
+            store.record_approval_at(k1_2, "pk-admin".to_string(), t0 + 10),
+            Ok(())
+        );
+        // Third approval refused while full.
+        assert_eq!(
+            store.record_approval_at(k1_3, "pk-admin".to_string(), t0 + 20),
+            Err(RecordApprovalError::CapacityReached)
+        );
+
+        // Completing login 1 turns its slot into Used (still bounded until chal1.expires_at).
+        assert_eq!(
+            store.complete_at(&tok1, chal1.expires_at, t0 + 20).unwrap(),
+            CompleteLoginOutcome::Approved {
+                pubkey: "pk-admin".to_string()
+            }
+        );
+        assert_eq!(
+            store.record_approval_at(k1_3, "pk-admin".to_string(), chal1.expires_at - 1),
+            Err(RecordApprovalError::CapacityReached)
+        );
+
+        // At chal1.expires_at (= t0 + 300), the Used entry is dropped and a slot frees up,
+        // while k1_2 (approved at t0 + 10) is still live until t0 + 310.
+        assert_eq!(
+            store.record_approval_at(k1_3, "pk-admin".to_string(), chal1.expires_at),
+            Ok(())
+        );
+        assert_eq!(
+            store.record_approval_at(k1_2, "pk-admin".to_string(), t0 + LOGIN_TTL_SECS + 9),
+            Err(RecordApprovalError::AlreadyUsedOrApproved)
+        );
+        // At t0 + 10 + 300, k1_2 expires and is dropped from the map.
+        assert_eq!(
+            store.record_approval_at(k1_2, "pk-admin".to_string(), t0 + 10 + LOGIN_TTL_SECS),
+            Ok(())
+        );
     }
 }
