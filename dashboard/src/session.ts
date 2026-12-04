@@ -30,10 +30,11 @@ export function judgeSessionAnswer(
 
 /**
  * Where an admin can see whether a write was recorded. Adding and removing an admin are not
- * in the audit log (`GET /admin/api/actions`), only in the list of admins and the server log.
+ * in the audit log (`GET /admin/api/actions`), only in the server log; the list of admins
+ * shows who is an admin now, which a later change can have altered again.
  */
 const WHERE_TO_CHECK =
-  "on the Admin actions page, or on the Admins page for an admin that was added or removed";
+  "The Admin actions page lists recorded actions; an admin added or removed is not listed there, only in Dunder's log (the Admins page shows the admins as they are now).";
 
 export interface SessionRestartNoticeInput {
   /** Why the signed-in view is restarting. */
@@ -73,15 +74,15 @@ export function describeSessionRestartNotice(input: SessionRestartNoticeInput): 
 
   if (input.writeInFlight) {
     parts.push(
-      "A write was in progress when the session changed; check whether it was recorded before doing anything else.",
+      `A write was in progress when the session changed; check whether it was recorded before doing anything else. ${WHERE_TO_CHECK}`,
     );
   }
 
   if (input.droppedUnknownCount > 0) {
     parts.push(
       input.droppedUnknownCount === 1
-        ? `1 action had an unknown outcome and is no longer marked on its page; before repeating anything, check whether it was recorded: ${WHERE_TO_CHECK}.`
-        : `${input.droppedUnknownCount} actions had unknown outcomes and are no longer marked on their pages; before repeating anything, check whether they were recorded: ${WHERE_TO_CHECK}.`,
+        ? `1 action had an unknown outcome and is no longer marked on its page; before repeating anything, check whether it was recorded.${input.writeInFlight ? "" : ` ${WHERE_TO_CHECK}`}`
+        : `${input.droppedUnknownCount} actions had unknown outcomes and are no longer marked on their pages; before repeating anything, check whether they were recorded.${input.writeInFlight ? "" : ` ${WHERE_TO_CHECK}`}`,
     );
   }
 
@@ -97,7 +98,7 @@ export function describeLogoutNotice(writeInFlight: boolean): string {
   if (!writeInFlight) {
     return "Logged out.";
   }
-  return `Logged out. An action was being sent; after logging in again, check whether it was recorded: ${WHERE_TO_CHECK}.`;
+  return `Logged out. An action was being sent; after logging in again, check whether it was recorded. ${WHERE_TO_CHECK}`;
 }
 
 /**
@@ -108,5 +109,5 @@ export function describeSessionEndedNotice(base: string, otherWriteInFlight: boo
   if (!otherWriteInFlight) {
     return base;
   }
-  return `${base} An action was being sent when the session ended; after logging in again, check whether it was recorded: ${WHERE_TO_CHECK}.`;
+  return `${base} An action was being sent when the session ended; after logging in again, check whether it was recorded. ${WHERE_TO_CHECK}`;
 }

@@ -32,11 +32,13 @@ export const SELF_REMOVAL_UNKNOWN_AFTER_401_NOTICE =
   "Your session expired or was revoked. Earlier in this session, a removal of your own admin key ended without a known outcome and may have been recorded; if it was, this key cannot log in until an admin adds it again.";
 /**
  * The `DELETE` of the admin's own key was itself answered `401`. Either the session had
- * ended before it arrived (nothing recorded), or a first copy was recorded, which ends the
- * session, and the browser sent the request again by itself after its connection dropped.
+ * ended before it arrived (nothing recorded), or a removal was recorded, which ends the
+ * session: a first copy of this request that the browser then sent again by itself, or an
+ * earlier removal in this session whose outcome was not known. The notice covers all of
+ * these and does not say when the session ended.
  */
 export const SELF_REMOVAL_UNAUTHORIZED_NOTICE =
-  "Your session expired or was revoked while the removal of your own admin key was being sent. The removal may have been recorded; if it was, this key cannot log in until an admin adds it again.";
+  "Your session expired or was revoked. A removal of your own admin key that was sent in this session may have been recorded; if it was, this key cannot log in until an admin adds it again.";
 
 export type SelfRemovalOutcomeKind = "done" | "refused" | "unknown" | "unauthorized";
 

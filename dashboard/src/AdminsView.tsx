@@ -456,7 +456,9 @@ export function AdminsView(props: AdminsViewProps) {
           reason: outcome.reason,
         }),
       );
-      if (refusalMayFollowRecordedCopy(outcome)) {
+      // `LAST_ADMIN` means the list on screen is out of date (another admin was removed
+      // since it was loaded), so it is loaded again too, without the note.
+      if (refusalMayFollowRecordedCopy(outcome) || outcome.code === "LAST_ADMIN") {
         setReloadTick((n) => n + 1);
       }
       return;

@@ -100,12 +100,14 @@ export const WRITE_ERROR_SENTENCES: Readonly<Record<string, string>> = {
 };
 
 export const POSSIBLE_DUPLICATE_SEND_NOTE =
-  "If the page now shows the action as done, it was recorded before this request arrived: by an earlier copy of this request, or by another admin. Check who recorded it, and with what amount and note, before doing anything else.";
+  "If the page now shows the action as done, it had already been recorded when this request arrived. Before doing anything else, check what was recorded: the recorded actions give the admin, and the amount and note where there are any; an admin added or removed is only in the list of admins and in Dunder's log.";
 
 /**
  * True for refusals (`409`, `404`, or `ADMIN_ALREADY_EXISTS`) that are what Dunder answers
- * when the action has already been recorded: by another admin, or by an earlier copy of the
- * same request that a browser sent again by itself after its connection dropped. False for
+ * when the action has already been recorded: by another admin, by the same admin in another
+ * tab, from the command line, or by an earlier copy of the same request that a browser sent
+ * again by itself after its connection dropped. The note therefore says nothing about who
+ * recorded it or when. False for
  * the refusals that say nothing about that (`400`, `403`, `413`, `415`, `429`,
  * `503 LND_UNAVAILABLE`, `ACTING_ADMIN_MISMATCH`), and for `LAST_ADMIN`: removing an admin
  * that is already gone is answered `404` (or `401` for one's own key), never `LAST_ADMIN`.

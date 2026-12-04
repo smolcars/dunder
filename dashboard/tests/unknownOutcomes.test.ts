@@ -121,19 +121,24 @@ describe("describeSessionRestartNotice (all restart combinations)", () => {
               assert.doesNotMatch(msg, /write was in progress/, label);
             }
 
+            // Where to check is said once whenever there is something to check: admin
+            // changes are only in Dunder's log, not on the Admin actions page.
+            const whereCount = msg.split("only in Dunder's log").length - 1;
+            assert.equal(whereCount, writeInFlight || droppedUnknownCount > 0 ? 1 : 0, label);
+
             if (droppedUnknownCount === 0) {
               assert.doesNotMatch(msg, /unknown outcome/, label);
             } else if (droppedUnknownCount === 1) {
               assert.match(
                 msg,
-                /1 action had an unknown outcome and is no longer marked on its page; before repeating anything, check whether it was recorded: on the Admin actions page, or on the Admins page for an admin that was added or removed\./,
+                /1 action had an unknown outcome and is no longer marked on its page; before repeating anything, check whether it was recorded\./,
                 label,
               );
             } else {
               assert.match(
                 msg,
                 new RegExp(
-                  `${droppedUnknownCount} actions had unknown outcomes and are no longer marked on their pages; before repeating anything, check whether they were recorded: on the Admin actions page, or on the Admins page for an admin that was added or removed\\.`,
+                  `${droppedUnknownCount} actions had unknown outcomes and are no longer marked on their pages; before repeating anything, check whether they were recorded\\.`,
                 ),
                 label,
               );
@@ -152,7 +157,7 @@ describe("describeSessionRestartNotice (all restart combinations)", () => {
     assert.match(withWrite, /after logging in again/i);
     assert.match(withWrite, /Admin actions page/);
     // Adding and removing an admin are not in the audit log.
-    assert.match(withWrite, /Admins page for an admin that was added or removed/);
+    assert.match(withWrite, /not listed there, only in Dunder's log/);
   });
 
   it("adds the in-flight warning to a session-ended notice only when another write was in flight", () => {
@@ -160,6 +165,6 @@ describe("describeSessionRestartNotice (all restart combinations)", () => {
     const withWrite = describeSessionEndedNotice("Session ended.", true);
     assert.ok(withWrite.startsWith("Session ended. "));
     assert.match(withWrite, /action was being sent when the session ended/i);
-    assert.match(withWrite, /Admins page for an admin that was added or removed/);
+    assert.match(withWrite, /not listed there, only in Dunder's log/);
   });
 });

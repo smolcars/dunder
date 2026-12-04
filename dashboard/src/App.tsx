@@ -351,6 +351,12 @@ export function App() {
       }
     }
     setLoggingOut(false);
+    if (sessionGuard.currentEpoch() !== logoutEpoch) {
+      // The session on screen ended or was replaced while the log out was under way (a
+      // `401` on another request, a new login): what is shown now is not about this log
+      // out, and its notice may say more than "Logged out."
+      return;
+    }
     if (ended) {
       const writeWasInFlight =
         hadInFlightWriteAtStart || hasInFlightWriteForEpoch(logoutEpoch);
