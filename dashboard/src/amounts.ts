@@ -103,3 +103,99 @@ export function formatDurationSecs(totalSecs: number): string {
   }
   return `${remSecs}s`;
 }
+
+export type ParseSatToMsatResult =
+  | { readonly ok: true; readonly msat: number }
+  | { readonly ok: false; readonly error: string };
+
+const MAX_SAFE_MSAT_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * Parses a user-typed satoshi amount (with up to 3 decimal places for millisatoshi) into an
+ * exact non-negative safe integer in millisatoshi.
+ *
+ * Uses pure string + BigInt parsing — never floating point, `parseFloat`, or `Number()` on
+ * user input. Rejects signs, scientific notation, internal spaces, and thousands separators
+ * (a comma misread as a decimal point is a thousandfold error).
+ */
+export function parseSatToMsat(raw: string): ParseSatToMsatResult {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return {
+      ok: false,
+      error: "Enter an amount in satoshi (enter 0 to close a request when nothing arrived).",
+    };
+  }
+  if (trimmed.includes(",")) {
+    return {
+      ok: false,
+      error:
+        "Do not use commas or thousands separators. Enter digits only, with '.' for millisatoshi.",
+    };
+  }
+  if (/\s/.test(trimmed)) {
+    return {
+      ok: false,
+      error:
+        "Do not include spaces inside the amount. Enter digits only, with an optional '.' for millisatoshi.",
+    };
+  }
+  if (trimmed.startsWith("+") || trimmed.startsWith("-")) {
+    return {
+      ok: false,
+      error: "Do not include a + or - sign. Enter a non-negative amount.",
+    };
+  }
+  if (/[eE]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Scientific notation is not accepted. Enter digits only.",
+    };
+  }
+  const dotIdx = trimmed.indexOf(".");
+  if (dotIdx !== -1 && trimmed.indexOf(".", dotIdx + 1) !== -1) {
+    return {
+      ok: false,
+      error: "Enter at most one decimal point.",
+    };
+  }
+  if (dotIdx === 0) {
+    return {
+      ok: false,
+      error: "Enter at least one digit before the decimal point (for example, 0.5).",
+    };
+  }
+  const wholeStr = dotIdx === -1 ? trimmed : trimmed.slice(0, dotIdx);
+  const fracStr = dotIdx === -1 ? "" : trimmed.slice(dotIdx + 1);
+  if (dotIdx !== -1 && fracStr.length === 0) {
+    return {
+      ok: false,
+      error: "Enter 1 to 3 digits after the decimal point, or remove the trailing decimal point.",
+    };
+  }
+  if (!/^\d+$/.test(wholeStr) || (fracStr.length > 0 && !/^\d+$/.test(fracStr))) {
+    return {
+      ok: false,
+      error: "Use digits 0–9 and at most one decimal point '.' only.",
+    };
+  }
+  if (fracStr.length > 3) {
+    return {
+      ok: false,
+      error: "Enter at most 3 decimal places (1 sat = 1,000 msat).",
+    };
+  }
+
+  const whole = BigInt(wholeStr);
+  const frac = BigInt(fracStr.padEnd(3, "0"));
+  const totalMsat = whole * 1000n + frac;
+  if (totalMsat > MAX_SAFE_MSAT_BIGINT) {
+    return {
+      ok: false,
+      error: "Amount is too large (exceeds the maximum exact integer value in millisatoshi).",
+    };
+  }
+
+  // `totalMsat` is verified to be in [0, Number.MAX_SAFE_INTEGER], so conversion to number is exact.
+  return { ok: true, msat: Number(totalMsat) };
+}

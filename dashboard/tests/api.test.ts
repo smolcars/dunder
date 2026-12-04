@@ -3,10 +3,14 @@ import { describe, it } from "node:test";
 
 import {
   ApiError,
+  apiWrite,
   classifyApiError,
   isRawBaseline,
   parseRetryAfterHeader,
+  refundRequest,
   responseShapes,
+  setChannelOpening,
+  setUnauthorizedHandler,
 } from "../src/api.ts";
 
 const PUBKEY = "02" + "a".repeat(64);
@@ -607,6 +611,325 @@ describe("success answers must have the fields the page reads", () => {
         actions: [{ ...SAMPLE_ACTION, action: "force_cancel" }],
       }),
       false,
+    );
+  });
+});
+
+describe("write endpoint response shapes", () => {
+  const sampleAdmin = { pubkey: ADMIN_PUBKEY, name: "Alice", createdAt: 1_731_628_800 };
+
+  it("accepts documented 200 shapes for every write and admin endpoint", () => {
+    assert.equal(
+      responseShapes.setChannelOpening({
+        status: "OK",
+        channelOpeningEnabled: false,
+        channelOpeningConfigEnabled: true,
+        channelOpeningPaused: true,
+        changed: true,
+        action: { ...SAMPLE_ACTION, action: "pause_channel_opening", requestId: null, amountMsat: null },
+      }),
+      true,
+    );
+    assert.equal(
+      responseShapes.setChannelOpening({
+        status: "OK",
+        channelOpeningEnabled: false,
+        channelOpeningConfigEnabled: true,
+        channelOpeningPaused: true,
+        changed: false,
+        action: null,
+      }),
+      true,
+    );
+    assert.equal(
+      responseShapes.refundRequest({
+        status: "OK",
+        request: { ...SAMPLE_REQUEST, state: "refunded" },
+        receivedMsat: 5_000_000,
+        action: SAMPLE_ACTION,
+      }),
+      true,
+    );
+    assert.equal(
+      responseShapes.returnToSettled({
+        status: "OK",
+        request: { ...SAMPLE_REQUEST, state: "settled" },
+        action: { ...SAMPLE_ACTION, action: "return_to_settled", amountMsat: null },
+      }),
+      true,
+    );
+    assert.equal(
+      responseShapes.cancelSettling({
+        status: "OK",
+        request: { ...SAMPLE_REQUEST, state: "cancelled" },
+        action: { ...SAMPLE_ACTION, action: "cancel_settling_request", amountMsat: null },
+      }),
+      true,
+    );
+    assert.equal(
+      responseShapes.acknowledgeChannel({
+        status: "OK",
+        attemptId: ATTEMPT_ID,
+        channelPoint: CHANNEL_POINT,
+        changed: true,
+        action: {
+          ...SAMPLE_ACTION,
+          action: "acknowledge_channel",
+          attemptId: ATTEMPT_ID,
+          channelPoint: CHANNEL_POINT,
+          amountMsat: null,
+        },
+      }),
+      true,
+    );
+    assert.equal(
+      responseShapes.acknowledgeChannel({
+        status: "OK",
+        attemptId: ATTEMPT_ID,
+        channelPoint: CHANNEL_POINT,
+        changed: false,
+        action: null,
+      }),
+      true,
+    );
+    assert.equal(
+      responseShapes.markAttemptOpened({
+        status: "OK",
+        openAttempt: { ...SAMPLE_ATTEMPT, state: "opened", channelPoint: CHANNEL_POINT },
+        request: { ...SAMPLE_REQUEST, state: "opened", channelPoint: CHANNEL_POINT },
+        action: {
+          ...SAMPLE_ACTION,
+          action: "mark_attempt_opened",
+          attemptId: ATTEMPT_ID,
+          channelPoint: CHANNEL_POINT,
+          amountMsat: null,
+        },
+      }),
+      true,
+    );
+    assert.equal(responseShapes.adminsList({ status: "OK", admins: [sampleAdmin] }), true);
+    assert.equal(responseShapes.addAdmin({ status: "OK", admin: sampleAdmin }), true);
+    assert.equal(responseShapes.deleteAdmin({ status: "OK", pubkey: ADMIN_PUBKEY }), true);
+  });
+
+  it("refuses malformed write response shapes", () => {
+    const bare = { status: "OK" };
+    assert.equal(responseShapes.setChannelOpening(bare), false);
+    assert.equal(
+      responseShapes.setChannelOpening({
+        status: "OK",
+        channelOpeningEnabled: false,
+        channelOpeningConfigEnabled: true,
+        channelOpeningPaused: true,
+        changed: true,
+        action: null,
+      }),
+      false,
+    );
+    assert.equal(
+      responseShapes.setChannelOpening({
+        status: "OK",
+        channelOpeningEnabled: false,
+        channelOpeningConfigEnabled: true,
+        channelOpeningPaused: true,
+        changed: false,
+        action: SAMPLE_ACTION,
+      }),
+      false,
+    );
+    assert.equal(responseShapes.refundRequest(bare), false);
+    assert.equal(responseShapes.returnToSettled(bare), false);
+    assert.equal(responseShapes.cancelSettling(bare), false);
+    assert.equal(responseShapes.acknowledgeChannel(bare), false);
+    assert.equal(
+      responseShapes.acknowledgeChannel({
+        status: "OK",
+        attemptId: ATTEMPT_ID,
+        channelPoint: CHANNEL_POINT,
+        changed: true,
+        action: null,
+      }),
+      false,
+    );
+    assert.equal(responseShapes.markAttemptOpened(bare), false);
+    assert.equal(responseShapes.adminsList(bare), false);
+    assert.equal(responseShapes.addAdmin(bare), false);
+    assert.equal(responseShapes.deleteAdmin(bare), false);
+  });
+});
+
+describe("apiWrite outcome classification", () => {
+  async function withMockFetch(
+    impl: typeof globalThis.fetch,
+    fn: () => Promise<void>,
+  ): Promise<void> {
+    const orig = globalThis.fetch;
+    globalThis.fetch = impl;
+    try {
+      await fn();
+    } finally {
+      globalThis.fetch = orig;
+      setUnauthorizedHandler(null);
+    }
+  }
+
+  function jsonResponse(status: number, body: unknown): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  it("classifies 200 valid shape as done", async () => {
+    await withMockFetch(
+      (async () => jsonResponse(200, { status: "OK", pubkey: ADMIN_PUBKEY })) as typeof fetch,
+      async () => {
+        const out = await apiWrite("/admin/api/admins/" + ADMIN_PUBKEY, responseShapes.deleteAdmin, {
+          method: "DELETE",
+          body: {},
+        });
+        assert.equal(out.kind, "done");
+      },
+    );
+  });
+
+  it("classifies Dunder 400, 403, 404, 409, 413, 415, 429 and 503 LND_UNAVAILABLE as refused", async () => {
+    const cases: readonly [number, string, string][] = [
+      [400, "INVALID_REQUEST", "Bad body"],
+      [403, "FORBIDDEN", "Origin mismatch"],
+      [404, "NOT_FOUND", "Missing"],
+      [409, "LAST_ADMIN", "Cannot remove last admin"],
+      [409, "UNKNOWN_FUTURE_CODE", "Something specific from a newer Dunder"],
+      [413, "PAYLOAD_TOO_LARGE", "Too large"],
+      [415, "UNSUPPORTED_MEDIA_TYPE", "JSON required"],
+      [429, "RATE_LIMITED", "Slow down"],
+      [503, "LND_UNAVAILABLE", "lnd timed out"],
+    ];
+    for (const [status, code, reason] of cases) {
+      await withMockFetch(
+        (async () => jsonResponse(status, { status: "ERROR", code, reason })) as typeof fetch,
+        async () => {
+          const out = await apiWrite("/admin/api/test", responseShapes.ok, {
+            method: "POST",
+            body: {},
+          });
+          assert.equal(out.kind, "refused", `expected ${status} ${code} to be refused`);
+          if (out.kind === "refused") {
+            assert.equal(out.httpStatus, status);
+            assert.equal(out.code, code);
+            assert.equal(out.reason, reason);
+            if (code === "UNKNOWN_FUTURE_CODE") {
+              assert.equal(out.explanation, null);
+            } else {
+              assert.equal(typeof out.explanation, "string");
+            }
+          }
+        },
+      );
+    }
+  });
+
+  it("classifies 500, 502, 504, non-Dunder 503, non-JSON, wrong-shape 200, and network errors as unknown", async () => {
+    const responses: readonly [string, () => Promise<Response>][] = [
+      ["500 Dunder", async () => jsonResponse(500, { status: "ERROR", code: "INTERNAL_ERROR", reason: "boom" })],
+      ["504 Dunder", async () => jsonResponse(504, { status: "ERROR", code: "REQUEST_TIMEOUT", reason: "timeout" })],
+      ["502 proxy HTML", async () => new Response("<html>Bad Gateway</html>", { status: 502 })],
+      ["503 proxy HTML", async () => new Response("Service Unavailable", { status: 503 })],
+      [
+        "503 non-LND_UNAVAILABLE",
+        async () => jsonResponse(503, { status: "ERROR", code: "PRODUCT_DISABLED", reason: "off" }),
+      ],
+      ["409 non-JSON HTML", async () => new Response("Conflict", { status: 409 })],
+      ["200 wrong shape", async () => jsonResponse(200, { status: "OK", unexpected: true })],
+      ["200 non-JSON", async () => new Response("OK", { status: 200 })],
+      ["network error", async () => Promise.reject(new TypeError("Failed to fetch"))],
+      ["abort error", async () => Promise.reject(new DOMException("Aborted", "AbortError"))],
+    ];
+    for (const [label, fn] of responses) {
+      await withMockFetch(fn as typeof fetch, async () => {
+        const out = await apiWrite("/admin/api/test", responseShapes.deleteAdmin, {
+          method: "POST",
+          body: {},
+        });
+        assert.equal(out.kind, "unknown", `expected ${label} to be unknown`);
+      });
+    }
+  });
+
+  it("triggers unauthorized handler on Dunder 401 UNAUTHORIZED, and treats proxy 401 as unknown", async () => {
+    let called = 0;
+    await withMockFetch(
+      (async () =>
+        jsonResponse(401, {
+          status: "ERROR",
+          code: "UNAUTHORIZED",
+          reason: "Authentication required.",
+        })) as typeof fetch,
+      async () => {
+        setUnauthorizedHandler(() => {
+          called += 1;
+        });
+        const out = await apiWrite("/admin/api/test", responseShapes.ok, {
+          method: "POST",
+          body: {},
+        });
+        assert.equal(out.kind, "unauthorized");
+        assert.equal(called, 1);
+      },
+    );
+
+    called = 0;
+    await withMockFetch(
+      (async () => new Response("Unauthorized", { status: 401 })) as typeof fetch,
+      async () => {
+        setUnauthorizedHandler(() => {
+          called += 1;
+        });
+        const out = await apiWrite("/admin/api/test", responseShapes.ok, {
+          method: "POST",
+          body: {},
+        });
+        assert.equal(out.kind, "unknown");
+        assert.equal(called, 0);
+      },
+    );
+  });
+
+  it("sends exact JSON bodies for refundRequest (integer amountMsat) and setChannelOpening (absent blank note)", async () => {
+    const captured: { url: string; method: string; body: string }[] = [];
+    await withMockFetch(
+      (async (input: RequestInfo | URL, init?: RequestInit) => {
+        captured.push({
+          url: String(input),
+          method: init?.method ?? "GET",
+          body: String(init?.body ?? ""),
+        });
+        if (String(input).endsWith("/refund")) {
+          return jsonResponse(200, {
+            status: "OK",
+            request: { ...SAMPLE_REQUEST, state: "refunded" },
+            receivedMsat: 2_000_000_000,
+            action: { ...SAMPLE_ACTION, amountMsat: 1_234_567_891 },
+          });
+        }
+        return jsonResponse(200, {
+          status: "OK",
+          channelOpeningEnabled: false,
+          channelOpeningConfigEnabled: true,
+          channelOpeningPaused: true,
+          changed: true,
+          action: { ...SAMPLE_ACTION, action: "pause_channel_opening", requestId: null, amountMsat: null, note: null },
+        });
+      }) as typeof fetch,
+      async () => {
+        const refOut = await refundRequest(42, 1_234_567_891, "paid back");
+        assert.equal(refOut.kind, "done");
+        assert.equal(captured[0]?.body, '{"note":"paid back","amountMsat":1234567891}');
+
+        const pauseOut = await setChannelOpening(true, null);
+        assert.equal(pauseOut.kind, "done");
+        assert.equal(captured[1]?.body, '{"paused":true}');
+      },
     );
   });
 });
