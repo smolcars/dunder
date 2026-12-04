@@ -1,11 +1,21 @@
-import { For, Show, createEffect, createSignal, onSettled } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onSettled } from "solid-js";
 
+import {
+  getChannelRowActions,
+  getOpenAttemptActionsAvailability,
+} from "./actionRules.ts";
 import { formatSat } from "./amounts.ts";
 import {
+  type AcknowledgeChannelResponse,
+  type AdminIdentity,
   type BaselinePoints,
+  type MarkAttemptOpenedResponse,
+  type ObservedChannelJudgement,
   type OpenAttemptDetailResponse,
+  acknowledgeChannel,
   getOpenAttemptDetail,
   isRawBaseline,
+  markAttemptOpened,
 } from "./api.ts";
 import {
   judgementLabel,
@@ -25,12 +35,57 @@ import {
 } from "./router.ts";
 import { RequestGuard } from "./stale.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
+import { validateRequiredNote } from "./validation.ts";
+import {
+  ActingAdminLine,
+  NoteField,
+  type PageWriteNotice,
+  RefusalAlert,
+  WriteOutcomeBanner,
+  focusOnMount,
+} from "./WriteFeedback.tsx";
+import {
+  type WriteFormState,
+  backToEditing,
+  beginSend,
+  createEditingState,
+  enterReview,
+  finishSendDone,
+  finishSendRefused,
+  finishSendUnknown,
+  updateDraft,
+} from "./writeState.ts";
 
 export interface OpenAttemptDetailViewProps {
   /** Called after a load has succeeded: the server has counted it as activity. */
   readonly onLoaded: () => void;
+  readonly actingAdmin: AdminIdentity;
   readonly id: string;
 }
+
+type ChannelActionKind = "acknowledge" | "mark-opened";
+
+interface ChannelActionDraft {
+  readonly kind: ChannelActionKind;
+  readonly channelPoint: string;
+  readonly channel: ObservedChannelJudgement;
+  readonly note: string;
+}
+
+interface ChannelActionPayload {
+  readonly kind: ChannelActionKind;
+  readonly channelPoint: string;
+  readonly channel: ObservedChannelJudgement;
+  readonly note: string;
+}
+
+type ChannelActionResult = AcknowledgeChannelResponse | MarkAttemptOpenedResponse;
+
+type ChannelActionFormState = WriteFormState<
+  ChannelActionDraft,
+  ChannelActionPayload,
+  ChannelActionResult
+>;
 
 function BaselineSection(props: {
   readonly title: string;
@@ -94,11 +149,39 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
   const [error, setError] = createSignal<string | null>(null);
   const [loadedAt, setLoadedAt] = createSignal<string | null>(null);
   const [reloadTick, setReloadTick] = createSignal(0);
+  const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(null);
+  const [noteError, setNoteError] = createSignal<string | null>(null);
+
+  let disposed = false;
+  let activeAttemptId: string | null = null;
+  let currentForm: ChannelActionFormState | null = null;
+  const [formState, setFormStateSignal] = createSignal<ChannelActionFormState | null>(null);
+
+  const setForm = (next: ChannelActionFormState | null): void => {
+    currentForm = next;
+    setFormStateSignal(next);
+  };
 
   const guard = new RequestGuard();
   let lastLoadedKey: string | null = null;
 
-  onSettled(() => () => guard.dispose());
+  onSettled(() => () => {
+    disposed = true;
+    guard.dispose();
+  });
+
+  // Drop form state and prior notices immediately whenever the attempt id changes.
+  createEffect(
+    () => props.id,
+    (id) => {
+      if (activeAttemptId !== null && id !== activeAttemptId) {
+        setWriteNotice(null);
+        setNoteError(null);
+        setForm(null);
+      }
+      activeAttemptId = id;
+    },
+  );
 
   const runLoad = async (id: string): Promise<void> => {
     const key = `attempt:${id}`;
@@ -121,6 +204,32 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
       setError(null);
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
+
+      // If an action form or review is open for a channel and lnd reloaded, refresh that
+      // channel's displayed attributes (or close the form if lnd no longer lists it).
+      if (currentForm !== null && currentForm.phase !== "sending") {
+        const targetCp =
+          currentForm.phase === "editing" || currentForm.phase === "refused"
+            ? currentForm.draft.channelPoint
+            : currentForm.phase === "reviewing"
+              ? currentForm.payload.channelPoint
+              : null;
+        if (targetCp !== null) {
+          const fresh = resp.channels.find((c) => c.channelPoint === targetCp);
+          if (fresh === undefined) {
+            setNoteError(null);
+            setForm(null);
+          } else if (currentForm.phase === "editing" || currentForm.phase === "refused") {
+            setForm(updateDraft(currentForm, { ...currentForm.draft, channel: fresh }));
+          } else if (currentForm.phase === "reviewing") {
+            setForm({
+              phase: "reviewing",
+              draft: { ...currentForm.draft, channel: fresh },
+              payload: { ...currentForm.payload, channel: fresh },
+            });
+          }
+        }
+      }
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
         return;
@@ -142,6 +251,154 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
       void runLoad(params.id);
     },
   );
+
+  const availability = createMemo(() => {
+    const d = data();
+    return d === null ? null : getOpenAttemptActionsAvailability(d);
+  });
+
+  const openChannelAction = (
+    kind: ChannelActionKind,
+    channel: ObservedChannelJudgement,
+  ): void => {
+    if (channel.channelPoint === null || currentForm?.phase === "sending") {
+      return;
+    }
+    setNoteError(null);
+    setForm(
+      createEditingState<ChannelActionDraft>({
+        kind,
+        channelPoint: channel.channelPoint,
+        channel,
+        note: "",
+      }),
+    );
+  };
+
+  const closeChannelAction = (): void => {
+    if (currentForm?.phase === "sending") {
+      return;
+    }
+    setNoteError(null);
+    setForm(null);
+  };
+
+  const handleNoteInput = (value: string): void => {
+    if (currentForm === null) {
+      return;
+    }
+    setNoteError(null);
+    if (currentForm.phase === "editing" || currentForm.phase === "refused") {
+      setForm(updateDraft(currentForm, { ...currentForm.draft, note: value }));
+    }
+  };
+
+  const handleReview = (): void => {
+    if (
+      currentForm === null ||
+      (currentForm.phase !== "editing" && currentForm.phase !== "refused")
+    ) {
+      return;
+    }
+    const checked = validateRequiredNote(currentForm.draft.note);
+    if (!checked.ok) {
+      setNoteError(checked.error);
+      return;
+    }
+    setNoteError(null);
+    setForm(
+      enterReview(currentForm, {
+        kind: currentForm.draft.kind,
+        channelPoint: currentForm.draft.channelPoint,
+        channel: currentForm.draft.channel,
+        note: checked.value,
+      }),
+    );
+  };
+
+  const handleConfirmSend = async (): Promise<void> => {
+    if (currentForm === null) {
+      return;
+    }
+    const started = beginSend(currentForm);
+    if (!started.accepted) {
+      return;
+    }
+    setForm(started.nextState);
+    const submittedAttemptId = props.id;
+    const submittedRequestId = data()?.requestId ?? null;
+    const payload = started.payload;
+
+    const outcome =
+      payload.kind === "acknowledge"
+        ? await acknowledgeChannel(submittedAttemptId, payload.channelPoint, payload.note)
+        : await markAttemptOpened(submittedAttemptId, payload.channelPoint, payload.note);
+
+    if (disposed || activeAttemptId !== submittedAttemptId) {
+      return;
+    }
+    if (outcome.kind === "unauthorized") {
+      return;
+    }
+    if (outcome.kind === "done") {
+      finishSendDone(currentForm!, outcome.data);
+      setForm(null);
+      if (payload.kind === "acknowledge") {
+        const ackData = outcome.data as AcknowledgeChannelResponse;
+        if (!ackData.changed) {
+          setWriteNotice({
+            kind: "done",
+            badge: "Already so",
+            subject: `Open attempt ${shortenMiddle(submittedAttemptId)}`,
+            summary: `Channel ${payload.channelPoint} was already acknowledged for this attempt; nothing was recorded.`,
+          });
+        } else {
+          setWriteNotice({
+            kind: "done",
+            badge: "Recorded",
+            subject: `Open attempt ${shortenMiddle(submittedAttemptId)}`,
+            summary: `Acknowledged channel ${payload.channelPoint} as not opened by this attempt. The channel worker has been woken.`,
+            actionId: ackData.action?.id ?? null,
+          });
+        }
+      } else {
+        const markData = outcome.data as MarkAttemptOpenedResponse;
+        setWriteNotice({
+          kind: "done",
+          badge: "Recorded",
+          subject: `Open attempt ${shortenMiddle(submittedAttemptId)}`,
+          summary:
+            submittedRequestId !== null
+              ? `Marked attempt and Request #${submittedRequestId} as opened with channel ${payload.channelPoint}.`
+              : `Marked attempt as opened with channel ${payload.channelPoint}.`,
+          actionId: markData.action.id,
+        });
+      }
+      setReloadTick((n) => n + 1);
+      return;
+    }
+    if (outcome.kind === "refused") {
+      setForm(
+        finishSendRefused(currentForm!, {
+          httpStatus: outcome.httpStatus,
+          code: outcome.code,
+          explanation: outcome.explanation,
+          reason: outcome.reason,
+        }),
+      );
+      return;
+    }
+    // Unknown outcome: close form, show notice without retry, and reload.
+    finishSendUnknown(currentForm!, outcome.message);
+    setForm(null);
+    setWriteNotice({
+      kind: "unknown",
+      badge: "Outcome not known",
+      subject: `Open attempt ${shortenMiddle(submittedAttemptId)}`,
+      summary: outcome.message,
+    });
+    setReloadTick((n) => n + 1);
+  };
 
   return (
     <div class="detail-stack">
@@ -180,6 +437,13 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
           </button>
         </div>
       </div>
+
+      <Show when={writeNotice()}>
+        <WriteOutcomeBanner
+          notice={writeNotice()}
+          onDismiss={() => setWriteNotice(null)}
+        />
+      </Show>
 
       <Show when={error()}>
         {(msg) => (
@@ -285,8 +549,296 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                 </dl>
               </section>
 
-              {/* Reserved structural slot for M7c operator actions (acknowledge-channel, mark-opened). */}
-              <div class="detail-actions-slot" data-slot="open-attempt-actions" />
+              {/* Operator actions slot */}
+              <div class="detail-actions-slot" data-slot="open-attempt-actions">
+                <section class="panel" aria-labelledby="attempt-actions-heading">
+                  <div class="panel-header">
+                    <h3 id="attempt-actions-heading" class="panel-title">
+                      Channel resolution actions
+                    </h3>
+                  </div>
+
+                  <Show when={formState() === null && availability() !== null}>
+                    {(() => {
+                      const avail = () => availability()!;
+                      const ack = () => avail().acknowledge;
+                      const mark = () => avail().markOpened;
+                      return (
+                        <div class="detail-stack">
+                          <Show when={ack().offered || mark().offered}>
+                            <p class="muted">
+                              Channels are picked from the wallet channels table below (never
+                              typed). Choose an action on a channel row from lnd&apos;s current
+                              list.
+                            </p>
+                          </Show>
+                          <Show when={!ack().offered && !mark().offered}>
+                            <p class="muted">
+                              {(!ack().offered ? (ack() as { readonly reason: string }).reason : "")}
+                            </p>
+                            <Show
+                              when={
+                                !ack().offered &&
+                                !mark().offered &&
+                                (ack() as { readonly reason: string }).reason !==
+                                  (mark() as { readonly reason: string }).reason
+                              }
+                            >
+                              <p class="muted">
+                                {(mark() as { readonly reason: string }).reason}
+                              </p>
+                            </Show>
+                          </Show>
+                          <Show when={ack().offered && !mark().offered}>
+                            <p class="muted">
+                              {!mark().offered ? (mark() as { readonly reason: string }).reason : ""}
+                            </p>
+                          </Show>
+                        </div>
+                      );
+                    })()}
+                  </Show>
+
+                  <Show when={formState()}>
+                    {(form) => (
+                      <div>
+                        {/* Step 1: Editing / Refused */}
+                        <Show when={form().phase === "editing" || form().phase === "refused"}>
+                          {(() => {
+                            const draft = () =>
+                              (
+                                form() as Extract<
+                                  ChannelActionFormState,
+                                  { phase: "editing" | "refused" }
+                                >
+                              ).draft;
+                            return (
+                              <div
+                                ref={focusOnMount}
+                                tabindex={-1}
+                                class="action-card focus-panel"
+                                data-form={draft().kind}
+                              >
+                                <div class="action-card-header">
+                                  <h4 class="action-card-title">
+                                    {draft().kind === "acknowledge"
+                                      ? "Acknowledge unrelated channel"
+                                      : "Mark attempt opened with channel"}
+                                  </h4>
+                                  <button
+                                    type="button"
+                                    class="btn btn-xs"
+                                    onClick={closeChannelAction}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+
+                                <dl class="kv-list kv-list-wide review-kv">
+                                  <dt>Picked channel point</dt>
+                                  <dd class="mono">{draft().channelPoint}</dd>
+                                  <dt>lnd list</dt>
+                                  <dd class="mono">{draft().channel.list}</dd>
+                                  <dt>Capacity</dt>
+                                  <dd>
+                                    {formatSat(draft().channel.capacitySat)}{" "}
+                                    <span class="panel-meta">
+                                      (attempt capacity: {formatSat(detail().openAttempt.capacitySat)})
+                                    </span>
+                                  </dd>
+                                  <dt>Opened by</dt>
+                                  <dd class="mono">{draft().channel.initiator}</dd>
+                                  <dt>Dunder judgement</dt>
+                                  <dd>
+                                    <span
+                                      class={[
+                                        "status-pill",
+                                        judgementTone(draft().channel.judgement),
+                                      ]}
+                                    >
+                                      {judgementLabel(draft().channel.judgement)}
+                                    </span>{" "}
+                                    <span class="mono panel-meta">{draft().channel.judgement}</span>
+                                  </dd>
+                                </dl>
+
+                                <Show when={form().phase === "refused"}>
+                                  <RefusalAlert
+                                    refusal={
+                                      (
+                                        form() as Extract<
+                                          ChannelActionFormState,
+                                          { phase: "refused" }
+                                        >
+                                      ).refusal
+                                    }
+                                  />
+                                </Show>
+
+                                <form
+                                  class="action-form"
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    handleReview();
+                                  }}
+                                >
+                                  <NoteField
+                                    id={`attempt-action-note-${draft().kind}`}
+                                    label="Note (required)"
+                                    value={draft().note}
+                                    required={true}
+                                    placeholder={
+                                      draft().kind === "acknowledge"
+                                        ? "Why this channel was not opened by this attempt"
+                                        : "How you verified this attempt opened this channel"
+                                    }
+                                    error={noteError()}
+                                    disabled={false}
+                                    onInput={handleNoteInput}
+                                    onEnter={handleReview}
+                                  />
+
+                                  <div class="form-actions">
+                                    <button
+                                      type="button"
+                                      class="btn btn-sm"
+                                      onClick={closeChannelAction}
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button type="submit" class="btn btn-primary btn-sm">
+                                      {draft().kind === "acknowledge"
+                                        ? "Review acknowledgement…"
+                                        : "Review mark opened…"}
+                                    </button>
+                                  </div>
+                                </form>
+                              </div>
+                            );
+                          })()}
+                        </Show>
+
+                        {/* Step 2: Review / Sending */}
+                        <Show when={form().phase === "reviewing" || form().phase === "sending"}>
+                          {(() => {
+                            const payload = () =>
+                              (
+                                form() as Extract<
+                                  ChannelActionFormState,
+                                  { phase: "reviewing" | "sending" }
+                                >
+                              ).payload;
+                            const isSending = () => form().phase === "sending";
+                            return (
+                              <div
+                                ref={focusOnMount}
+                                tabindex={-1}
+                                class="review-box review-box-danger focus-panel"
+                                data-review={payload().kind}
+                              >
+                                <h4 class="review-heading">
+                                  {payload().kind === "acknowledge"
+                                    ? "Confirm channel acknowledgement"
+                                    : "Confirm mark attempt opened"}
+                                </h4>
+
+                                <p class="review-consequence">
+                                  {payload().kind === "acknowledge"
+                                    ? "You are stating that this channel was not opened by this attempt. This cannot be undone. If the channel was opened by this attempt, Dunder may open another channel for the same payment."
+                                    : "You are stating that this attempt opened this channel. This cannot be undone. Dunder will record the payout as made and will not open a channel for this request."}
+                                </p>
+
+                                <dl class="kv-list kv-list-wide review-kv">
+                                  <dt>Attempt ID</dt>
+                                  <dd class="mono">{detail().openAttempt.id}</dd>
+                                  <dt>Request</dt>
+                                  <dd class="mono">
+                                    #{detail().requestId} ({detail().requestState})
+                                  </dd>
+                                  <dt>Channel point</dt>
+                                  <dd class="mono">{payload().channelPoint}</dd>
+                                  <dt>lnd list</dt>
+                                  <dd class="mono">{payload().channel.list}</dd>
+                                  <dt>Capacity</dt>
+                                  <dd>
+                                    {formatSat(payload().channel.capacitySat)}{" "}
+                                    <span class="panel-meta">
+                                      (attempt capacity: {formatSat(detail().openAttempt.capacitySat)})
+                                    </span>
+                                  </dd>
+                                  <dt>Opened by</dt>
+                                  <dd class="mono">{payload().channel.initiator}</dd>
+                                  <dt>Dunder judgement</dt>
+                                  <dd>
+                                    <span
+                                      class={[
+                                        "status-pill",
+                                        judgementTone(payload().channel.judgement),
+                                      ]}
+                                    >
+                                      {judgementLabel(payload().channel.judgement)}
+                                    </span>{" "}
+                                    <span class="mono panel-meta">
+                                      {payload().channel.judgement}
+                                    </span>
+                                  </dd>
+                                  <dt>Note as stored</dt>
+                                  <dd class="wrap-cell">{payload().note}</dd>
+                                </dl>
+
+                                <div class="action-trigger-row">
+                                  <span class="panel-meta">
+                                    lnd channel rows as of {loadedAt() ?? "—"}. Dunder checks lnd
+                                    again when you confirm.
+                                  </span>
+                                  <button
+                                    type="button"
+                                    class="btn btn-xs"
+                                    disabled={loading() || isSending()}
+                                    onClick={() => setReloadTick((n) => n + 1)}
+                                  >
+                                    {loading() ? "Loading…" : "Load again"}
+                                  </button>
+                                </div>
+
+                                <ActingAdminLine admin={props.actingAdmin} />
+
+                                <div class="form-actions">
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    disabled={isSending()}
+                                    onClick={() => {
+                                      if (currentForm !== null) {
+                                        setForm(backToEditing(currentForm));
+                                      }
+                                    }}
+                                  >
+                                    Back to edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm btn-danger"
+                                    disabled={isSending()}
+                                    data-confirm={payload().kind}
+                                    onClick={() => void handleConfirmSend()}
+                                  >
+                                    {isSending()
+                                      ? "Sending…"
+                                      : payload().kind === "acknowledge"
+                                        ? "Acknowledge channel"
+                                        : "Mark attempt opened"}
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })()}
+                        </Show>
+                      </div>
+                    )}
+                  </Show>
+                </section>
+              </div>
 
               {/* Stored baselines */}
               <section class="panel" aria-labelledby="baselines-heading">
@@ -483,74 +1035,120 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                                 <th>List</th>
                                 <th class="num">Capacity</th>
                                 <th>Opened by</th>
+                                <th>Actions</th>
                               </tr>
                             </thead>
                             <tbody>
                               <For each={detail().channels}>
-                                {(ch) => (
-                                  <tr
-                                    class={{
-                                      "row-danger":
-                                        ch.judgement === "unexplained" || ch.channelPoint === null,
-                                    }}
-                                  >
-                                    <td>
-                                      <div class="judgement-cell">
-                                        <span
-                                          class={["status-pill", judgementTone(ch.judgement)]}
-                                        >
-                                          {judgementLabel(ch.judgement)}
-                                        </span>
-                                        <span class="mono panel-meta">{ch.judgement}</span>
-                                        <Show when={ch.otherAttemptId}>
-                                          {(otherId) => (
+                                {(ch) => {
+                                  const rowActions = () =>
+                                    getChannelRowActions(
+                                      detail(),
+                                      ch,
+                                      availability() ?? undefined,
+                                    );
+                                  return (
+                                    <tr
+                                      class={{
+                                        "row-danger":
+                                          ch.judgement === "unexplained" || ch.channelPoint === null,
+                                      }}
+                                    >
+                                      <td>
+                                        <div class="judgement-cell">
+                                          <span
+                                            class={["status-pill", judgementTone(ch.judgement)]}
+                                          >
+                                            {judgementLabel(ch.judgement)}
+                                          </span>
+                                          <span class="mono panel-meta">{ch.judgement}</span>
+                                          <Show when={ch.otherAttemptId}>
+                                            {(otherId) => (
+                                              <span class="panel-meta">
+                                                Attempt{" "}
+                                                <a
+                                                  class="mono"
+                                                  href={openAttemptDetailHash(otherId())}
+                                                  title={otherId()}
+                                                >
+                                                  {shortenMiddle(otherId())}
+                                                </a>
+                                              </span>
+                                            )}
+                                          </Show>
+                                          <Show when={ch.recordedRequestId !== null}>
                                             <span class="panel-meta">
-                                              Attempt{" "}
+                                              Request{" "}
                                               <a
                                                 class="mono"
-                                                href={openAttemptDetailHash(otherId())}
-                                                title={otherId()}
+                                                href={requestDetailHash(ch.recordedRequestId!)}
                                               >
-                                                {shortenMiddle(otherId())}
+                                                #{ch.recordedRequestId}
                                               </a>
                                             </span>
+                                          </Show>
+                                        </div>
+                                      </td>
+                                      <td>
+                                        <Show
+                                          when={ch.channelPoint}
+                                          fallback={
+                                            <span class="status-pill status-danger">
+                                              Missing channel point
+                                            </span>
+                                          }
+                                        >
+                                          {(cp) => (
+                                            <div class="copy-row">
+                                              <span class="mono-wrap">{cp()}</span>
+                                              <CopyButton value={cp()} label="Copy channel point" />
+                                            </div>
                                           )}
                                         </Show>
-                                        <Show when={ch.recordedRequestId !== null}>
-                                          <span class="panel-meta">
-                                            Request{" "}
-                                            <a
-                                              class="mono"
-                                              href={requestDetailHash(ch.recordedRequestId!)}
+                                      </td>
+                                      <td class="mono nowrap">{ch.list}</td>
+                                      <td class="num">{formatSat(ch.capacitySat)}</td>
+                                      <td class="mono nowrap">{ch.initiator}</td>
+                                      <td>
+                                        <div class="row-actions-cell">
+                                          <Show when={rowActions().acknowledge}>
+                                            <button
+                                              type="button"
+                                              class="btn btn-xs"
+                                              disabled={formState()?.phase === "sending"}
+                                              data-open-action="acknowledge"
+                                              data-channel-point={ch.channelPoint ?? ""}
+                                              onClick={() => openChannelAction("acknowledge", ch)}
                                             >
-                                              #{ch.recordedRequestId}
-                                            </a>
-                                          </span>
-                                        </Show>
-                                      </div>
-                                    </td>
-                                    <td>
-                                      <Show
-                                        when={ch.channelPoint}
-                                        fallback={
-                                          <span class="status-pill status-danger">
-                                            Missing channel point
-                                          </span>
-                                        }
-                                      >
-                                        {(cp) => (
-                                          <div class="copy-row">
-                                            <span class="mono-wrap">{cp()}</span>
-                                            <CopyButton value={cp()} label="Copy channel point" />
-                                          </div>
-                                        )}
-                                      </Show>
-                                    </td>
-                                    <td class="mono nowrap">{ch.list}</td>
-                                    <td class="num">{formatSat(ch.capacitySat)}</td>
-                                    <td class="mono nowrap">{ch.initiator}</td>
-                                  </tr>
-                                )}
+                                              Acknowledge…
+                                            </button>
+                                          </Show>
+                                          <Show when={rowActions().markOpened}>
+                                            <button
+                                              type="button"
+                                              class="btn btn-xs"
+                                              disabled={formState()?.phase === "sending"}
+                                              data-open-action="mark-opened"
+                                              data-channel-point={ch.channelPoint ?? ""}
+                                              onClick={() => openChannelAction("mark-opened", ch)}
+                                            >
+                                              Mark opened…
+                                            </button>
+                                          </Show>
+                                          <Show
+                                            when={
+                                              !rowActions().acknowledge && !rowActions().markOpened
+                                            }
+                                          >
+                                            <span class="panel-meta">
+                                              {rowActions().note ?? "—"}
+                                            </span>
+                                          </Show>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  );
+                                }}
                               </For>
                             </tbody>
                           </table>

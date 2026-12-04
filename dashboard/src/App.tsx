@@ -371,7 +371,13 @@ export function App() {
                 )}
               </Match>
               <Match when={openAttemptDetailRoute()}>
-                {(r) => <OpenAttemptDetailView id={r().id} onLoaded={refreshSessionDeadlines} />}
+                {(r) => (
+                  <OpenAttemptDetailView
+                    id={r().id}
+                    actingAdmin={session().admin}
+                    onLoaded={refreshSessionDeadlines}
+                  />
+                )}
               </Match>
               <Match when={route().view === "pending-channels"}>
                 <PendingChannelsView onLoaded={refreshSessionDeadlines} />
