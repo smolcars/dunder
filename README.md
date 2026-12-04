@@ -28,7 +28,14 @@ In both cases Dunder creates the invoice and holds the payment until it has chec
 
 ## Run it
 
-Copy [config.example.json](config.example.json), adjust the lnd paths and policy values for your node, and ensure lnd is started with `store-final-htlc-resolutions=true`. A relative `databasePath` is resolved against the config file's directory (the database file is created with mode `0600`). Dunder serves plain HTTP and must run behind a TLS-terminating reverse proxy listed in `limits.trustedProxies`:
+Copy [config.example.json](config.example.json) and adjust the lnd paths and policy values for your node. A relative `databasePath` is resolved against the config file's directory. The database file is created with mode `0600`.
+
+What Dunder needs around it:
+
+- lnd started with `store-final-htlc-resolutions=true`. Dunder refuses to start without it.
+- lnd's `max-commit-fee-rate-anchors` left at its default of 10 sat/vB. If you raise it, raise `receive.extraChannelCapacitySat` as well: allow 281 sat for each sat/vB, plus 2,000 sat.
+- A TLS-terminating reverse proxy in front, listed in `limits.trustedProxies`. Dunder serves plain HTTP.
+- `publicDomain` written the way a URL parser prints it: no default port, no leading zeros in the port.
 
 ```sh
 cargo build --release

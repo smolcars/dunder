@@ -10,8 +10,10 @@ use crate::logging;
 
 /// Minimum channel funding size accepted by lnd (20,000 sat).
 pub const MIN_LND_CHANNEL_CAPACITY_SAT: u64 = 20_000;
-/// Maximum wumbo channel funding size accepted by lnd (10 BTC = 1,000,000,000 sat).
-pub const MAX_LND_CHANNEL_CAPACITY_SAT: u64 = 1_000_000_000;
+/// Largest channel lnd opens unless both peers have large ("wumbo") channels switched on:
+/// 2^24 - 1 sat. Dunder cannot see whether a wallet supports them, and a quote for a
+/// channel that cannot be opened must never be paid, so larger channels are not sold.
+pub const MAX_LND_CHANNEL_CAPACITY_SAT: u64 = 16_777_215;
 /// Minimum extra capacity on Dunder's side for Product A (10,000 sat).
 /// When the wallet receives the maximum payment with the fee fully subsidised, this extra
 /// capacity is all that remains on Dunder's side to pay the commitment fee and anchor outputs,
@@ -584,8 +586,10 @@ fn parse_http_origin(value: &str) -> Result<String, HttpOriginError> {
 
     if let Some(after_open) = authority.strip_prefix('[') {
         let (ipv6, after_close) = after_open.split_once(']').ok_or(HttpOriginError::Invalid)?;
-        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(HttpOriginError::Invalid);
+        // Only the canonical spelling is accepted (see `parse_nonzero_port`).
+        match ipv6.parse::<std::net::Ipv6Addr>() {
+            Ok(addr) if !ipv6.contains('.') && addr.to_string() == ipv6.to_ascii_lowercase() => {}
+            _ => return Err(HttpOriginError::Invalid),
         }
         if after_close.is_empty() {
             return Ok(authority.to_ascii_lowercase());
@@ -627,8 +631,12 @@ fn parse_http_origin(value: &str) -> Result<String, HttpOriginError> {
     }
 }
 
+/// Wallets take the signed `domain` from a URL parser, which rewrites the host and port
+/// into one canonical spelling (`:08443` becomes `:8443`, an IPv6 address is compressed).
+/// A `publicDomain` spelt any other way would never match what wallets sign, so it is
+/// refused at startup.
 fn parse_nonzero_port(raw: &str) -> Result<u16, HttpOriginError> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(HttpOriginError::Invalid);
     }
     match raw.parse::<u16>() {
@@ -838,6 +846,35 @@ mod tests {
         assert!(cfg.validate().is_ok());
         cfg.invoice.final_cltv_delta = MAX_LND_FINAL_CLTV_DELTA;
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_public_domain_a_url_parser_would_spell_differently() {
+        // A wallet's URL parser turns each of these into another string, so the `domain`
+        // it signs would never equal the configured one.
+        for bad in [
+            "https://dunder.example.com:08443",
+            "https://[0:0:0:0:0:0:0:1]:8443",
+            "https://[::ffff:1.2.3.4]:8443",
+        ] {
+            let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+            cfg.public_domain = bad.to_string();
+            assert!(cfg.validate().is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn rejects_channels_larger_than_lnd_opens_without_wumbo() {
+        let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+        cfg.purchase.max_channel_capacity_sat = MAX_LND_CHANNEL_CAPACITY_SAT;
+        assert!(cfg.validate().is_ok());
+        cfg.purchase.max_channel_capacity_sat = MAX_LND_CHANNEL_CAPACITY_SAT + 1;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+        cfg.receive.max_payment_sat =
+            MAX_LND_CHANNEL_CAPACITY_SAT - cfg.receive.extra_channel_capacity_sat + 1;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -110,7 +110,8 @@ struct CachedError;
 struct HttpState {
     config: Config,
     expected_domain: String,
-    started_at_secs: i64,
+    /// When this process started serving, on the monotonic clock.
+    started: Instant,
     node_info: NodeInfo,
     db: Db,
     lnd: Lnd,
@@ -190,6 +191,23 @@ impl Drop for PeerConnectionGuard {
     }
 }
 
+impl HttpState {
+    /// The Unix time this process started serving. Signed messages dated before it are
+    /// refused, because the replay table does not survive a restart.
+    ///
+    /// It is worked out from the uptime on the monotonic clock and the wall clock now,
+    /// not read once at startup: if the wall clock is stepped back after start, a fixed
+    /// reading would refuse every wallet until the clock caught up with it again. The
+    /// uptime is rounded up, so the result is never later than the real start.
+    fn process_started_at_secs(&self) -> i64 {
+        let elapsed = self.started.elapsed();
+        let uptime_secs = elapsed
+            .as_secs()
+            .saturating_add(u64::from(elapsed.subsec_nanos() > 0));
+        time::unix_now_secs().saturating_sub(i64::try_from(uptime_secs).unwrap_or(i64::MAX))
+    }
+}
+
 /// Starts the HTTP server on `listener` and runs until `shutdown_rx` fires,
 /// then drains active connections gracefully and aborts/joins any stragglers.
 pub async fn serve(
@@ -198,7 +216,7 @@ pub async fn serve(
     node_info: NodeInfo,
     db: Db,
     lnd: Lnd,
-    started_at_secs: i64,
+    started: Instant,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     let expected_domain = config.public_domain_host().unwrap_or_default();
@@ -225,7 +243,7 @@ pub async fn serve(
         estimate_fee_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
         config,
         expected_domain,
-        started_at_secs,
+        started,
         node_info,
         db,
         lnd,
@@ -737,43 +755,46 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
 
             let receive_cap = fees::receive_channel_capacity_sat(&state.config.receive).ok();
             let purchase_min_cap = state.config.purchase.min_channel_capacity_sat;
-            let mut had_lnd_error = false;
-
-            let receive_estimate = if state.config.receive.enabled {
-                match receive_cap {
-                    Some(cap) => match state.lnd.estimate_fee(cap, 1).await {
-                        Ok(est) => Some(est),
-                        Err(err) => {
+            // The two estimates run at the same time, so the slowest lnd call bounds the
+            // load. One after the other, two calls that each run into the lnd timeout would
+            // outlast the request timeout, and the cancelled load would cache nothing.
+            let receive_request = state
+                .config
+                .receive
+                .enabled
+                .then_some(receive_cap)
+                .flatten();
+            let shared = receive_request == Some(purchase_min_cap);
+            let purchase_request =
+                (state.config.purchase.enabled && !shared).then_some(purchase_min_cap);
+            let estimate = |product: &'static str, capacity_sat: Option<u64>| async move {
+                let capacity_sat = capacity_sat?;
+                Some(
+                    state
+                        .lnd
+                        .estimate_fee(capacity_sat, 1)
+                        .await
+                        .inspect_err(|err| {
                             log::warn!(
-                                "GET /api/v1/service-status receive EstimateFee failed: {err}"
+                                "GET /api/v1/service-status {product} EstimateFee failed: {err}"
                             );
-                            had_lnd_error = true;
-                            None
-                        }
-                    },
-                    None => None,
-                }
-            } else {
-                None
+                        })
+                        .ok(),
+                )
             };
-
-            let purchase_estimate = if state.config.purchase.enabled {
-                if state.config.receive.enabled && receive_cap == Some(purchase_min_cap) {
-                    receive_estimate
-                } else {
-                    match state.lnd.estimate_fee(purchase_min_cap, 1).await {
-                        Ok(est) => Some(est),
-                        Err(err) => {
-                            log::warn!(
-                                "GET /api/v1/service-status purchase EstimateFee failed: {err}"
-                            );
-                            had_lnd_error = true;
-                            None
-                        }
-                    }
-                }
-            } else {
+            let (receive_result, purchase_result) = tokio::join!(
+                estimate("receive", receive_request),
+                estimate("purchase", purchase_request)
+            );
+            // `Some(None)` is an estimate that was asked for and failed.
+            let had_lnd_error = receive_result == Some(None) || purchase_result == Some(None);
+            let receive_estimate = receive_result.flatten();
+            let purchase_estimate = if !state.config.purchase.enabled {
                 None
+            } else if shared {
+                receive_estimate
+            } else {
+                purchase_result.flatten()
             };
 
             let receive = match receive_estimate {
@@ -929,7 +950,7 @@ where
         endpoint,
         &state.expected_domain,
         time::unix_now_secs(),
-        state.started_at_secs,
+        state.process_started_at_secs(),
     )
     .map_err(signed_request_error_response)?;
 
@@ -972,7 +993,7 @@ where
         &verified.pubkey,
         &state.replay_cache,
         &state.pubkey_limiter,
-        state.started_at_secs,
+        state.process_started_at_secs(),
     )
     .map_err(signed_request_error_response)
 }
@@ -1128,13 +1149,8 @@ async fn handle_channel_request(
     let payment_hash_bytes = preimage.payment_hash();
     let payment_hash_hex = hex::encode(&payment_hash_bytes);
 
-    let now = time::unix_now_secs();
     let Ok(expiry_secs_i64) = i64::try_from(state.config.invoice.expiry_secs) else {
         log::error!("invoice.expirySecs overflows i64");
-        return internal_error_response();
-    };
-    let Some(expires_at) = now.checked_add(expiry_secs_i64) else {
-        log::error!("expires_at timestamp overflow");
         return internal_error_response();
     };
 
@@ -1149,8 +1165,9 @@ async fn handle_channel_request(
         fee_msat: terms.fee_msat,
         capacity_sat: terms.capacity_sat,
         push_sat: terms.push_sat,
-        created_at: now,
-        expires_at,
+        // Both are set by the insert, once it holds the database.
+        created_at: 0,
+        expires_at: 0,
     };
 
     let unpaid_expiry_grace_secs = state
@@ -1158,18 +1175,18 @@ async fn handle_channel_request(
         .lnd
         .call_timeout_secs
         .saturating_add(UNPAID_CAP_EXPIRY_MARGIN_SECS);
-    let request_id = match state
+    let (request_id, expires_at) = match state
         .db
         .insert_channel_request_with_cap(
             new_req,
-            now,
+            expiry_secs_i64,
             state.config.limits.max_unpaid_requests_per_pubkey,
             unpaid_expiry_grace_secs,
         )
         .await
     {
-        Ok(InsertRequestOutcome::Inserted(id)) => id,
-        Ok(InsertRequestOutcome::TooManyUnpaidRequests) => {
+        Ok((InsertRequestOutcome::Inserted(id), expires_at)) => (id, expires_at),
+        Ok((InsertRequestOutcome::TooManyUnpaidRequests, _)) => {
             return error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 "TOO_MANY_UNPAID_REQUESTS",
@@ -1177,7 +1194,7 @@ async fn handle_channel_request(
                 None,
             );
         }
-        Ok(InsertRequestOutcome::IncompletePaidRequest) => {
+        Ok((InsertRequestOutcome::IncompletePaidRequest, _)) => {
             return error_response(
                 StatusCode::CONFLICT,
                 "INCOMPLETE_PAID_REQUEST",
@@ -1356,7 +1373,7 @@ fn signed_request_error_response(err: SignedRequestError) -> Response<Full<Bytes
         SignedRequestError::TimestampOutOfRange => error_response(
             StatusCode::BAD_REQUEST,
             "TIMESTAMP_OUT_OF_RANGE",
-            "Signed message timestamp is too old or too far in the future.",
+            "Signed message timestamp is too old or too far in the future. Check the device clock and try again.",
             None,
         ),
         SignedRequestError::InvalidNonce => error_response(

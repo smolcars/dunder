@@ -7,7 +7,8 @@ use lnd_grpc_rust::invoicesrpc::CancelInvoiceMsg;
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
 use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
 use lnd_grpc_rust::lnrpc::{
-    DisconnectPeerRequest, ListInvoiceRequest, ListPeersRequest, PaymentHash, SignMessageRequest,
+    AddressType, DisconnectPeerRequest, EstimateFeeRequest, ListInvoiceRequest, ListPeersRequest,
+    NewAddressRequest, PaymentHash, SignMessageRequest,
 };
 use lnd_grpc_rust::routerrpc::SendPaymentRequest;
 use reqwest::Client;
@@ -489,15 +490,37 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
                 .div_ceil(1_000_000),
         )
         .expect("ppm fee fits in u64");
-        let charged_on_chain_fee_sat = pur_fee_sat
-            .checked_sub(config.purchase.base_fee_sat)
-            .and_then(|v| v.checked_sub(expected_ppm_fee_sat))
-            .expect("purchase feeSat must include baseFeeSat and feeRatePpm");
-        assert!(
-            charged_on_chain_fee_sat > 0
-                && charged_on_chain_fee_sat <= config.on_chain_fee.max_fee_sat,
-            "expected charged on-chain fee in 1..={}, got {charged_on_chain_fee_sat} (feeSat={pur_fee_sat})",
-            config.on_chain_fee.max_fee_sat
+        // The price is checked against an estimate taken straight from lnd, not from
+        // Dunder: a price that left out or shrank any of its three parts would differ.
+        let estimate_address = dunder_lnd
+            .lightning()
+            .new_address(NewAddressRequest {
+                r#type: AddressType::UnusedTaprootPubkey as i32,
+                ..Default::default()
+            })
+            .await
+            .expect("NewAddress")
+            .into_inner()
+            .address;
+        let lnd_estimate = dunder_lnd
+            .lightning()
+            .estimate_fee(EstimateFeeRequest {
+                addr_to_amount: [(estimate_address, purchase_capacity_sat as i64)].into(),
+                target_conf: 1,
+                min_confs: 1,
+                spend_unconfirmed: false,
+                ..Default::default()
+            })
+            .await
+            .expect("EstimateFee")
+            .into_inner();
+        let lnd_fee_sat = u64::try_from(lnd_estimate.fee_sat).expect("fee_sat");
+        assert!(lnd_fee_sat > 0 && lnd_fee_sat <= config.on_chain_fee.max_fee_sat);
+        assert_eq!(config.on_chain_fee.user_fee_percent, 100);
+        assert_eq!(
+            pur_fee_sat,
+            lnd_fee_sat + config.purchase.base_fee_sat + expected_ppm_fee_sat,
+            "price must be the on-chain fee ({lnd_fee_sat}) + base fee + size fee"
         );
         assert_eq!(pur_invoice_msat, (pur_fee_sat * 1000) as i64);
         assert_eq!(pur_json["capacitySat"], purchase_capacity_sat as i64);

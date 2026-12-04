@@ -3,8 +3,6 @@ use std::hash::Hash;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::time;
-
 /// Maximum number of tracked keys in an in-memory IP or pubkey rate-limit table.
 ///
 /// Rough upper bound when completely full: ~50-65 MiB for the IP limiter
@@ -135,32 +133,17 @@ impl ReplayCache {
         }
     }
 
-    /// Acquires the cache lock, reads the current Unix time, verifies timestamp freshness
-    /// and process-start bound, and atomically records `digest`.
-    pub fn consume_now(
-        &self,
-        digest: [u8; 32],
-        message_timestamp_secs: i64,
-        max_skew_secs: i64,
-        min_timestamp_secs: i64,
-    ) -> Result<(), ReplayError> {
-        let mut map = self.entries.lock().unwrap_or_else(|poisoned| {
+    /// True when `digest` is stored and has not expired.
+    pub fn is_live(&self, digest: &[u8; 32], now_secs: i64) -> bool {
+        let map = self.entries.lock().unwrap_or_else(|poisoned| {
             log::warn!("recovering from poisoned replay-cache mutex");
             poisoned.into_inner()
         });
-        let now_secs = time::unix_now_secs();
-        consume_locked(
-            &mut map,
-            self.max_entries,
-            digest,
-            message_timestamp_secs,
-            max_skew_secs,
-            min_timestamp_secs,
-            now_secs,
-        )
+        map.get(digest)
+            .is_some_and(|&expires_at| expires_at > now_secs)
     }
 
-    /// Deterministic variant of [`Self::consume_now`] for callers supplying `now_secs`.
+    /// Checks freshness and stores `digest` in one step under the table's lock.
     pub fn consume_at(
         &self,
         digest: [u8; 32],

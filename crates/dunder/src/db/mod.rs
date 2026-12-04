@@ -39,6 +39,7 @@ pub enum DbError {
     },
     CorruptData(String),
     TaskJoin(tokio::task::JoinError),
+    Closed,
 }
 
 impl fmt::Display for DbError {
@@ -70,6 +71,7 @@ impl fmt::Display for DbError {
             }
             Self::CorruptData(msg) => write!(f, "corrupt database value: {msg}"),
             Self::TaskJoin(err) => write!(f, "database worker task failed: {err}"),
+            Self::Closed => write!(f, "database is closed"),
         }
     }
 }
@@ -95,6 +97,9 @@ impl From<rusqlite::Error> for DbError {
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    /// Read-held by every call until its closure has run; `close` takes it for writing.
+    /// The value is true once the database is closed.
+    gate: Arc<tokio::sync::RwLock<bool>>,
 }
 
 impl fmt::Debug for Db {
@@ -119,6 +124,7 @@ impl Db {
         configure_and_migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            gate: Arc::new(tokio::sync::RwLock::new(false)),
         })
     }
 
@@ -128,17 +134,27 @@ impl Db {
         configure_and_migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            gate: Arc::new(tokio::sync::RwLock::new(false)),
         })
     }
 
     /// Runs a blocking database closure on Tokio's blocking thread pool.
+    ///
+    /// The closure runs to its end even if the calling task is dropped or aborted.
+    /// [`Self::close`] waits for it.
     pub async fn call<F, T>(&self, f: F) -> Result<T, DbError>
     where
         F: FnOnce(&mut Connection) -> Result<T, DbError> + Send + 'static,
         T: Send + 'static,
     {
+        let open = Arc::clone(&self.gate).read_owned().await;
+        if *open {
+            return Err(DbError::Closed);
+        }
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
+            // Held until the closure has finished, so `close` cannot return before it.
+            let _open = open;
             let mut guard = conn.lock().unwrap_or_else(|poisoned| {
                 log::warn!("recovering from poisoned database mutex after a previous panic");
                 poisoned.into_inner()
@@ -147,6 +163,15 @@ impl Db {
         })
         .await
         .map_err(DbError::TaskJoin)?
+    }
+
+    /// Refuses new calls and waits for every call already submitted to finish.
+    ///
+    /// A call's closure outlives its caller, so stopping the tasks that use the database is
+    /// not enough: without this, a write could still commit after shutdown has returned.
+    pub async fn close(&self) {
+        let mut closed = self.gate.write().await;
+        *closed = true;
     }
 
     /// Runs a synchronous database closure directly on the calling thread (tests only).
@@ -167,15 +192,34 @@ impl Db {
     ///
     /// Unpaid `registered` rows count toward the cap until `expires_at + expiry_grace_secs`
     /// because `expires_at` is computed before lnd creates the invoice.
+    ///
+    /// Sets the request's `created_at` and `expires_at` (now + `expiry_secs`) itself and
+    /// returns the `expires_at` it stored.
     pub async fn insert_channel_request_with_cap(
         &self,
-        req: NewChannelRequest,
-        now: i64,
+        mut req: NewChannelRequest,
+        expiry_secs: i64,
         max_unpaid_requests: u32,
         expiry_grace_secs: u64,
-    ) -> Result<InsertRequestOutcome, DbError> {
+    ) -> Result<(InsertRequestOutcome, i64), DbError> {
         self.call(move |conn| {
-            insert_channel_request_with_cap(conn, &req, now, max_unpaid_requests, expiry_grace_secs)
+            // `created_at` and `expires_at` are stamped here, once this call holds the
+            // connection, and not by the caller: the wait for the connection would otherwise
+            // sit between `expires_at` and the moment lnd creates the invoice, and the grace
+            // period only allows for the lnd call.
+            let now = crate::time::unix_now_secs();
+            req.created_at = now;
+            req.expires_at = now
+                .checked_add(expiry_secs)
+                .ok_or_else(|| DbError::CorruptData("expires_at overflows".to_string()))?;
+            let outcome = insert_channel_request_with_cap(
+                conn,
+                &req,
+                now,
+                max_unpaid_requests,
+                expiry_grace_secs,
+            )?;
+            Ok((outcome, req.expires_at))
         })
         .await
     }
@@ -1775,5 +1819,51 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_waits_for_a_write_whose_caller_was_aborted() {
+        let db = Db::open_in_memory().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let writer_db = db.clone();
+        let caller = tokio::spawn(async move {
+            writer_db
+                .call(move |conn| {
+                    started_tx.send(()).ok();
+                    release_rx.recv().ok();
+                    insert_channel_request(conn, &sample_request_seq(RequestKind::Receive, 1))?;
+                    Ok(())
+                })
+                .await
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The caller goes away (as an HTTP task does at shutdown); its write is still running.
+        caller.abort();
+        let _ = caller.await;
+
+        let closer_db = db.clone();
+        let closing = tokio::spawn(async move { closer_db.close().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !closing.is_finished(),
+            "close returned while a write was still running"
+        );
+
+        release_tx.send(()).unwrap();
+        closing.await.unwrap();
+
+        let rows: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT count(*) FROM channel_request", [], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(rows, 1, "the write finished before close returned");
+        assert!(matches!(db.call(|_| Ok(())).await, Err(DbError::Closed)));
     }
 }

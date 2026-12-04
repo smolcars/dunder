@@ -151,7 +151,7 @@ Dunder's lnd macaroon also gets smaller: `CloseChannel` and `BumpForceCloseFee` 
 
 - **Channel-open safety.** The open is reserved in the database, marked as sent, then sent to lnd. Each channel carries a memo naming its attempt. An open whose result is unknown is never retried blind: Dunder looks for the memo and compares the peer's channels against a baseline taken before the open, and only releases the attempt after lnd's own funding timeout has passed.
 - **Guards before an open.** Kill switch, on-chain fee ceiling, on-chain balance minus lnd's anchor reserve, no other pending channel to the same peer, backoff after failures, one active attempt per wallet.
-- **Signed wallet requests.** The signed message covers the endpoint, Dunder's domain, a timestamp (accepted within 30 seconds and not earlier than process start) and a nonce (accepted once). Because the replay table lives in memory, a message dated in the future (a wallet clock that runs ahead) and used in the seconds before a restart could be used once more after it; the result is one more unpaid request for the same wallet, bounded by the unpaid-request cap.
+- **Signed wallet requests.** The signed message covers the endpoint, Dunder's domain, a timestamp (accepted within 30 seconds) and a nonce. Each signed message is accepted once per run of Dunder: the table of used messages lives in memory. To cover a restart, a message dated before Dunder started is refused, so a wallet whose clock runs behind is refused for that many seconds after a restart and has to try again. One case is left: a message dated in the future (a wallet clock that runs ahead), used in the seconds before a restart, could be used once more after it. The result is one more unpaid request for the same wallet, bounded by the unpaid-request cap.
 - **Rate limits.** Per wallet pubkey, per client IP (behind a trusted proxy), and a cap on unpaid requests per wallet.
 - **Admin dashboard.** Login with LNURL-auth, lists of requests and open attempts, a warning for owed payouts.
 
@@ -169,6 +169,8 @@ Dunder's lnd macaroon also gets smaller: `CloseChannel` and `BumpForceCloseFee` 
 | Wallet API paths | Under `/api/v1/`. Documented in docs/api.md. |
 | Config format | One JSON file, checked at startup. Unknown keys are an error. |
 | Products | Both A and B. |
+| Largest channel | 16,777,215 sat. lnd opens a larger channel only when both peers have large channels switched on, and Dunder cannot see whether a wallet has. |
+| Extra capacity for A | At least 10,000 sat on top of the maximum payment. When the wallet receives the maximum with the fee fully subsidised, this is all Dunder has left in the channel to pay the commitment fee and the anchors. 10,000 sat covers lnd's default commitment fee ceiling for anchor channels (`max-commit-fee-rate-anchors=10`); an operator who raises that ceiling must raise the extra capacity too. |
 | Public-to-public forwards | Still rejected. lnd can only reject a forward through the interceptor, so a small one is kept for this alone. It holds no state, touches no money, and lets a forward through when it cannot tell. |
 | Old signature format | Dropped. Only signed messages are accepted. |
 | Database | New SQLite schema. No migration from the original. |

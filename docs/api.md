@@ -18,7 +18,7 @@ Dunder serves plain HTTP and must run behind a TLS-terminating reverse proxy lis
 | Max request body size | 16 KiB (`413` if larger) |
 | Max signed `message` size | 4 KiB |
 | Max `signature` size | 1 KiB |
-| Signed timestamp skew | ±30 seconds from server time, and not earlier than process start |
+| Signed timestamp skew | ±30 seconds from server time, and not earlier than when Dunder started. A wallet refused with `TIMESTAMP_OUT_OF_RANGE` should check its clock and try again. |
 | Signed `nonce` length | 16 to 128 printable ASCII characters (`0x20`–`0x7E`) |
 | Replay protection window | Until `timestamp + 32` seconds per `(pubkey, message)` |
 | Max `description` length (`/register`) | 200 UTF-8 bytes |

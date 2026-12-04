@@ -234,48 +234,18 @@ pub fn complete_verification<T>(
     pubkey_limiter: &FixedWindowLimiter<String>,
     process_started_at_secs: i64,
 ) -> Result<VerifiedSignedRequest<T>, SignedRequestError> {
-    if recovered_pubkey.is_empty() || recovered_pubkey != parsed.pubkey {
-        return Err(SignedRequestError::SignatureMismatch);
-    }
-
-    // Reject stale or pre-start timestamps before consuming pubkey rate-limit quota.
-    if !is_timestamp_acceptable(
-        parsed.timestamp,
+    complete_verification_at(
+        parsed,
+        recovered_pubkey,
+        replay_cache,
+        pubkey_limiter,
+        Instant::now(),
         time::unix_now_secs(),
         process_started_at_secs,
-    ) {
-        return Err(SignedRequestError::TimestampOutOfRange);
-    }
-
-    // Enforce the per-pubkey limit before storing the digest so one key can hold at most
-    // its per-minute limit of live digests.
-    pubkey_limiter
-        .check_at(parsed.pubkey.clone(), Instant::now())
-        .map_err(SignedRequestError::PubkeyRateLimited)?;
-
-    let digest = replay_digest(&parsed.pubkey, &parsed.message);
-    match replay_cache.consume_now(
-        digest,
-        parsed.timestamp,
-        MAX_TIMESTAMP_SKEW_SECS,
-        process_started_at_secs,
-    ) {
-        Ok(()) => {}
-        Err(ReplayError::TimestampOutOfRange) => {
-            return Err(SignedRequestError::TimestampOutOfRange);
-        }
-        Err(ReplayError::Replayed) => return Err(SignedRequestError::Replayed),
-        Err(ReplayError::TableFull) => return Err(SignedRequestError::ReplayCacheFull),
-    }
-
-    Ok(VerifiedSignedRequest {
-        pubkey: parsed.pubkey,
-        data: parsed.data,
-    })
+    )
 }
 
-/// Deterministic variant of [`complete_verification`] taking explicit clocks for tests.
-#[cfg(test)]
+/// [`complete_verification`] with the clocks passed in, so tests run the same code.
 pub fn complete_verification_at<T>(
     parsed: ParsedSignedRequest<T>,
     recovered_pubkey: &str,
@@ -293,11 +263,19 @@ pub fn complete_verification_at<T>(
         return Err(SignedRequestError::TimestampOutOfRange);
     }
 
+    // A replay is refused before it is counted, so someone holding a copy of a signed
+    // message cannot use up the wallet's quota with it.
+    let digest = replay_digest(&parsed.pubkey, &parsed.message);
+    if replay_cache.is_live(&digest, now_secs) {
+        return Err(SignedRequestError::Replayed);
+    }
+
+    // The per-pubkey limit is checked before the digest is stored, so one key can hold at
+    // most its per-minute limit of live digests.
     pubkey_limiter
         .check_at(parsed.pubkey.clone(), now_instant)
         .map_err(SignedRequestError::PubkeyRateLimited)?;
 
-    let digest = replay_digest(&parsed.pubkey, &parsed.message);
     match replay_cache.consume_at(
         digest,
         parsed.timestamp,
@@ -842,5 +820,60 @@ mod tests {
             .is_ok()
         );
         assert_eq!(replay.len(), 2);
+    }
+    #[test]
+    fn replays_do_not_use_up_the_wallets_quota() {
+        let pk = sample_pubkey();
+        let replay = ReplayCache::new(10);
+        // Two requests a minute: the original, then one more.
+        let limiter = FixedWindowLimiter::new(2, Duration::from_secs(60), 100);
+        let t0 = Instant::now();
+
+        let captured = make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "nonce-captured-0001");
+        let parse = |msg: &str| {
+            parse_signed_request::<TestData>(
+                &make_body(msg, "sig", &pk),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW,
+                STARTED_AT,
+            )
+            .unwrap()
+        };
+        assert!(
+            complete_verification_at(
+                parse(&captured),
+                &pk,
+                &replay,
+                &limiter,
+                t0,
+                NOW,
+                STARTED_AT
+            )
+            .is_ok()
+        );
+
+        // Someone holding a copy of that message sends it again and again.
+        for _ in 0..5 {
+            assert!(matches!(
+                complete_verification_at(
+                    parse(&captured),
+                    &pk,
+                    &replay,
+                    &limiter,
+                    t0,
+                    NOW,
+                    STARTED_AT
+                ),
+                Err(SignedRequestError::Replayed)
+            ));
+        }
+
+        // The wallet's own next request still fits in its quota.
+        let next = make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "nonce-wallet-next-01");
+        assert!(
+            complete_verification_at(parse(&next), &pk, &replay, &limiter, t0, NOW, STARTED_AT)
+                .is_ok()
+        );
     }
 }

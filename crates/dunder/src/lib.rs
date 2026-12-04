@@ -16,6 +16,7 @@ pub mod time;
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::time::Instant;
 
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -147,7 +148,7 @@ impl App {
         log::info!("HTTP server listening on {listen_addr}");
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let started_at_secs = time::unix_now_secs();
+        let started = Instant::now();
         let server_db = db.clone();
         let server_lnd = lnd.clone();
         let server_node_info = node_info.clone();
@@ -158,7 +159,7 @@ impl App {
                 server_node_info,
                 server_db,
                 server_lnd,
-                started_at_secs,
+                started,
                 shutdown_rx,
             )
             .await;
@@ -197,6 +198,10 @@ impl AppHandle {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        self.task.await.map_err(AppError::Shutdown)
+        let stopped = self.task.await.map_err(AppError::Shutdown);
+        // The HTTP tasks are gone, but a database write one of them submitted may still be
+        // queued or running. Wait for it, so nothing is written after this returns.
+        self.db.close().await;
+        stopped
     }
 }
