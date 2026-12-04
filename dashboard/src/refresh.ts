@@ -5,7 +5,8 @@
  * them as session activity. Refreshing unconditionally would keep an unattended browser
  * tab logged in for the full 12-hour absolute timeout. We therefore refresh only while
  * the tab is visible AND the operator has interacted with the page within the last
- * 5 minutes.
+ * 5 minutes. Opening the page is not an interaction: a browser that restores a tab with a
+ * valid cookie loads the data once and then waits for real input.
  */
 
 export const REFRESH_INTERVAL_MS = 15_000;
@@ -18,7 +19,8 @@ export type RefreshDecision =
 export interface RefreshCheckInput {
   readonly visible: boolean;
   readonly nowMs: number;
-  readonly lastActivityMs: number;
+  /** Time of the last pointer, key or touch input on the page; `null` before any. */
+  readonly lastActivityMs: number | null;
   readonly activityWindowMs?: number;
 }
 
@@ -28,6 +30,9 @@ export interface RefreshCheckInput {
 export function decideAutoRefresh(input: RefreshCheckInput): RefreshDecision {
   if (!input.visible) {
     return { shouldRefresh: false, reason: "hidden" };
+  }
+  if (input.lastActivityMs === null) {
+    return { shouldRefresh: false, reason: "idle" };
   }
   const windowMs = input.activityWindowMs ?? ACTIVITY_WINDOW_MS;
   const elapsed = input.nowMs - input.lastActivityMs;

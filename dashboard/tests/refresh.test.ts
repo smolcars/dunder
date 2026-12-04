@@ -37,6 +37,13 @@ describe("auto-refresh idle policy", () => {
     );
   });
 
+  it("does not refresh before the first input, however recently the page was opened", () => {
+    assert.deepEqual(
+      decideAutoRefresh({ visible: true, nowMs: 1_000_000, lastActivityMs: null }),
+      { shouldRefresh: false, reason: "idle" },
+    );
+  });
+
   it("stops refreshing whenever the tab is hidden", () => {
     const base = 1_000_000;
     assert.deepEqual(

@@ -160,7 +160,9 @@ npm ci --ignore-scripts
 npm run build
 ```
 
-Then set `"dashboard": { "dir": "./dashboard/dist" }` (or the absolute path to `dist`) in `config.json` and start Dunder. Dunder loads the directory into memory once at startup; restart Dunder after rebuilding the dashboard. Omit the `dashboard` section if you do not want Dunder to serve the web UI.
+Then add `"dashboard": { "dir": "./dashboard/dist" }` (or the absolute path to `dist`) to `config.json` and start Dunder. The example config leaves it out, so Dunder runs without the dashboard until you add it. Dunder loads the directory into memory once at startup; restart Dunder after rebuilding the dashboard.
+
+Keep that directory writable only by you: whoever can change its files decides what runs in an admin's browser.
 
 ## Development
 

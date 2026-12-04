@@ -519,13 +519,12 @@ async fn handle_request(
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     let raw_path = req.uri().path().to_string();
-    let is_head = *req.method() == Method::HEAD;
     let area = classify_request_area(&raw_path, state.dashboard.is_some());
 
     // Boxed, so the handler's state lives on the heap and not in the frames of the
     // connection task that polls it.
     let dispatch = Box::pin(dispatch_request(state, peer_addr, req, &raw_path, area));
-    let mut response = match tokio::time::timeout(REQUEST_TIMEOUT, dispatch).await {
+    let response = match tokio::time::timeout(REQUEST_TIMEOUT, dispatch).await {
         Ok(resp) => resp,
         Err(_) => {
             log::warn!("HTTP request timed out on {raw_path}");
@@ -538,10 +537,8 @@ async fn handle_request(
         }
     };
 
-    if is_head {
-        *response.body_mut() = Full::new(Bytes::new());
-    }
-
+    // A `HEAD` answer is built exactly like the `GET` answer: hyper leaves the body out on
+    // the wire and reports its length, so `HEAD` and `GET` cannot drift apart.
     match area {
         RequestArea::WalletApi => with_wallet_cors(response),
         RequestArea::AdminApi => admin::http::with_no_store(response),

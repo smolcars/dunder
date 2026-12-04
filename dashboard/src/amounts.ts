@@ -5,14 +5,35 @@
  * arithmetic or `toFixed` on a quotient is used anywhere here.
  */
 
-function toBigIntInteger(value: number | bigint, name: string): bigint {
+/** Shown in place of a value that is not an integer at all (never expected from Dunder). */
+export const INVALID_AMOUNT = "invalid amount";
+
+/**
+ * An amount ready to format: its integer value, and whether that value is exact.
+ *
+ * Dunder's API sends amounts as JSON numbers, and `JSON.parse` rounds an integer above
+ * 2^53 - 1 to the nearest value a double can hold. Such a value is still shown, marked as
+ * approximate, instead of failing the page: 2^53 millisatoshi is about 90,000 BTC.
+ */
+interface IntegerAmount {
+  readonly value: bigint;
+  readonly exact: boolean;
+}
+
+function toIntegerAmount(value: number | bigint): IntegerAmount | null {
   if (typeof value === "bigint") {
-    return value;
+    return { value, exact: true };
   }
-  if (!Number.isSafeInteger(value)) {
-    throw new RangeError(`${name} must be a safe integer, got ${String(value)}`);
+  if (!Number.isInteger(value)) {
+    return null;
   }
-  return BigInt(value);
+  return { value: BigInt(value), exact: Number.isSafeInteger(value) };
+}
+
+function formatSignedInteger(amount: IntegerAmount): string {
+  const negative = amount.value < 0n;
+  const abs = negative ? -amount.value : amount.value;
+  return `${amount.exact ? "" : "≈ "}${negative ? "-" : ""}${formatUnsignedInteger(abs)}`;
 }
 
 /**
@@ -36,18 +57,16 @@ function formatUnsignedInteger(abs: bigint): string {
  * Formats an integer count or block height with comma thousands separators.
  */
 export function formatInteger(value: number | bigint): string {
-  const n = toBigIntInteger(value, "value");
-  if (n < 0n) {
-    return "-" + formatUnsignedInteger(-n);
-  }
-  return formatUnsignedInteger(n);
+  const amount = toIntegerAmount(value);
+  return amount === null ? INVALID_AMOUNT : formatSignedInteger(amount);
 }
 
 /**
  * Formats an integer satoshi amount with thousands separators and the `sat` unit.
  */
 export function formatSat(sat: number | bigint): string {
-  return `${formatInteger(sat)} sat`;
+  const amount = toIntegerAmount(sat);
+  return amount === null ? INVALID_AMOUNT : `${formatSignedInteger(amount)} sat`;
 }
 
 /**
@@ -55,13 +74,17 @@ export function formatSat(sat: number | bigint): string {
  * computed strictly with bigint division and remainder.
  */
 export function formatMsatAsSat(msat: number | bigint): string {
-  const n = toBigIntInteger(msat, "msat");
-  const negative = n < 0n;
-  const abs = negative ? -n : n;
+  const amount = toIntegerAmount(msat);
+  if (amount === null) {
+    return INVALID_AMOUNT;
+  }
+  const negative = amount.value < 0n;
+  const abs = negative ? -amount.value : amount.value;
   const wholeSat = abs / 1000n;
   const remMsat = abs % 1000n;
   const frac = remMsat.toString(10).padStart(3, "0");
-  return `${negative ? "-" : ""}${formatUnsignedInteger(wholeSat)}.${frac} sat`;
+  const approx = amount.exact ? "" : "≈ ";
+  return `${approx}${negative ? "-" : ""}${formatUnsignedInteger(wholeSat)}.${frac} sat`;
 }
 
 /**

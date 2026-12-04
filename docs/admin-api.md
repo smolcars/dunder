@@ -233,6 +233,9 @@ Response (`200 OK`):
 }
 ```
 
+- `confirmedSat` is the confirmed balance of lnd's `default` account (the account channel opens spend from). `anchorReserveSat` is the part of the wallet lnd keeps back for anchor channels; it is included in `confirmedSat`, not extra.
+- `unconfirmedSat` is for display only. lnd works it out from two separate wallet reads, and a block arriving between them can make it negative for a moment; Dunder reports `0` then.
+
 If lnd is unreachable or does not answer within 20 seconds, returns `503` (`LND_UNAVAILABLE`).
 
 ### `GET /admin/api/requests`
@@ -829,6 +832,6 @@ Response (`200 OK`):
 When the optional `dashboard.dir` setting is configured, Dunder serves the built web dashboard on the same origin under `/admin` and `/admin/…` (outside `/admin/api/`, which always takes precedence). These paths are not part of the JSON API:
 
 - Files are loaded once into memory at startup and matched by exact raw path (no decoding, no normalisation, no filesystem access per request, no SPA fallback to `index.html` — the dashboard uses hash routes `/admin/#/…`).
-- `GET`/`HEAD /admin` responds with `308 Permanent Redirect` to `/admin/`; `GET`/`HEAD /admin/` serves `index.html`; `GET`/`HEAD /admin/<path>` serves `<path>` or `404`; any other method on an existing path responds with `405` (`Allow: GET, HEAD`).
+- `GET`/`HEAD /admin` responds with `308 Permanent Redirect` to `/admin/`; `GET`/`HEAD /admin/` serves `index.html`; `GET`/`HEAD /admin/<path>` serves `<path>` or `404`; any other method on an existing path responds with `405` (`Allow: GET, HEAD`). A `HEAD` response has the headers of the `GET` response and no body.
 - Responses are public (no session cookie required; the static assets hold no secrets), covered by the per-IP rate limit, and carry strict security headers (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, and `Cache-Control`).
 - When `dashboard` is absent from the config file, all non-API `/admin` paths return `404`.

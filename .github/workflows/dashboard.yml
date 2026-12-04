@@ -59,7 +59,7 @@ jobs:
           for (const file of walk("dist")) {
             const text = fs.readFileSync(file, "utf8");
             if (file.endsWith(".html")) {
-              if (/<script(?![^>]*\bsrc=)/i.test(text)) {
+              if (/<script\b(?![^>]*\ssrc\s*=)/i.test(text)) {
                 console.error("Inline <script> found in", file);
                 process.exit(1);
               }
@@ -68,7 +68,9 @@ jobs:
                 process.exit(1);
               }
             } else if (file.endsWith(".js")) {
-              if (/<style\b/i.test(text) || /\bstyle\s*=\s*["\x27]/i.test(text)) {
+              // Solid writes template attributes without quotes, so no quote is required
+              // after the equals sign. `\s` before the name keeps `row-style=` out.
+              if (/<style\b/i.test(text) || /<[a-z][^<>]*\sstyle\s*=/i.test(text)) {
                 console.error("Inline style markup found in", file);
                 process.exit(1);
               }

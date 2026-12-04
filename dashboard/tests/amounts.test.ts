@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { formatDurationSecs, formatInteger, formatMsatAsSat, formatSat } from "../src/amounts.ts";
+import {
+  INVALID_AMOUNT,
+  formatDurationSecs,
+  formatInteger,
+  formatMsatAsSat,
+  formatSat,
+} from "../src/amounts.ts";
 
 describe("integer amount formatting", () => {
   it("formats satoshi with thousands separators and unit", () => {
@@ -27,10 +33,18 @@ describe("integer amount formatting", () => {
     assert.equal(formatMsatAsSat(-5), "-0.005 sat");
   });
 
-  it("rejects non-integer numbers", () => {
-    assert.throws(() => formatSat(1.5), RangeError);
-    assert.throws(() => formatMsatAsSat(Number.NaN), RangeError);
-    assert.throws(() => formatInteger(Number.POSITIVE_INFINITY), RangeError);
+  it("never throws while rendering: a non-integer is shown as invalid", () => {
+    assert.equal(formatSat(1.5), INVALID_AMOUNT);
+    assert.equal(formatMsatAsSat(Number.NaN), INVALID_AMOUNT);
+    assert.equal(formatInteger(Number.POSITIVE_INFINITY), INVALID_AMOUNT);
+  });
+
+  it("marks a JSON number above 2^53 - 1 as approximate instead of failing", () => {
+    // What JSON.parse makes of 9007199254740993: the nearest double.
+    const rounded = JSON.parse("9007199254740993") as number;
+    assert.equal(formatSat(rounded), "≈ 9,007,199,254,740,992 sat");
+    assert.equal(formatMsatAsSat(rounded), "≈ 9,007,199,254,740.992 sat");
+    assert.equal(formatSat(Number.MAX_SAFE_INTEGER), "9,007,199,254,740,991 sat");
   });
 
   it("formats durations cleanly", () => {

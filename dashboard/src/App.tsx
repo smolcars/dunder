@@ -26,6 +26,7 @@ export function App() {
     parseHashRoute(window.location.hash),
   );
   const [loggingOut, setLoggingOut] = createSignal(false);
+  const [logoutError, setLogoutError] = createSignal<string | null>(null);
 
   const checkSession = async (): Promise<void> => {
     setAuth({ kind: "checking" });
@@ -96,15 +97,29 @@ export function App() {
     setAuth({ kind: "authenticated", session });
   };
 
+  // "Logged out" is shown only when Dunder has ended the session, or says there is none
+  // (401). Any other failure (rate limit, network, a proxy error) leaves the session alive
+  // on the server, so the page stays signed in and says so.
   const handleLogout = async (): Promise<void> => {
     setLoggingOut(true);
+    setLogoutError(null);
+    let ended = false;
+    let failure = "Could not reach Dunder.";
     try {
       await logout();
-    } catch {
-      // Clear local session view even if the cookie was already expired or revoked.
-    } finally {
-      setLoggingOut(false);
+      ended = true;
+    } catch (err) {
+      if (err instanceof ApiError) {
+        const action = classifyApiError(err);
+        ended = action.kind === "unauthorized";
+        failure = action.message;
+      }
+    }
+    setLoggingOut(false);
+    if (ended) {
       setAuth({ kind: "unauthenticated", notice: "Logged out." });
+    } else {
+      setLogoutError(`Log out failed: you are still signed in. ${failure} Try again.`);
     }
   };
 
@@ -177,6 +192,16 @@ export function App() {
             loggingOut={loggingOut()}
             onLogout={() => void handleLogout()}
           >
+            <Show when={logoutError()}>
+              {(msg) => (
+                <div class="warnings-stack">
+                  <div class="alert alert-danger" role="alert">
+                    <span class="badge">Log out</span>
+                    <span class="alert-body">{msg()}</span>
+                  </div>
+                </div>
+              )}
+            </Show>
             <Show
               when={route().view === "overview"}
               fallback={

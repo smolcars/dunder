@@ -70,6 +70,9 @@ pub enum DashboardError {
     UnsupportedExtension {
         path: PathBuf,
     },
+    ChangedWhileLoading {
+        path: PathBuf,
+    },
     MissingIndexHtml {
         root: PathBuf,
     },
@@ -141,6 +144,13 @@ impl fmt::Display for DashboardError {
                     path.display()
                 )
             }
+            Self::ChangedWhileLoading { path } => {
+                write!(
+                    f,
+                    "dashboard path {} was replaced while it was being loaded",
+                    path.display()
+                )
+            }
             Self::MissingIndexHtml { root } => {
                 write!(
                     f,
@@ -198,7 +208,7 @@ impl DashboardAssets {
 
         let mut files = HashMap::new();
         let mut total_bytes: usize = 0;
-        walk_dir(root, "", 0, &mut files, &mut total_bytes)?;
+        walk_dir(root, &meta, "", 0, &mut files, &mut total_bytes)?;
 
         if !files.contains_key("index.html") {
             return Err(DashboardError::MissingIndexHtml {
@@ -218,8 +228,25 @@ impl DashboardAssets {
     }
 }
 
+/// True when `now` describes the very file-system object that `checked` described.
+///
+/// The loader judges a path with `symlink_metadata` and then opens it by name. Between the
+/// two, the name could be pointed somewhere else (at a symbolic link, say). Comparing the
+/// object's identity after opening shows that what was read is what was judged.
+#[cfg(unix)]
+fn is_same_object(checked: &fs::Metadata, now: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    checked.dev() == now.dev() && checked.ino() == now.ino()
+}
+
+#[cfg(not(unix))]
+fn is_same_object(_checked: &fs::Metadata, _now: &fs::Metadata) -> bool {
+    true
+}
+
 fn walk_dir(
     dir: &Path,
+    dir_meta: &fs::Metadata,
     rel_prefix: &str,
     depth: usize,
     files: &mut HashMap<String, DashboardFile>,
@@ -277,7 +304,14 @@ fn walk_dir(
         };
 
         if file_type.is_dir() {
-            walk_dir(&entry_path, &rel_path, entry_depth, files, total_bytes)?;
+            walk_dir(
+                &entry_path,
+                &meta,
+                &rel_path,
+                entry_depth,
+                files,
+                total_bytes,
+            )?;
             continue;
         }
 
@@ -304,6 +338,15 @@ fn walk_dir(
             path: entry_path.clone(),
             source,
         })?;
+        // The size and the kind are judged again on the open file, and it must be the object
+        // that was judged above: a name swapped for a symbolic link in between is refused.
+        let opened_meta = file.metadata().map_err(|source| DashboardError::Io {
+            path: entry_path.clone(),
+            source,
+        })?;
+        if !opened_meta.file_type().is_file() || !is_same_object(&meta, &opened_meta) {
+            return Err(DashboardError::ChangedWhileLoading { path: entry_path });
+        }
         let mut buf = Vec::new();
         file.take((remaining as u64) + 1)
             .read_to_end(&mut buf)
@@ -328,6 +371,18 @@ fn walk_dir(
                 cache_control,
             },
         );
+    }
+
+    // The directory that was listed must still be the directory that was judged before it
+    // was listed, and not a symbolic link put in its place meanwhile.
+    let dir_meta_after = fs::symlink_metadata(dir).map_err(|source| DashboardError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if !dir_meta_after.file_type().is_dir() || !is_same_object(dir_meta, &dir_meta_after) {
+        return Err(DashboardError::ChangedWhileLoading {
+            path: dir.to_path_buf(),
+        });
     }
 
     Ok(())
@@ -421,7 +476,7 @@ pub fn serve_request(
     }
 
     let Some(rel_path) = raw_path.strip_prefix(DASHBOARD_PREFIX) else {
-        return not_found_response(method);
+        return not_found_response();
     };
 
     let lookup_key = if rel_path.is_empty() {
@@ -431,20 +486,15 @@ pub fn serve_request(
     };
 
     let Some(file) = assets.files.get(lookup_key) else {
-        return not_found_response(method);
+        return not_found_response();
     };
 
     if *method != Method::GET && *method != Method::HEAD {
         return method_not_allowed_response();
     }
 
-    let body = if *method == Method::HEAD {
-        Bytes::new()
-    } else {
-        file.bytes.clone()
-    };
-
-    let mut resp = Response::new(Full::new(body));
+    // `HEAD` gets the same answer as `GET`: hyper leaves the body out on the wire.
+    let mut resp = Response::new(Full::new(file.bytes.clone()));
     *resp.status_mut() = StatusCode::OK;
     let headers = resp.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(file.content_type));
@@ -467,16 +517,7 @@ fn method_not_allowed_response() -> Response<Full<Bytes>> {
     resp
 }
 
-fn not_found_response(method: &Method) -> Response<Full<Bytes>> {
-    if *method == Method::HEAD {
-        let mut resp = Response::new(Full::new(Bytes::new()));
-        *resp.status_mut() = StatusCode::NOT_FOUND;
-        resp.headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        resp.headers_mut()
-            .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-        return resp;
-    }
+fn not_found_response() -> Response<Full<Bytes>> {
     error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", None)
 }
 
@@ -694,7 +735,8 @@ mod tests {
         let idx_body = idx.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(idx_body.as_ref(), index_bytes);
 
-        // HEAD on /admin/ has identical headers including Content-Length and empty body.
+        // HEAD on /admin/ is answered exactly like GET (hyper leaves the body out on the
+        // wire), so its headers, Content-Length included, are those of GET.
         let head_idx = with_security_headers(serve_request(&assets, &Method::HEAD, "/admin/"));
         assert_eq!(head_idx.status(), StatusCode::OK);
         assert_eq!(
@@ -707,7 +749,7 @@ mod tests {
         );
         assert_security_headers(&head_idx);
         let head_body = head_idx.into_body().collect().await.unwrap().to_bytes();
-        assert!(head_body.is_empty());
+        assert_eq!(head_body.as_ref(), index_bytes);
 
         // Assets under assets/ get immutable cache control.
         let js = with_security_headers(serve_request(

@@ -14,6 +14,12 @@ import {
 } from "./api.ts";
 import { REFRESH_INTERVAL_MS, decideAutoRefresh } from "./refresh.ts";
 
+/** Why the node panel has no data: lnd itself could not be asked, or the load failed. */
+interface NodeLoadError {
+  readonly lnd: boolean;
+  readonly message: string;
+}
+
 export interface OverviewViewProps {
   readonly onSessionUpdated: (session: SessionResponse) => void;
 }
@@ -45,14 +51,19 @@ export function OverviewView(props: OverviewViewProps) {
   const [overview, setOverview] = createSignal<OverviewResponse | null>(null);
   const [node, setNode] = createSignal<NodeResponse | null>(null);
   const [overviewError, setOverviewError] = createSignal<string | null>(null);
-  const [nodeError, setNodeError] = createSignal<string | null>(null);
+  const [nodeError, setNodeError] = createSignal<NodeLoadError | null>(null);
   const [rateLimitMessage, setRateLimitMessage] = createSignal<string | null>(null);
   const [refreshing, setRefreshing] = createSignal(false);
-  const [pausedByIdle, setPausedByIdle] = createSignal(false);
-  const [lastUpdated, setLastUpdated] = createSignal<string | null>(null);
+  // Automatic refresh starts paused: it runs only after real input (see refresh.ts).
+  const [pausedByIdle, setPausedByIdle] = createSignal(true);
+  // Each panel carries the time its own data was loaded: one request can fail while the
+  // other succeeds, and a shared time would then stand over data it does not belong to.
+  const [overviewUpdated, setOverviewUpdated] = createSignal<string | null>(null);
+  const [nodeUpdated, setNodeUpdated] = createSignal<string | null>(null);
   const [copiedPubkey, setCopiedPubkey] = createSignal(false);
 
-  let lastActivityMs = Date.now();
+  let lastActivityMs: number | null = null;
+  let lastLoadStartMs = 0;
   let inFlight = false;
   let disposed = false;
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -63,6 +74,7 @@ export function OverviewView(props: OverviewViewProps) {
       return;
     }
     inFlight = true;
+    lastLoadStartMs = Date.now();
     setRefreshing(true);
 
     const controller = new AbortController();
@@ -91,46 +103,57 @@ export function OverviewView(props: OverviewViewProps) {
       }
     }
 
+    // A failed load removes what the panel showed (old counts or balances must not stand
+    // next to the error as if current). A rate-limited load keeps it: the data is only
+    // older, and the panel's own time says how old.
+    const loadedAt = formatClockTime(new Date());
+
     if (overviewRes.status === "fulfilled") {
       setOverview(overviewRes.value);
       setOverviewError(null);
+      setOverviewUpdated(loadedAt);
     } else if (overviewRes.reason instanceof ApiError) {
       const action = classifyApiError(overviewRes.reason);
       if (action.kind === "rate_limited") {
         rateLimitedMsg = action.message;
       } else if (action.kind !== "unauthorized") {
+        setOverview(null);
         setOverviewError(action.message);
       }
     } else if (
       !(overviewRes.reason instanceof DOMException && overviewRes.reason.name === "AbortError")
     ) {
+      setOverview(null);
       setOverviewError("Failed to load overview from Dunder.");
     }
 
     if (nodeRes.status === "fulfilled") {
       setNode(nodeRes.value);
       setNodeError(null);
+      setNodeUpdated(loadedAt);
     } else if (nodeRes.reason instanceof ApiError) {
       const action = classifyApiError(nodeRes.reason);
       if (action.kind === "rate_limited") {
         rateLimitedMsg = action.message;
       } else if (action.kind !== "unauthorized") {
-        setNodeError(action.message);
+        setNode(null);
+        // Only Dunder's own "lnd could not be asked" answer is reported as lnd being
+        // unreachable. Anything else (Dunder unreachable, a proxy error, a timeout) is a
+        // failure to load, which says nothing about lnd.
+        setNodeError({ lnd: action.kind === "lnd_unavailable", message: action.message });
       }
     } else if (
       !(nodeRes.reason instanceof DOMException && nodeRes.reason.name === "AbortError")
     ) {
-      setNodeError("Unable to reach lnd.");
+      setNode(null);
+      setNodeError({ lnd: false, message: "Failed to load node status from Dunder." });
     }
 
     setRateLimitMessage(rateLimitedMsg);
-    if (overviewRes.status === "fulfilled" || nodeRes.status === "fulfilled") {
-      setLastUpdated(formatClockTime(new Date()));
-    }
   };
 
   onSettled(() => {
-    lastActivityMs = Date.now();
+    // The first load shows the page. It does not count as input: see refresh.ts.
     void loadAll();
 
     const handleUserInput = (): void => {
@@ -138,7 +161,10 @@ export function OverviewView(props: OverviewViewProps) {
       lastActivityMs = Date.now();
       if (wasPaused) {
         setPausedByIdle(false);
-        void loadAll();
+        // Catch up at once, unless the data was loaded a moment ago.
+        if (Date.now() - lastLoadStartMs >= REFRESH_INTERVAL_MS) {
+          void loadAll();
+        }
       }
     };
 
@@ -259,14 +285,11 @@ export function OverviewView(props: OverviewViewProps) {
             when={!pausedByIdle()}
             fallback={
               <span class="refresh-paused" role="status">
-                Auto-refresh paused (inactive)
+                Auto-refresh paused (no recent input)
               </span>
             }
           >
             <span>Auto-refresh every 15s</span>
-          </Show>
-          <Show when={lastUpdated()}>
-            {(time) => <span>Updated {time()}</span>}
           </Show>
           <button
             type="button"
@@ -344,7 +367,10 @@ export function OverviewView(props: OverviewViewProps) {
                   open {overview()!.unknownOpenAttemptCount === 1 ? "attempt" : "attempts"} in
                   unknown state
                 </span>{" "}
-                — verify against lnd before retrying or refunding.
+                — Dunder is asking lnd what happened and will not open again for these
+                requests until it knows. Do not open a channel for them by hand. If an attempt
+                stays unknown, inspect it through the admin API and tell Dunder which channel
+                is or is not its own (acknowledge-channel, mark-opened).
               </span>
             </div>
           </Show>
@@ -354,8 +380,10 @@ export function OverviewView(props: OverviewViewProps) {
               <span class="badge">Config off</span>
               <span class="alert-body">
                 <span class="alert-title">Channel opening is disabled in config</span>{" "}
-                (<span class="mono">channel.openingEnabled = false</span>). New requests and
-                settles are refused until changed in config and restarted.
+                (<span class="mono">channel.openingEnabled = false</span>). New requests are
+                refused, payments not yet settled are cancelled, and paid requests wait for
+                their channel, until the setting is changed and Dunder is restarted. A settle
+                or an open that was already under way can still finish.
               </span>
             </div>
           </Show>
@@ -365,8 +393,9 @@ export function OverviewView(props: OverviewViewProps) {
               <span class="badge">Paused</span>
               <span class="alert-body">
                 <span class="alert-title">Channel opening is paused at runtime</span> — new
-                requests are refused, held payments are cancelled, and settled requests wait
-                until resumed.
+                requests are refused, payments not yet settled are cancelled, and paid requests
+                wait for their channel, until it is resumed. A settle or an open that was
+                already under way can still finish.
               </span>
             </div>
           </Show>
@@ -384,9 +413,12 @@ export function OverviewView(props: OverviewViewProps) {
           <Show when={nodeError()}>
             {(err) => (
               <div class="alert alert-danger" role="alert">
-                <span class="badge">lnd unreachable</span>
+                <span class="badge">{err().lnd ? "lnd unreachable" : "Node status"}</span>
                 <span class="alert-body">
-                  <span class="alert-title">Could not reach lnd</span> — {err()}
+                  <span class="alert-title">
+                    {err().lnd ? "Dunder could not reach lnd" : "Could not load node status"}
+                  </span>{" "}
+                  — {err().message}
                 </span>
               </div>
             )}
@@ -417,10 +449,19 @@ export function OverviewView(props: OverviewViewProps) {
 
           <Show
             when={overview()}
-            fallback={<p class="muted">Loading request summary…</p>}
+            fallback={
+              <p class="muted">
+                {overviewError() === null
+                  ? "Loading request summary…"
+                  : "Request summary unavailable."}
+              </p>
+            }
           >
             {(ov) => (
               <div>
+                <Show when={overviewUpdated()}>
+                  {(time) => <p class="muted">As of {time()}</p>}
+                </Show>
                 <table class="data-table">
                   <thead>
                     <tr>
@@ -476,7 +517,11 @@ export function OverviewView(props: OverviewViewProps) {
             </h3>
             <Show
               when={nodeError() === null}
-              fallback={<span class="status-pill status-danger">Unreachable</span>}
+              fallback={
+                <span class="status-pill status-danger">
+                  {nodeError()?.lnd ? "Unreachable" : "Unavailable"}
+                </span>
+              }
             >
               <Show when={node()}>
                 {(nd) => (
@@ -500,12 +545,15 @@ export function OverviewView(props: OverviewViewProps) {
                 when={nodeError()}
                 fallback={<p class="muted">Loading node status…</p>}
               >
-                {(err) => <p class="muted">Node details unavailable: {err()}</p>}
+                {(err) => <p class="muted">Node details unavailable: {err().message}</p>}
               </Show>
             }
           >
             {(nd) => (
               <div>
+                <Show when={nodeUpdated()}>
+                  {(time) => <p class="muted">As of {time()}</p>}
+                </Show>
                 <div class="balance-grid" aria-label="On-chain balance (default account)">
                   <div class="stat-box">
                     <div class="stat-label">Confirmed</div>
@@ -516,7 +564,7 @@ export function OverviewView(props: OverviewViewProps) {
                     <div class="stat-value">{formatSat(nd().onChainBalance.unconfirmedSat)}</div>
                   </div>
                   <div class="stat-box">
-                    <div class="stat-label">Anchor reserve</div>
+                    <div class="stat-label">Anchor reserve (part of confirmed)</div>
                     <div class="stat-value">
                       {formatSat(nd().onChainBalance.anchorReserveSat)}
                     </div>

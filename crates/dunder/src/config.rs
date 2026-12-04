@@ -860,7 +860,17 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
-        fs::write(&cfg_path, EXAMPLE_CONFIG).unwrap();
+        // The example config has no dashboard section (the dashboard is opt-in, so that the
+        // quick start works without building it), and that parses as `None`.
+        assert!(
+            Config::parse_json(EXAMPLE_CONFIG)
+                .unwrap()
+                .dashboard
+                .is_none()
+        );
+        let mut with_dash: serde_json::Value = serde_json::from_str(EXAMPLE_CONFIG).unwrap();
+        with_dash["dashboard"] = serde_json::json!({ "dir": "./dashboard/dist" });
+        fs::write(&cfg_path, with_dash.to_string()).unwrap();
 
         let loaded = Config::load_file(&cfg_path).unwrap();
         assert_eq!(Path::new(&loaded.database_path), dir.join("dunder.db"));
@@ -868,12 +878,6 @@ mod tests {
             loaded.dashboard.as_ref().map(|d| Path::new(&d.dir)),
             Some(dir.join("dashboard/dist").as_path())
         );
-
-        // Omitting dashboard is allowed and parses as None; unknown fields or blank dir fail.
-        let mut without_dash: serde_json::Value = serde_json::from_str(EXAMPLE_CONFIG).unwrap();
-        without_dash.as_object_mut().unwrap().remove("dashboard");
-        let parsed_no_dash = Config::parse_json(&without_dash.to_string()).unwrap();
-        assert!(parsed_no_dash.dashboard.is_none());
 
         let mut bad_dash: serde_json::Value = serde_json::from_str(EXAMPLE_CONFIG).unwrap();
         bad_dash["dashboard"] = serde_json::json!({ "dir": "   " });
