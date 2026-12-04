@@ -19,9 +19,8 @@ name: Container image
 #   release run moves `latest`.
 #
 # "Is this tag published?" is answered only by the registry saying "not found"; any other
-# answer fails the run. This has not been run against GHCR for a package that does not
-# exist yet. If the very first run fails at that check, its log shows the registry's
-# answer, and that answer has to be added to the check as a second way of saying "absent".
+# answer fails the run. GHCR gives that answer for a tag that is absent and also for a
+# package that does not exist yet (the first run of this workflow created the package).
 
 on:
   push:

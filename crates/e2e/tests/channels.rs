@@ -12,20 +12,19 @@ use dunder::db::{
 use dunder::preimage::Preimage;
 use dunder::{App, AppHandle};
 use dunder_e2e::{
-    AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, TestCluster,
-    dunder_lnd_node, fast_payment_timings, sign_wallet_request, wallet_lnd_node, with_cluster,
-    write_dunder_config,
+    AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, TestCluster, TwoHopForward,
+    dunder_lnd_node, fast_payment_timings, send_two_hop_forward, sign_wallet_request,
+    wallet_lnd_node, with_cluster, write_dunder_config,
 };
 use lnd_grpc_rust::LndClient;
 use lnd_grpc_rust::lnrpc::failure::FailureCode;
 use lnd_grpc_rust::lnrpc::htlc_attempt::HtlcStatus;
 use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
 use lnd_grpc_rust::lnrpc::{
-    Channel, CommitmentType, DisconnectPeerRequest, Hop, Invoice, ListChannelsRequest,
-    ListPeersRequest, MppRecord, OpenChannelRequest, PendingChannelsRequest, Route,
-    WalletBalanceRequest,
+    Channel, CommitmentType, DisconnectPeerRequest, Invoice, ListChannelsRequest, ListPeersRequest,
+    OpenChannelRequest, PendingChannelsRequest, WalletBalanceRequest,
 };
-use lnd_grpc_rust::routerrpc::{SendPaymentRequest, SendToRouteRequest};
+use lnd_grpc_rust::routerrpc::SendPaymentRequest;
 use reqwest::Client;
 use serde_json::{Value, json};
 use spawn_lnd::NodeConfig;
@@ -1165,80 +1164,6 @@ async fn verify_global_financial_invariants(
         implied_funding_fees
     );
     Ok(())
-}
-
-struct TwoHopForward<'a> {
-    dunder_pub: &'a str,
-    recipient_pub: &'a str,
-    in_chan_id: u64,
-    out_chan_id: u64,
-    amount_sat: i64,
-    block_height: u32,
-}
-
-/// Builds a two-hop `payer -> dunder -> recipient` route by hand (explicit hop pubkeys,
-/// so no gossip sync is needed) and sends a payment to `recipient_lnd`'s fresh invoice via
-/// `SendToRouteV2`.
-async fn send_two_hop_forward(
-    payer_lnd: &mut LndClient,
-    recipient_lnd: &mut LndClient,
-    params: TwoHopForward<'_>,
-) -> DynResult<lnd_grpc_rust::lnrpc::HtlcAttempt> {
-    let inv = recipient_lnd
-        .lightning()
-        .add_invoice(Invoice {
-            value: params.amount_sat,
-            cltv_expiry: 40,
-            memo: "node policy forward test".to_string(),
-            ..Default::default()
-        })
-        .await?
-        .into_inner();
-
-    let amt_msat = params.amount_sat * 1_000;
-    let fee_msat = 5_000i64;
-    let final_expiry = params.block_height + 60;
-    let total_time_lock = final_expiry + 100;
-
-    let route = Route {
-        total_time_lock,
-        total_amt_msat: amt_msat + fee_msat,
-        total_fees_msat: fee_msat,
-        hops: vec![
-            Hop {
-                chan_id: params.in_chan_id,
-                pub_key: params.dunder_pub.to_string(),
-                amt_to_forward_msat: amt_msat,
-                fee_msat,
-                expiry: final_expiry,
-                ..Default::default()
-            },
-            Hop {
-                chan_id: params.out_chan_id,
-                pub_key: params.recipient_pub.to_string(),
-                amt_to_forward_msat: amt_msat,
-                fee_msat: 0,
-                expiry: final_expiry,
-                mpp_record: Some(MppRecord {
-                    payment_addr: inv.payment_addr,
-                    total_amt_msat: amt_msat,
-                }),
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    };
-
-    let attempt = payer_lnd
-        .router()
-        .send_to_route_v2(SendToRouteRequest {
-            payment_hash: inv.r_hash,
-            route: Some(route),
-            ..Default::default()
-        })
-        .await?
-        .into_inner();
-    Ok(attempt)
 }
 
 /// Scenario 5 (M5 node policy):

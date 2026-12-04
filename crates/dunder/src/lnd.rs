@@ -22,7 +22,7 @@ use lnd_grpc_rust::lnrpc::{
     WalletBalanceRequest, WalletBalanceResponse,
 };
 use lnd_grpc_rust::routerrpc::{ForwardHtlcInterceptRequest, ForwardHtlcInterceptResponse};
-use lnd_grpc_rust::{LndClient, LndClientError};
+use lnd_grpc_rust::{ConnectOptions, LndClient, LndClientError};
 use tokio::sync::{OnceCell, mpsc};
 
 use crate::config::{ChannelConfig, LndConfig};
@@ -65,6 +65,40 @@ const MAX_CHANNEL_LIST_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// How long an answer to an intercepted forward may wait to be handed to the stream
 /// before the stream is given up.
 const HTLC_RESPONSE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long an active HTTP/2 connection to lnd may go without activity before hyper sends
+/// a keepalive `PING` frame.
+///
+/// lnd enforces `grpc.client-ping-min-wait` (default 5 s) on pings received while a call
+/// or stream is open: a ping arriving sooner counts as a strike, and on the third strike
+/// lnd closes the connection with `GOAWAY` (`ENHANCE_YOUR_CALM` / `too_many_pings`). 20 s
+/// stays well above the 5 s default even with network jitter while still noticing a dead
+/// connection promptly.
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+/// How long to wait for lnd's `PING` acknowledgement before closing the HTTP/2 connection
+/// and failing every in-flight call and stream on it.
+///
+/// Together with [`HTTP2_KEEP_ALIVE_INTERVAL`], a connection that stops answering without
+/// closing is torn down after about 30 s, well below lnd's default 80 s server-side
+/// keepalive (`60 s` ping time + `20 s` timeout).
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Keepalive pings are sent only while at least one RPC or stream is open on the
+/// connection.
+///
+/// lnd defaults to `grpc.client-allow-ping-without-stream=false`, which requires pings on
+/// an idle connection to be at least two hours apart or lnd closes it with `GOAWAY`
+/// (`ENHANCE_YOUR_CALM` / `too_many_pings`). Keeping this `false` works with lnd's
+/// default configuration; every finished response, `Streaming`, and request sender must
+/// therefore be dropped promptly when done.
+///
+/// One ping can still reach lnd with nothing open: a call that starts on a connection
+/// that has been quiet for the whole interval sends its ping ahead of the call. lnd counts
+/// that against the connection only if it has sent nothing since the previous ping, which
+/// takes several calls in a row that lnd never answered; lnd then closes the connection,
+/// and the calls in flight end with an unknown outcome like any other transport failure.
+const HTTP2_KEEP_ALIVE_WHILE_IDLE: bool = false;
 
 /// Largest invoice, as lnd encodes it, that Dunder will settle.
 ///
@@ -592,16 +626,26 @@ impl Lnd {
         let macaroon_hex = hex::encode(&macaroon_bytes);
         let call_timeout = Duration::from_secs(config.call_timeout_secs);
 
+        let keepalive = ConnectOptions::new()
+            .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
+            .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+            .http2_keep_alive_while_idle(HTTP2_KEEP_ALIVE_WHILE_IDLE);
+
         // Each connect is boxed: its future is large, and this one is polled inside the
         // caller's.
         let connect = || {
-            Box::pin(async {
+            let cert_hex = cert_hex.clone();
+            let macaroon_hex = macaroon_hex.clone();
+            let grpc_address = config.grpc_address.clone();
+            let keepalive = keepalive.clone();
+            Box::pin(async move {
                 tokio::time::timeout(
                     call_timeout,
-                    lnd_grpc_rust::connect(
-                        cert_hex.clone(),
-                        macaroon_hex.clone(),
-                        config.grpc_address.clone(),
+                    lnd_grpc_rust::connect_with_options(
+                        cert_hex,
+                        macaroon_hex,
+                        grpc_address,
+                        keepalive,
                     ),
                 )
                 .await
@@ -947,6 +991,7 @@ impl Lnd {
             )?)),
             Err(LndError::Rpc {
                 code: GRPC_CODE_NOT_FOUND,
+                from_lnd: true,
                 ..
             }) => Ok(InvoiceLookup::NotFound),
             Err(LndError::Rpc {
@@ -1232,6 +1277,7 @@ impl Lnd {
             }
             Err(LndError::Rpc {
                 code: GRPC_CODE_NOT_FOUND,
+                from_lnd: true,
                 ..
             }) => Ok(None),
             Err(err) => Err(err),

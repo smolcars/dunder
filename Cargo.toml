@@ -35,9 +35,13 @@ tokio = { version = "1", default-features = false }
 [profile.release]
 overflow-checks = true
 
-# lnd_grpc_rust 2.16.0 on crates.io trusts the system CA store and skips hostname
-# checks, so any CA-signed certificate passes for lnd and receives the macaroon.
-# Fixed in https://github.com/niteshbalusu11/lnd-grpc-rust/pull/7. Pinned to that
-# commit until a fixed release is published; then delete this and bump the version.
+# lnd_grpc_rust 2.16.0 on crates.io lacks three changes merged on master:
+# - TLS verification fix: stop trusting the system CA store when hostname checks are off
+#   (https://github.com/niteshbalusu11/lnd-grpc-rust/pull/7)
+# - lnd v0.21.8-beta protos, adding `ForwardHtlcInterceptRequest.outgoing_requested_node_id`
+#   (https://github.com/niteshbalusu11/lnd-grpc-rust/pull/8)
+# - HTTP/2 keepalive option (`ConnectOptions`, `connect_with_options`)
+#   (https://github.com/niteshbalusu11/lnd-grpc-rust/pull/9)
+# Pinned until a release containing all three is published; then delete this and bump the version.
 [patch.crates-io]
-lnd_grpc_rust = { git = "https://github.com/niteshbalusu11/lnd-grpc-rust", rev = "62fbfbd6071338a77bf8058187e63735ca6d8c06" }
+lnd_grpc_rust = { git = "https://github.com/niteshbalusu11/lnd-grpc-rust", rev = "c04cc8944f8b08213adb7adbb8574b16cbc80219" }

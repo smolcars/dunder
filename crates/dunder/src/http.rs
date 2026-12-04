@@ -1145,6 +1145,7 @@ where
         Ok(v) => v,
         Err(LndError::Rpc {
             code: GRPC_CODE_UNKNOWN | GRPC_CODE_INVALID_ARGUMENT,
+            from_lnd: true,
             message,
             ..
         }) => {

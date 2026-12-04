@@ -32,6 +32,11 @@ pub const STREAM_STABLE_DURATION: Duration = Duration::from_secs(30);
 
 /// The value lnd puts in `outgoing_requested_chan_id` for a forward addressed to a node
 /// instead of a channel (a blinded route). It is not a channel id.
+///
+/// Such a forward is always let through, although lnd v0.21 names the node in
+/// `outgoing_requested_node_id`: the snapshot of channels can be older than a peer's first
+/// private channel, a forward that names the node causes no miss that would reload it, and
+/// the policy must never fail a wallet's payment. See "Node policy" in docs/design.md.
 const NODE_ID_FORWARD_SCID: u64 = u64::MAX;
 
 /// True when `id` cannot name a channel: missing (zero) or the node-forward marker.
