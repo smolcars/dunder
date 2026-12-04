@@ -38,15 +38,19 @@ const MAX_INVOICE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 ///
 /// Once an invoice is `ACCEPTED` no HTLC is added to it, and settling adds only a few
 /// bytes per HTLC, so an invoice within this size when Dunder decides to settle stays
-/// far below the read limit afterwards and can be read back. Without this, an invoice just
+/// far below the read limit afterwards and can be read back. (The one exception, a
+/// settled invoice paid again in full thousands of times before Dunder has recorded the
+/// settlement, is described under rule 1 in docs/design.md.) Without this, an invoice just
 /// under the read limit could be settled and then never read again, with the payer's
 /// money taken and the request stuck. A normal invoice is a few kilobytes.
 pub const MAX_SETTLE_INVOICE_BYTES: usize = 1024 * 1024;
 const _: () = assert!(MAX_SETTLE_INVOICE_BYTES * 2 <= MAX_INVOICE_MESSAGE_BYTES);
 
 // gRPC status code tonic gives a response larger than the decode limit
-// (`tonic::Code::OutOfRange`). lnd itself never answers with this code, and tonic's only
-// other use of it is for an oversized request, which a 32-byte payment hash is not.
+// (`tonic::Code::OutOfRange`). This holds for `LookupInvoice` with lnd v0.21 and tonic
+// 0.14: lnd never answers that call with this code, tonic's encoder uses it only for an
+// oversized request (a 32-byte payment hash is not), and its decoder reports a truncated
+// response as `Internal`. Check again before relying on the code for another call.
 const GRPC_CODE_OUT_OF_RANGE: i32 = 11;
 
 /// Page size used when paginating `ListInvoices`.
@@ -543,7 +547,8 @@ impl Lnd {
     /// Looks up a single invoice by 32-byte payment hash.
     ///
     /// `NotFound` is lnd's gRPC `NotFound` (`ErrInvoiceNotFound` / `ErrNoInvoicesCreated`).
-    /// Any other RPC or timeout error is returned as `Err`.
+    /// `TooLarge` is a response over `MAX_INVOICE_MESSAGE_BYTES`. Any other RPC or timeout
+    /// error is returned as `Err`.
     pub async fn lookup_invoice(&self, payment_hash: &[u8; 32]) -> Result<InvoiceLookup, LndError> {
         let mut client = self.client.clone();
         let req = PaymentHash {
