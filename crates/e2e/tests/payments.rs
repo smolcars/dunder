@@ -1126,6 +1126,9 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
 
         // 2. Freeze all proxy connections (Dunder's sockets stay open and silent).
         let conns_before_freeze = lnd_proxy.accepted_connections();
+        // Taken before the freeze, so the time measured below is never shorter than the time
+        // the connections were frozen.
+        let freeze_started = Instant::now();
         let frozen_count = lnd_proxy.freeze_connections().await;
         // Both of Dunder's connections must be among the frozen ones: the one for single
         // calls and the one for streams. (If they ever shared a connection, one recovery
@@ -1134,7 +1137,6 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             frozen_count >= 2,
             "expected both of Dunder's lnd gRPC connections to be frozen, froze {frozen_count}"
         );
-        let freeze_started = Instant::now();
 
         // The connection for single calls is pinged only while a call is open on it. Left to
         // itself, the first such call would be the interceptor's channel list after it has
