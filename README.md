@@ -2,7 +2,7 @@
 
 Dunder is a Lightning Service Provider (LSP) for [Blixt Wallet](https://blixtwallet.github.io), built on lnd. This repository is a rewrite in Rust of the original TypeScript version, [hsjoberg/dunder-lsp](https://github.com/hsjoberg/dunder-lsp).
 
-**Status: in development (M1 foundations, M2 wallet API, and M3 payment handling complete).** See [TODO.md](TODO.md) for the work list, [docs/design.md](docs/design.md) for the design, and [docs/api.md](docs/api.md) for the wallet API.
+**Status: in development (M1 foundations, M2 wallet API, M3 payment handling, and M4 channel opening complete).** See [TODO.md](TODO.md) for the work list, [docs/design.md](docs/design.md) for the design, and [docs/api.md](docs/api.md) for the wallet API.
 
 ## What it does
 
@@ -33,6 +33,11 @@ Copy [config.example.json](config.example.json) and adjust the lnd paths and pol
 What Dunder needs around it:
 
 - lnd started with `store-final-htlc-resolutions=true`. Dunder refuses to start without it.
+- Matching lnd protocol flags for the configured channel options (Dunder verifies `GetInfo.features` at startup and refuses to start if a required feature is missing):
+  - When `channel.zeroConf` is `true`: start lnd with `--protocol.option-scid-alias` and `--protocol.zero-conf` (both are required; `zero-conf` depends on `option-scid-alias`).
+  - When `channel.taproot` is `true`: start lnd with `--protocol.simple-taproot-chans`.
+  - When `channel.taproot` is `false`: leave anchor commitments enabled (do not pass `--protocol.no-anchors`).
+- Several confirmed UTXOs in lnd's `default` wallet account. Dunder opens channels with `min_confs = 1` and `spend_unconfirmed = false`, so the change output of one channel open cannot be spent again until it confirms. Keeping multiple confirmed coins prevents back-to-back channel opens from stalling on unconfirmed change.
 - lnd must keep cancelled invoices: leave `gc-canceled-invoices-on-startup` and `gc-canceled-invoices-on-the-fly` off. Dunder learns that a payer was refunded by reading the cancelled invoice.
 - lnd's clock and Dunder's in step (run them on the same host, or keep both synchronised). Dunder cancels a payment held longer than `invoice.maxHoldSecs`, measured from lnd's timestamp.
 - One Dunder process per database. A running Dunder holds a lock on a `.lock` file beside the database (named after the database file's real path, if `databasePath` is a symlink), and a second one refuses to start.

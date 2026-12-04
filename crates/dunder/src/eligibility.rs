@@ -63,11 +63,14 @@ impl std::error::Error for EligibilityError {
 /// ordered so cheap checks run first and an unconnected or unknown key cannot trigger
 /// on-chain coin selection in lnd:
 ///
-/// 1. The requested product (`receive` or `purchase`) is switched on in config.
+/// 1. Channel opening (`channel.openingEnabled`) and the requested product (`receive` or
+///    `purchase`) are switched on in config.
 /// 2. The wallet has no other paid-but-unopened request (`settling`, `settled`, or `review`).
 /// 3. The wallet is connected to Dunder's node as a peer.
-/// 4. An on-chain fee estimate for `capacity_sat` (`target_conf = 1`) succeeds.
-/// 5. The fee estimate is within `onChainFee.maxFeeSat` and `onChainFee.maxFeeRateSatPerVbyte`.
+/// 4. An on-chain fee estimate for opening a channel of `capacity_sat` succeeds
+///    (`Lnd::estimate_open_fee`: the next block, at one sat/vbyte above what lnd reports,
+///    which is the rate the open is sent with).
+/// 5. That estimate is within `onChainFee.maxFeeSat` and `onChainFee.maxFeeRateSatPerVbyte`.
 /// 6. Confirmed on-chain balance in lnd's `default` account, minus lnd's anchor reserve and
 ///    minus funds committed to other `settling`/`settled`/`review` requests (each budgeting
 ///    `capacity_sat + onChainFee.maxFeeSat + NEW_CHANNEL_ANCHOR_RESERVE_SAT`), covers
@@ -86,11 +89,11 @@ pub async fn check_request_eligibility(
     capacity_sat: u64,
     exclude_request_id: Option<i64>,
 ) -> Result<FeeEstimate, EligibilityError> {
-    let enabled = match kind {
+    let product_enabled = match kind {
         RequestKind::Receive => config.receive.enabled,
         RequestKind::Purchase => config.purchase.enabled,
     };
-    if !enabled {
+    if !config.channel.opening_enabled || !product_enabled {
         return Err(EligibilityError::ProductDisabled(kind));
     }
 
@@ -111,7 +114,7 @@ pub async fn check_request_eligibility(
     }
 
     let estimate = lnd
-        .estimate_fee(capacity_sat, 1)
+        .estimate_open_fee(capacity_sat)
         .await
         .map_err(EligibilityError::FeeEstimateUnavailable)?;
 

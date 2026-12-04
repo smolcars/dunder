@@ -18,13 +18,17 @@ use hyper_util::server::graceful::GracefulShutdown;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
 use crate::cache::SingleFlightCache;
+use crate::channels::{self, ChannelTimings};
 use crate::client_ip::{self, ClientKey, TrustedProxies};
 use crate::config::Config;
-use crate::db::{Db, InsertRequestOutcome, NewChannelRequest, RequestKind, WalletRequestSummary};
+use crate::db::{
+    Db, InsertRequestOutcome, NewChannelRequest, OpenAttemptState, RequestKind, RequestState,
+    WalletRequestSummary,
+};
 use crate::eligibility::{self, EligibilityError};
 use crate::fees::{self, ChannelTerms, FeeError, FeeEstimate};
 use crate::hex;
@@ -96,6 +100,7 @@ const PATH_ESTIMATE_FEE: &str = "/api/v1/estimate-fee";
 const PATH_REGISTER: &str = "/api/v1/register";
 const PATH_PURCHASE: &str = "/api/v1/purchase";
 const PATH_CHECK_STATUS: &str = "/api/v1/check-status";
+const PATH_CLAIM: &str = "/api/v1/claim";
 
 // gRPC status codes (tonic::Code) returned by lnd VerifyMessage on malformed signatures.
 const GRPC_CODE_UNKNOWN: i32 = 2;
@@ -144,6 +149,8 @@ struct HttpState {
     node_info: NodeInfo,
     db: Db,
     lnd: Lnd,
+    channel_timings: ChannelTimings,
+    channel_wake: Arc<Notify>,
     trusted_proxies: TrustedProxies,
     ip_limiter: FixedWindowLimiter<ClientKey>,
     pubkey_limiter: FixedWindowLimiter<String>,
@@ -238,17 +245,33 @@ impl HttpState {
     }
 }
 
+/// Shared dependencies passed into [`serve`].
+pub struct ServeConfig {
+    pub config: Config,
+    pub node_info: NodeInfo,
+    pub db: Db,
+    pub lnd: Lnd,
+    pub channel_timings: ChannelTimings,
+    pub channel_wake: Arc<Notify>,
+    pub started: Instant,
+}
+
 /// Starts the HTTP server on `listener` and runs until `shutdown_rx` fires,
 /// then drains active connections gracefully and aborts/joins any stragglers.
 pub async fn serve(
     listener: TcpListener,
-    config: Config,
-    node_info: NodeInfo,
-    db: Db,
-    lnd: Lnd,
-    started: Instant,
+    serve_cfg: ServeConfig,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
+    let ServeConfig {
+        config,
+        node_info,
+        db,
+        lnd,
+        channel_timings,
+        channel_wake,
+        started,
+    } = serve_cfg;
     let expected_domain = config.public_domain_host().unwrap_or_default();
     let trusted_proxies = TrustedProxies::from_config(&config.limits.trusted_proxies)
         .unwrap_or_else(|err| {
@@ -277,6 +300,8 @@ pub async fn serve(
         node_info,
         db,
         lnd,
+        channel_timings,
+        channel_wake,
         trusted_proxies,
     });
 
@@ -386,6 +411,7 @@ enum Route {
     Register,
     Purchase,
     CheckStatus,
+    Claim,
 }
 
 impl Route {
@@ -398,6 +424,7 @@ impl Route {
             PATH_REGISTER => Some(Self::Register),
             PATH_PURCHASE => Some(Self::Purchase),
             PATH_CHECK_STATUS => Some(Self::CheckStatus),
+            PATH_CLAIM => Some(Self::Claim),
             _ => None,
         }
     }
@@ -405,14 +432,14 @@ impl Route {
     const fn method(self) -> Method {
         match self {
             Self::Info | Self::ServiceStatus | Self::EstimateFee => Method::GET,
-            Self::Register | Self::Purchase | Self::CheckStatus => Method::POST,
+            Self::Register | Self::Purchase | Self::CheckStatus | Self::Claim => Method::POST,
         }
     }
 
     const fn allow_header(self) -> &'static str {
         match self {
             Self::Info | Self::ServiceStatus | Self::EstimateFee => "GET, OPTIONS",
-            Self::Register | Self::Purchase | Self::CheckStatus => "POST, OPTIONS",
+            Self::Register | Self::Purchase | Self::CheckStatus | Self::Claim => "POST, OPTIONS",
         }
     }
 }
@@ -521,6 +548,13 @@ async fn dispatch_request(
                 Err(resp) => return resp,
             };
             handle_check_status(&state, &body).await
+        }
+        Route::Claim => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_claim(&state, &body).await
         }
     }
 }
@@ -686,6 +720,29 @@ struct PurchaseData {
 #[serde(deny_unknown_fields)]
 struct CheckStatusData {}
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimData {}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaimResponse {
+    status: &'static str,
+    owed: Option<ClaimOwedItem>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaimOwedItem {
+    request_id: i64,
+    payment_hash: String,
+    kind: &'static str,
+    channel_capacity_sat: i64,
+    push_sat: i64,
+    status: &'static str,
+    retry_at_unix: Option<i64>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ChannelRequestResponse {
@@ -778,23 +835,21 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
                 state.node_info.identity_pubkey, state.config.lnd.public_node_address
             );
 
+            let receive_enabled =
+                state.config.channel.opening_enabled && state.config.receive.enabled;
+            let purchase_enabled =
+                state.config.channel.opening_enabled && state.config.purchase.enabled;
             let receive_cap = fees::receive_channel_capacity_sat(&state.config.receive).ok();
             let purchase_min_cap = state.config.purchase.min_channel_capacity_sat;
             // The two estimates run at the same time and each is bounded by
             // `PUBLIC_LOAD_TIMEOUT`, so the load ends before the request timeout does.
-            let receive_request = state
-                .config
-                .receive
-                .enabled
-                .then_some(receive_cap)
-                .flatten();
+            let receive_request = receive_enabled.then_some(receive_cap).flatten();
             let shared = receive_request == Some(purchase_min_cap);
-            let purchase_request =
-                (state.config.purchase.enabled && !shared).then_some(purchase_min_cap);
+            let purchase_request = (purchase_enabled && !shared).then_some(purchase_min_cap);
             let estimate = |what: &'static str, capacity_sat: Option<u64>| async move {
                 let capacity_sat = capacity_sat?;
                 Some(
-                    load_from_lnd(what, state.lnd.estimate_fee(capacity_sat, 1))
+                    load_from_lnd(what, state.lnd.estimate_open_fee(capacity_sat))
                         .await
                         .ok(),
                 )
@@ -812,7 +867,7 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
             // `Some(None)` is an estimate that was asked for and failed.
             let had_lnd_error = receive_result == Some(None) || purchase_result == Some(None);
             let receive_estimate = receive_result.flatten();
-            let purchase_estimate = if !state.config.purchase.enabled {
+            let purchase_estimate = if !purchase_enabled {
                 None
             } else if shared {
                 receive_estimate
@@ -830,7 +885,7 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
                     .ok();
                     let min_pay = charged
                         .and_then(|c| fees::receive_min_payment_sat(c, &state.config.receive).ok());
-                    let available = state.config.receive.enabled
+                    let available = receive_enabled
                         && fee_ok
                         && min_pay.is_some_and(|min| min <= state.config.receive.max_payment_sat);
                     ReceiveStatus {
@@ -863,7 +918,7 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
                     )
                     .is_ok();
                     PurchaseStatus {
-                        available: state.config.purchase.enabled && terms_ok,
+                        available: purchase_enabled && terms_ok,
                         min_channel_capacity_sat: state.config.purchase.min_channel_capacity_sat,
                         max_channel_capacity_sat: state.config.purchase.max_channel_capacity_sat,
                         base_fee_sat: state.config.purchase.base_fee_sat,
@@ -1091,7 +1146,7 @@ async fn handle_channel_request(
     // Check product switch and static bounds before estimating fees.
     let target_capacity_sat = match (&input, kind) {
         (ChannelRequestInput::Receive { amount_sat }, RequestKind::Receive) => {
-            if !state.config.receive.enabled {
+            if !state.config.channel.opening_enabled || !state.config.receive.enabled {
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "PRODUCT_DISABLED",
@@ -1116,7 +1171,7 @@ async fn handle_channel_request(
             }
         }
         (ChannelRequestInput::Purchase { capacity_sat }, RequestKind::Purchase) => {
-            if !state.config.purchase.enabled {
+            if !state.config.channel.opening_enabled || !state.config.purchase.enabled {
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "PRODUCT_DISABLED",
@@ -1345,6 +1400,79 @@ async fn handle_check_status(state: &HttpState, body: &[u8]) -> Response<Full<By
         &CheckStatusResponse {
             status: "OK",
             requests,
+        },
+    )
+}
+
+async fn handle_claim(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {
+    let verified =
+        match verify_wallet_post::<ClaimData, _>(state, body, PATH_CLAIM, |_| Ok(())).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+    let now_secs = time::unix_now_secs();
+    let failed_since = channels::backoff_lookback_cutoff(now_secs, state.channel_timings);
+    let owed_state = match state
+        .db
+        .get_wallet_owed_state(verified.pubkey, failed_since)
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            log::error!("failed to look up owed channel state for /claim: {err}");
+            return internal_error_response();
+        }
+    };
+
+    let Some(owed_state) = owed_state else {
+        return json_response(
+            StatusCode::OK,
+            &ClaimResponse {
+                status: "OK",
+                owed: None,
+            },
+        );
+    };
+
+    let (owed_status, retry_at_unix, should_wake) =
+        if owed_state.request.state == RequestState::Review {
+            ("underReview", None, false)
+        } else if !owed_state.has_parts || owed_state.has_pending_parts {
+            ("waitingForFinalPayment", None, false)
+        } else if owed_state.active_attempt_state == Some(OpenAttemptState::Unknown) {
+            ("checking", None, true)
+        } else if owed_state.active_attempt_state.is_some() {
+            ("opening", None, true)
+        } else if !state.config.channel.opening_enabled {
+            ("paused", None, false)
+        } else if let Some(retry_at) = channels::compute_backoff_retry_at(
+            owed_state.recent_failed,
+            now_secs,
+            state.channel_timings,
+        ) {
+            ("retryAfter", Some(retry_at), false)
+        } else {
+            ("opening", None, true)
+        };
+
+    if should_wake {
+        state.channel_wake.notify_one();
+    }
+
+    json_response(
+        StatusCode::OK,
+        &ClaimResponse {
+            status: "OK",
+            owed: Some(ClaimOwedItem {
+                request_id: owed_state.request.id,
+                payment_hash: owed_state.request.payment_hash,
+                kind: owed_state.request.kind.as_str(),
+                channel_capacity_sat: owed_state.request.capacity_sat,
+                push_sat: owed_state.request.push_sat,
+                status: owed_status,
+                retry_at_unix,
+            }),
         },
     )
 }
@@ -1646,7 +1774,8 @@ mod tests {
             Route::match_exact("/api/v1/check-status"),
             Some(Route::CheckStatus)
         );
-        assert_eq!(Route::match_exact("/api/v1/claim"), None);
+        assert_eq!(Route::match_exact("/api/v1/claim"), Some(Route::Claim));
+        assert_eq!(Route::match_exact("/api/v1/claim/"), None);
     }
 
     #[test]

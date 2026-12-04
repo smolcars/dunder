@@ -50,15 +50,21 @@ Each milestone below is one pull request. Tick items off in the pull request tha
 
 This is where funds move. Port the original's logic with care.
 
-- [ ] Reserve → mark as sent → `OpenChannelSync` → finalize, with a memo that names the attempt
-- [ ] Unknown results: never retry blind. Look for the memo, compare against the channel baseline, release only after lnd's funding timeout
-- [ ] Private channel. Size and pushed amount come from the request
-- [ ] Zero-conf and taproot options
-- [ ] Guards: on/off switch, fee ceiling, balance minus anchor reserve, no other pending channel to the peer, backoff after failures
-- [ ] Open only for a `settled` request with no `pending` part (a failed or on-chain part sent it to `review`; only an admin returns it to `settled`)
-- [ ] Owed payouts: `claim`, retry when the wallet reconnects (rate limited), background timer
-- [ ] End-to-end: A with a single payment at the maximum amount (the least Dunder can have left in the channel) and with a multi-part payment; B; the wallet rejects the channel; Dunder restarts mid-flow
-- [ ] End-to-end: Dunder's balance never drops without a matching settled, final payment
+- [x] Reserve → mark as sent → `OpenChannelSync` → finalize, with a memo that names the attempt
+- [x] Unknown results: never retry blind. Look for the memo, compare against the channel baseline, release only after the release delay and once the wallet has been seen disconnected, which is what ends a funding flow in lnd
+- [x] Private channel. Size and pushed amount come from the request
+- [x] Zero-conf and taproot options
+- [x] Guards: on/off switch, fee ceiling, balance minus anchor reserve, no other pending channel to the peer, backoff after failures
+- [x] Open only for a `settled` request with no `pending` part (a failed or on-chain part sent it to `review`; only an admin returns it to `settled`)
+- [x] Owed payouts: `claim`, retry when the wallet reconnects (rate limited), background timer
+- [x] End-to-end: A with a single payment at the maximum amount (the least Dunder can have left in the channel) and with a multi-part payment; B; the wallet rejects the channel; Dunder restarts mid-flow
+- [x] End-to-end: Dunder's balance never drops without a matching settled, final payment
+
+## M4.1. Invoice subscription
+
+- [ ] One `SubscribeSingleInvoice` stream per unpaid sale invoice (`registered` or `settling`): opened when the invoice is created and at startup, closed when the request ends. An event only wakes the payment pass; the pass still reads lnd and decides
+- [ ] The one-second poll becomes a slow fallback timer; a dropped stream is re-opened
+- [ ] End-to-end: a held payment is handled without waiting for the timer; handling still works after the streams drop
 
 ## M5. Node policy
 
@@ -71,6 +77,8 @@ This is where funds move. Port the original's logic with care.
 - [ ] Login with LNURL-auth; sessions with idle and absolute timeouts; same-origin checks; Secure cookie
 - [ ] Command to create the first admin
 - [ ] API: requests, open attempts (with a safe cancel for stuck ones), pending channels, owed payouts, requests in review, admins, on/off switch state
+- [ ] Resolve an `unknown` open attempt by hand, and a `settled` request held back because a channel carries the memo of one of its cancelled attempts
+- [ ] Switch channel opening on and off from the dashboard
 - [ ] B: an admin can mark an owed request as refunded
 - [ ] Requests in review: show each part's outcome and whether it was resolved on-chain; returning a request to `settled` is an admin action only
 - [ ] A `settling` request whose invoice lnd no longer has (lnd deleted it after a cancel), or whose invoice is too large to read, stays `settling` and is logged; give the admin a way to resolve it

@@ -129,6 +129,10 @@ CREATE UNIQUE INDEX idx_channel_open_attempt_active_or_opened_request
     ON channel_open_attempt(request_id)
     WHERE state IN ('reserved', 'sent', 'unknown', 'opened');
 
+-- Supports per-wallet backoff queries over recently failed (cancelled) attempts.
+CREATE INDEX idx_channel_open_attempt_pubkey_state_updated
+    ON channel_open_attempt(pubkey, state, updated_at DESC);
+
 CREATE TRIGGER trg_channel_open_attempt_before_insert
 BEFORE INSERT ON channel_open_attempt
 BEGIN
@@ -139,6 +143,18 @@ BEGIN
     WHERE NOT EXISTS (
         SELECT 1 FROM channel_request
         WHERE id = NEW.request_id AND state = 'settled'
+    );
+
+    SELECT RAISE(ABORT, 'channel_open_attempt requires at least one recorded payment part')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM request_htlc
+        WHERE request_id = NEW.request_id
+    );
+
+    SELECT RAISE(ABORT, 'channel_open_attempt requires no pending payment parts')
+    WHERE EXISTS (
+        SELECT 1 FROM request_htlc
+        WHERE request_id = NEW.request_id AND resolution = 'pending'
     );
 END;
 
@@ -241,18 +257,27 @@ END;
 CREATE TRIGGER trg_channel_open_attempt_before_update
 BEFORE UPDATE ON channel_open_attempt
 BEGIN
+    SELECT RAISE(ABORT, 'final channel_open_attempt cannot be modified')
+    WHERE OLD.state IN ('opened', 'cancelled');
+
     SELECT RAISE(ABORT, 'channel_open_attempt identity and terms cannot change')
     WHERE NEW.id IS NOT OLD.id
        OR NEW.request_id IS NOT OLD.request_id
        OR NEW.pubkey IS NOT OLD.pubkey
        OR NEW.capacity_sat IS NOT OLD.capacity_sat
-       OR NEW.push_sat IS NOT OLD.push_sat;
+       OR NEW.push_sat IS NOT OLD.push_sat
+       OR NEW.zero_conf IS NOT OLD.zero_conf
+       OR NEW.taproot IS NOT OLD.taproot
+       OR NEW.baseline_open_channel_points IS NOT OLD.baseline_open_channel_points
+       OR NEW.baseline_closed_channel_points IS NOT OLD.baseline_closed_channel_points
+       OR NEW.created_at IS NOT OLD.created_at
+       OR (OLD.failure_kind IS NOT NULL AND NEW.failure_kind IS NOT OLD.failure_kind);
 
     SELECT RAISE(ABORT, 'disallowed channel_open_attempt state transition')
     WHERE NEW.state IS NOT OLD.state
       AND NOT (
           (OLD.state = 'reserved' AND NEW.state IN ('sent', 'cancelled'))
-          OR (OLD.state = 'sent' AND NEW.state IN ('opened', 'unknown', 'cancelled'))
+          OR (OLD.state = 'sent' AND NEW.state IN ('opened', 'unknown'))
           OR (OLD.state = 'unknown' AND NEW.state IN ('opened', 'cancelled'))
       );
 

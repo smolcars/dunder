@@ -45,7 +45,7 @@ If a part ends up final but not settled, Dunder received less than the invoice a
 
 A part that lnd claimed on-chain also sends the request to `review`. lnd records such a part as settled when the claim confirms, and a chain reorganisation could still replace the claim with the payer's timeout. Dunder also paid the on-chain fees of the force close and the claim, so it received less than the part's amount. This only happens after a force close with the payer's side, so an admin checks the claim's depth and returns the request to `settled`. Dunder keeps looking up the pending parts of a request in `review`, so the stored parts show how each one ended.
 
-If the channel open fails after settling, Dunder owes the user. The debt is stored and paid by a later open: when the wallet reconnects, when it calls `/claim`, or from a background loop.
+If the channel open fails after settling, Dunder owes the user. The debt is stored and paid out by the single background channel-opening worker (which notices reconnecting wallets on its poll timer, is woken immediately when a payment becomes final or the wallet calls `/api/v1/claim`, and reconciles unknown outcomes before retrying).
 
 ## Request lifecycle
 
@@ -72,7 +72,7 @@ Allowed moves between states:
 Rules that every change to this code must keep:
 
 1. **lnd's invoice state is the truth.** A request becomes `settled` only when lnd reports the invoice settled, and `cancelled` only when lnd reports it cancelled. Dunder never infers either from its own actions or from an error. The one exception is a `registered` request whose invoice creation failed or was interrupted (see rule 3): if lnd has no invoice for a `registered` request once its expiry plus the lnd call timeout and a 5 second margin has passed, the request is `cancelled`. By then lnd would have the invoice if it had been created, and an invoice lnd does not have cannot be paid. A second exception is a `registered` request whose invoice has grown too large to read (an invoice keeps every HTLC ever sent to it, so whoever holds it can grow it): Dunder cancels the invoice unseen and records `cancelled` when lnd confirms the cancel, which lnd does only for an invoice that is not settled. Dunder settles only an invoice small enough (1 MiB) that it can be read back afterwards. One way to grow a settled invoice remains: lnd lets anyone who knows the preimage, which is the payer and every node on the payment's route once the invoice is settled, pay it again, and stores each such payment on the invoice. Each one must pay at least the full invoice amount and is settled to Dunder, and it would take thousands of them before Dunder records the settlement (normally about a second later; longer if lnd is slow or Dunder is stopped). The request would then stay `settling` for an admin to resolve; Dunder would have lost nothing.
-2. **One function advances a request.** It reads the stored state and lnd's state and takes the next step. It is safe to call at any time and any number of times: at startup and on a one-second poll, processing active requests one at a time. A pass learns open and accepted invoice states in bulk from `ListInvoices` with `pending_only = true` starting from the smallest active lnd add index, and looks up rows absent from that list (or every row, if the list call fails) one by one with `LookupInvoice`. There is no invoice subscription and no separate recovery code. Only one Dunder process may use a database: it holds a lock on `<database>.lock` (named after the file's real path, so a symlink reaches the same lock) while it runs, and a second one refuses to start.
+2. **One function advances a request.** It reads the stored state and lnd's state and takes the next step. It is safe to call at any time and any number of times: at startup and on a one-second poll, processing active requests one at a time. A pass learns open and accepted invoice states in bulk from `ListInvoices` with `pending_only = true` starting from the smallest active lnd add index, and looks up rows absent from that list (or every row, if the list call fails) one by one with `LookupInvoice`. There is no invoice subscription and no separate recovery code. (lnd's `SubscribeInvoices` does not report a payment being held or an invoice being cancelled, only `SubscribeSingleInvoice` does, one stream per invoice; and any subscription would still need this pass at startup and after every reconnect.) Only one Dunder process may use a database: it holds a lock on `<database>.lock` (named after the file's real path, so a symlink reaches the same lock) while it runs, and a second one refuses to start.
 3. **Store first, then act.** The request row is stored before the invoice is created. The decision to settle is stored before the settle call. The open attempt is stored, and marked as sent, before the open call. A stored decision to settle is not carried out blindly later: before every settle call, including a retry after a restart, the payment must still be held in full and every part must still have enough blocks left. Otherwise the invoice is cancelled.
 4. **The terms are fixed at registration.** Fee, channel size and pushed amount are stored with the request and never recomputed. Paying more than the invoice amount does not raise the pushed amount.
 5. **A channel is opened only for a `settled` request whose payment is final,** and at most once per request.
@@ -95,7 +95,7 @@ Each try at opening a channel is stored as an open attempt, tied to its request'
 Allowed moves:
 
 - `reserved` → `sent`, `cancelled`
-- `sent` → `opened`, `unknown`, `cancelled`
+- `sent` → `opened`, `unknown`
 - `unknown` → `opened`, `cancelled`
 - `opened`, `cancelled`: final
 
@@ -106,11 +106,12 @@ An attempt can only be created for a `settled` request. A request has at most on
 The rules above are checked in Rust and again by the database, so a bug in one place cannot write a wrong record:
 
 - The allowed moves for requests and for open attempts.
+- An attempt can only be created for a `settled` request that has at least one recorded payment part (`request_htlc`) and no `pending` part, starts as `reserved`, and cannot be modified once `opened` or `cancelled`.
 - One attempt per request that is not `cancelled`, and one active attempt per wallet.
 - A wallet has at most one request in `settling`, `settled` or `review`.
 - Every request has a positive invoice amount (`invoice_amount_msat > 0`), and the fee/push split is exact: `push_sat = 0` and `fee_msat = invoice_amount_msat` for `purchase`; `push_sat > 0` and `fee_msat = invoice_amount_msat - push_sat * 1000` for `receive`.
 - A request's terms, and an attempt's request and terms, cannot change after they are stored.
-- The created invoice, its lnd add index (stored together with the invoice and strictly positive), the paid amount, and the channel point cannot change once recorded. The invoice cannot be blank, and a channel point is stored only on an `opened` row.
+- The created invoice, its lnd add index (stored together with the invoice and strictly positive), the paid amount, the channel point, and an attempt's failure kind (it sets the release delay) cannot change once recorded. The invoice cannot be blank, and a channel point is stored only on an `opened` row.
 - A payment part (`request_htlc`) can only be recorded for a `settled` request, starts in `pending`, keeps its request, channel, HTLC index, amount and expiry, and its resolution only moves from `pending` to `settled` or `failed`. Whether lnd resolved it in the channel or on-chain is stored with the resolution.
 - A request becomes `opened` only if it has an `opened` attempt with the same channel point.
 - Request, payment-part and open-attempt rows cannot be deleted.
@@ -123,9 +124,9 @@ The paid amount stored on a request is the sum of the settled parts stored with 
 
 All must pass, or the invoice is cancelled and the payer refunded:
 
-- The product (A or B) is switched on.
+- Channel opening (`channel.openingEnabled`) and the product (A or B) are switched on.
 - The wallet is connected to Dunder's node.
-- The current on-chain fee estimate is within the configured ceilings.
+- The current on-chain fee estimate, at the rate a channel open would use (one sat/vB above what lnd reports, see guard 5 under "Channel opening"), is within the configured ceilings.
 - The on-chain balance of lnd's `default` account, minus lnd's anchor reserve and minus what is already committed to other unopened requests (`settling`, `settled`, or `review`, each budgeting its channel size, the configured on-chain fee ceiling, and lnd's 10,000 sat per-channel anchor reserve), covers this channel, its estimated fee, and another 10,000 sat anchor reserve.
 - The wallet has no other request that is paid but not yet opened, and no pending channel with Dunder.
 - Every part of the payment has enough blocks left before it expires for lnd to claim it on-chain if needed.
@@ -133,6 +134,71 @@ All must pass, or the invoice is cancelled and the payer refunded:
 A payment that has been held longer than a configured time (`invoice.maxHoldSecs`) without a decision to settle is cancelled, whether the checks could not be completed (lnd is unreachable, for example) or Dunder was not running. The time counts from when lnd accepted the last part, which is when the payment became complete; lnd's own wait for the parts of a multi-part payment (up to two minutes) comes before it.
 
 Dunder absorbs any rise in the on-chain fee between registration and payment. The rise is bounded by the fee ceiling and the invoice's 10 minute expiry.
+
+## Channel opening
+
+One background worker owns all channel opens. It is the only code in Dunder that calls `OpenChannelSync` and the only code that changes a `channel_open_attempt` row. HTTP handlers never open a channel: `POST /api/v1/claim` only reads stored state, wakes the worker, and reports what is owed.
+
+On startup the worker runs a reconcile pass before attempting any new open. On each pass it:
+
+1. **Reconciles every active attempt** (`reserved`, `sent`, `unknown`), even when `channel.openingEnabled` is `false`.
+2. **Opens channels for openable requests**, oldest first, at most one active attempt per wallet and at most 4 `OpenChannelSync` calls in flight at once (each in its own spawned task so a slow peer does not stall other wallets). When there are no active attempts and no openable requests, the worker makes no lnd calls.
+
+A request is openable only when it is in `settled`, has at least one stored `request_htlc` row, has no `pending` part, and has no attempt in `reserved`, `sent`, `unknown`, or `opened`. Both the worker query and a database insert trigger enforce this.
+
+### Guards before reserving
+
+All guards must pass in order; a failed guard creates no attempt and is retried on a later pass (logged once per request per reason while it lasts). A request held back by one of the guards that ask lnd about it alone (4 to 6) is not asked about again for 10 seconds. If an lnd call fails, the rest of the pass makes no further lnd calls:
+
+1. **`channel.openingEnabled` is true.** When `false`, new registrations are also refused and held payments are cancelled (including a payment whose decision to settle was stored but not yet carried out); already-settled requests wait, while reconciliation of existing attempts still runs.
+2. **Wallet is connected as a peer, and has no active attempt.** `ListPeers` is read at most once per pass and only when a request needs it. There is no peer-event subscription: the worker's 1-second poll timer notices when a wallet reconnects, and the backoff rate-limits retries.
+3. **No per-wallet backoff in force.** Backoff is computed solely from stored attempts: count the wallet's sent-then-cancelled attempts (`state = 'cancelled'` and `failure_kind IS NOT NULL`) with `updated_at` within the last 24 hours. With `n >= 1`, no new attempt is allowed before `latest updated_at + min(5 min * 2^(n - 1), 6 h)`.
+4. **No pending-open channel with this peer, and no channel left by an earlier attempt of this request.** The peer's channels are read from lnd (this read is also the new attempt's baseline). If any of them carries the memo of an earlier attempt of the same request, that attempt was released wrongly and the request is not opened again: it is logged for a human.
+5. **Fresh on-chain fee estimate within configured ceilings.** `EstimateFee` is called for the channel's `capacity_sat` (`target_conf = 1`). lnd reports the rate in whole sat/vB, rounded down, which can be below its own relay floor, so the open uses one sat/vB more than reported. That rate must pass `maxFeeRateSatPerVbyte`, and the estimated fee scaled up to it must pass `maxFeeSat`. Registration, the check on a held payment and `service-status` use the same adjusted estimate (`Lnd::estimate_open_fee`), so a fee accepted when the payment is settled is not refused at the open for the same estimate; this is also the fee the wallet's share is computed from. `maxFeeRateSatPerVbyte` must be at least 2. If lnd answers that it cannot estimate for this channel (for example its confirmed coins do not cover the channel's size), only this request is held back and the pass goes on to the next; a timeout or a broken connection ends the pass's lnd calls. **That exact checked `sat_per_vbyte` is passed to `OpenChannelSync`** (`target_conf = 0`), so a fee spike between the estimate and the open cannot exceed the rate ceiling. The rate is the hard limit. `maxFeeSat` is checked against the estimate: lnd selects the coins for the funding transaction itself, and if it needs more inputs than the estimate assumed (another open took the coin, or the wallet holds many small coins), the fee at the same rate is higher.
+6. **Conservative balance check.** Confirmed balance of lnd's `default` account minus lnd's anchor reserve covers this channel's `capacity_sat`, its estimated fee, and a 10,000 sat anchor reserve, plus for every other active attempt (`reserved`, `sent`, `unknown`) its `capacity_sat`, the configured `maxFeeSat`, and 10,000 sat.
+
+### Reserve, send, and record result
+
+1. The peer's channel baseline was read from lnd in guard 4 as two sorted JSON arrays of `txid:index`: open + pending-open, and waiting-close + force-closing + closed. If any call failed or any channel lacked a channel point, nothing is stored. A channel only moves forward (pending-open, open, closing, closed), so the lists are read in that order: `PendingChannels`, `ListChannels` (including private and inactive), `PendingChannels` again for the closing lists, `ClosedChannels`. A channel that moves on during the read is then still seen in a later list.
+2. Insert a `reserved` attempt with a random 16-byte hex id, the request's stored `capacity_sat` and `push_sat`, configured `zeroConf` and `taproot`, and the baselines.
+3. Move the attempt `reserved -> sent`. If this fails, do not call lnd; the next reconcile pass cancels the unsent reservation.
+4. Spawn `OpenChannelSync` with a 120-second client deadline (independent of `lnd.callTimeoutSecs`), reading all amounts and flags from the stored attempt row: `private = true`, `min_confs = 1`, `spend_unconfirmed = false`, the checked `sat_per_vbyte`, `memo = "dunder-payout:<attempt id>"`, `SIMPLE_TAPROOT` when `taproot` else `ANCHORS`, and `zero_conf` as configured.
+5. Record the outcome:
+   - `OK` with a usable channel point (`funding_txid_str`, or 32-byte `funding_txid_bytes` reversed to display order, plus `output_index`): in one database transaction set the attempt `opened` with `channel_point` and move the request `settled -> opened`.
+   - lnd itself answered that the funding flow ended because of the peer: the gRPC status has no local cause attached (a broken connection has one), its code is `UNKNOWN` (2), and its message is one of lnd's own for this: the peer refused ("received funding error from"), the peer's connection ended ("peer disconnected"), the peer was not connected ("is not online"), or the flow timed out waiting for the peer ("reservation timed out waiting for peer"). Attempt `sent -> unknown` with `failure_kind = 'rejected'` and bounded error text. Matching lnd's words fails safe: if a later lnd words them differently the attempt is `ambiguous` and only waits longer. The end-to-end test asserts `rejected` for a wallet that refuses, so such a change shows when the lnd version is raised.
+   - Anything else (any other code or message, a status made by the client, the client deadline, a missing or unusable channel point, or the task ending without a result): attempt `sent -> unknown` with `failure_kind = 'ambiguous'`. lnd does not stop a funding flow when the client goes away, so after any of these the channel may still open. The gRPC client also reports a response that ended without a status as `UNKNOWN` with no cause, which is why the code alone is not enough.
+   - An attempt never moves directly from `sent` to `cancelled` (the database refuses it), and `OpenChannelSync` is never called a second time for the same attempt.
+
+On shutdown, in-flight open tasks are dropped; their rows stay `sent` and are reconciled on the next start.
+
+### Reconciliation and manual resolution
+
+- `reserved` with no call in flight -> `cancelled` (`failure_kind` stays `NULL`, so pre-send cancellations do not trigger backoff).
+- `sent` with a call in flight in this process -> leave it.
+- `sent` with no call in flight -> `unknown` (`ambiguous`).
+- `unknown`: read the peer's channels again (the four reads above). If any call fails, leave it `unknown` and retry later.
+  - Exactly one distinct open or pending-open channel carries `dunder-payout:<attempt id>` -> finalize attempt and request as `opened` in one transaction. This needs nothing else and is checked first. (lnd stores the memo with the channel, so it survives an lnd restart; `ClosedChannels` does not return it.)
+  - More than one distinct channel carries it -> log an error and leave `unknown`.
+  - None carries it -> cancel (`unknown -> cancelled`, preserving `failure_kind` for backoff) **only** when every one of these holds:
+    1. The release delay since entering `unknown` has passed: **60 seconds** for `rejected`, **30 minutes** for `ambiguous`. It must have passed twice over: by the stored time, and by this process's own monotonic clock since it first saw the attempt as `unknown` (so a clock set forward does not shorten it; after a restart the wait starts again).
+    2. Both stored baselines parse cleanly.
+    3. No peer channel in any list lacks a channel point, and no closing channel carries this attempt's memo.
+    4. Every open or pending-open channel point with the peer is in the open baseline.
+    5. Every waiting-close, force-closing, or closed channel point with the peer is in the closed baseline or the open baseline.
+    6. **The wallet has been seen disconnected from lnd** after the delays passed, and at least 30 seconds before the channel lists used for conditions 3 to 5 were read.
+  - If a channel-list check fails (for example, an unrelated channel was opened or a channel opened by Dunder closed before reconciliation saw it), the attempt stays `unknown` and is logged once per reason: **a human operator must inspect lnd and resolve it**. Such an attempt is re-checked every 5 minutes; one that is waiting for its delay, every 10 seconds.
+
+Why condition 6. The channel lists show channels that exist. A funding flow that is still in progress shows in no lnd call, and the delay does not bound it: lnd drops a flow that has made no progress for 10 minutes, but a peer can count as making progress for as long as it likes by repeating its `accept_channel` message (lnd refreshes the flow's timestamp before it looks at the message), and complete the flow later. A wallet could wait for Dunder to release the attempt and open again, then complete the first flow, and have two channels. What does end a flow for certain is the peer's connection ending: lnd then cancels every funding flow with that peer, and a cancelled flow cannot be completed by a later message. On an ordinary disconnect lnd cancels before the peer leaves the peer list. When a new connection from the same wallet replaces the old one, the peer leaves the list first and the cancellation follows once the old connection's tasks have stopped; the 30 seconds in condition 6 cover that gap, and a channel that still appeared later would be found by guard 4's memo check before any new attempt. A flow that completed before that left a channel in lnd's database, which the lists show. So when everything else allows a release, the worker looks at lnd's peer list. If the wallet is not connected, that is the evidence. If it is, the worker asks lnd to disconnect it (`DisconnectPeer`; the wallet reconnects by itself) and reads the peer list until the wallet is gone. If lnd will not disconnect it, or it is back before it was seen gone, the attempt stays `unknown`, the peer list is read every 10 seconds, lnd is asked to disconnect the wallet again every 5 minutes, and the attempt is released once the wallet has been seen offline. `DisconnectPeer` also makes lnd forget the peer as one to reconnect to; that matters only for a peer lnd dials itself, and wallets dial Dunder. The evidence is kept in memory only.
+
+The release delay is still needed for one thing the disconnect does not cover: an open call that lnd has received but not yet started on.
+
+### `POST /api/v1/claim`
+
+A signed wallet endpoint (same signature, domain, timestamp, nonce, and rate-limit checks as `check-status`). It makes no lnd call beyond `VerifyMessage` and never opens a channel itself. It reads the wallet's `settled` or `review` request (if any), wakes the channel worker when the request is ready to open or already opening, and returns what is owed along with its status (`waitingForFinalPayment`, `opening`, `checking` for an attempt whose result is unknown, `retryAfter` with `retryAtUnix`, `paused`, or `underReview` for a request in `review`).
+
+### Startup feature verification
+
+If `channel.zeroConf` is enabled, Dunder verifies at startup that `GetInfo.features` advertises both `zero-conf` (bits 50/51) and `option-scid-alias` (bits 46/47). If `channel.taproot` is enabled, it verifies `simple-taproot-chans` staging bits (180/181); otherwise it verifies `anchors-zero-fee-htlc-tx` (bits 22/23). Dunder refuses to start with a clear error naming the needed lnd flags if a required feature is absent.
 
 ## Consequences for the wallet
 
@@ -155,7 +221,7 @@ Dunder's lnd macaroon also gets smaller: `CloseChannel` and `BumpForceCloseFee` 
 
 ## What is kept
 
-- **Channel-open safety.** The open is reserved in the database, marked as sent, then sent to lnd. Each channel carries a memo naming its attempt. An open whose result is unknown is never retried blind: Dunder looks for the memo and compares the peer's channels against a baseline taken before the open, and only releases the attempt after lnd's own funding timeout has passed.
+- **Channel-open safety.** The open is reserved in the database, marked as sent, then sent to lnd. Each channel carries a memo naming its attempt. An open whose result is unknown is never retried blind: Dunder looks for the memo and compares the peer's channels against a baseline taken before the open, and releases the attempt only after a delay and after it has seen the wallet disconnected from lnd, which is when lnd drops a funding flow that is still in progress.
 - **Guards before an open.** Kill switch, on-chain fee ceiling, on-chain balance minus lnd's anchor reserve, no other pending channel to the same peer, backoff after failures, one active attempt per wallet.
 - **Signed wallet requests.** The signed message covers the endpoint, Dunder's domain, a timestamp (accepted within 30 seconds) and a nonce. Each signed message is accepted once per run of Dunder: the table of used messages lives in memory. To cover a restart, a message dated before the second in which Dunder started is refused, so a wallet whose clock runs behind is refused for that many seconds after a restart and has to try again. Three cases are left. A message used in the same second as the restart, just before it, could be used once more just after it. A message dated in the future (a wallet clock that runs ahead), used in the seconds before a restart, could be used once more after it. So could a message used before a restart if Dunder's clock is set back soon after it. In each, the result is one more unpaid request for the same wallet, bounded by the unpaid-request cap.
 - **Rate limits.** Per wallet pubkey, per client IP (behind a trusted proxy), and a cap on unpaid requests per wallet.

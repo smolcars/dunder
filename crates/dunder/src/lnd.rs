@@ -8,18 +8,29 @@ use std::time::Duration;
 use lnd_grpc_rust::invoicesrpc::{AddHoldInvoiceRequest, CancelInvoiceMsg, SettleInvoiceMsg};
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState as ProtoInvoiceState;
 use lnd_grpc_rust::lnrpc::{
-    AddressType, EstimateFeeRequest, GetInfoRequest, Invoice as ProtoInvoice,
-    InvoiceHtlcState as ProtoInvoiceHtlcState, ListInvoiceRequest, ListPeersRequest,
-    LookupHtlcResolutionRequest, NewAddressRequest, PaymentHash, PendingChannelsRequest,
-    VerifyMessageRequest, WalletBalanceRequest,
+    AddressType, ChannelPoint as ProtoChannelPoint, ClosedChannelsRequest, CommitmentType,
+    DisconnectPeerRequest, EstimateFeeRequest, GetInfoRequest, Invoice as ProtoInvoice,
+    InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest, ListInvoiceRequest,
+    ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest, OpenChannelRequest,
+    PaymentHash, PendingChannelsRequest, VerifyMessageRequest, WalletBalanceRequest,
 };
 use lnd_grpc_rust::{LndClient, LndClientError};
 use tokio::sync::OnceCell;
 
-use crate::config::LndConfig;
-use crate::fees::FeeEstimate;
+use crate::config::{ChannelConfig, LndConfig};
+use crate::fees::{self, FeeEstimate};
 use crate::hex;
 use crate::preimage::Preimage;
+
+// BOLT 9 / lnd v0.21 feature bit numbers (`lnwire/features.go`).
+pub const FEATURE_ANCHORS_REQUIRED: u32 = 22;
+pub const FEATURE_ANCHORS_OPTIONAL: u32 = 23;
+pub const FEATURE_SCID_ALIAS_REQUIRED: u32 = 46;
+pub const FEATURE_SCID_ALIAS_OPTIONAL: u32 = 47;
+pub const FEATURE_ZERO_CONF_REQUIRED: u32 = 50;
+pub const FEATURE_ZERO_CONF_OPTIONAL: u32 = 51;
+pub const FEATURE_SIMPLE_TAPROOT_STAGING_REQUIRED: u32 = 180;
+pub const FEATURE_SIMPLE_TAPROOT_STAGING_OPTIONAL: u32 = 181;
 
 // gRPC status code for `NotFound` (`tonic::Code::NotFound`).
 const GRPC_CODE_NOT_FOUND: i32 = 5;
@@ -33,6 +44,15 @@ const GRPC_CODE_NOT_FOUND: i32 = 5;
 /// `ListInvoices` keeps the default: when a page is too large the pass falls back to
 /// single lookups, and a page of other people's invoices is not worth the memory.
 const MAX_INVOICE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Largest `PendingChannels` or `ClosedChannels` response the channel worker accepts.
+///
+/// Neither call can be filtered by peer, so both return the whole node's list, and lnd
+/// keeps every closed channel for ever. At a few hundred bytes per closed channel the
+/// client's default 4 MiB limit would be passed after roughly ten thousand closed channels;
+/// from then on no baseline could be read and no channel opened. Only the node's own
+/// channels are in these lists, so nobody outside can grow them cheaply.
+const MAX_CHANNEL_LIST_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Largest invoice, as lnd encodes it, that Dunder will settle.
 ///
@@ -72,6 +92,11 @@ pub enum LndError {
         method: &'static str,
         code: i32,
         message: String,
+        /// True when the status was read from lnd's response. False when the gRPC client
+        /// made it up from a local failure (broken connection, HTTP/2 error, timeout): tonic
+        /// attaches the underlying error as the status's source in that case, and a status
+        /// parsed from lnd's response headers or trailers has none.
+        from_lnd: bool,
     },
     InvalidResponse {
         method: &'static str,
@@ -80,6 +105,30 @@ pub enum LndError {
     StoreFinalHtlcResolutionsDisabled {
         details: String,
     },
+    MissingFeature {
+        feature: &'static str,
+        lnd_flags: &'static str,
+    },
+}
+
+impl LndError {
+    /// True when lnd answered the call and said no, or answered with something unusable:
+    /// the failure is about this one call, and lnd itself is reachable. False for a
+    /// timeout and a broken connection.
+    ///
+    /// lnd's "not ready" answers (wallet locked, RPC server starting) also arrive with code
+    /// `UNKNOWN` and count as a refusal here. The callers ask lnd something else first in
+    /// the same pass, and that call failing is what ends the pass.
+    pub const fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Rpc {
+                from_lnd: true,
+                code: 2,
+                ..
+            } | Self::InvalidResponse { .. }
+        )
+    }
 }
 
 impl fmt::Display for LndError {
@@ -100,6 +149,7 @@ impl fmt::Display for LndError {
                 method,
                 code,
                 message,
+                ..
             } => write!(f, "lnd RPC {method} failed (code {code}): {message}"),
             Self::InvalidResponse { method, details } => {
                 write!(f, "lnd RPC {method} returned invalid response: {details}")
@@ -107,6 +157,10 @@ impl fmt::Display for LndError {
             Self::StoreFinalHtlcResolutionsDisabled { details } => write!(
                 f,
                 "lnd must be started with store-final-htlc-resolutions=true ({details})"
+            ),
+            Self::MissingFeature { feature, lnd_flags } => write!(
+                f,
+                "lnd is missing required feature {feature} for configured channel options (start lnd with {lnd_flags})"
             ),
         }
     }
@@ -130,6 +184,92 @@ pub struct NodeInfo {
     pub synced_to_graph: bool,
     pub block_height: u32,
     pub store_final_htlc_resolutions: bool,
+    pub features: HashSet<u32>,
+}
+
+impl NodeInfo {
+    fn has_feature_pair(&self, required_bit: u32, optional_bit: u32) -> bool {
+        self.features.contains(&required_bit) || self.features.contains(&optional_bit)
+    }
+}
+
+/// Checks at startup that lnd advertises every feature bit required by `channel_cfg`
+/// (verified against lnd v0.21 `lnwire/features.go`, `feature/default_sets.go`, and
+/// `funding/commitment_type_negotiation.go`).
+pub fn verify_channel_features(
+    node_info: &NodeInfo,
+    channel_cfg: &ChannelConfig,
+) -> Result<(), LndError> {
+    if channel_cfg.zero_conf
+        && (!node_info.has_feature_pair(FEATURE_ZERO_CONF_REQUIRED, FEATURE_ZERO_CONF_OPTIONAL)
+            || !node_info
+                .has_feature_pair(FEATURE_SCID_ALIAS_REQUIRED, FEATURE_SCID_ALIAS_OPTIONAL))
+    {
+        return Err(LndError::MissingFeature {
+            feature: "zero-conf / option-scid-alias (bits 50/51 and 46/47)",
+            lnd_flags: "--protocol.option-scid-alias --protocol.zero-conf",
+        });
+    }
+    if channel_cfg.taproot {
+        if !node_info.has_feature_pair(
+            FEATURE_SIMPLE_TAPROOT_STAGING_REQUIRED,
+            FEATURE_SIMPLE_TAPROOT_STAGING_OPTIONAL,
+        ) {
+            return Err(LndError::MissingFeature {
+                feature: "simple-taproot-chans (bits 180/181)",
+                lnd_flags: "--protocol.simple-taproot-chans",
+            });
+        }
+    } else if !node_info.has_feature_pair(FEATURE_ANCHORS_REQUIRED, FEATURE_ANCHORS_OPTIONAL) {
+        return Err(LndError::MissingFeature {
+            feature: "anchors-zero-fee-htlc-tx (bits 22/23)",
+            lnd_flags: "anchor channels enabled (do not pass --protocol.no-anchors)",
+        });
+    }
+    Ok(())
+}
+
+/// A channel observed on lnd for a single peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedChannel {
+    /// `None` if lnd returned an empty/blank channel point.
+    pub channel_point: Option<String>,
+    /// Local channel memo when returned by the RPC (`ListChannels` and `PendingChannels`
+    /// return `memo`; `ClosedChannels` does not).
+    pub memo: Option<String>,
+}
+
+/// Snapshot of all channels lnd reports for a single peer across `PendingChannels`,
+/// `ListChannels` (including private and inactive), and `ClosedChannels`.
+///
+/// Memo visibility in lnd v0.21 (`rpcserver.go`):
+/// - `ListChannels`: returns `memo` (`rpcserver.go:5102`), persisted in channeldb as TLV
+///   type 5 (`channeldb/channel.go:1354`), so it survives lnd restarts.
+/// - `PendingChannels`: returns `memo` on `pending_open_channels` (`rpcserver.go:4137`),
+///   `waiting_close_channels` (`rpcserver.go:4466`), and `pending_force_closing_channels`
+///   (`rpcserver.go:4237`, from `FetchHistoricalChannel`).
+/// - `ClosedChannels`: does not return `memo` (`ChannelCloseSummary` has no `memo` field;
+///   `rpcserver.go:5322`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerChannelsSnapshot {
+    /// Channels from `ListChannels` and `PendingChannels.pending_open_channels`.
+    pub open_channels: Vec<ObservedChannel>,
+    /// Channels from `PendingChannels` (waiting-close, force-closing, deprecated closing)
+    /// and `ClosedChannels`.
+    pub closed_channels: Vec<ObservedChannel>,
+    /// Count of `PendingChannels.pending_open_channels` entries for this peer.
+    pub pending_open_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenChannelParams {
+    pub pubkey: String,
+    pub capacity_sat: i64,
+    pub push_sat: i64,
+    pub sat_per_vbyte: u64,
+    pub zero_conf: bool,
+    pub taproot: bool,
+    pub memo: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +429,7 @@ impl Lnd {
             synced_to_graph: resp.synced_to_graph,
             block_height: resp.block_height,
             store_final_htlc_resolutions: resp.store_final_htlc_resolutions,
+            features: resp.features.into_keys().collect(),
         })
     }
 
@@ -315,7 +456,7 @@ impl Lnd {
         })
     }
 
-    pub async fn is_peer_connected(&self, pubkey: &str) -> Result<bool, LndError> {
+    pub async fn list_peer_pubkeys(&self) -> Result<HashSet<String>, LndError> {
         let mut client = self.client.clone();
         let req = ListPeersRequest { latest_error: true };
         let resp = self
@@ -325,7 +466,11 @@ impl Lnd {
             .await?
             .into_inner();
 
-        Ok(resp.peers.iter().any(|peer| peer.pub_key == pubkey))
+        Ok(resp.peers.into_iter().map(|peer| peer.pub_key).collect())
+    }
+
+    pub async fn is_peer_connected(&self, pubkey: &str) -> Result<bool, LndError> {
+        Ok(self.list_peer_pubkeys().await?.contains(pubkey))
     }
 
     /// Returns an unused Taproot (P2TR) address from lnd's default wallet account.
@@ -422,6 +567,21 @@ impl Lnd {
         Ok(FeeEstimate {
             fee_sat,
             fee_rate_sat_per_vbyte,
+        })
+    }
+
+    /// Estimates what opening a channel of `capacity_sat` would cost now: lnd's estimate
+    /// for the next block, at the rate an open really uses (`fees::open_fee_from_estimate`).
+    pub async fn estimate_open_fee(&self, capacity_sat: u64) -> Result<FeeEstimate, LndError> {
+        let estimate = self
+            .estimate_fee(capacity_sat, fees::OPEN_FEE_TARGET_CONF)
+            .await?;
+        fees::open_fee_from_estimate(estimate).ok_or_else(|| LndError::InvalidResponse {
+            method: "EstimateFee",
+            details: format!(
+                "unusable fee estimate: {} sat at {} sat/vbyte",
+                estimate.fee_sat, estimate.fee_rate_sat_per_vbyte
+            ),
         })
     }
 
@@ -708,25 +868,289 @@ impl Lnd {
         }
     }
 
+    /// Reads all channels lnd knows about for `pubkey` via `PendingChannels`, `ListChannels`
+    /// (including private and inactive), and `ClosedChannels`.
+    ///
+    /// A channel only moves forward: pending-open, open, waiting-close or force-closing,
+    /// closed. The lists are therefore read in that order, which takes `PendingChannels`
+    /// twice (once for the pending-open list, once more after `ListChannels` for the closing
+    /// lists). A channel that moves on while the lists are being read is then still seen in
+    /// a later list. Reading the closing lists before the open list would miss a channel
+    /// that starts to close in between: it would be in neither, and not yet in
+    /// `ClosedChannels` either, and the caller would take its absence as proof that no
+    /// channel exists.
+    pub async fn peer_channels_snapshot(
+        &self,
+        pubkey: &str,
+    ) -> Result<PeerChannelsSnapshot, LndError> {
+        let peer_bytes = hex::decode(pubkey).map_err(|_| LndError::InvalidResponse {
+            method: "ListChannels",
+            details: format!("invalid peer pubkey hex {pubkey:?}"),
+        })?;
+        if peer_bytes.len() != 33 {
+            return Err(LndError::InvalidResponse {
+                method: "ListChannels",
+                details: format!("expected 33-byte peer pubkey, got {}", peer_bytes.len()),
+            });
+        }
+
+        let pending_first = self.pending_channels().await?;
+
+        let mut list_client = self.client.clone();
+        let list_resp = self
+            .with_timeout("ListChannels", async move {
+                list_client
+                    .lightning()
+                    .list_channels(ListChannelsRequest {
+                        active_only: false,
+                        inactive_only: false,
+                        public_only: false,
+                        private_only: false,
+                        peer: peer_bytes,
+                        peer_alias_lookup: false,
+                    })
+                    .await
+            })
+            .await?
+            .into_inner();
+
+        let pending_second = self.pending_channels().await?;
+
+        let mut closed_client = self.client.clone();
+        let closed_resp = self
+            .with_timeout("ClosedChannels", async move {
+                closed_client
+                    .lightning()
+                    .clone()
+                    .max_decoding_message_size(MAX_CHANNEL_LIST_MESSAGE_BYTES)
+                    .closed_channels(ClosedChannelsRequest::default())
+                    .await
+            })
+            .await?
+            .into_inner();
+
+        let mut open_channels = Vec::new();
+        let mut closed_channels = Vec::new();
+        let mut pending_open_points: HashSet<Option<String>> = HashSet::new();
+
+        for ch in list_resp.channels {
+            if ch.remote_pubkey == pubkey {
+                open_channels.push(ObservedChannel {
+                    channel_point: non_empty(ch.channel_point),
+                    memo: Some(ch.memo),
+                });
+            }
+        }
+
+        // Both reads count: the first for a channel that became open since, the second for
+        // a funding flow that completed after the first read.
+        for pending_resp in [pending_first, pending_second] {
+            for pending in pending_resp.pending_open_channels {
+                if let Some(ch) = pending.channel
+                    && ch.remote_node_pub == pubkey
+                {
+                    let channel_point = non_empty(ch.channel_point);
+                    pending_open_points.insert(channel_point.clone());
+                    open_channels.push(ObservedChannel {
+                        channel_point,
+                        memo: Some(ch.memo),
+                    });
+                }
+            }
+
+            for waiting in pending_resp.waiting_close_channels {
+                if let Some(ch) = waiting.channel
+                    && ch.remote_node_pub == pubkey
+                {
+                    closed_channels.push(ObservedChannel {
+                        channel_point: non_empty(ch.channel_point),
+                        memo: Some(ch.memo),
+                    });
+                }
+            }
+
+            for force in pending_resp.pending_force_closing_channels {
+                if let Some(ch) = force.channel
+                    && ch.remote_node_pub == pubkey
+                {
+                    closed_channels.push(ObservedChannel {
+                        channel_point: non_empty(ch.channel_point),
+                        memo: Some(ch.memo),
+                    });
+                }
+            }
+
+            #[allow(deprecated)]
+            for closing in pending_resp.pending_closing_channels {
+                if let Some(ch) = closing.channel
+                    && ch.remote_node_pub == pubkey
+                {
+                    closed_channels.push(ObservedChannel {
+                        channel_point: non_empty(ch.channel_point),
+                        memo: Some(ch.memo),
+                    });
+                }
+            }
+        }
+
+        for closed in closed_resp.channels {
+            if closed.remote_pubkey == pubkey {
+                closed_channels.push(ObservedChannel {
+                    channel_point: non_empty(closed.channel_point),
+                    memo: None,
+                });
+            }
+        }
+
+        Ok(PeerChannelsSnapshot {
+            open_channels,
+            closed_channels,
+            pending_open_count: pending_open_points.len(),
+        })
+    }
+
+    async fn pending_channels(
+        &self,
+    ) -> Result<lnd_grpc_rust::lnrpc::PendingChannelsResponse, LndError> {
+        let mut client = self.client.clone();
+        Ok(self
+            .with_timeout("PendingChannels", async move {
+                client
+                    .lightning()
+                    .clone()
+                    .max_decoding_message_size(MAX_CHANNEL_LIST_MESSAGE_BYTES)
+                    .pending_channels(PendingChannelsRequest {
+                        include_raw_tx: false,
+                    })
+                    .await
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// Asks lnd to drop its connection to `pubkey`.
+    ///
+    /// lnd cancels every funding flow it has in progress with a peer when that peer's
+    /// connection ends (`server.go` `peerTerminationWatcher` calls
+    /// `fundingMgr.CancelPeerReservations` before the peer is removed from the peer list;
+    /// when a new connection from the same peer replaces the old one, the peer is removed
+    /// first and the cancellation follows). lnd also forgets the peer as one to reconnect
+    /// to, which matters only for a peer lnd dials itself; wallets dial Dunder.
+    /// lnd refuses this call when the peer is not connected, and a build of lnd may refuse it
+    /// for a peer it has a channel with (`rpcserver.go` `DisconnectPeer`; release builds of
+    /// v0.21 allow it, `lncfg/dev.go` says that may change). The caller looks at the peer
+    /// list afterwards and does not rely on the answer.
+    pub async fn disconnect_peer(&self, pubkey: &str) -> Result<(), LndError> {
+        let mut client = self.client.clone();
+        let req = DisconnectPeerRequest {
+            pub_key: pubkey.to_string(),
+        };
+        self.with_timeout("DisconnectPeer", async move {
+            client.lightning().disconnect_peer(req).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Calls `OpenChannelSync` with an explicit client deadline (not `lnd.callTimeoutSecs`).
+    ///
+    /// Uses `CommitmentType::SimpleTaproot` when `params.taproot` is true and
+    /// `CommitmentType::Anchors` otherwise, with `private = true`, `min_confs = 1`,
+    /// `spend_unconfirmed = false`, explicit `sat_per_vbyte` (`target_conf = 0`), and
+    /// `zero_conf = params.zero_conf` (`scid_alias = false`: lnd v0.21 `rpcserver.go:2327-2387`
+    /// and `funding/commitment_type_negotiation.go:140-154, 316-330` negotiate `ZeroConfRequired`
+    /// directly and `funding/manager.go:5080, 5154` assigns an alias SCID automatically when
+    /// both peers signal `ScidAliasOptional`).
+    pub async fn open_channel_sync(
+        &self,
+        params: OpenChannelParams,
+        deadline: Duration,
+    ) -> Result<ProtoChannelPoint, LndError> {
+        let node_pubkey = hex::decode(&params.pubkey).map_err(|_| LndError::InvalidResponse {
+            method: "OpenChannelSync",
+            details: format!("invalid peer pubkey hex {:?}", params.pubkey),
+        })?;
+        if node_pubkey.len() != 33 {
+            return Err(LndError::InvalidResponse {
+                method: "OpenChannelSync",
+                details: format!("expected 33-byte peer pubkey, got {}", node_pubkey.len()),
+            });
+        }
+        if params.sat_per_vbyte == 0 {
+            return Err(LndError::InvalidResponse {
+                method: "OpenChannelSync",
+                details: "sat_per_vbyte must be at least 1".to_string(),
+            });
+        }
+
+        let commitment_type = if params.taproot {
+            CommitmentType::SimpleTaproot as i32
+        } else {
+            CommitmentType::Anchors as i32
+        };
+
+        let mut client = self.client.clone();
+        let req = OpenChannelRequest {
+            node_pubkey,
+            local_funding_amount: params.capacity_sat,
+            push_sat: params.push_sat,
+            sat_per_vbyte: params.sat_per_vbyte,
+            target_conf: 0,
+            private: true,
+            min_confs: 1,
+            spend_unconfirmed: false,
+            zero_conf: params.zero_conf,
+            scid_alias: false,
+            commitment_type,
+            memo: params.memo,
+            ..Default::default()
+        };
+
+        let resp = self
+            .with_deadline("OpenChannelSync", deadline, async move {
+                client.lightning().open_channel_sync(req).await
+            })
+            .await?;
+        Ok(resp.into_inner())
+    }
+
     async fn with_timeout<F, T>(&self, method: &'static str, fut: F) -> Result<T, LndError>
+    where
+        F: std::future::Future<Output = Result<T, LndClientError>>,
+    {
+        self.with_deadline(method, self.call_timeout, fut).await
+    }
+
+    async fn with_deadline<F, T>(
+        &self,
+        method: &'static str,
+        timeout: Duration,
+        fut: F,
+    ) -> Result<T, LndError>
     where
         F: std::future::Future<Output = Result<T, LndClientError>>,
     {
         // Boxed: a tonic call future is about 10 KB, and every caller would otherwise carry
         // it inline in its own future. Request handlers make several lnd calls, and their
         // futures grew large enough to overflow a 2 MB thread stack in a debug build.
-        let result = tokio::time::timeout(self.call_timeout, Box::pin(fut))
+        let result = tokio::time::timeout(timeout, Box::pin(fut))
             .await
-            .map_err(|_| LndError::Timeout {
-                method,
-                timeout: self.call_timeout,
-            })?;
+            .map_err(|_| LndError::Timeout { method, timeout })?;
 
         result.map_err(|status| LndError::Rpc {
             method,
             code: status.code() as i32,
             message: status.message().to_string(),
+            from_lnd: std::error::Error::source(&status).is_none(),
         })
+    }
+}
+
+fn non_empty(value: String) -> Option<String> {
+    if value.trim().is_empty() {
+        None
+    } else {
+        Some(value)
     }
 }
 

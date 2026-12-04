@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use crate::config::Config;
 use crate::db::{
@@ -421,7 +422,7 @@ impl From<LndError> for AdvanceError {
 /// Uses `ListInvoices(pending_only = true)` from the smallest active `lnd_add_index` to
 /// fetch open/accepted invoices in bulk, and falls back to `LookupInvoice` for rows absent
 /// from that list (settled, cancelled, never created, or missing `lnd_add_index`).
-pub async fn run_pass(config: &Config, db: &Db, lnd: &Lnd) {
+pub async fn run_pass(config: &Config, db: &Db, lnd: &Lnd, channel_wake: &Notify) {
     let active = match db.list_active_payment_requests().await {
         Ok(rows) => rows,
         Err(DbError::Closed) => return,
@@ -468,7 +469,7 @@ pub async fn run_pass(config: &Config, db: &Db, lnd: &Lnd) {
     // never interleave across concurrent payments.
     for row in active {
         let prefetched = pending_invoices.get(&row.payment_hash);
-        if let Err(err) = advance(config, db, lnd, row.id, prefetched).await {
+        if let Err(err) = advance(config, db, lnd, channel_wake, row.id, prefetched).await {
             if matches!(err, AdvanceError::Db(DbError::Closed)) {
                 return;
             }
@@ -488,12 +489,18 @@ pub async fn run_pass(config: &Config, db: &Db, lnd: &Lnd) {
 /// the same as a crash at that point, which every step is built to recover from: a database
 /// write already submitted still completes before [`Db::close`] returns, and an lnd call
 /// that may or may not have gone through is found out about on the next start.
-pub async fn run_worker(config: Config, db: Db, lnd: Lnd, mut shutdown_rx: oneshot::Receiver<()>) {
+pub async fn run_worker(
+    config: Config,
+    db: Db,
+    lnd: Lnd,
+    channel_wake: Arc<Notify>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) {
     loop {
         tokio::select! {
             biased;
             _ = &mut shutdown_rx => break,
-            () = run_pass(&config, &db, &lnd) => {}
+            () = run_pass(&config, &db, &lnd, &channel_wake) => {}
         }
         tokio::select! {
             biased;
@@ -513,6 +520,7 @@ async fn advance(
     config: &Config,
     db: &Db,
     lnd: &Lnd,
+    channel_wake: &Notify,
     request_id: i64,
     prefetched: Option<&LndInvoice>,
 ) -> Result<(), AdvanceError> {
@@ -550,8 +558,17 @@ async fn advance(
                     let expiry_heights: Vec<u32> =
                         accepted_htlcs.iter().map(|h| h.expiry_height).collect();
                     let outcome = if row.state == RequestState::Settling {
-                        // Every other check was passed when the decision was stored.
-                        Some(eligibility::check_htlc_expiry(config, lnd, &expiry_heights).await)
+                        if config.channel.opening_enabled {
+                            // Every other check was passed when the decision was stored.
+                            Some(eligibility::check_htlc_expiry(config, lnd, &expiry_heights).await)
+                        } else {
+                            // Opening was switched off after the decision to settle was
+                            // stored and before lnd settled. Taking the money now would
+                            // leave the wallet waiting for a channel nobody will open.
+                            Some(HeldCheckOutcome::Failed(HeldCheckFailure::ProductDisabled(
+                                row.kind,
+                            )))
+                        }
                     } else if eligibility::hold_time_exceeded(
                         held_since_secs(&accepted_htlcs),
                         time::unix_now_secs(),
@@ -589,12 +606,13 @@ async fn advance(
     // Read after the checks, which can take a while, so the hold-time limit sees them.
     let now_secs = time::unix_now_secs();
     let step = decide_step(&row, &lnd_status, held_check.as_ref(), now_secs, timings);
-    execute_step(db, lnd, &row, step, now_secs).await
+    execute_step(db, lnd, channel_wake, &row, step, now_secs).await
 }
 
 async fn execute_step(
     db: &Db,
     lnd: &Lnd,
+    channel_wake: &Notify,
     row: &ChannelRequest,
     step: PaymentStep,
     now_secs: i64,
@@ -773,7 +791,9 @@ async fn execute_step(
 
         PaymentStep::MarkSettled { htlcs } => record_settled(db, row, htlcs, now_secs).await,
 
-        PaymentStep::CheckHtlcResolutions => check_htlc_resolutions(db, lnd, row, now_secs).await,
+        PaymentStep::CheckHtlcResolutions => {
+            check_htlc_resolutions(db, lnd, channel_wake, row, now_secs).await
+        }
 
         PaymentStep::LogError(msg) => {
             log::error!(
@@ -821,6 +841,7 @@ async fn record_settled(
 async fn check_htlc_resolutions(
     db: &Db,
     lnd: &Lnd,
+    channel_wake: &Notify,
     row: &ChannelRequest,
     now_secs: i64,
 ) -> Result<(), AdvanceError> {
@@ -891,6 +912,9 @@ async fn check_htlc_resolutions(
             row.state,
             parts.len()
         );
+        if row.state == RequestState::Settled {
+            channel_wake.notify_one();
+        }
     }
 
     Ok(())

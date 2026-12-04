@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod channels;
 pub mod client_ip;
 pub mod config;
 pub mod db;
@@ -17,12 +18,14 @@ pub mod time;
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::channels::ChannelTimings;
 use crate::config::{Config, ConfigError};
 use crate::db::{Db, DbError};
 use crate::lnd::{Lnd, LndError, NodeInfo};
@@ -94,8 +97,10 @@ pub struct AppHandle {
     listen_addr: SocketAddr,
     http_shutdown_tx: Option<oneshot::Sender<()>>,
     payment_shutdown_tx: Option<oneshot::Sender<()>>,
+    channel_shutdown_tx: Option<oneshot::Sender<()>>,
     http_task: JoinHandle<()>,
     payment_task: JoinHandle<()>,
+    channel_task: JoinHandle<()>,
 }
 
 impl fmt::Debug for AppHandle {
@@ -111,6 +116,17 @@ impl App {
     /// Validates config, initializes logging, opens and migrates SQLite, connects to lnd,
     /// verifies required lnd settings, and starts the daemon lifecycle handle.
     pub async fn start(config: Config) -> Result<AppHandle, AppError> {
+        Self::start_with_timings(config, ChannelTimings::default()).await
+    }
+
+    /// Starts Dunder with custom channel-opening timings.
+    ///
+    /// Test-only helper for end-to-end tests that need shorter release delays and backoff
+    /// intervals; production callers should use [`App::start`].
+    pub async fn start_with_timings(
+        config: Config,
+        channel_timings: ChannelTimings,
+    ) -> Result<AppHandle, AppError> {
         config.validate()?;
         logging::init(config.parsed_log_level());
 
@@ -138,6 +154,14 @@ impl App {
         }
         log::info!("verified lnd store-final-htlc-resolutions=true");
 
+        lnd::verify_channel_features(&node_info, &config.channel)?;
+        log::info!(
+            "verified lnd channel features (zero_conf={} taproot={} opening_enabled={})",
+            config.channel.zero_conf,
+            config.channel.taproot,
+            config.channel.opening_enabled
+        );
+
         let listener = TcpListener::bind(&config.listen_addr)
             .await
             .map_err(|source| AppError::Http {
@@ -152,13 +176,39 @@ impl App {
 
         let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel();
         let (payment_shutdown_tx, payment_shutdown_rx) = oneshot::channel();
+        let (channel_shutdown_tx, channel_shutdown_rx) = oneshot::channel();
+        let channel_wake = Arc::new(Notify::new());
         let started = Instant::now();
+
+        let channel_config = config.clone();
+        let channel_db = db.clone();
+        let channel_lnd = lnd.clone();
+        let worker_wake = Arc::clone(&channel_wake);
+        let channel_task = tokio::spawn(async move {
+            channels::run_worker(
+                channel_config,
+                channel_db,
+                channel_lnd,
+                channel_timings,
+                worker_wake,
+                channel_shutdown_rx,
+            )
+            .await;
+        });
+
         let payment_config = config.clone();
         let payment_db = db.clone();
         let payment_lnd = lnd.clone();
+        let payment_wake = Arc::clone(&channel_wake);
         let payment_task = tokio::spawn(async move {
-            payments::run_worker(payment_config, payment_db, payment_lnd, payment_shutdown_rx)
-                .await;
+            payments::run_worker(
+                payment_config,
+                payment_db,
+                payment_lnd,
+                payment_wake,
+                payment_shutdown_rx,
+            )
+            .await;
         });
 
         let server_db = db.clone();
@@ -167,11 +217,15 @@ impl App {
         let http_task = tokio::spawn(async move {
             http::serve(
                 listener,
-                config,
-                server_node_info,
-                server_db,
-                server_lnd,
-                started,
+                http::ServeConfig {
+                    config,
+                    node_info: server_node_info,
+                    db: server_db,
+                    lnd: server_lnd,
+                    channel_timings,
+                    channel_wake,
+                    started,
+                },
                 http_shutdown_rx,
             )
             .await;
@@ -185,8 +239,10 @@ impl App {
             listen_addr,
             http_shutdown_tx: Some(http_shutdown_tx),
             payment_shutdown_tx: Some(payment_shutdown_tx),
+            channel_shutdown_tx: Some(channel_shutdown_tx),
             http_task,
             payment_task,
+            channel_task,
         })
     }
 }
@@ -215,10 +271,18 @@ impl AppHandle {
         if let Some(tx) = self.payment_shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let (http_res, payment_res) = tokio::join!(self.http_task, self.payment_task);
-        let stopped = http_res.and(payment_res).map_err(AppError::Shutdown);
-        // The HTTP and payment tasks are gone, but a database write one of them submitted may
-        // still be queued or running. Wait for it, so nothing is written after this returns.
+        if let Some(tx) = self.channel_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let (http_res, payment_res, channel_res) =
+            tokio::join!(self.http_task, self.payment_task, self.channel_task);
+        let stopped = http_res
+            .and(payment_res)
+            .and(channel_res)
+            .map_err(AppError::Shutdown);
+        // The HTTP, payment, and channel tasks are gone, but a database write one of them
+        // submitted may still be queued or running. Wait for it, so nothing is written
+        // after this returns.
         self.db.close().await;
         stopped
     }
