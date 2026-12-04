@@ -1,5 +1,6 @@
 import { Match, Show, Switch, createMemo, createSignal, onSettled } from "solid-js";
 
+import { ActionsView } from "./ActionsView.tsx";
 import {
   ApiError,
   type LoginCompleteAuthenticatedResponse,
@@ -10,9 +11,15 @@ import {
   setUnauthorizedHandler,
 } from "./api.ts";
 import { LoginView } from "./LoginView.tsx";
+import { OpenAttemptDetailView } from "./OpenAttemptDetailView.tsx";
+import { OpenAttemptsView } from "./OpenAttemptsView.tsx";
 import { OverviewView } from "./OverviewView.tsx";
+import { PendingChannelsView } from "./PendingChannelsView.tsx";
+import { RequestDetailView } from "./RequestDetailView.tsx";
+import { RequestsView } from "./RequestsView.tsx";
 import { type DashboardRoute, parseHashRoute } from "./router.ts";
 import { Shell } from "./Shell.tsx";
+import { StatisticsView } from "./StatisticsView.tsx";
 
 type AuthState =
   | { readonly kind: "checking" }
@@ -143,6 +150,41 @@ export function App() {
     return a.kind === "authenticated" ? a.session : null;
   });
 
+  const requestsRoute = createMemo(() => {
+    const r = route();
+    return r.view === "requests" ? r : null;
+  });
+
+  const requestDetailRoute = createMemo(() => {
+    const r = route();
+    return r.view === "request-detail" ? r : null;
+  });
+
+  const openAttemptsRoute = createMemo(() => {
+    const r = route();
+    return r.view === "open-attempts" ? r : null;
+  });
+
+  const openAttemptDetailRoute = createMemo(() => {
+    const r = route();
+    return r.view === "open-attempt-detail" ? r : null;
+  });
+
+  const actionsRoute = createMemo(() => {
+    const r = route();
+    return r.view === "actions" ? r : null;
+  });
+
+  const statisticsRoute = createMemo(() => {
+    const r = route();
+    return r.view === "statistics" ? r : null;
+  });
+
+  const notFoundRoute = createMemo(() => {
+    const r = route();
+    return r.view === "not-found" ? r : null;
+  });
+
   return (
     <Switch>
       <Match when={auth().kind === "checking"}>
@@ -207,20 +249,53 @@ export function App() {
                 </div>
               )}
             </Show>
-            <Show
-              when={route().view === "overview"}
-              fallback={
-                <section class="panel">
-                  <h2 class="page-title">Page not available</h2>
-                  <p class="muted">
-                    That section is not available in this build.{" "}
-                    <a href="#/">Return to Overview</a>.
-                  </p>
-                </section>
-              }
-            >
-              <OverviewView onSessionUpdated={handleSessionUpdated} />
-            </Show>
+
+            <Switch>
+              <Match when={route().view === "overview"}>
+                <OverviewView onSessionUpdated={handleSessionUpdated} />
+              </Match>
+              <Match when={requestsRoute()}>
+                {(r) => (
+                  <RequestsView
+                    state={r().state}
+                    pubkey={r().pubkey}
+                    beforeId={r().beforeId}
+                  />
+                )}
+              </Match>
+              <Match when={requestDetailRoute()}>
+                {(r) => <RequestDetailView id={r().id} />}
+              </Match>
+              <Match when={openAttemptsRoute()}>
+                {(r) => <OpenAttemptsView state={r().state} cursor={r().cursor} />}
+              </Match>
+              <Match when={openAttemptDetailRoute()}>
+                {(r) => <OpenAttemptDetailView id={r().id} />}
+              </Match>
+              <Match when={route().view === "pending-channels"}>
+                <PendingChannelsView />
+              </Match>
+              <Match when={actionsRoute()}>
+                {(r) => <ActionsView beforeId={r().beforeId} />}
+              </Match>
+              <Match when={statisticsRoute()}>
+                {(r) => <StatisticsView days={r().days} />}
+              </Match>
+              <Match when={notFoundRoute()}>
+                {(nf) => (
+                  <section class="panel" role="alert">
+                    <h2 class="page-title">Page not found</h2>
+                    <p class="muted">{nf().reason}</p>
+                    <p class="panel-meta mono">Route: {nf().rawPath || "/"}</p>
+                    <p>
+                      <a href="#/">Return to Overview</a> ·{" "}
+                      <a href="#/requests">Requests</a> ·{" "}
+                      <a href="#/open-attempts">Open attempts</a>
+                    </p>
+                  </section>
+                )}
+              </Match>
+            </Switch>
           </Shell>
         )}
       </Match>

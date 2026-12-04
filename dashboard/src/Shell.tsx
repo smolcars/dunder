@@ -13,12 +13,31 @@ export interface ShellProps {
   readonly children: JSX.Element;
 }
 
-const PLANNED_NAV_ITEMS: readonly string[] = [
-  "Requests",
-  "Open attempts",
-  "Pending channels",
-  "Actions",
-  "Admins",
+interface NavItem {
+  readonly href: string;
+  readonly label: string;
+  readonly matches: (view: DashboardRoute["view"]) => boolean;
+}
+
+const NAV_ITEMS: readonly NavItem[] = [
+  { href: "#/", label: "Overview", matches: (v) => v === "overview" },
+  {
+    href: "#/requests",
+    label: "Requests",
+    matches: (v) => v === "requests" || v === "request-detail",
+  },
+  {
+    href: "#/open-attempts",
+    label: "Open attempts",
+    matches: (v) => v === "open-attempts" || v === "open-attempt-detail",
+  },
+  {
+    href: "#/pending-channels",
+    label: "Pending channels",
+    matches: (v) => v === "pending-channels",
+  },
+  { href: "#/actions", label: "Actions", matches: (v) => v === "actions" },
+  { href: "#/statistics", label: "Statistics", matches: (v) => v === "statistics" },
 ];
 
 export function Shell(props: ShellProps) {
@@ -64,25 +83,25 @@ export function Shell(props: ShellProps) {
 
       <nav class="nav" aria-label="Dashboard sections">
         <div class="nav-inner">
-          <a
-            href="#/"
-            class={["nav-item", { active: props.route.view === "overview" }]}
-            aria-current={props.route.view === "overview" ? "page" : undefined}
-          >
-            Overview
-          </a>
-          <For each={PLANNED_NAV_ITEMS}>
-            {(label) => (
-              <span
-                class="nav-item nav-disabled"
-                aria-disabled="true"
-                title="Not yet available (planned for M7b)"
+          <For each={NAV_ITEMS}>
+            {(item) => (
+              <a
+                href={item.href}
+                class={["nav-item", { active: item.matches(props.route.view) }]}
+                aria-current={item.matches(props.route.view) ? "page" : undefined}
               >
-                {label}
-                <span class="nav-tag">Soon</span>
-              </span>
+                {item.label}
+              </a>
             )}
           </For>
+          <span
+            class="nav-item nav-disabled"
+            aria-disabled="true"
+            title="Not yet available (planned for M7c)"
+          >
+            Admins
+            <span class="nav-tag">Soon</span>
+          </span>
         </div>
       </nav>
 
