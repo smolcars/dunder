@@ -58,7 +58,7 @@ Start from [config.example.json](../config.example.json). Every section is summa
 - `publicDomain`: canonical public HTTPS URL, e.g. `"https://dunder.example.com"` (lower-case, no trailing slash, no explicit `:443`). With an `http://` URL, Dunder logs a warning and disables `/admin/api/`.
 - `databasePath`: path to the SQLite file (e.g. `"/var/lib/dunder/dunder.db"`). Relative paths resolve against the config file's directory.
 - `lnd.grpcAddress`, `lnd.tlsCertPath`, `lnd.macaroonPath`, `lnd.publicNodeAddress`: how Dunder connects to `lnd` and the `host:port` advertised to wallets in `/api/v1/info`.
-- `limits.trustedProxies`: IP address(es) or CIDR(s) of your reverse proxy (e.g. `["127.0.0.1"]` for a local proxy, or `["172.30.0.2"]` with [deploy/compose.yaml](../deploy/compose.yaml)).
+- `limits.trustedProxies`: IP address(es) or CIDR(s) of your reverse proxy (e.g. `["127.0.0.1"]` for a local proxy, `["172.30.0.2"]` with [deploy/compose.yaml](../deploy/compose.yaml), or Docker's bridge address with `docker run -p`; see [Running with Docker](#4-running-with-docker)).
 - `dashboard` (optional): set `"dashboard": { "dir": "/usr/share/dunder/dashboard" }` to serve the web dashboard at `/admin/`. Omit it to disable the static dashboard.
 
 **Settings that guard funds (review before going live):**
@@ -76,7 +76,8 @@ Start from [config.example.json](../config.example.json). Every section is summa
 **Dunder's HTTP port must not be reachable from the network except through your reverse proxy.**
 
 - With [deploy/compose.yaml](../deploy/compose.yaml), Dunder publishes no host ports and is reachable only by Caddy over the private `internal` Docker network.
-- With `docker run` or `systemd` on the host, bind `listenAddr` to `127.0.0.1:8080` so nothing outside the machine can connect directly to Dunder.
+- With `systemd`, or `docker run` on the host's network, bind `listenAddr` to `127.0.0.1:8080` so nothing outside the machine can connect directly to Dunder.
+- With `docker run` on Docker's bridge network, publish the port on the loopback address only (`-p 127.0.0.1:8080:8080`).
 
 What Dunder requires from the reverse proxy (see [docs/admin-api.md](admin-api.md#reverse-proxy-requirement)):
 
@@ -151,9 +152,9 @@ server {
 
 ## 4. Running with Docker
 
-Published images are pushed to the GitHub Container Registry at `ghcr.io/<owner>/<repository>` (replace `<owner>/<repository>` with the repository path, in lower case). The image runs as fixed non-root user `65532:65532` on Debian 13 distroless with no shell, and includes the built admin dashboard at `/usr/share/dunder/dashboard` (owned by `root:root`, not writable by `65532`).
+Images are published to the GitHub Container Registry as `ghcr.io/smolcars/dunder` (`linux/amd64`). Every commit on `master` is published as `:<full commit hash>` and as `:edge`; a release tag `vX.Y.Z` is published as `:vX.Y.Z` and as `:latest`. The image runs as fixed non-root user `65532:65532` on Debian 13 distroless with no shell, and includes the built admin dashboard at `/usr/share/dunder/dashboard` (owned by `root:root`, not writable by `65532`).
 
-**Always pin a release version tag (`vX.Y.Z`) or full image digest (`@sha256:...`).** Never run `edge` (unreleased `master` builds) or `latest` (a moving tag) in production: a moving tag can upgrade unexpectedly on recreate and makes rollbacks ambiguous.
+**Always pin a release version tag (`vX.Y.Z`), a commit tag, or a full image digest (`@sha256:...`).** Never run `edge` (unreleased `master` builds) or `latest` (a moving tag) in production: a moving tag can upgrade unexpectedly on recreate and makes rollbacks ambiguous. Until the first release is tagged, the commit tags are the only fixed ones.
 
 ### Passing lnd's files to the container
 
@@ -165,12 +166,18 @@ cp /path/to/lnd/tls.cert ./dunder-config/tls.cert
 (umask 077 && lncli bakemacaroon --save_to=./dunder-config/dunder.macaroon \
   $(grep -Ev '^[[:space:]]*(#|$)' deploy/lnd-macaroon-permissions.txt))
 cp config.example.json ./dunder-config/config.json
-# Edit ./dunder-config/config.json (see section 2)
+# Edit ./dunder-config/config.json (see section 2 and below)
 
-chown 65532:65532 ./dunder-config/config.json ./dunder-config/dunder.macaroon ./dunder-config/tls.cert
-chmod 0400 ./dunder-config/config.json ./dunder-config/dunder.macaroon
-chmod 0444 ./dunder-config/tls.cert
+sudo chown 65532:65532 ./dunder-config/config.json ./dunder-config/dunder.macaroon ./dunder-config/tls.cert
+sudo chmod 0400 ./dunder-config/config.json ./dunder-config/dunder.macaroon
+sudo chmod 0444 ./dunder-config/tls.cert
 ```
+
+In `config.json`, paths are the ones inside the container, the same for both options below:
+
+- `"databasePath": "/var/lib/dunder/dunder.db"`
+- `"lnd.tlsCertPath": "/etc/dunder/tls.cert"` and `"lnd.macaroonPath": "/etc/dunder/dunder.macaroon"`
+- `"dashboard": { "dir": "/usr/share/dunder/dashboard" }`
 
 ### Option A: Docker Compose behind Caddy
 
@@ -180,10 +187,8 @@ chmod 0444 ./dunder-config/tls.cert
 2. Put your domain in `./Caddyfile` (see the Caddy example above).
 3. In `./dunder-config/config.json`, set:
    - `"listenAddr": "0.0.0.0:8080"`
-   - `"databasePath": "/var/lib/dunder/dunder.db"`
-   - `"dashboard": { "dir": "/usr/share/dunder/dashboard" }`
-   - `"limits": { "trustedProxies": ["172.30.0.2"] }` (Caddy's static IP in `deploy/compose.yaml`)
-   - `"lnd.grpcAddress"`: `"host.docker.internal:10009"` if `lnd` runs on the host and listens on the Docker bridge IP, or `"<lnd-service>:10009"` if you attach `dunder` to `lnd`'s Docker network.
+   - `"trustedProxies": ["172.30.0.2"]` under `limits` (Caddy's static IP in `deploy/compose.yaml`)
+   - `"lnd.grpcAddress"`: `"host.docker.internal:10009"` if `lnd` runs on the host, or `"<lnd-service>:10009"` if you attach `dunder` to `lnd`'s Docker network. For `lnd` on the host, `host.docker.internal` is the address of Docker's default bridge (usually `172.17.0.1`): `lnd` must listen there (`rpclisten=172.17.0.1:10009` beside its loopback listener) and its certificate must name the host (`tlsextradomain=host.docker.internal`; see [Configure lnd](#1-configure-lnd)). Keep that port closed to everything but the Docker networks.
 4. Start the stack:
 
 ```sh
@@ -192,11 +197,15 @@ docker compose up -d
 
 ### Option B: `docker run` behind an existing host reverse proxy
 
-If you already run Caddy or nginx on the host and `lnd` listens on the Docker bridge IP (or replace `-p 127.0.0.1:8080:8080` and `--add-host` with `--network host` and `"listenAddr": "127.0.0.1:8080"` to reach host `127.0.0.1:10009` directly without changing `lnd`'s TLS SANs):
+Use this when Caddy or nginx already runs on the host. Create the data volume once:
 
 ```sh
 docker volume create dunder-data
+```
 
+**With the host's network (simplest when `lnd` runs on the same host).** The container shares the host's network, so Dunder reaches `lnd` at `127.0.0.1:10009` with `lnd`'s default certificate and listens on the host's loopback address. Nothing in `lnd.conf` changes. In `config.json` set `"listenAddr": "127.0.0.1:8080"`, `"lnd.grpcAddress": "127.0.0.1:10009"` and `"trustedProxies": ["127.0.0.1"]`. The file system, user and capability restrictions below still apply; the network is not isolated, so Dunder could connect to any service on the host's loopback address.
+
+```sh
 docker run -d \
   --name dunder \
   --restart unless-stopped \
@@ -205,14 +214,27 @@ docker run -d \
   --security-opt no-new-privileges:true \
   --tmpfs /tmp:noexec,nosuid,size=16m \
   --stop-timeout 15 \
-  -p 127.0.0.1:8080:8080 \
-  --add-host host.docker.internal:host-gateway \
+  --network host \
   -v dunder-data:/var/lib/dunder \
   -v "$PWD/dunder-config/config.json:/etc/dunder/config.json:ro" \
   -v "$PWD/dunder-config/tls.cert:/etc/dunder/tls.cert:ro" \
   -v "$PWD/dunder-config/dunder.macaroon:/etc/dunder/dunder.macaroon:ro" \
-  ghcr.io/<owner>/<repository>:vX.Y.Z
+  ghcr.io/smolcars/dunder:vX.Y.Z
 ```
+
+**With Docker's bridge network.** Replace `--network host` with these two lines:
+
+```sh
+  -p 127.0.0.1:8080:8080 \
+  --add-host host.docker.internal:host-gateway \
+```
+
+and in `config.json` set `"listenAddr": "0.0.0.0:8080"`, `"lnd.grpcAddress": "host.docker.internal:10009"` and `"trustedProxies": ["172.17.0.1"]`. Two things differ from what you might expect:
+
+- **The trusted proxy is Docker's bridge address, not `127.0.0.1`.** Docker passes connections made to the host's `127.0.0.1:8080` into the container, where they arrive from the bridge's gateway address. That is `172.17.0.1` on a default installation; `docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'` prints yours. With `["127.0.0.1"]` here, every `/admin/api/` request is refused with `403 HTTPS_REQUIRED` and all wallets share one rate limit.
+- **`lnd` must be reachable from the bridge.** `lnd` listens on that same address (`rpclisten=172.17.0.1:10009` beside its loopback listener) and its certificate names the host (`tlsextradomain=host.docker.internal`; see [Configure lnd](#1-configure-lnd)). Keep that port closed to everything but the Docker networks.
+
+Always publish the port as `127.0.0.1:8080:8080`. A bare `-p 8080:8080` opens Dunder's port on every interface of the host, and Docker's own firewall rules take effect before the host's.
 
 What each mount does:
 
@@ -249,7 +271,7 @@ docker compose logs -f dunder
 **Upgrading:**
 
 1. Back up the database (see [The database](#6-the-database)).
-2. Pull the new pinned release tag or digest (`docker pull ghcr.io/<owner>/<repository>:vX.Y.Z`).
+2. Pull the new pinned release tag or digest (`docker pull ghcr.io/smolcars/dunder:vX.Y.Z`).
 3. Update the tag in `deploy/compose.yaml` (or your `docker run` command) and recreate the container (`docker compose up -d`, or `docker stop dunder && docker rm dunder` followed by `docker run ...` using the same `dunder-data` volume).
 4. Check `docker logs dunder` to confirm clean startup.
 

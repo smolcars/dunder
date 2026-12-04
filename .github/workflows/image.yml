@@ -7,7 +7,8 @@ on:
     tags:
       - "v*"
     # Path filters apply to branch pushes (`master`); GitHub ignores them for tag pushes,
-    # so pushing a `v*` tag always publishes the release image.
+    # so pushing a `v*` tag always runs. Only `vX.Y.Z` and `vX.Y.Z-<pre-release>` are
+    # published; any other `v*` tag fails the job without pushing.
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -19,13 +20,22 @@ on:
       - ".dockerignore"
       - ".github/workflows/image.yml"
   pull_request:
+    # The Dockerfile repeats the Rust and Bun versions and fails the build when they differ
+    # from these two files, so a change to either is checked here before it reaches `master`.
     paths:
       - "Dockerfile"
       - ".dockerignore"
       - ".github/workflows/image.yml"
+      - "rust-toolchain.toml"
+      - "dashboard/.bun-version"
 
 permissions:
   contents: read
+
+env:
+  # BuildKit runs the build, and in the publish job it runs beside the registry login, so it
+  # is pinned by digest like the base images in the Dockerfile. Update the tag and digest together.
+  BUILDKIT_IMAGE: "moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c"
 
 concurrency:
   group: image-${{ startsWith(github.ref, 'refs/tags/') && 'release-tag' || github.ref }}
@@ -45,7 +55,8 @@ jobs:
       - name: Set up buildx builder
         run: |
           set -euo pipefail
-          docker buildx create --name dunder-builder --driver docker-container --use
+          docker buildx create --name dunder-builder --driver docker-container \
+            --driver-opt "image=${BUILDKIT_IMAGE}" --use
           docker buildx inspect --bootstrap
 
       - name: Build linux/amd64 image
@@ -88,8 +99,12 @@ jobs:
           if [[ "$GITHUB_REF" == "refs/heads/master" ]]; then
             tags+=("${image}:${GITHUB_SHA}" "${image}:edge")
             write_cache="true"
-          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+          elif [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # A release: `vX.Y.Z` and `latest`.
             tags+=("${image}:${GITHUB_REF_NAME}" "${image}:latest")
+          elif [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.]+$ ]]; then
+            # A pre-release such as `v1.2.0-rc1`: published under its own tag only, never `latest`.
+            tags+=("${image}:${GITHUB_REF_NAME}")
           else
             echo "::error::unexpected ref for publish job: ${GITHUB_REF}"
             exit 1
@@ -105,7 +120,8 @@ jobs:
       - name: Set up buildx builder
         run: |
           set -euo pipefail
-          docker buildx create --name dunder-builder --driver docker-container --use
+          docker buildx create --name dunder-builder --driver docker-container \
+            --driver-opt "image=${BUILDKIT_IMAGE}" --use
           docker buildx inspect --bootstrap
 
       - name: Log in to GitHub Container Registry
@@ -133,7 +149,7 @@ jobs:
           if [[ "$WRITE_CACHE" == "true" ]]; then
             args+=(--cache-to "type=registry,ref=${IMAGE}:buildcache,mode=max")
           fi
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             args+=(--label "org.opencontainers.image.version=${GITHUB_REF_NAME}")
           fi
           while IFS= read -r tag; do

@@ -6,7 +6,7 @@
   "lnd": {
     "grpcAddress": "127.0.0.1:10009",
     "tlsCertPath": "/path/to/tls.cert",
-    "macaroonPath": "/path/to/admin.macaroon",
+    "macaroonPath": "/path/to/dunder.macaroon",
     "callTimeoutSecs": 30,
     "publicNodeAddress": "127.0.0.1:9735"
   },

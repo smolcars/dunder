@@ -2,7 +2,7 @@
 #
 # Before starting:
 # 1. Replace the `dunder` image tag below with a released version tag or digest
-#    (e.g. `ghcr.io/<owner>/dunder:v0.1.0` or `...@sha256:...`). Do not use
+#    (e.g. `ghcr.io/smolcars/dunder:v0.1.0` or `...@sha256:...`). Do not use
 #    `edge` or `latest` in production.
 # 2. Place your config, lnd TLS certificate, and restricted macaroon in ./dunder-config/
 #    with ownership/permissions readable by UID 65532 (see docs/deployment.md).
@@ -18,7 +18,7 @@
 
 services:
   dunder:
-    image: ghcr.io/REPLACE_WITH_OWNER/dunder:REPLACE_WITH_VERSION_TAG
+    image: ghcr.io/smolcars/dunder:REPLACE_WITH_VERSION_TAG
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -43,7 +43,8 @@ services:
         ipv4_address: 172.30.0.3
 
   caddy:
-    image: caddy:2.10-alpine
+    # Use the current Caddy release.
+    image: caddy:2.11.9-alpine
     restart: unless-stopped
     depends_on:
       - dunder

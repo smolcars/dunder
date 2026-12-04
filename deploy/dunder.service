@@ -1,6 +1,6 @@
 [Unit]
 Description=Dunder Lightning Service Provider
-Documentation=https://github.com/niteshbalusu11/dunder
+Documentation=https://github.com/smolcars/dunder/blob/master/docs/deployment.md
 After=network-online.target
 Wants=network-online.target
 
