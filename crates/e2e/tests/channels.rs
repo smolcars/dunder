@@ -22,7 +22,8 @@ use lnd_grpc_rust::lnrpc::htlc_attempt::HtlcStatus;
 use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
 use lnd_grpc_rust::lnrpc::{
     Channel, CommitmentType, DisconnectPeerRequest, Hop, Invoice, ListChannelsRequest,
-    ListPeersRequest, MppRecord, PendingChannelsRequest, Route, WalletBalanceRequest,
+    ListPeersRequest, MppRecord, OpenChannelRequest, PendingChannelsRequest, Route,
+    WalletBalanceRequest,
 };
 use lnd_grpc_rust::routerrpc::{SendPaymentRequest, SendToRouteRequest};
 use reqwest::Client;
@@ -1381,12 +1382,12 @@ async fn count_admin_actions(app: &AppHandle) -> DynResult<i64> {
 ///   `unexplained`; after the admin acknowledges it, the worker releases the attempt by its
 ///   own rules and opens exactly one channel for the request on a new attempt.
 /// - Bad cases (each writes nothing): acknowledging without a session (401), marking opened
-///   with a baseline channel (409), acknowledging a Dunder-opened channel matching the
-///   attempt's capacity (409), and `cancel-settling` when lnd still has the invoice (409).
+///   with a baseline channel (409), acknowledging a channel that carries the attempt's memo
+///   (409), and `cancel-settling` when lnd still has the invoice (409).
 /// - Good cases (mark opened & cancel-settling): marking a sent-then-cancelled attempt
-///   opened with a Dunder-opened channel of matching capacity and no memo moves attempt and
-///   request to `opened` and the worker opens nothing more; `cancel-settling` cancels a
-///   `settling` request whose payment hash lnd does not have.
+///   opened with its late channel (the one carrying its memo) moves attempt and request to
+///   `opened` and the worker opens nothing more; `cancel-settling` cancels a `settling`
+///   request whose payment hash lnd does not have.
 async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynResult<()> {
     let started = Instant::now();
     let base_url = format!("http://{}", app.listen_addr());
@@ -1664,56 +1665,39 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
     assert_eq!(opened_for_req6[0].memo, attempt_memo(&opened_attempt_id));
     w4_acceptor.stop().await;
 
-    // --- Part B: bad case (acknowledge Dunder-opened channel matching attempt capacity)
-    //             + good case (mark sent-then-cancelled attempt opened) ---
-    // Pause channel opening briefly so the worker does not start a new attempt for our
-    // synthetic settled request before we test mark-opened.
-    let pause_resp = ctx
-        .http
-        .post(format!("{base_url}/admin/api/channel-opening"))
-        .header("x-forwarded-proto", "https")
-        .header("origin", origin)
-        .header("cookie", &cookie)
-        .json(&json!({ "paused": true, "note": "m6c mark-opened setup" }))
-        .send()
-        .await?;
-    assert_eq!(pause_resp.status(), 200);
-
+    // --- Part B: the channel of a released attempt turns up late ---
+    // An attempt was sent, its result stayed unknown, and the worker released it. Then its
+    // channel appears after all, carrying the attempt's memo. Acknowledging that channel as
+    // unrelated must be refused (it would let the request be paid a second time); marking
+    // the attempt opened with it closes the payout.
+    let synth_attempt_id = "c0ffeec0ffeec0ffeec0ffeec0ffee01".to_string();
     let w1_before = list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet1_pub).await?;
     let w1_baseline_cps: Vec<String> = w1_before.iter().map(|c| c.channel_point.clone()).collect();
     let w1_baseline_json = serde_json::to_string(&w1_baseline_cps)?;
 
-    // Dunder opens a 100k sat channel directly to wallet1 with NO memo (not recorded on any attempt).
-    ctx.cluster
-        .open_channel_with_amount("dunder", "wallet1", 100_000)
-        .await?;
-    let w1_after =
-        wait_for_channel_count(&mut ctx.dunder_lnd, &ctx.wallet1_pub, w1_before.len() + 1).await?;
-    let dunder_nomemo_cp = w1_after
-        .iter()
-        .find(|c| !w1_baseline_cps.contains(&c.channel_point))
-        .ok_or("missing dunder-opened no-memo channel to wallet1")?;
-    assert!(dunder_nomemo_cp.initiator);
-    assert_eq!(dunder_nomemo_cp.capacity, 100_000);
-    assert!(dunder_nomemo_cp.memo.is_empty());
-    let dunder_nomemo_cp = dunder_nomemo_cp.channel_point.clone();
+    // Dunder's lnd opens a 100k sat channel to wallet1 carrying the attempt's memo, as the
+    // worker's own open call does. It is left unconfirmed: lnd lists it as pending-open
+    // with its memo, which is all the checks need.
+    ctx.cluster.connect_peer("dunder", "wallet1").await?;
+    let late_cp = ctx
+        .dunder_lnd
+        .lightning()
+        .open_channel_sync(OpenChannelRequest {
+            node_pubkey: dunder::hex::decode(&ctx.wallet1_pub)?,
+            local_funding_amount: 100_000,
+            private: true,
+            memo: attempt_memo(&synth_attempt_id),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let late_cp = dunder::channels::parse_channel_point(&late_cp)
+        .ok_or("lnd returned no channel point for the late channel")?;
+    assert!(!w1_baseline_cps.contains(&late_cp));
 
     // Create a settled purchase request (capacity 100k) and a sent-then-cancelled attempt
-    // through the states the triggers allow. Reserving an attempt is refused while paused,
-    // so resume first; the attempt is cancelled with `updated_at = now`, and the backoff
-    // that follows keeps the worker from starting a new attempt before the admin acts.
-    let resume_for_seed = ctx
-        .http
-        .post(format!("{base_url}/admin/api/channel-opening"))
-        .header("x-forwarded-proto", "https")
-        .header("origin", origin)
-        .header("cookie", &cookie)
-        .json(&json!({ "paused": false, "note": "seed synthetic attempt" }))
-        .send()
-        .await?;
-    assert_eq!(resume_for_seed.status(), 200);
-
-    let synth_attempt_id = "c0ffeec0ffeec0ffeec0ffeec0ffee01".to_string();
+    // through the states the triggers allow, with the baseline taken before the channel
+    // existed. The channel's memo makes the worker hold the request (guard 4).
     let synth_req_id: i64 = {
         let pk = ctx.wallet1_pub.clone();
         let baseline_open = w1_baseline_json.clone();
@@ -1807,7 +1791,6 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
                     Some("synthetic rejected"),
                     now,
                 )?);
-                // Cancelling with `updated_at = now` triggers 4s backoff on wallet1.
                 assert!(dunder::db::cancel_open_attempt(
                     conn,
                     &aid,
@@ -1820,10 +1803,10 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
             .await?
     };
 
-    // Bad case 3: acknowledging a channel Dunder opened with the attempt's capacity is refused (409)
+    // Bad case 3: acknowledging the channel that carries the attempt's memo is refused (409)
     // and writes nothing.
     let actions_before_bad_ack = count_admin_actions(app).await?;
-    let bad_ack_dunder = ctx
+    let bad_ack_own = ctx
         .http
         .post(format!(
             "{base_url}/admin/api/open-attempts/{synth_attempt_id}/acknowledge-channel"
@@ -1832,18 +1815,18 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         .header("origin", origin)
         .header("cookie", &cookie)
         .json(&json!({
-            "channelPoint": dunder_nomemo_cp,
-            "note": "trying to ack dunder's own matching channel"
+            "channelPoint": late_cp,
+            "note": "trying to acknowledge the attempt's own channel"
         }))
         .send()
         .await?;
-    assert_eq!(bad_ack_dunder.status(), 409);
-    let bad_ack_dunder_json: Value = bad_ack_dunder.json().await?;
-    assert_eq!(bad_ack_dunder_json["code"], "CHANNEL_MATCHES_ATTEMPT");
+    assert_eq!(bad_ack_own.status(), 409);
+    let bad_ack_own_json: Value = bad_ack_own.json().await?;
+    assert_eq!(bad_ack_own_json["code"], "CHANNEL_CARRIES_ATTEMPT_MEMO");
     assert_eq!(count_admin_actions(app).await?, actions_before_bad_ack);
 
-    // Good case (mark opened): admin marks the sent-then-cancelled attempt opened with the
-    // Dunder-opened 100k no-memo channel; request moves to `opened` and worker opens nothing more.
+    // Good case (mark opened): the admin marks the released attempt opened with its late
+    // channel; attempt and request move to `opened`.
     let mark_resp = ctx
         .http
         .post(format!(
@@ -1853,8 +1836,8 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         .header("origin", origin)
         .header("cookie", &cookie)
         .json(&json!({
-            "channelPoint": dunder_nomemo_cp,
-            "note": "matched dunder-opened 100k channel with no memo"
+            "channelPoint": late_cp,
+            "note": "the released attempt's channel turned up"
         }))
         .send()
         .await?;
@@ -1862,13 +1845,13 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
     let mark_json: Value = mark_resp.json().await?;
     assert_eq!(mark_json["status"], "OK");
     assert_eq!(mark_json["openAttempt"]["state"], "opened");
-    assert_eq!(mark_json["openAttempt"]["channelPoint"], dunder_nomemo_cp);
+    assert_eq!(mark_json["openAttempt"]["channelPoint"], late_cp);
     assert_eq!(mark_json["request"]["id"], synth_req_id);
     assert_eq!(mark_json["request"]["state"], "opened");
-    assert_eq!(mark_json["request"]["channelPoint"], dunder_nomemo_cp);
+    assert_eq!(mark_json["request"]["channelPoint"], late_cp);
     assert_eq!(mark_json["action"]["action"], "mark_attempt_opened");
     assert_eq!(mark_json["action"]["attemptId"], synth_attempt_id);
-    assert_eq!(mark_json["action"]["channelPoint"], dunder_nomemo_cp);
+    assert_eq!(mark_json["action"]["channelPoint"], late_cp);
 
     // Wait several worker poll intervals to confirm the worker opens nothing more for it.
     // The attempt is `opened` now, so it no longer counts towards wallet1's backoff: only
@@ -1885,8 +1868,21 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet1_pub)
             .await?
             .len(),
-        w1_after.len()
+        w1_before.len()
     );
+    let w1_pending: Vec<String> = ctx
+        .dunder_lnd
+        .lightning()
+        .pending_channels(PendingChannelsRequest::default())
+        .await?
+        .into_inner()
+        .pending_open_channels
+        .into_iter()
+        .filter_map(|p| p.channel)
+        .filter(|c| c.remote_node_pub == ctx.wallet1_pub)
+        .map(|c| c.channel_point)
+        .collect();
+    assert_eq!(w1_pending, vec![late_cp.clone()]);
 
     // --- Part C: cancel-settling bad case (lnd still has invoice) and good case (not found) ---
     // Create and pay a small regular invoice on dunder_lnd (1,000 sat) while storing a

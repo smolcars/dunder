@@ -3533,6 +3533,17 @@ async fn handle_mark_attempt_opened(
                     None,
                 )
             }
+            MarkOpenedCheckError::ChannelLacksAttemptMemo => {
+                let reason = format!(
+                    "Channel {channel_point} is open or pending and does not carry this attempt's memo, so this attempt did not open it."
+                );
+                error_response(
+                    StatusCode::CONFLICT,
+                    "CHANNEL_LACKS_ATTEMPT_MEMO",
+                    &reason,
+                    None,
+                )
+            }
             MarkOpenedCheckError::ChannelCarriesOtherAttemptMemo { other_attempt_id } => {
                 let reason = format!(
                     "Channel {channel_point} carries the memo of a different open attempt ({other_attempt_id})."

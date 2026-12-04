@@ -819,19 +819,25 @@ pub fn judge_observed_channel(
     ChannelJudgement::Unexplained
 }
 
-/// Returns true when a channel looks like it could have been opened by this attempt:
-/// lnd reports that Dunder opened it (or cannot say who opened it), its capacity equals the
-/// attempt's `capacity_sat`, and it is not stored as the channel point of another attempt.
+/// Returns true when lnd's own attributes of a channel leave open that this attempt opened
+/// it, so that acknowledging it as unrelated could pay a request twice.
 ///
-/// Acknowledging such a channel as unrelated could pay a request twice, so it is refused.
+/// Dunder puts the attempt's memo on every payout open, and lnd reports the memo of open and
+/// pending-open channels, so for those the memo decides and this returns false (the caller
+/// has already refused a channel carrying this attempt's memo). A channel carrying the memo
+/// of another attempt was made by that attempt's open call, in any list. What is left are
+/// closing and closed channels without an attempt memo (lnd does not report the memo of a
+/// closed channel): such a channel looks like the attempt's when lnd does not say the wallet
+/// opened it and its capacity equals the attempt's `capacity_sat`.
 pub fn looks_like_attempt_channel(
     channel: &ObservedChannel,
+    carries_other_attempt_memo: bool,
     attempt_capacity_sat: i64,
-    is_stored_on_other_attempt: bool,
 ) -> bool {
-    channel.initiator != ChannelInitiator::Remote
+    !channel.list.is_open_side()
+        && !carries_other_attempt_memo
+        && channel.initiator != ChannelInitiator::Remote
         && channel.capacity_sat == attempt_capacity_sat
-        && !is_stored_on_other_attempt
 }
 
 /// Why an admin acknowledgement of `channel_point` is refused against lnd's channel snapshot.
@@ -851,9 +857,9 @@ pub enum AcknowledgeChannelCheckError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidatedAcknowledgeChannel {
     pub observed_list: ObservedChannelList,
-    /// True when lnd attributes alone (initiator != wallet and capacity == attempt capacity)
-    /// match the attempt, meaning the write transaction must also confirm the channel point
-    /// is stored on another attempt.
+    /// True when lnd's attributes leave open that the attempt opened the channel
+    /// ([`looks_like_attempt_channel`]), meaning the write transaction must also confirm the
+    /// channel point is stored on another attempt.
     pub matches_lnd_attrs: bool,
 }
 
@@ -902,7 +908,19 @@ pub fn validate_acknowledge_channel_on_snapshot(
         return Err(AcknowledgeChannelCheckError::ChannelInBaseline);
     }
 
-    if looks_like_attempt_channel(channel, attempt.capacity_sat, is_stored_on_other_attempt) {
+    let carries_other_attempt_memo = snapshot
+        .open_channels
+        .iter()
+        .chain(snapshot.closed_channels.iter())
+        .any(|obs| {
+            obs.channel_point.as_deref() == Some(channel_point)
+                && parse_attempt_memo(obs.memo.as_deref())
+                    .is_some_and(|id| id != attempt.id.as_str())
+        });
+    let matches_lnd_attrs =
+        looks_like_attempt_channel(channel, carries_other_attempt_memo, attempt.capacity_sat);
+    // A channel recorded as the channel of another attempt is that attempt's.
+    if matches_lnd_attrs && !is_stored_on_other_attempt {
         return Err(AcknowledgeChannelCheckError::LooksLikeAttemptChannel {
             initiator: channel.initiator,
             capacity_sat: channel.capacity_sat,
@@ -911,8 +929,7 @@ pub fn validate_acknowledge_channel_on_snapshot(
 
     Ok(ValidatedAcknowledgeChannel {
         observed_list: channel.list,
-        matches_lnd_attrs: channel.initiator != ChannelInitiator::Remote
-            && channel.capacity_sat == attempt.capacity_sat,
+        matches_lnd_attrs,
     })
 }
 
@@ -927,6 +944,9 @@ pub enum MarkOpenedCheckError {
         attempt_capacity_sat: i64,
     },
     OpenedByWallet,
+    /// The channel is open or pending-open, where lnd reports memos, and does not carry this
+    /// attempt's memo: Dunder did not open it for this attempt.
+    ChannelLacksAttemptMemo,
     AttemptMemoOnDifferentChannel {
         other_channel_point: Option<String>,
     },
@@ -990,6 +1010,21 @@ pub fn validate_mark_opened_on_snapshot(
                 other_attempt_id: other_id.to_string(),
             });
         }
+    }
+
+    // Dunder puts the attempt's memo on every payout open and lnd reports the memo of open
+    // and pending-open channels: one without this attempt's memo was not opened by it. Only
+    // a closing or closed channel can be the attempt's without showing the memo.
+    let carries_this_memo = snapshot
+        .open_channels
+        .iter()
+        .chain(snapshot.closed_channels.iter())
+        .any(|obs| {
+            obs.channel_point.as_deref() == Some(channel_point)
+                && parse_attempt_memo(obs.memo.as_deref()) == Some(attempt.id.as_str())
+        });
+    if channel.list.is_open_side() && !carries_this_memo {
+        return Err(MarkOpenedCheckError::ChannelLacksAttemptMemo);
     }
 
     if channel.capacity_sat != attempt.capacity_sat {
@@ -3271,46 +3306,65 @@ mod tests {
             ChannelJudgement::Unexplained
         );
 
-        // "Looks like the attempt's own channel" rule: all three parts required.
+        // "Looks like the attempt's own channel": only where lnd shows no memo to decide by.
         let cap = 1_010_000;
-        let dunder_same_cap = obs(
+        let closed = |initiator, capacity_sat| {
+            obs(
+                Some("c:0"),
+                None,
+                ObservedChannelList::Closed,
+                capacity_sat,
+                initiator,
+            )
+        };
+        assert!(looks_like_attempt_channel(
+            &closed(ChannelInitiator::Local, cap),
+            false,
+            cap
+        ));
+        assert!(looks_like_attempt_channel(
+            &closed(ChannelInitiator::Unknown, cap),
+            false,
+            cap
+        ));
+        assert!(!looks_like_attempt_channel(
+            &closed(ChannelInitiator::Remote, cap),
+            false,
+            cap
+        ));
+        assert!(!looks_like_attempt_channel(
+            &closed(ChannelInitiator::Local, cap + 1),
+            false,
+            cap
+        ));
+        // Another attempt's memo proves which open call made the channel.
+        assert!(!looks_like_attempt_channel(
+            &closed(ChannelInitiator::Local, cap),
+            true,
+            cap
+        ));
+        // lnd reports the memo of an open or pending-open channel, so the memo decides.
+        for list in [ObservedChannelList::Open, ObservedChannelList::PendingOpen] {
+            assert!(!looks_like_attempt_channel(
+                &obs(
+                    Some("c:0"),
+                    Some(String::new()),
+                    list,
+                    cap,
+                    ChannelInitiator::Local
+                ),
+                false,
+                cap
+            ));
+        }
+        let closing = obs(
             Some("c:0"),
-            None,
-            ObservedChannelList::Open,
+            Some(String::new()),
+            ObservedChannelList::Closing,
             cap,
             ChannelInitiator::Local,
         );
-        let unknown_same_cap = obs(
-            Some("c:0"),
-            None,
-            ObservedChannelList::Closed,
-            cap,
-            ChannelInitiator::Unknown,
-        );
-        let wallet_same_cap = obs(
-            Some("c:0"),
-            None,
-            ObservedChannelList::Open,
-            cap,
-            ChannelInitiator::Remote,
-        );
-        let dunder_diff_cap = obs(
-            Some("c:0"),
-            None,
-            ObservedChannelList::Open,
-            cap + 1,
-            ChannelInitiator::Local,
-        );
-
-        // Part 1: Local or Unknown initiator triggers; Remote (wallet) does not.
-        assert!(looks_like_attempt_channel(&dunder_same_cap, cap, false));
-        assert!(looks_like_attempt_channel(&unknown_same_cap, cap, false));
-        assert!(!looks_like_attempt_channel(&wallet_same_cap, cap, false));
-        // Part 2: capacity must match exactly.
-        assert!(!looks_like_attempt_channel(&dunder_diff_cap, cap, false));
-        // Part 3: stored on another attempt clears the match.
-        assert!(!looks_like_attempt_channel(&dunder_same_cap, cap, true));
-        assert!(!looks_like_attempt_channel(&unknown_same_cap, cap, true));
+        assert!(looks_like_attempt_channel(&closing, false, cap));
 
         // Channel point format validation.
         let valid_txid = "a".repeat(64);
@@ -3322,6 +3376,248 @@ mod tests {
         assert!(!is_valid_channel_point(&format!("{}:0", "A".repeat(64))));
         assert!(!is_valid_channel_point(&format!("{}:0", "a".repeat(63))));
         assert!(!is_valid_channel_point(&format!("{valid_txid}:-1")));
+    }
+
+    /// A snapshot of one wallet's channels: the baseline channels of `sample_attempt` plus
+    /// `extra`, sorted into the two lists the way `peer_channels_snapshot` does.
+    fn snapshot_with(extra: Vec<ObservedChannel>) -> PeerChannelsSnapshot {
+        let mut snapshot = clean_snapshot();
+        for ch in extra {
+            if ch.list.is_open_side() {
+                snapshot.open_channels.push(ch);
+            } else {
+                snapshot.closed_channels.push(ch);
+            }
+        }
+        snapshot
+    }
+
+    const OTHER_ATTEMPT_ID: &str = "fedcba9876543210fedcba9876543210";
+    const CAP: i64 = 1_010_000;
+
+    #[test]
+    fn acknowledging_a_channel_is_refused_whenever_the_attempt_could_have_opened_it() {
+        use AcknowledgeChannelCheckError as E;
+        use ChannelInitiator::{Local, Remote, Unknown};
+        use ObservedChannelList::{Closed, Closing, Open, PendingOpen};
+
+        let attempt = sample_attempt(OpenAttemptState::Unknown, Some(FailureKind::Ambiguous));
+        let own_memo = Some(attempt_memo(ATTEMPT_ID));
+        let other_memo = Some(attempt_memo(OTHER_ATTEMPT_ID));
+        let no_memo = Some(String::new());
+        let check = |extra: Vec<ObservedChannel>, stored_on_other_attempt: bool| {
+            validate_acknowledge_channel_on_snapshot(
+                &attempt,
+                &snapshot_with(extra),
+                "cccc:0",
+                stored_on_other_attempt,
+            )
+            .map(|ok| ok.matches_lnd_attrs)
+        };
+
+        // Not in lnd's lists; already explained by the baselines.
+        assert_eq!(check(vec![], false), Err(E::ChannelNotFoundOnLnd));
+        assert_eq!(
+            validate_acknowledge_channel_on_snapshot(&attempt, &clean_snapshot(), "aaaa:0", false),
+            Err(E::ChannelInBaseline)
+        );
+
+        // The attempt's memo always refuses, also when the channel is listed twice during a
+        // close and only the earlier listing shows the memo.
+        assert_eq!(
+            check(
+                vec![obs(Some("cccc:0"), own_memo.clone(), Open, CAP, Local)],
+                true
+            ),
+            Err(E::ChannelCarriesAttemptMemo)
+        );
+        assert_eq!(
+            check(
+                vec![
+                    obs(Some("cccc:0"), own_memo.clone(), PendingOpen, CAP, Local),
+                    obs(Some("cccc:0"), None, Closed, CAP, Unknown),
+                ],
+                true
+            ),
+            Err(E::ChannelCarriesAttemptMemo)
+        );
+
+        // Open and pending-open: lnd shows the memo, so a channel without the attempt's memo
+        // is not the attempt's, whoever opened it and whatever its size.
+        assert_eq!(
+            check(
+                vec![obs(Some("cccc:0"), no_memo.clone(), Open, 50_000, Remote)],
+                false
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            check(
+                vec![obs(
+                    Some("cccc:0"),
+                    no_memo.clone(),
+                    PendingOpen,
+                    CAP,
+                    Local
+                )],
+                false
+            ),
+            Ok(false)
+        );
+
+        // A channel made by another attempt's open call (its memo says so) is not this
+        // attempt's, in any list: a late channel of a released attempt must not leave the
+        // attempt that replaced it without a way forward.
+        for list in [Open, Closing] {
+            assert_eq!(
+                check(
+                    vec![obs(Some("cccc:0"), other_memo.clone(), list, CAP, Local)],
+                    false
+                ),
+                Ok(false)
+            );
+        }
+
+        // Closed (no memo from lnd) or closing without an attempt memo: refused when lnd does
+        // not say the wallet opened it and the capacity is the attempt's ...
+        for (list, memo, initiator) in [
+            (Closed, None, Local),
+            (Closed, None, Unknown),
+            (Closing, no_memo.clone(), Local),
+        ] {
+            assert_eq!(
+                check(
+                    vec![obs(Some("cccc:0"), memo.clone(), list, CAP, initiator)],
+                    false
+                ),
+                Err(E::LooksLikeAttemptChannel {
+                    initiator,
+                    capacity_sat: CAP
+                })
+            );
+            // ... unless it is recorded as the channel of another attempt, which the write
+            // transaction must then confirm.
+            assert_eq!(
+                check(vec![obs(Some("cccc:0"), memo, list, CAP, initiator)], true),
+                Ok(true)
+            );
+        }
+        assert_eq!(
+            check(vec![obs(Some("cccc:0"), None, Closed, CAP, Remote)], false),
+            Ok(false)
+        );
+        assert_eq!(
+            check(
+                vec![obs(Some("cccc:0"), None, Closed, CAP + 1, Local)],
+                false
+            ),
+            Ok(false)
+        );
+
+        // Without readable baselines nothing can be judged.
+        let mut corrupt = attempt.clone();
+        corrupt.baseline_open_channel_points = "not-json".to_string();
+        assert_eq!(
+            validate_acknowledge_channel_on_snapshot(
+                &corrupt,
+                &snapshot_with(vec![obs(Some("cccc:0"), None, Closed, 1, Remote)]),
+                "cccc:0",
+                false
+            ),
+            Err(E::CorruptBaseline)
+        );
+    }
+
+    #[test]
+    fn marking_opened_accepts_only_a_channel_the_attempt_can_have_opened() {
+        use ChannelInitiator::{Local, Remote, Unknown};
+        use MarkOpenedCheckError as E;
+        use ObservedChannelList::{Closed, Closing, Open, PendingOpen};
+
+        let attempt = sample_attempt(OpenAttemptState::Unknown, Some(FailureKind::Ambiguous));
+        let own_memo = Some(attempt_memo(ATTEMPT_ID));
+        let other_memo = Some(attempt_memo(OTHER_ATTEMPT_ID));
+        let no_memo = Some(String::new());
+        let check = |extra: Vec<ObservedChannel>| {
+            validate_mark_opened_on_snapshot(&attempt, &snapshot_with(extra), "cccc:0")
+        };
+
+        assert_eq!(check(vec![]), Err(E::ChannelNotFoundOnLnd));
+        for baseline_point in ["aaaa:0", "bbbb:1"] {
+            assert_eq!(
+                validate_mark_opened_on_snapshot(&attempt, &clean_snapshot(), baseline_point),
+                Err(E::ChannelInBaseline)
+            );
+        }
+
+        // The channel carrying the attempt's memo is the attempt's, in any list.
+        for list in [Open, PendingOpen, Closing] {
+            assert_eq!(
+                check(vec![obs(
+                    Some("cccc:0"),
+                    own_memo.clone(),
+                    list,
+                    CAP,
+                    Local
+                )]),
+                Ok(())
+            );
+        }
+        // Listed twice during a close: the memo of the earlier listing still counts.
+        assert_eq!(
+            check(vec![
+                obs(Some("cccc:0"), own_memo.clone(), PendingOpen, CAP, Local),
+                obs(Some("cccc:0"), None, Closed, CAP, Unknown),
+            ]),
+            Ok(())
+        );
+
+        // An open or pending-open channel without the attempt's memo was not opened by it,
+        // even when Dunder opened it with the attempt's capacity (an operator's own open).
+        for list in [Open, PendingOpen] {
+            assert_eq!(
+                check(vec![obs(Some("cccc:0"), no_memo.clone(), list, CAP, Local)]),
+                Err(E::ChannelLacksAttemptMemo)
+            );
+        }
+
+        // If the attempt's memo is on another channel, only that channel will do.
+        assert_eq!(
+            check(vec![
+                obs(Some("cccc:0"), None, Closed, CAP, Local),
+                obs(Some("dddd:0"), own_memo.clone(), Open, CAP, Local),
+            ]),
+            Err(E::AttemptMemoOnDifferentChannel {
+                other_channel_point: Some("dddd:0".to_string())
+            })
+        );
+        assert_eq!(
+            check(vec![obs(Some("cccc:0"), other_memo, Closing, CAP, Local)]),
+            Err(E::ChannelCarriesOtherAttemptMemo {
+                other_attempt_id: OTHER_ATTEMPT_ID.to_string()
+            })
+        );
+
+        // A closed channel shows no memo: capacity and who opened it are what is left.
+        assert_eq!(
+            check(vec![obs(Some("cccc:0"), None, Closed, CAP, Local)]),
+            Ok(())
+        );
+        assert_eq!(
+            check(vec![obs(Some("cccc:0"), None, Closed, CAP, Unknown)]),
+            Ok(())
+        );
+        assert_eq!(
+            check(vec![obs(Some("cccc:0"), None, Closed, CAP - 1, Local)]),
+            Err(E::CapacityMismatch {
+                channel_capacity_sat: CAP - 1,
+                attempt_capacity_sat: CAP
+            })
+        );
+        assert_eq!(
+            check(vec![obs(Some("cccc:0"), None, Closed, CAP, Remote)]),
+            Err(E::OpenedByWallet)
+        );
     }
 
     #[test]

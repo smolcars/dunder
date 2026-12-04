@@ -593,13 +593,13 @@ Request body:
 Preconditions (checked against lnd with a 20-second timeout—`503` `LND_UNAVAILABLE` on failure—and re-checked inside the write transaction where the database can):
 
 - The attempt exists (`404` `NOT_FOUND`) and is `unknown`, or `cancelled` and was sent (`failure_kind IS NOT NULL`). Otherwise `409` (`ATTEMPT_STATE_NOT_ALLOWED`).
-- The attempt's request is not already final (`settled` or `review`). Otherwise `409` (`REQUEST_ALREADY_FINAL`).
+- The attempt's request is in `settled` or `review` (not `opened`, `refunded` or `cancelled`). Otherwise `409` (`REQUEST_ALREADY_FINAL`).
 - Acknowledging the same `channelPoint` on the same attempt again is idempotent: returns `200 OK` with `"changed": false`, `"action": null`, and writes nothing.
 - Both stored baselines parse cleanly. Otherwise `409` (`CORRUPT_BASELINE`).
 - The channel is present in lnd's channel lists for the attempt's wallet now. Otherwise `409` (`CHANNEL_NOT_FOUND_ON_LND`).
 - The channel does not carry this attempt's memo. Otherwise `409` (`CHANNEL_CARRIES_ATTEMPT_MEMO`, telling the admin to use `mark-opened`).
 - The channel is not already in the attempt's baselines. Otherwise `409` (`CHANNEL_IN_BASELINE`).
-- The channel does not look like the attempt's own channel: refused with `409` (`CHANNEL_MATCHES_ATTEMPT`) when lnd reports that Dunder opened it (or cannot say who opened it), its capacity equals the attempt's `capacitySat`, and it is not already stored as the `channelPoint` of another open attempt.
+- The channel does not look like the attempt's own channel. Dunder puts the attempt's memo on every channel it opens for a payout, and lnd reports the memo of open and pending-open channels, so for those the memo decides: one without this attempt's memo can be acknowledged. A channel carrying the memo of a different attempt can be acknowledged in any list (that attempt's open call made it). A closing or closed channel without an attempt memo (lnd does not report the memo of a closed channel) is refused with `409` (`CHANNEL_MATCHES_ATTEMPT`) when lnd reports that Dunder opened it (or cannot say who opened it), its capacity equals the attempt's `capacitySat`, and it is not already stored as the `channelPoint` of another open attempt.
 
 Response (`200 OK`):
 
@@ -637,6 +637,7 @@ Preconditions (checked against lnd with a 20-second timeout—`503` `LND_UNAVAIL
 - `channelPoint` has not been acknowledged for this attempt (`409` `CHANNEL_ALREADY_ACKNOWLEDGED`).
 - `channelPoint` is not stored on any other open attempt or request (`409` `CHANNEL_POINT_ALREADY_RECORDED`).
 - The channel is present in lnd's lists for the attempt's wallet now (`409` `CHANNEL_NOT_FOUND_ON_LND`).
+- An open or pending-open channel must carry this attempt's memo (`409` `CHANNEL_LACKS_ATTEMPT_MEMO`): lnd reports the memo of such channels, so one without it was not opened by this attempt, whatever its size and whoever opened it. Only a closing or closed channel can be the attempt's without showing the memo.
 - Its capacity equals the attempt's `capacitySat` (`409` `CHANNEL_CAPACITY_MISMATCH`), and lnd does not report that the wallet opened it (`409` `CHANNEL_OPENED_BY_WALLET`).
 - If any channel with the wallet carries this attempt's memo, `channelPoint` must be that exact channel (`409` `ATTEMPT_MEMO_ON_DIFFERENT_CHANNEL`). If `channelPoint` carries another attempt's memo, it is refused (`409` `CHANNEL_CARRIES_OTHER_ATTEMPT_MEMO`).
 
@@ -669,7 +670,7 @@ Preconditions:
 
 - The request exists (`404` `NOT_FOUND`) and is in `settling` (checked before asking lnd and again inside the write transaction). Otherwise `409` (`REQUEST_NOT_SETTLING`).
 - lnd is asked via `LookupInvoice` within 20 seconds (`503` `LND_UNAVAILABLE` on RPC error or timeout):
-  - lnd answers `NotFound`: allowed.
+  - lnd answers `NotFound`: allowed. This proves that nothing was paid only if Dunder is connected to the lnd node that created the invoice, with that node's own database. Dunder cannot check this: before using the action after lnd was restored or replaced, the admin must make sure of it, because a payment the old node settled would be written off (the wallet's loss, not Dunder's).
   - lnd has the invoice in any state (`open`, `accepted`, `settled`, `cancelled`): `409` (`INVOICE_EXISTS_ON_LND`); nothing is written because the payment worker handles it.
   - lnd has the invoice, but it is too large for Dunder to read: `409` (`INVOICE_TOO_LARGE`); nothing is written (there is no cancel action for oversized `settling` invoices—see `docs/design.md`).
 
@@ -779,9 +780,10 @@ Response (`200 OK`):
 | `409` | `CHANNEL_NOT_FOUND_ON_LND` | `acknowledge-channel` or `mark-opened` named a `channelPoint` not present in lnd's channel lists for the attempt's wallet. |
 | `409` | `CHANNEL_IN_BASELINE` | `acknowledge-channel` or `mark-opened` named a `channelPoint` already present in the attempt's stored baselines. |
 | `409` | `CHANNEL_CARRIES_ATTEMPT_MEMO` | `acknowledge-channel` named a channel carrying this attempt's memo (use `mark-opened` instead). |
-| `409` | `CHANNEL_MATCHES_ATTEMPT` | `acknowledge-channel` refused because lnd reports Dunder (or unknown) opened the channel, its capacity matches the attempt's `capacitySat`, and it is not stored on another attempt. |
+| `409` | `CHANNEL_MATCHES_ATTEMPT` | `acknowledge-channel` refused because the channel is closing or closed without an attempt memo, lnd reports Dunder (or unknown) opened it, its capacity matches the attempt's `capacitySat`, and it is not stored on another attempt. |
 | `409` | `CHANNEL_ALREADY_ACKNOWLEDGED` | `mark-opened` named a `channelPoint` already acknowledged as not belonging to this attempt. |
 | `409` | `CHANNEL_POINT_ALREADY_RECORDED` | `mark-opened` named a `channelPoint` already stored on another open attempt or request. |
+| `409` | `CHANNEL_LACKS_ATTEMPT_MEMO` | `mark-opened` named an open or pending-open channel that does not carry this attempt's memo. |
 | `409` | `CHANNEL_CAPACITY_MISMATCH` | `mark-opened` named a channel whose capacity does not equal the attempt's `capacitySat`. |
 | `409` | `CHANNEL_OPENED_BY_WALLET` | `mark-opened` named a channel that lnd reports was opened by the wallet rather than Dunder. |
 | `409` | `ATTEMPT_MEMO_ON_DIFFERENT_CHANNEL` | `mark-opened` refused because a channel with the wallet carries this attempt's memo, so only that channel may be marked opened. |
