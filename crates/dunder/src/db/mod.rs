@@ -16,13 +16,13 @@ use crate::preimage::Preimage;
 pub use admin::{
     Admin, AdminAction, AdminActionsPage, AdminChannelRequest, AdminOpenAttemptsPage,
     AdminOverview, AdminRequestDetail, AdminRequestHtlc, AdminRequestsPage, AdminSession,
-    AdminWriteOutcome, InsertAdminOutcome, OpenAttemptCursor, RefundRequestOutcome,
+    AdminWriteOutcome, InsertAdminOutcome, OpenAttemptCursor, RefundPrecheck, RefundRequestOutcome,
     RemoveAdminOutcome, ReturnToSettledOutcome, SESSION_ABSOLUTE_TIMEOUT_SECS,
     SESSION_IDLE_TIMEOUT_SECS, SESSION_TOUCH_INTERVAL_SECS, SetChannelOpeningOutcome,
     authenticate_admin_session, create_admin_session, delete_admin_session, get_admin_overview,
     get_admin_request_detail, insert_admin, insert_admin_in_tx, is_admin,
     is_channel_opening_paused, list_admin_actions, list_admin_open_attempts, list_admin_requests,
-    list_admins, refund_request_in_tx, remove_admin, remove_admin_in_tx,
+    list_admins, load_refund_precheck, refund_request_in_tx, remove_admin, remove_admin_in_tx,
     return_request_to_settled_in_tx, set_channel_opening_paused_in_tx, with_authenticated_admin_tx,
 };
 pub use migrations::LATEST_SCHEMA_VERSION;
@@ -635,6 +635,15 @@ impl Db {
     }
 
     /// Reads the persisted runtime channel-opening pause flag (`runtime_setting`).
+    /// Reads the wallet and the open attempts of a request before a refund is recorded.
+    pub async fn load_refund_precheck(
+        &self,
+        request_id: i64,
+    ) -> Result<Option<RefundPrecheck>, DbError> {
+        self.call(move |conn| load_refund_precheck(conn, request_id))
+            .await
+    }
+
     pub async fn is_channel_opening_paused(&self) -> Result<bool, DbError> {
         self.call(|conn| is_channel_opening_paused(conn)).await
     }

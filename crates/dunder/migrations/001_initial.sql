@@ -413,7 +413,6 @@ CREATE TABLE admin_action (
     )
 ) STRICT;
 
-CREATE INDEX idx_admin_action_created_at ON admin_action(created_at DESC, id DESC);
 CREATE INDEX idx_admin_action_request_id ON admin_action(request_id, id DESC);
 
 CREATE TRIGGER trg_admin_action_no_update

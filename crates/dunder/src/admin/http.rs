@@ -14,6 +14,7 @@ use crate::admin::auth::{
     is_https_via_trusted_proxy, validate_action_note, validate_admin_name,
     validate_optional_action_note,
 };
+use crate::channels::earlier_attempt_channel;
 use crate::db::{
     Admin, AdminAction, AdminChannelRequest, AdminOverview, AdminRequestHtlc, AdminSession,
     AdminWriteOutcome, ChannelOpenAttempt, InsertAdminOutcome, OpenAttemptCursor, OpenAttemptState,
@@ -58,6 +59,10 @@ const MAX_ADMINS_LIST: usize = 1_000;
 /// `200 OK` with `lndAvailable: false` even when `lnd.callTimeoutSecs` exceeds the HTTP
 /// request timeout.
 const ADMIN_PENDING_CHANNELS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest the channel reads before a refund may take (four lnd calls). Below the HTTP
+/// request timeout, so the admin gets an answer that says nothing was recorded.
+const ADMIN_REFUND_LND_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Returns true for paths under `/admin/api/`.
 pub fn is_admin_api_path(raw_path: &str) -> bool {
@@ -2054,6 +2059,15 @@ fn parse_request_action_inputs(
     Ok((request_id, trimmed_note.to_string()))
 }
 
+fn lnd_unavailable_for_refund_response() -> Response<Full<Bytes>> {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "LND_UNAVAILABLE",
+        "lnd could not be asked whether a channel exists for this request. Nothing was recorded; try again.",
+        None,
+    )
+}
+
 async fn handle_refund_request(
     state: &HttpState,
     auth: &AuthenticatedAdmin,
@@ -2065,10 +2079,66 @@ async fn handle_refund_request(
         Err(resp) => return resp,
     };
 
+    // A refund must never follow a channel. An earlier open attempt of this request that
+    // was given up as "no channel" may have left one after all; the channel worker checks
+    // for that before it opens again (guard 4), and a refund needs the same check. lnd is
+    // asked before the write, and the write is refused if the request's attempts are no
+    // longer the ones lnd was asked about.
+    let precheck = match state.db.load_refund_precheck(request_id).await {
+        Ok(Some(precheck)) => precheck,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "Request not found.",
+                None,
+            );
+        }
+        Err(err) => {
+            log::error!("failed to read request_id={request_id} before a refund: {err}");
+            return internal_error_response();
+        }
+    };
+    if !precheck.attempt_ids.is_empty() {
+        let snapshot = match tokio::time::timeout(
+            ADMIN_REFUND_LND_CHECK_TIMEOUT,
+            state.lnd.peer_channels_snapshot(&precheck.pubkey),
+        )
+        .await
+        {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(err)) => {
+                log::warn!(
+                    "refund of request_id={request_id} refused: lnd channel read failed: {err}"
+                );
+                return lnd_unavailable_for_refund_response();
+            }
+            Err(_) => {
+                log::warn!("refund of request_id={request_id} refused: lnd channel read timed out");
+                return lnd_unavailable_for_refund_response();
+            }
+        };
+        if let Some(channel_point) = earlier_attempt_channel(&snapshot, &precheck.attempt_ids) {
+            log::error!(
+                "refund of request_id={request_id} refused: channel {channel_point} carries the memo of one of its open attempts"
+            );
+            let reason = format!(
+                "Channel {channel_point} was opened for this request by an earlier attempt. The request was paid with that channel and cannot be refunded."
+            );
+            return error_response(
+                StatusCode::CONFLICT,
+                "CHANNEL_EXISTS_FOR_REQUEST",
+                &reason,
+                None,
+            );
+        }
+    }
+    let checked_attempt_ids = precheck.attempt_ids;
+
     match state
         .db
         .with_authenticated_admin_tx(auth.token_hash.clone(), move |tx, session, now| {
-            refund_request_in_tx(tx, session, request_id, &note, now)
+            refund_request_in_tx(tx, session, request_id, &note, &checked_attempt_ids, now)
         })
         .await
     {
@@ -2121,6 +2191,12 @@ async fn handle_refund_request(
             StatusCode::CONFLICT,
             "ACTIVE_OPEN_ATTEMPT",
             "Request has an active or opened channel open attempt.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::AttemptsChanged)) => error_response(
+            StatusCode::CONFLICT,
+            "OPEN_ATTEMPTS_CHANGED",
+            "The request's open attempts changed while the refund was being checked. Try again.",
             None,
         ),
         Err(err) => {

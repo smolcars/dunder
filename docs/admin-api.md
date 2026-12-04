@@ -462,11 +462,16 @@ Request body:
 
 `note` is required (what was paid back, where, and a reference), trimmed, 1 to 500 UTF-8 bytes, with no control characters.
 
+Checked with lnd before anything is written, when the request has ever had an open attempt:
+
+- None of the wallet's channels carries the memo of one of the request's open attempts. If one does, an earlier attempt that Dunder gave up as "no channel" did open one, the request was paid with it, and the refund is refused: `409` (`CHANNEL_EXISTS_FOR_REQUEST`, the reason names the channel point). If lnd cannot be asked within 20 seconds: `503` (`LND_UNAVAILABLE`); nothing is recorded.
+
 Preconditions checked inside the write transaction (and enforced by database triggers):
 
 - The request is in `review` (either `receive` or `purchase`), or in `settled` with kind `purchase` (a `receive` request in `settled` is not refundable: its payout is the wallet's own money and the channel is how it is paid). Otherwise `409` (`REQUEST_NOT_REFUNDABLE`), including a second refund of an already-`refunded` request.
 - The request has no `pending` payment part (`request_htlc.resolution = 'pending'`). Otherwise `409` (`PENDING_PAYMENT_PARTS`).
 - The request has no open attempt in `reserved`, `sent`, `unknown`, or `opened`. Otherwise `409` (`ACTIVE_OPEN_ATTEMPT`).
+- The request's open attempts are still the ones lnd was asked about. Otherwise `409` (`OPEN_ATTEMPTS_CHANGED`); send the request again.
 
 Response (`200 OK`):
 
@@ -593,6 +598,9 @@ Response (`200 OK`):
 | `409` | `REQUEST_NOT_IN_REVIEW` | `POST /admin/api/requests/<id>/return-to-settled` for a request whose state is not `review`. |
 | `409` | `PENDING_PAYMENT_PARTS` | Refund or return-to-settled attempted while one or more `request_htlc` parts are still `pending`. |
 | `409` | `ACTIVE_OPEN_ATTEMPT` | Refund or return-to-settled attempted while the request has a `channel_open_attempt` in `reserved`, `sent`, `unknown`, or `opened`. |
+| `409` | `CHANNEL_EXISTS_FOR_REQUEST` | Refund attempted for a request one of whose open attempts left a channel. |
+| `409` | `OPEN_ATTEMPTS_CHANGED` | The request's open attempts changed between the check with lnd and the refund write. Nothing was recorded; try again. |
+| `503` | `LND_UNAVAILABLE` | Refund attempted while lnd could not be asked about the wallet's channels. Nothing was recorded. |
 | `409` | `INSUFFICIENT_SETTLED_AMOUNT` | Return-to-settled attempted when the sum of `settled` `request_htlc` parts is less than `invoiceAmountMsat`. |
 | `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds 16 KiB. |
 | `415` | `UNSUPPORTED_MEDIA_TYPE` | Missing or non-JSON `Content-Type` on a non-`GET` admin endpoint. |

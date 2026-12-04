@@ -147,6 +147,16 @@ pub enum RefundRequestOutcome {
     },
     PendingPaymentParts,
     ActiveOpenAttempt,
+    /// The request's open attempts are not the ones lnd was asked about before the write.
+    AttemptsChanged,
+}
+
+/// What the refund handler reads before it asks lnd about the wallet's channels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefundPrecheck {
+    pub pubkey: String,
+    /// Every open attempt the request has ever had, in any state, sorted.
+    pub attempt_ids: Vec<String>,
 }
 
 /// Outcome of returning a `review` request to `settled` inside an authenticated admin
@@ -1210,17 +1220,56 @@ pub fn set_channel_opening_paused_in_tx(
     })
 }
 
+fn request_open_attempt_ids(conn: &Connection, request_id: i64) -> Result<Vec<String>, DbError> {
+    let mut stmt =
+        conn.prepare("SELECT id FROM channel_open_attempt WHERE request_id = ?1 ORDER BY id")?;
+    let rows = stmt.query_map(params![request_id], |row| row.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Reads the wallet and the open attempts of `request_id`, for the check against lnd that
+/// comes before a refund is recorded. `None` when the request does not exist.
+pub fn load_refund_precheck(
+    conn: &Connection,
+    request_id: i64,
+) -> Result<Option<RefundPrecheck>, DbError> {
+    let pubkey: Option<String> = conn
+        .query_row(
+            "SELECT pubkey FROM channel_request WHERE id = ?1",
+            params![request_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(pubkey) = pubkey else {
+        return Ok(None);
+    };
+    Ok(Some(RefundPrecheck {
+        pubkey,
+        attempt_ids: request_open_attempt_ids(conn, request_id)?,
+    }))
+}
+
 /// Records a manual refund for `request_id` inside an authenticated
 /// [`with_authenticated_admin_tx`] transaction, moving the request to `refunded` and
 /// inserting a `refund_request` `admin_action` row in the same transaction.
 ///
 /// Dunder does not send money: the admin records the refund first so no channel open can
 /// follow, and returns funds by hand second.
+///
+/// `checked_attempt_ids` are the request's open attempts (sorted) for which the caller has
+/// just confirmed with lnd that no channel carries their memo. If the request has other
+/// attempts by now, nothing is written: an attempt lnd was not asked about may have left
+/// a channel, and a refund on top of a channel pays the request twice.
 pub fn refund_request_in_tx(
     tx: &Transaction<'_>,
     session: &AdminSession,
     request_id: i64,
     note: &str,
+    checked_attempt_ids: &[String],
     now: i64,
 ) -> Result<RefundRequestOutcome, DbError> {
     let Some(req) = load_admin_request(tx, request_id)? else {
@@ -1243,6 +1292,10 @@ pub fn refund_request_in_tx(
 
     if has_active_or_opened_attempt(tx, request_id)? {
         return Ok(RefundRequestOutcome::ActiveOpenAttempt);
+    }
+
+    if request_open_attempt_ids(tx, request_id)? != checked_attempt_ids {
+        return Ok(RefundRequestOutcome::AttemptsChanged);
     }
 
     let from_state = req.state;
@@ -2155,7 +2208,7 @@ mod tests {
 
             let refused_active =
                 with_authenticated_admin_tx(conn, &tok, &|| t0 + 5, |tx, session, now| {
-                    refund_request_in_tx(tx, session, req_attempt_first, "manual refund", now)
+                    refund_request_in_tx(tx, session, req_attempt_first, "manual refund", &[], now)
                 })?;
             assert_eq!(
                 refused_active,
@@ -2198,7 +2251,14 @@ mod tests {
 
             let refunded =
                 with_authenticated_admin_tx(conn, &tok, &|| t0 + 10, |tx, session, now| {
-                    refund_request_in_tx(tx, session, req_refund_first, "paid back on-chain", now)
+                    refund_request_in_tx(
+                        tx,
+                        session,
+                        req_refund_first,
+                        "paid back on-chain",
+                        &[],
+                        now,
+                    )
                 })?;
             let action_id = match refunded {
                 AdminWriteOutcome::Done(RefundRequestOutcome::Refunded {
@@ -2243,7 +2303,7 @@ mod tests {
             // A second refund of the same request is refused and writes no action row.
             let second_refund =
                 with_authenticated_admin_tx(conn, &tok, &|| t0 + 12, |tx, session, now| {
-                    refund_request_in_tx(tx, session, req_refund_first, "refund again", now)
+                    refund_request_in_tx(tx, session, req_refund_first, "refund again", &[], now)
                 })?;
             assert_eq!(
                 second_refund,
@@ -2269,7 +2329,7 @@ mod tests {
             );
             let pending_refused =
                 with_authenticated_admin_tx(conn, &tok, &|| t0 + 13, |tx, session, now| {
-                    refund_request_in_tx(tx, session, req_pending, "too early", now)
+                    refund_request_in_tx(tx, session, req_pending, "too early", &[], now)
                 })?;
             assert_eq!(
                 pending_refused,
@@ -2311,7 +2371,7 @@ mod tests {
             )?;
             let receive_refused =
                 with_authenticated_admin_tx(conn, &tok, &|| t0 + 14, |tx, session, now| {
-                    refund_request_in_tx(tx, session, req_receive_settled, "wrong kind", now)
+                    refund_request_in_tx(tx, session, req_receive_settled, "wrong kind", &[], now)
                 })?;
             assert_eq!(
                 receive_refused,
@@ -2328,6 +2388,54 @@ mod tests {
                 )
                 .is_err()
             );
+
+            // An earlier attempt of the request was cancelled. The refund is recorded only
+            // when the attempts are exactly the ones lnd was asked about.
+            assert!(crate::db::cancel_open_attempt(
+                conn,
+                &attempt.id,
+                crate::db::OpenAttemptState::Reserved,
+                None,
+                t0 + 40,
+            )?);
+            let checked = load_refund_precheck(conn, req_attempt_first)?
+                .unwrap()
+                .attempt_ids;
+            assert_eq!(checked, vec![attempt.id.clone()]);
+            let actions_before = action_count(conn);
+            for not_checked in [vec![], vec![format!("{:032x}", 99)]] {
+                let outcome =
+                    with_authenticated_admin_tx(conn, &tok, &|| t0 + 41, |tx, session, now| {
+                        refund_request_in_tx(
+                            tx,
+                            session,
+                            req_attempt_first,
+                            "manual refund",
+                            &not_checked,
+                            now,
+                        )
+                    })?;
+                assert_eq!(
+                    outcome,
+                    AdminWriteOutcome::Done(RefundRequestOutcome::AttemptsChanged)
+                );
+            }
+            assert_eq!(action_count(conn), actions_before);
+            let outcome =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 42, |tx, session, now| {
+                    refund_request_in_tx(
+                        tx,
+                        session,
+                        req_attempt_first,
+                        "manual refund",
+                        &checked,
+                        now,
+                    )
+                })?;
+            assert!(matches!(
+                outcome,
+                AdminWriteOutcome::Done(RefundRequestOutcome::Refunded { .. })
+            ));
 
             // 5. Action rows cannot be updated or deleted, and survive admin removal.
             assert!(
@@ -2672,7 +2780,7 @@ mod tests {
 
             let unauth_refund =
                 with_authenticated_admin_tx(conn, &tok, &|| t0 + 17, |tx, session, now| {
-                    refund_request_in_tx(tx, session, req_id, "nope", now)
+                    refund_request_in_tx(tx, session, req_id, "nope", &[], now)
                 })?;
             assert_eq!(unauth_refund, AdminWriteOutcome::Unauthorized);
             assert_eq!(
