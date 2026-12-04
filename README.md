@@ -43,7 +43,7 @@ Dunder is in development and has not been released.
 | Node policy (reject public-to-public forwards) | Done |
 | Admin login and read-only admin API | Done |
 | Admin actions: pause channel opening, record a refund, return a request from review | Done |
-| Admin actions for channel opens that need a person to decide | In progress |
+| Admin actions for channel opens and payments that need a person to decide | Done |
 | Admin dashboard (web page) | Not started |
 | Deployment guide and cutover | Not started |
 
