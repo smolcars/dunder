@@ -24,9 +24,10 @@ use lnd_grpc_rust::lnrpc::{
 use lnd_grpc_rust::{LndClient, LndClientError, LndNodeClients, LndNodeConfig};
 use serde_json::{Value, json};
 use spawn_lnd::{
-    BitcoinCore, BitcoinCoreConfig, DEFAULT_BITCOIND_IMAGE, DEFAULT_CHANNEL_CONFIRMATION_BLOCKS,
-    DEFAULT_FUNDING_CONFIRMATION_BLOCKS, DEFAULT_GENERATE_ADDRESS, DockerClient, LND_P2P_PORT,
-    LndConfig, LndDaemon, ManagedNetwork, NetworkSpec, NodeConfig, RetryPolicy, SpawnError,
+    BitcoinCore, BitcoinCoreConfig, DEFAULT_BITCOIN_WALLET_NAME, DEFAULT_BITCOIND_IMAGE,
+    DEFAULT_CHANNEL_CONFIRMATION_BLOCKS, DEFAULT_FUNDING_CONFIRMATION_BLOCKS,
+    DEFAULT_GENERATE_ADDRESS, DockerClient, LND_P2P_PORT, LndConfig, LndDaemon, ManagedNetwork,
+    NetworkSpec, NodeConfig, RetryPolicy, SpawnError,
 };
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -82,6 +83,9 @@ const LND_READY_RETRY: RetryPolicy = RetryPolicy {
 const CLUSTER_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const CLUSTER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SATOSHIS_PER_BTC: f64 = 100_000_000.0;
+/// 102 regtest blocks yield 2 mature coinbase outputs (100 BTC, far above any test's funding)
+/// while cutting ~32% off initial mining and every LND node's startup chain scan vs 150.
+const INITIAL_MINING_BLOCKS: u64 = 102;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -842,7 +846,15 @@ async fn spawn_cluster_inner(
     .await?;
 
     set_phase("preparing bitcoind mining wallet");
-    bitcoind.prepare_mining_wallet().await?;
+    bitcoind
+        .rpc
+        .ensure_wallet(DEFAULT_BITCOIN_WALLET_NAME)
+        .await?;
+    let mining_addr = bitcoind.wallet_rpc.get_new_address().await?;
+    bitcoind
+        .rpc
+        .generate_to_address(INITIAL_MINING_BLOCKS, &mining_addr)
+        .await?;
 
     let node_order: Vec<String> = nodes.iter().map(|n| n.alias.clone()).collect();
     {

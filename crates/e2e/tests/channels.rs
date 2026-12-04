@@ -33,11 +33,11 @@ fn test_channel_timings() -> ChannelTimings {
         backoff_cap_secs: 12,
         backoff_lookback_secs: 3_600,
         open_call_deadline: Duration::from_secs(30),
-        poll_interval: Duration::from_millis(100),
-        unknown_recheck_interval: Duration::from_millis(100),
-        guard_recheck_interval: Duration::from_millis(100),
+        poll_interval: Duration::from_millis(50),
+        unknown_recheck_interval: Duration::from_millis(50),
+        guard_recheck_interval: Duration::from_millis(50),
         stuck_recheck_interval: Duration::from_secs(2),
-        offline_settle: Duration::from_millis(150),
+        offline_settle: Duration::from_millis(100),
     }
 }
 
@@ -122,7 +122,7 @@ async fn wait_for_channel_count(
             if chans.len() == expected {
                 return Ok::<_, lnd_grpc_rust::LndClientError>(chans);
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await?
@@ -200,7 +200,7 @@ async fn wait_for_request_opened(
             {
                 return Ok((row.0, cp, attempt_id));
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await?
@@ -339,7 +339,7 @@ async fn scenario_1_max_amount_and_idempotency(
             {
                 return Ok::<_, lnd_grpc_rust::LndClientError>(());
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await??;
@@ -363,7 +363,7 @@ async fn scenario_1_max_amount_and_idempotency(
             {
                 return Ok::<_, lnd_grpc_rust::LndClientError>(());
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await??;
