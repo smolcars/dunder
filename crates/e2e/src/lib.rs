@@ -81,6 +81,20 @@ const REGTEST_FAST_LND_ARGS: &[(&str, &str)] = &[
 const GENERATED_SUBNET_ATTEMPTS: u32 = 64;
 const FIRST_STATIC_IP_OFFSET: u32 = 10;
 const CLUSTER_OP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for one fixture operation as a whole (connecting peers, funding, opening a
+/// channel), so a gRPC call that never answers fails the test with a message instead of
+/// hanging it.
+const FIXTURE_OP_TIMEOUT: Duration = Duration::from_secs(90);
+/// Upper bound for connecting to Docker.
+const DOCKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for making sure an image is present (a pull, on a machine without it).
+const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(600);
+/// Upper bound for removing a cluster's containers and network.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// After a start-up or scenario that did not end normally: how often, and how far apart, to
+/// look again for containers that Docker finished creating after the first removal.
+const STRAGGLER_SWEEPS: u32 = 3;
+const STRAGGLER_SWEEP_INTERVAL: Duration = Duration::from_millis(500);
 const CLUSTER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Per-attempt timeout for startup readiness RPCs so a half-open connection during daemon
 /// initialization (e.g. LND switching from WalletUnlocker to Lightning gRPC) never hangs.
@@ -132,10 +146,6 @@ pub struct TestNode {
 }
 
 impl TestNode {
-    pub fn alias(&self) -> &str {
-        &self.alias
-    }
-
     pub fn lnd(&self) -> &LndDaemon {
         &self.daemon
     }
@@ -165,26 +175,16 @@ pub struct TestCluster {
 }
 
 impl TestCluster {
-    pub fn cluster_id(&self) -> &str {
-        &self.cluster_id
-    }
-
-    pub fn bitcoinds(&self) -> &[BitcoinCore] {
-        &self.bitcoinds
-    }
-
     pub fn node(&self, alias: &str) -> Option<&TestNode> {
         self.nodes.get(alias)
     }
 
-    pub fn nodes(&self) -> impl Iterator<Item = &TestNode> {
+    fn node_configs(&self) -> Vec<LndNodeConfig> {
         self.node_order
             .iter()
             .filter_map(|alias| self.nodes.get(alias))
-    }
-
-    pub fn node_configs(&self) -> Vec<LndNodeConfig> {
-        self.nodes().map(TestNode::node_config).collect()
+            .map(TestNode::node_config)
+            .collect()
     }
 
     /// Connects fresh `lnd_grpc_rust` clients for all nodes in the cluster.
@@ -212,7 +212,11 @@ impl TestCluster {
         let mut from_client = self.client(from_alias)?;
         let to = self.require_node(to_alias)?;
         let host = lnd_bridge_socket(to)?;
-        connect_peer_client(&mut from_client, &to.daemon.public_key, &host).await
+        bounded(
+            &format!("connect_peer {from_alias}->{to_alias}"),
+            connect_peer_client(&mut from_client, &to.daemon.public_key, &host),
+        )
+        .await
     }
 
     /// Connects multiple `(from_alias, to_alias)` peer pairs concurrently.
@@ -230,14 +234,17 @@ impl TestCluster {
                     .map_err(|err| format!("connect_peer {label}: {err}"))
             });
         }
-        while let Some(res) = set.join_next().await {
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => return Err(err.into()),
-                Err(err) => return Err(format!("connect_peers task failed: {err}").into()),
+        bounded("connect_peers", async {
+            while let Some(res) = set.join_next().await {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return Err(err.into()),
+                    Err(err) => return Err(format!("connect_peers task failed: {err}").into()),
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     /// Batch-funds one or more LND nodes (duplicates produce distinct UTXOs in the same tx).
@@ -246,6 +253,18 @@ impl TestCluster {
         aliases: I,
         amount_btc: f64,
     ) -> Result<(), BoxError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        bounded(
+            "fund_nodes_with_amount",
+            self.fund_nodes_inner(aliases, amount_btc),
+        )
+        .await
+    }
+
+    async fn fund_nodes_inner<I, S>(&self, aliases: I, amount_btc: f64) -> Result<(), BoxError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -391,59 +410,50 @@ impl TestCluster {
         Ok(())
     }
 
-    /// Opens and confirms a public channel between `from_alias` and `to_alias`.
+    /// Opens a public channel from `from_alias` to `to_alias`, mines its confirmations, and
+    /// waits until every node is synced and both sides report the channel active.
     pub async fn open_channel_with_amount(
         &self,
         from_alias: &str,
         to_alias: &str,
         local_funding_amount_sat: i64,
     ) -> Result<(), BoxError> {
-        self.open_channels_with_amounts(&[(from_alias, to_alias, local_funding_amount_sat)])
-            .await
+        bounded(
+            &format!("open_channel {from_alias}->{to_alias}"),
+            self.open_channel_inner(from_alias, to_alias, local_funding_amount_sat),
+        )
+        .await
     }
 
-    /// Opens multiple public channels, mines one confirmation batch, and waits concurrently
-    /// until all nodes are synced and both sides report each channel active.
-    pub async fn open_channels_with_amounts(
+    async fn open_channel_inner(
         &self,
-        specs: &[(&str, &str, i64)],
+        from_alias: &str,
+        to_alias: &str,
+        amount_sat: i64,
     ) -> Result<(), BoxError> {
-        if specs.is_empty() {
-            return Ok(());
-        }
+        self.connect_peer(from_alias, to_alias).await?;
+        let mut from_client = self.client(from_alias)?;
+        let mut to_client = self.client(to_alias)?;
+        let from_pub = self.require_node(from_alias)?.daemon.public_key.clone();
+        let to_pub = self.require_node(to_alias)?.daemon.public_key.clone();
+        let to_pub_bytes = dunder::hex::decode(&to_pub)?;
 
-        let mut opened = Vec::with_capacity(specs.len());
-        for &(from_alias, to_alias, amount_sat) in specs {
-            self.connect_peer(from_alias, to_alias).await?;
-            let mut from_client = self.client(from_alias)?;
-            let from_pub = self.require_node(from_alias)?.daemon.public_key.clone();
-            let to_pub = self.require_node(to_alias)?.daemon.public_key.clone();
-            let to_pub_bytes = dunder::hex::decode(&to_pub)?;
-
-            let cp = from_client
-                .lightning()
-                .open_channel_sync(OpenChannelRequest {
-                    node_pubkey: to_pub_bytes,
-                    local_funding_amount: amount_sat,
-                    push_sat: 0,
-                    target_conf: 1,
-                    private: false,
-                    min_confs: 1,
-                    spend_unconfirmed: false,
-                    ..Default::default()
-                })
-                .await?
-                .into_inner();
-            let cp_str = format_channel_point(&cp)?;
-            wait_pending_channel(&mut from_client, from_alias, &to_pub, &cp_str).await?;
-            opened.push((
-                from_alias.to_string(),
-                to_alias.to_string(),
-                from_pub,
-                to_pub,
-                cp_str,
-            ));
-        }
+        let cp = from_client
+            .lightning()
+            .open_channel_sync(OpenChannelRequest {
+                node_pubkey: to_pub_bytes,
+                local_funding_amount: amount_sat,
+                push_sat: 0,
+                target_conf: 1,
+                private: false,
+                min_confs: 1,
+                spend_unconfirmed: false,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        let cp_str = format_channel_point(&cp)?;
+        wait_pending_channel(&mut from_client, from_alias, &to_pub, &cp_str).await?;
 
         let bitcoind = &self.bitcoinds[0];
         bitcoind
@@ -463,23 +473,21 @@ impl TestCluster {
                 wait_node_synced_to_height(&mut client, &alias, target_height).await
             });
         }
-        for (from_alias, to_alias, from_pub, to_pub, cp_str) in opened {
-            let mut from_client = self.client(&from_alias)?;
-            let mut to_client = self.client(&to_alias)?;
-            let cp_for_to = cp_str.clone();
-            wait_set.spawn(async move {
-                wait_active_channel(&mut from_client, &from_alias, &to_pub, &cp_str).await
-            });
-            wait_set.spawn(async move {
-                wait_active_channel(&mut to_client, &to_alias, &from_pub, &cp_for_to).await
-            });
-        }
+        let from_alias = from_alias.to_string();
+        let to_alias = to_alias.to_string();
+        let cp_for_to = cp_str.clone();
+        wait_set.spawn(async move {
+            wait_active_channel(&mut from_client, &from_alias, &to_pub, &cp_str).await
+        });
+        wait_set.spawn(async move {
+            wait_active_channel(&mut to_client, &to_alias, &from_pub, &cp_for_to).await
+        });
 
         while let Some(res) = wait_set.join_next().await {
             match res {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => return Err(err.into()),
-                Err(err) => return Err(format!("open_channels wait task failed: {err}").into()),
+                Err(err) => return Err(format!("open_channel wait task failed: {err}").into()),
             }
         }
 
@@ -505,6 +513,20 @@ impl Drop for TestCluster {
                 self.cluster_id
             );
         }
+    }
+}
+
+/// Runs one fixture operation under [`FIXTURE_OP_TIMEOUT`].
+///
+/// The operation is boxed: these futures hold several gRPC call futures of about 10 KB each,
+/// and kept inline they would sit in the stack frames of every scenario that awaits them.
+async fn bounded<T, F>(what: &str, op: F) -> Result<T, BoxError>
+where
+    F: Future<Output = Result<T, BoxError>>,
+{
+    match tokio::time::timeout(FIXTURE_OP_TIMEOUT, Box::pin(op)).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("{what} did not finish within {FIXTURE_OP_TIMEOUT:?}").into()),
     }
 }
 
@@ -1059,7 +1081,7 @@ async fn spawn_regtest_lnd_node(
 }
 
 /// Stops and removes all containers in `cluster_id` concurrently, then removes the network.
-pub async fn cleanup_cluster_fast(docker: &DockerClient, cluster_id: &str) -> Result<(), BoxError> {
+async fn remove_cluster_once(docker: &DockerClient, cluster_id: &str) -> Result<(), BoxError> {
     let container_ids = docker.cluster_container_ids(cluster_id).await?;
     let mut set = JoinSet::new();
     for id in container_ids {
@@ -1089,6 +1111,76 @@ pub async fn cleanup_cluster_fast(docker: &DockerClient, cluster_id: &str) -> Re
     Ok(())
 }
 
+/// Removes a cluster's containers and network, within [`CLEANUP_TIMEOUT`].
+async fn cleanup_cluster_fast(docker: &DockerClient, cluster_id: &str) -> Result<(), BoxError> {
+    match tokio::time::timeout(
+        CLEANUP_TIMEOUT,
+        Box::pin(remove_cluster_once(docker, cluster_id)),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "cleanup of cluster {cluster_id} did not finish within {CLEANUP_TIMEOUT:?}"
+        )
+        .into()),
+    }
+}
+
+/// Cleanup after a start-up or scenario that did not end normally. A Docker "create" request
+/// that was in flight when its task was cancelled can still complete afterwards, so after the
+/// first removal this looks again a few times and removes whatever has turned up.
+async fn cleanup_after_failure(docker: &DockerClient, cluster_id: &str) -> Result<(), BoxError> {
+    let sweep = async {
+        let mut result = remove_cluster_once(docker, cluster_id).await;
+        for _ in 0..STRAGGLER_SWEEPS {
+            tokio::time::sleep(STRAGGLER_SWEEP_INTERVAL).await;
+            let containers = docker.cluster_container_ids(cluster_id).await?;
+            let networks = docker.cluster_network_ids(cluster_id).await?;
+            if !containers.is_empty() || !networks.is_empty() {
+                result = remove_cluster_once(docker, cluster_id).await;
+            }
+        }
+        result
+    };
+    match tokio::time::timeout(CLEANUP_TIMEOUT, Box::pin(sweep)).await {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "cleanup of cluster {cluster_id} did not finish within {CLEANUP_TIMEOUT:?}"
+        )
+        .into()),
+    }
+}
+
+/// What one start-up task of [`spawn_cluster_inner`] finished.
+enum Started {
+    InitialBlocksMined,
+    Node(Box<(TestNode, LndClient)>),
+}
+
+/// Label for the initial mining in the list of start-up work still pending.
+const INITIAL_MINING_LABEL: &str = "(initial mining)";
+
+/// Mines the first blocks (height 0 -> [`INITIAL_MINING_BLOCKS`]).
+async fn mine_initial_blocks(bitcoind: &BitcoinCore) -> Result<(), BoxError> {
+    bitcoind
+        .rpc
+        .ensure_wallet(DEFAULT_BITCOIN_WALLET_NAME)
+        .await?;
+    let mining_addr = bitcoind.wallet_rpc.get_new_address().await?;
+    bitcoind
+        .rpc
+        .generate_to_address(INITIAL_MINING_BLOCKS, &mining_addr)
+        .await?;
+    let height = bitcoind.rpc.get_blockchain_info().await?.blocks;
+    if height < INITIAL_MINING_BLOCKS {
+        return Err(
+            format!("bitcoind height {height} below expected {INITIAL_MINING_BLOCKS}").into(),
+        );
+    }
+    Ok(())
+}
+
 async fn spawn_cluster_inner(
     docker: DockerClient,
     cluster_id: String,
@@ -1111,28 +1203,6 @@ async fn spawn_cluster_inner(
     let bitcoind =
         spawn_regtest_bitcoind(&docker, &cluster_id, &network.name, &bitcoind_ip).await?;
 
-    // Overlap initial mining (height 0 -> INITIAL_MINING_BLOCKS) with LND container creation
-    // and auto-wallet initialization: bitcoind is already answering RPC, and each LND node
-    // waits until `block_height >= INITIAL_MINING_BLOCKS` before reporting ready.
-    let mine_bitcoind = bitcoind.clone();
-    let mine_task = tokio::spawn(async move {
-        mine_bitcoind
-            .rpc
-            .ensure_wallet(DEFAULT_BITCOIN_WALLET_NAME)
-            .await?;
-        let mining_addr = mine_bitcoind.wallet_rpc.get_new_address().await?;
-        mine_bitcoind
-            .rpc
-            .generate_to_address(INITIAL_MINING_BLOCKS, &mining_addr)
-            .await?;
-        let height = mine_bitcoind.rpc.get_blockchain_info().await?.blocks;
-        if height < INITIAL_MINING_BLOCKS {
-            return Err(
-                format!("bitcoind height {height} below expected {INITIAL_MINING_BLOCKS}").into(),
-            );
-        }
-        Ok::<_, BoxError>(())
-    });
     let target_height = INITIAL_MINING_BLOCKS;
 
     let node_order: Vec<String> = nodes.iter().map(|n| n.alias.clone()).collect();
@@ -1140,12 +1210,33 @@ async fn spawn_cluster_inner(
         let mut guard = status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.0 = "spawning lnd nodes".to_string();
+        guard.0 = "mining initial blocks and spawning lnd nodes".to_string();
         guard.1 = node_order.iter().cloned().collect();
+        guard.1.insert(INITIAL_MINING_LABEL.to_string());
+    }
+
+    // Overlap initial mining (height 0 -> INITIAL_MINING_BLOCKS) with LND container creation
+    // and auto-wallet initialization: bitcoind is already answering RPC, and each LND node
+    // waits until `block_height >= INITIAL_MINING_BLOCKS` before reporting ready. The mining
+    // runs in the same task set as the nodes, so its failure is reported at once and not
+    // after the nodes have waited in vain for the height, and nothing outlives this function.
+    let mut spawn_set = JoinSet::new();
+    {
+        let mine_bitcoind = bitcoind.clone();
+        let status_clone = Arc::clone(&status);
+        spawn_set.spawn(async move {
+            mine_initial_blocks(&mine_bitcoind)
+                .await
+                .map_err(|err| format!("initial mining failed: {err}"))?;
+            let mut guard = status_clone
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.1.remove(INITIAL_MINING_LABEL);
+            Ok::<_, String>(Started::InitialBlocksMined)
+        });
     }
 
     // Spawn all LND nodes concurrently with per-attempt RPC timeouts.
-    let mut spawn_set = JoinSet::new();
     for (node_index, node_cfg) in nodes.into_iter().enumerate() {
         let alias = node_cfg.alias.clone();
         let lnd_ip = static_ip(network_base, FIRST_STATIC_IP_OFFSET + 1 + node_index as u32);
@@ -1173,7 +1264,7 @@ async fn spawn_cluster_inner(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.1.remove(&alias);
-            Ok::<_, String>((node, client))
+            Ok::<_, String>(Started::Node(Box::new((node, client))))
         });
     }
 
@@ -1181,29 +1272,25 @@ async fn spawn_cluster_inner(
     let mut clients = HashMap::with_capacity(node_order.len());
     while let Some(res) = spawn_set.join_next().await {
         match res {
-            Ok(Ok((node, client))) => {
+            Ok(Ok(Started::InitialBlocksMined)) => {}
+            Ok(Ok(Started::Node(started))) => {
+                let (node, client) = *started;
                 let alias = node.alias.clone();
                 spawned_nodes.insert(alias.clone(), node);
                 clients.insert(alias, client);
             }
             Ok(Err(err)) => {
-                mine_task.abort();
                 spawn_set.abort_all();
                 while spawn_set.join_next().await.is_some() {}
                 return Err(err.into());
             }
             Err(err) => {
-                mine_task.abort();
                 spawn_set.abort_all();
                 while spawn_set.join_next().await.is_some() {}
-                return Err(format!("LND spawn task panicked: {err}").into());
+                return Err(format!("cluster start-up task panicked: {err}").into());
             }
         }
     }
-
-    mine_task
-        .await
-        .map_err(|err| format!("initial mining task failed: {err}"))??;
 
     Ok(TestCluster {
         docker,
@@ -1226,10 +1313,22 @@ where
     Fut: Future<Output = TestCluster> + Send + 'static,
 {
     let node_list: Vec<NodeConfig> = nodes.into_iter().collect();
-    let docker = match DockerClient::connect().await {
-        Ok(d) => d,
-        Err(err) => panic!("failed to connect to Docker for e2e cluster: {err}"),
+    let docker = match tokio::time::timeout(DOCKER_CONNECT_TIMEOUT, DockerClient::connect()).await {
+        Ok(Ok(d)) => d,
+        Ok(Err(err)) => panic!("failed to connect to Docker for e2e cluster: {err}"),
+        Err(_) => panic!("connecting to Docker did not finish within {DOCKER_CONNECT_TIMEOUT:?}"),
     };
+    // Make sure both images are present before the start-up clock runs: on a machine without
+    // them the first run pulls them, and that must not count against CLUSTER_SPAWN_TIMEOUT.
+    for image in [BITCOIND_IMAGE, LND_IMAGE] {
+        match tokio::time::timeout(IMAGE_PULL_TIMEOUT, Box::pin(docker.ensure_image(image))).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => panic!("failed to get Docker image {image}: {err}"),
+            Err(_) => {
+                panic!("getting Docker image {image} did not finish within {IMAGE_PULL_TIMEOUT:?}")
+            }
+        }
+    }
     let suffix = match dunder::random::random_hex::<16>() {
         Ok(s) => s,
         Err(err) => panic!("failed to generate cluster id: {err}"),
@@ -1243,20 +1342,24 @@ where
     let spawn_started = Instant::now();
     let spawn_result = tokio::time::timeout(
         CLUSTER_SPAWN_TIMEOUT,
-        spawn_cluster_inner(
+        // Boxed: this future holds every node's start-up state.
+        Box::pin(spawn_cluster_inner(
             docker.clone(),
             cluster_id.clone(),
             node_list,
             Arc::clone(&status),
-        ),
+        )),
     )
     .await;
 
     let cluster = match spawn_result {
         Ok(Ok(cluster)) => cluster,
         Ok(Err(err)) => {
-            let _ = cleanup_cluster_fast(&docker, &cluster_id).await;
-            panic!("failed to spawn e2e cluster {cluster_id}: {err}");
+            let cleanup_note = match cleanup_after_failure(&docker, &cluster_id).await {
+                Ok(()) => "cleaned up partial containers".to_string(),
+                Err(cleanup_err) => format!("cleanup also failed: {cleanup_err}"),
+            };
+            panic!("failed to spawn e2e cluster {cluster_id}: {err} ({cleanup_note})");
         }
         Err(_) => {
             let (phase, pending) = {
@@ -1265,12 +1368,12 @@ where
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (guard.0.clone(), guard.1.clone())
             };
-            let cleanup_note = match cleanup_cluster_fast(&docker, &cluster_id).await {
+            let cleanup_note = match cleanup_after_failure(&docker, &cluster_id).await {
                 Ok(()) => "cleaned up partial containers".to_string(),
                 Err(err) => format!("cleanup also failed: {err}"),
             };
             panic!(
-                "timed out after {:?} spawning e2e cluster {cluster_id} (phase={phase:?}, pending_nodes={pending:?}; {cleanup_note})",
+                "timed out after {:?} spawning e2e cluster {cluster_id} (phase={phase:?}, pending={pending:?}; {cleanup_note})",
                 spawn_started.elapsed()
             );
         }
@@ -1285,7 +1388,9 @@ where
             }
         }
         Err(join_err) => {
-            let _ = cleanup_cluster_fast(&docker, &cluster_id).await;
+            if let Err(err) = cleanup_after_failure(&docker, &cluster_id).await {
+                eprintln!("cleanup of e2e cluster {cluster_id} after a failed scenario: {err}");
+            }
             if join_err.is_panic() {
                 std::panic::resume_unwind(join_err.into_panic());
             }

@@ -839,10 +839,11 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         .await
         .expect("no invoice stream message after the connection was dropped");
         // The stream is live again. Whether or not its message woke the worker, within one
-        // fast interval (+ MIN_PASS_GAP and pass execution) a pass has seen that and gone
-        // back to the slow timer: this request is the only active one, and it is waiting on
-        // a live stream.
-        tokio::time::sleep(payment_timings.fast_poll_interval + Duration::from_millis(300)).await;
+        // fast interval a pass has seen that and gone back to the slow timer: this request
+        // is the only active one, and it is waiting on a live stream. The extra second covers
+        // the gap between passes and the time a pass takes, which do not shrink with the
+        // fast interval.
+        tokio::time::sleep(payment_timings.fast_poll_interval + Duration::from_secs(1)).await;
         let slow_timer = payment_timings
             .bounded_by_hold_limit(config.invoice.max_hold_secs)
             .slow_poll_interval;

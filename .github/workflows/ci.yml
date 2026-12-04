@@ -79,16 +79,14 @@ jobs:
       - name: Compile e2e tests
         run: |
           set -euo pipefail
+          # The channels job builds only its own target (it fails if that target is gone).
+          # The core job builds every test target Cargo finds in the package and runs all of
+          # them except channels, so a target added later (a new file in tests/, or a
+          # directory with a main.rs) is built and run without a change to this file.
           if [[ "${{ matrix.suite }}" == "channels" ]]; then
             targets=(--test channels)
           else
-            targets=(--lib)
-            for f in crates/e2e/tests/*.rs; do
-              name="$(basename "$f" .rs)"
-              if [[ "$name" != "channels" ]]; then
-                targets+=(--test "$name")
-              fi
-            done
+            targets=()
           fi
           cargo test -p dunder-e2e "${targets[@]}" --no-run --locked --message-format=json-render-diagnostics \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.name)\t\(.executable)"' \
@@ -101,13 +99,15 @@ jobs:
           logdir="$(mktemp -d)"
           trap 'rm -rf "$logdir"' EXIT
 
+          # Each command gets a time limit well under the job's, so that when one hangs it
+          # is stopped (non-zero exit) and every log is still printed below.
           run_logged() {
             local name="$1"
             shift
             local t0 t1 rc
             t0="$(date +%s)"
             set +e
-            "$@" >"$logdir/$name.log" 2>&1
+            timeout --kill-after=30 600 "$@" >"$logdir/$name.log" 2>&1
             rc=$?
             set -e
             t1="$(date +%s)"
@@ -125,20 +125,14 @@ jobs:
             run_logged channels "${bin_by_name[channels]}" || overall=1
           else
             # Two parallel lanes keep peak container count low on a 4-vCPU runner:
-            #   Lane 1: payments -> startup (plus any future extra test binaries)
+            #   Lane 1: every test binary Cargo built, except channels (its own job) and
+            #           wallet_api (lane 2): today payments, startup and the library's tests
             #   Lane 2: wallet_api -> clippy (dunder-e2e)
+            mapfile -t lane1_names < <(printf '%s\n' "${!bin_by_name[@]}" | grep -vxE 'channels|wallet_api' | sort)
             lane1() {
-              local fail=0
-              for t in payments startup; do
-                if [[ -n "${bin_by_name[$t]:-}" ]]; then
-                  run_logged "$t" "${bin_by_name[$t]}" || fail=1
-                fi
-              done
-              for t in "${!bin_by_name[@]}"; do
-                case "$t" in
-                  payments|startup|wallet_api) ;;
-                  *) run_logged "$t" "${bin_by_name[$t]}" || fail=1 ;;
-                esac
+              local fail=0 t
+              for t in "${lane1_names[@]}"; do
+                run_logged "$t" "${bin_by_name[$t]}" || fail=1
               done
               return "$fail"
             }
@@ -172,8 +166,10 @@ jobs:
           done
 
           exit "$overall"
-      - name: Check for leftover containers
+      - name: Check for leftover containers and networks
         if: always()
         run: |
           docker ps -a --filter label=spawn-lnd=true
+          docker network ls --filter label=spawn-lnd=true
           test -z "$(docker ps -aq --filter label=spawn-lnd=true)"
+          test -z "$(docker network ls -q --filter label=spawn-lnd=true)"

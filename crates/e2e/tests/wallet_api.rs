@@ -1646,8 +1646,9 @@ async fn run_admin_actions_scenario(
     let reg_while_paused_json: Value = reg_while_paused.json().await?;
     assert_eq!(reg_while_paused_json["code"], "PRODUCT_DISABLED");
 
-    // Wait across 6 channel-worker poll intervals while wallet is online.
-    tokio::time::sleep(channel_timings.poll_interval * 6).await;
+    // Watch for a fixed time (many channel-worker passes) while the wallet is online. What a
+    // wrong open needs before it shows does not shrink with the poll interval.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert!(
         app.db()
             .list_request_open_attempt_ids(pur1_id)
@@ -1829,8 +1830,8 @@ async fn run_admin_actions_scenario(
     assert_eq!(overview_resumed["requestsByState"]["refunded"], 1);
     assert_eq!(overview_resumed["owed"]["count"], 0);
 
-    // Wait 10 channel-worker poll intervals and call `/claim`.
-    tokio::time::sleep(channel_timings.poll_interval * 10).await;
+    // Wait 2.0 s (many channel-worker passes) and call `/claim`.
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
     let claim_after_refund_body =
         sign_wallet_request(wallet_lnd, wallet_pubkey, "/api/v1/claim", json!({})).await?;
     let claim_after_refund: Value = http
