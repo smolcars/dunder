@@ -83,6 +83,7 @@ interface FixtureReq {
 interface HeaderWriter {
   statusCode: number;
   setHeader(name: string, value: string): void;
+  write?(chunk: string): void;
   end(chunk?: string): void;
 }
 
@@ -1739,9 +1740,14 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
         if (targetPubkey === sessionAdmin.pubkey) {
           loggedOut = true;
           // In `self-remove-unknown-401`, commit the self-removal (revoking the session)
-          // and drop the connection without answering so the client sees an unknown outcome
-          // followed by 401 on the list reload.
+          // and cut the connection mid-response (after writing headers and a partial body so
+          // the browser does not transparently retry a 0-byte EOF on a reused keep-alive
+          // socket). The client sees an unknown outcome followed by 401 on the list reload.
           if (mode === "self-remove-unknown-401") {
+            httpRes.statusCode = 200;
+            httpRes.setHeader("Content-Type", "application/json");
+            httpRes.setHeader("Content-Length", "100");
+            httpRes.write?.('{"status":');
             httpReq.socket?.destroy();
             return;
           }
