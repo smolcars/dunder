@@ -988,6 +988,8 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
   let attemptGetCount = 0;
   let request51GetCount = 0;
   let adminsGetCount = 0;
+  let postUnknownSelfRemoveAdminsGets = 0;
+  let selfRemoveUnknownTriggered = false;
 
   const checkActingAdminHeader = (req: FixtureReq, res: HeaderWriter): boolean => {
     // In `acting-admin-mismatch` mode, another tab signed in as Bob after this tab loaded Alice.
@@ -1025,6 +1027,15 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
     if (mode === "write-slow") {
       await new Promise((r) => setTimeout(r, 400));
       return false;
+    }
+    if (mode === "write-delayed-ok") {
+      await new Promise((r) => setTimeout(r, 900));
+      return false;
+    }
+    if (mode === "write-delayed-500") {
+      await new Promise((r) => setTimeout(r, 900));
+      sendError(res, 500, "INTERNAL_ERROR", "Injected delayed fixture internal error.");
+      return true;
     }
     if (mode === "write-hang") {
       return true;
@@ -1628,6 +1639,24 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
     // Admins list & add
     if (pathname === "/admin/api/admins") {
       if (method === "GET") {
+        if (mode === "self-remove-unknown-read-then-401" && selfRemoveUnknownTriggered) {
+          postUnknownSelfRemoveAdminsGets += 1;
+          if (postUnknownSelfRemoveAdminsGets >= 2) {
+            loggedOut = true;
+            sendError(httpRes, 401, "UNAUTHORIZED", "Authentication required.");
+            return;
+          }
+        }
+        if (mode === "admins-slow-reload") {
+          adminsGetCount += 1;
+          if (adminsGetCount >= 2) {
+            void (async () => {
+              await new Promise((r) => setTimeout(r, 800));
+              sendJson(httpRes, 200, { status: "OK", admins: store.admins });
+            })();
+            return;
+          }
+        }
         if (mode === "admins-reload-changed") {
           adminsGetCount += 1;
           if (adminsGetCount >= 2) {
@@ -1734,6 +1763,11 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
         }
         if (store.admins.length <= 1) {
           sendError(httpRes, 409, "LAST_ADMIN", "Cannot remove the last admin.");
+          return;
+        }
+        if (targetPubkey === sessionAdmin.pubkey && mode === "self-remove-unknown-read-then-401") {
+          selfRemoveUnknownTriggered = true;
+          sendError(httpRes, 500, "INTERNAL_ERROR", "Injected uncertain self-removal error.");
           return;
         }
         store.admins.splice(idx, 1);
