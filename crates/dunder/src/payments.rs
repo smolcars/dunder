@@ -1,16 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::ChannelOpeningSwitch;
 use crate::config::Config;
 use crate::db::{
-    ChannelRequest, Db, DbError, HtlcResolution, HtlcResolutionUpdate, NewRequestHtlc,
-    RequestState, TransitionDetails,
+    BeginSettlingOutcome, ChannelRequest, Db, DbError, HtlcResolution, HtlcResolutionUpdate,
+    NewRequestHtlc, RequestState, TransitionDetails,
 };
 use crate::eligibility::{self, HeldCheckFailure, HeldCheckOutcome};
 use crate::hex;
@@ -18,6 +22,7 @@ use crate::lnd::{
     InvoiceLookup, Lnd, LndError, LndHtlcState, LndInvoice, LndInvoiceHtlc, LndInvoiceState,
     MAX_SETTLE_INVOICE_BYTES,
 };
+use crate::preimage::Preimage;
 use crate::time;
 
 /// Fast poll interval used when anything in a pass will not announce itself via a live stream.
@@ -674,6 +679,7 @@ async fn run_pass(
     config: &Config,
     db: &Db,
     lnd: &Lnd,
+    opening_switch: &ChannelOpeningSwitch,
     channel_wake: &Notify,
     payment_wake: &Arc<Notify>,
     streams: &mut InvoiceStreams,
@@ -739,7 +745,17 @@ async fn run_pass(
         }
 
         let prefetched = pending_invoices.get(&row.payment_hash);
-        match advance(config, db, lnd, channel_wake, row.id, prefetched).await {
+        match advance(
+            config,
+            db,
+            lnd,
+            opening_switch,
+            channel_wake,
+            row.id,
+            prefetched,
+        )
+        .await
+        {
             Ok(outcome) => {
                 if outcome.step_taken {
                     summary.step_taken = true;
@@ -784,10 +800,12 @@ async fn run_pass(
 /// step is built to recover from: a database write already submitted still completes before
 /// [`Db::close`] returns, and an lnd call that may or may not have gone through is found out
 /// about on the next start.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_worker(
     config: Config,
     db: Db,
     lnd: Lnd,
+    opening_switch: ChannelOpeningSwitch,
     timings: PaymentWorkerTimings,
     payment_wake: Arc<Notify>,
     channel_wake: Arc<Notify>,
@@ -805,6 +823,7 @@ pub async fn run_worker(
                 &config,
                 &db,
                 &lnd,
+                &opening_switch,
                 &channel_wake,
                 &payment_wake,
                 &mut streams,
@@ -849,6 +868,7 @@ async fn advance(
     config: &Config,
     db: &Db,
     lnd: &Lnd,
+    opening_switch: &ChannelOpeningSwitch,
     channel_wake: &Notify,
     request_id: i64,
     prefetched: Option<&LndInvoice>,
@@ -893,12 +913,12 @@ async fn advance(
                     let expiry_heights: Vec<u32> =
                         accepted_htlcs.iter().map(|h| h.expiry_height).collect();
                     let outcome = if row.state == RequestState::Settling {
-                        if config.channel.opening_enabled {
+                        if opening_switch.is_enabled() {
                             // Every other check was passed when the decision was stored.
                             Some(eligibility::check_htlc_expiry(config, lnd, &expiry_heights).await)
                         } else {
-                            // Opening was switched off after the decision to settle was
-                            // stored and before lnd settled. Taking the money now would
+                            // Opening was switched off or paused after the decision to settle
+                            // was stored and before lnd settled. Taking the money now would
                             // leave the wallet waiting for a channel nobody will open.
                             Some(HeldCheckOutcome::Failed(HeldCheckFailure::ProductDisabled(
                                 row.kind,
@@ -915,6 +935,7 @@ async fn advance(
                         Some(
                             eligibility::check_held_payment_eligibility(
                                 config,
+                                opening_switch,
                                 db,
                                 lnd,
                                 &row,
@@ -960,13 +981,14 @@ async fn advance(
                 | PaymentStep::MarkSettled { .. }
         ),
     };
-    execute_step(db, lnd, channel_wake, &row, step, now_secs).await?;
+    execute_step(db, lnd, opening_switch, channel_wake, &row, step, now_secs).await?;
     Ok(outcome)
 }
 
 async fn execute_step(
     db: &Db,
     lnd: &Lnd,
+    opening_switch: &ChannelOpeningSwitch,
     channel_wake: &Notify,
     row: &ChannelRequest,
     step: PaymentStep,
@@ -1081,27 +1103,31 @@ async fn execute_step(
         }
 
         PaymentStep::RecordAndSettle => {
-            // Fixed order of operations: persist `settling` via CAS before calling SettleInvoice.
-            let moved = db
-                .transition_request_state(
-                    row.id,
-                    RequestState::Registered,
-                    RequestState::Settling,
-                    TransitionDetails {
-                        now: now_secs,
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            if !moved {
+            // Re-check the switch right before recording `settling` so a pause that happened
+            // during the held-payment lnd calls does not even attempt a refused write.
+            if !opening_switch.is_enabled() {
                 return Ok(());
+            }
+            // Fixed order of operations: persist `settling` via CAS before calling SettleInvoice.
+            // Also refused atomically in SQLite if a pause committed moments earlier.
+            match db.begin_settling_request(row.id, now_secs).await? {
+                BeginSettlingOutcome::Moved => {}
+                BeginSettlingOutcome::NotMoved => return Ok(()),
+                BeginSettlingOutcome::Paused => {
+                    log::debug!(
+                        "request_id={} payment_hash={} deferring settle decision because channel opening is paused",
+                        row.id,
+                        row.payment_hash
+                    );
+                    return Ok(());
+                }
             }
             log::info!(
                 "request_id={} payment_hash={} state registered -> settling",
                 row.id,
                 row.payment_hash
             );
-            settle_if_settling(db, lnd, row).await
+            settle_if_settling(db, lnd, opening_switch, row).await
         }
 
         PaymentStep::RetrySettle => {
@@ -1109,7 +1135,7 @@ async fn execute_step(
             if row.state != RequestState::Settling {
                 return Ok(());
             }
-            settle_if_settling(db, lnd, row).await
+            settle_if_settling(db, lnd, opening_switch, row).await
         }
 
         PaymentStep::RecordUnexpectedSettle { htlcs } => {
@@ -1162,13 +1188,56 @@ async fn execute_step(
     }
 }
 
-async fn settle_if_settling(db: &Db, lnd: &Lnd, row: &ChannelRequest) -> Result<(), AdvanceError> {
-    // Re-verified in SQL: returns `None` unless the row is in `settling`.
-    let Some(preimage) = db.get_settling_preimage(row.id).await? else {
+async fn settle_if_settling(
+    db: &Db,
+    lnd: &Lnd,
+    opening_switch: &ChannelOpeningSwitch,
+    row: &ChannelRequest,
+) -> Result<(), AdvanceError> {
+    // Do not mark settled from the RPC result; the next pass reads lnd's state.
+    settle_unless_paused(db, opening_switch, row.id, |preimage| async move {
+        lnd.settle_invoice(&preimage).await
+    })
+    .await
+}
+
+/// Reads the preimage of a `settling` request and hands it to `send`, unless channel
+/// opening is paused.
+///
+/// The settle gate is held from before the read until the call that `send` returns has
+/// been started (see [`ChannelOpeningSwitch::lock_settle_gate`]); a pause holds the same
+/// gate across its commit. The read returns nothing unless the row is `settling` and the
+/// stored pause flag is off, so a pause that committed first stops the settle here: the
+/// request stays `settling`, and the next pass sees the switch off and cancels the held
+/// payment. A pause that commits later finds the call already begun. Such a call is not
+/// taken back and can reach lnd after the pause has answered: the gate is not held while
+/// the gRPC client connects or lnd answers, so that a pause never waits for lnd.
+pub(crate) async fn settle_unless_paused<F, Fut>(
+    db: &Db,
+    opening_switch: &ChannelOpeningSwitch,
+    request_id: i64,
+    send: F,
+) -> Result<(), AdvanceError>
+where
+    F: FnOnce(Preimage) -> Fut,
+    Fut: Future<Output = Result<(), LndError>>,
+{
+    let settle_gate = opening_switch.lock_settle_gate().await;
+    if !opening_switch.is_enabled() {
+        return Ok(());
+    }
+    let Some(preimage) = db.get_settling_preimage(request_id).await? else {
         return Ok(());
     };
-    // Do not mark settled from the RPC result; the next pass reads lnd's state.
-    lnd.settle_invoice(&preimage).await?;
+    // Begin the call under the gate. With a connection in place the first poll hands the
+    // request to it; without one, the client connects first and sends afterwards.
+    let mut call = pin!(send(preimage));
+    let first_poll = poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+    drop(settle_gate);
+    match first_poll {
+        Poll::Ready(result) => result?,
+        Poll::Pending => call.await?,
+    }
     Ok(())
 }
 

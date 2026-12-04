@@ -89,6 +89,16 @@ where
         }
     }
 
+    /// Drops all cached entries (and detaches any in-flight load from caching its stale
+    /// result) so subsequent callers observe updated state immediately.
+    pub fn invalidate(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|poisoned| {
+            log::warn!("recovering from poisoned single-flight cache mutex");
+            poisoned.into_inner()
+        });
+        guard.slots.clear();
+    }
+
     pub async fn get_or_load<F, Fut>(&self, key: K, loader: F) -> Result<T, E>
     where
         F: FnOnce() -> Fut,
@@ -140,18 +150,23 @@ where
                             log::warn!("recovering from poisoned single-flight cache mutex");
                             poisoned.into_inner()
                         });
-                        let ttl = if result.is_ok() {
-                            self.success_ttl
-                        } else {
-                            self.error_ttl
-                        };
-                        guard.slots.insert(
-                            key,
-                            Slot::Ready {
-                                result: result.clone(),
-                                expires_at: Instant::now() + ttl,
-                            },
-                        );
+                        if matches!(
+                            guard.slots.get(&key),
+                            Some(Slot::InFlight { id: cur_id, .. }) if *cur_id == id
+                        ) {
+                            let ttl = if result.is_ok() {
+                                self.success_ttl
+                            } else {
+                                self.error_ttl
+                            };
+                            guard.slots.insert(
+                                key,
+                                Slot::Ready {
+                                    result: result.clone(),
+                                    expires_at: Instant::now() + ttl,
+                                },
+                            );
+                        }
                     }
 
                     cleanup.disarm();
@@ -257,5 +272,16 @@ mod tests {
             .await;
         assert_eq!(refreshed, Ok(99));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Invalidate drops cached value immediately.
+        cache.invalidate();
+        let after_invalidate = cache
+            .get_or_load(1, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(123)
+            })
+            .await;
+        assert_eq!(after_invalidate, Ok(123));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

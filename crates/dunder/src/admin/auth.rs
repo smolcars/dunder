@@ -27,6 +27,9 @@ pub const MAX_LOGIN_APPROVALS: usize = 1_000;
 /// Maximum UTF-8 byte length of an admin's display name.
 pub const MAX_ADMIN_NAME_BYTES: usize = 100;
 
+/// Maximum UTF-8 byte length of an admin action note.
+pub const MAX_ACTION_NOTE_BYTES: usize = 500;
+
 /// Validates and trims an admin display name.
 pub fn validate_admin_name(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
@@ -37,6 +40,42 @@ pub fn validate_admin_name(raw: &str) -> Option<&str> {
         return None;
     }
     Some(trimmed)
+}
+
+/// Validates and trims a required admin action note (1 to 500 UTF-8 bytes, no control chars).
+pub fn validate_action_note(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ACTION_NOTE_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Error returned when an optional admin action note fails validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidActionNote;
+
+/// Validates and trims an optional admin action note. Empty or whitespace-only values with
+/// no control characters become `Ok(None)`; control characters or lengths above 500 bytes
+/// return `Err(InvalidActionNote)`.
+pub fn validate_optional_action_note(raw: Option<&str>) -> Result<Option<&str>, InvalidActionNote> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.chars().any(char::is_control) {
+        return Err(InvalidActionNote);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_ACTION_NOTE_BYTES {
+        return Err(InvalidActionNote);
+    }
+    Ok(Some(trimmed))
 }
 
 /// Computes the 64-char lowercase hex SHA-256 hash stored in `admin_session.token_hash`.
@@ -992,6 +1031,47 @@ mod tests {
                 .complete_at(&second.token, &second.k1, &|| t0 + LOGIN_TTL_SECS + 9)
                 .unwrap(),
             approved("pk-admin")
+        );
+    }
+
+    #[test]
+    fn action_note_validation_trims_and_enforces_length_and_control_chars() {
+        let max_note = "a".repeat(MAX_ACTION_NOTE_BYTES);
+        let too_long = "a".repeat(MAX_ACTION_NOTE_BYTES + 1);
+
+        assert_eq!(
+            validate_action_note("  paid back txid  "),
+            Some("paid back txid")
+        );
+        assert_eq!(validate_action_note(&max_note), Some(max_note.as_str()));
+        assert_eq!(validate_action_note(""), None);
+        assert_eq!(validate_action_note("   "), None);
+        assert_eq!(validate_action_note(&too_long), None);
+        assert_eq!(validate_action_note("line1\nline2"), None);
+        assert_eq!(validate_action_note("has\x00nul"), None);
+
+        assert_eq!(validate_optional_action_note(None), Ok(None));
+        assert_eq!(validate_optional_action_note(Some("")), Ok(None));
+        assert_eq!(validate_optional_action_note(Some("   ")), Ok(None));
+        assert_eq!(
+            validate_optional_action_note(Some("  incident #42  ")),
+            Ok(Some("incident #42"))
+        );
+        assert_eq!(
+            validate_optional_action_note(Some(&max_note)),
+            Ok(Some(max_note.as_str()))
+        );
+        assert_eq!(
+            validate_optional_action_note(Some(&too_long)),
+            Err(InvalidActionNote)
+        );
+        assert_eq!(
+            validate_optional_action_note(Some("a\nb")),
+            Err(InvalidActionNote)
+        );
+        assert_eq!(
+            validate_optional_action_note(Some("\t")),
+            Err(InvalidActionNote)
         );
     }
 }

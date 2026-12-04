@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::ChannelOpeningSwitch;
 use crate::config::Config;
 use crate::db::{ChannelRequest, Db, DbError, RequestKind};
 use crate::fees::{self, BalanceCheck, FeeEstimate};
@@ -63,8 +64,8 @@ impl std::error::Error for EligibilityError {
 /// ordered so cheap checks run first and an unconnected or unknown key cannot trigger
 /// on-chain coin selection in lnd:
 ///
-/// 1. Channel opening (`channel.openingEnabled`) and the requested product (`receive` or
-///    `purchase`) are switched on in config.
+/// 1. Channel opening (both `channel.openingEnabled` in config and the runtime pause
+///    switch) and the requested product (`receive` or `purchase`) are switched on.
 /// 2. The wallet has no other paid-but-unopened request (`settling`, `settled`, or `review`).
 /// 3. The wallet is connected to Dunder's node as a peer.
 /// 4. An on-chain fee estimate for opening a channel of `capacity_sat` succeeds
@@ -80,8 +81,10 @@ impl std::error::Error for EligibilityError {
 /// [`check_held_payment_eligibility`]:
 /// - No pending-open channel with the wallet.
 /// - Enough blocks left on every accepted HTLC before it expires for lnd to claim on-chain.
+#[allow(clippy::too_many_arguments)]
 pub async fn check_request_eligibility(
     config: &Config,
+    opening_switch: &ChannelOpeningSwitch,
     db: &Db,
     lnd: &Lnd,
     kind: RequestKind,
@@ -93,7 +96,7 @@ pub async fn check_request_eligibility(
         RequestKind::Receive => config.receive.enabled,
         RequestKind::Purchase => config.purchase.enabled,
     };
-    if !config.channel.opening_enabled || !product_enabled {
+    if !opening_switch.is_enabled() || !product_enabled {
         return Err(EligibilityError::ProductDisabled(kind));
     }
 
@@ -234,6 +237,7 @@ pub const fn hold_time_exceeded(held_since_secs: i64, now_secs: i64, max_hold_se
 /// - Every accepted HTLC part has at least `invoice.minHtlcExpiryBlocks` left (`GetInfo`).
 pub async fn check_held_payment_eligibility(
     config: &Config,
+    opening_switch: &ChannelOpeningSwitch,
     db: &Db,
     lnd: &Lnd,
     req: &ChannelRequest,
@@ -248,6 +252,7 @@ pub async fn check_held_payment_eligibility(
 
     match check_request_eligibility(
         config,
+        opening_switch,
         db,
         lnd,
         req.kind,

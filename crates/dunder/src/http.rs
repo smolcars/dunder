@@ -21,6 +21,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
+use crate::ChannelOpeningSwitch;
 use crate::admin::{self, LOGIN_TTL_SECS, LoginApprovalStore, MAX_LOGIN_APPROVALS};
 use crate::cache::SingleFlightCache;
 use crate::channels::{self, ChannelTimings};
@@ -156,9 +157,10 @@ pub(crate) struct HttpState {
     node_info: NodeInfo,
     pub(crate) db: Db,
     pub(crate) lnd: Lnd,
+    pub(crate) opening_switch: ChannelOpeningSwitch,
     channel_timings: ChannelTimings,
-    channel_wake: Arc<Notify>,
-    payment_wake: Arc<Notify>,
+    pub(crate) channel_wake: Arc<Notify>,
+    pub(crate) payment_wake: Arc<Notify>,
     pub(crate) trusted_proxies: TrustedProxies,
     pub(crate) login_approvals: LoginApprovalStore,
     ip_limiter: FixedWindowLimiter<ClientKey>,
@@ -166,7 +168,8 @@ pub(crate) struct HttpState {
     replay_cache: ReplayCache,
     info_cache: SingleFlightCache<(), InfoResponse, CachedError>,
     // `Ok` = all lnd calls succeeded (30 s TTL); `Err` = degraded by an lnd error (3 s TTL).
-    service_status_cache: SingleFlightCache<(), ServiceStatusResponse, ServiceStatusResponse>,
+    pub(crate) service_status_cache:
+        SingleFlightCache<(), ServiceStatusResponse, ServiceStatusResponse>,
     estimate_fee_cache: SingleFlightCache<u32, FeeEstimate, CachedError>,
     pub(crate) admin_overview_cache: SingleFlightCache<(), AdminOverview, ()>,
 }
@@ -261,6 +264,7 @@ pub struct ServeConfig {
     pub node_info: NodeInfo,
     pub db: Db,
     pub lnd: Lnd,
+    pub opening_switch: ChannelOpeningSwitch,
     pub channel_timings: ChannelTimings,
     pub channel_wake: Arc<Notify>,
     pub payment_wake: Arc<Notify>,
@@ -280,6 +284,7 @@ pub async fn serve(
         node_info,
         db,
         lnd,
+        opening_switch,
         channel_timings,
         channel_wake,
         payment_wake,
@@ -326,6 +331,7 @@ pub async fn serve(
         node_info,
         db,
         lnd,
+        opening_switch,
         channel_timings,
         channel_wake,
         payment_wake,
@@ -735,7 +741,7 @@ struct PurchaseStatus {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ServiceStatusResponse {
+pub(crate) struct ServiceStatusResponse {
     status: &'static str,
     uri: String,
     receive: ReceiveStatus,
@@ -883,10 +889,9 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
                 state.node_info.identity_pubkey, state.config.lnd.public_node_address
             );
 
-            let receive_enabled =
-                state.config.channel.opening_enabled && state.config.receive.enabled;
-            let purchase_enabled =
-                state.config.channel.opening_enabled && state.config.purchase.enabled;
+            let opening_enabled = state.opening_switch.is_enabled();
+            let receive_enabled = opening_enabled && state.config.receive.enabled;
+            let purchase_enabled = opening_enabled && state.config.purchase.enabled;
             let receive_cap = fees::receive_channel_capacity_sat(&state.config.receive).ok();
             let purchase_min_cap = state.config.purchase.min_channel_capacity_sat;
             // The two estimates run at the same time and each is bounded by
@@ -1194,7 +1199,7 @@ async fn handle_channel_request(
     // Check product switch and static bounds before estimating fees.
     let target_capacity_sat = match (&input, kind) {
         (ChannelRequestInput::Receive { amount_sat }, RequestKind::Receive) => {
-            if !state.config.channel.opening_enabled || !state.config.receive.enabled {
+            if !state.opening_switch.is_enabled() || !state.config.receive.enabled {
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "PRODUCT_DISABLED",
@@ -1219,7 +1224,7 @@ async fn handle_channel_request(
             }
         }
         (ChannelRequestInput::Purchase { capacity_sat }, RequestKind::Purchase) => {
-            if !state.config.channel.opening_enabled || !state.config.purchase.enabled {
+            if !state.opening_switch.is_enabled() || !state.config.purchase.enabled {
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "PRODUCT_DISABLED",
@@ -1244,6 +1249,7 @@ async fn handle_channel_request(
 
     let estimate = match eligibility::check_request_eligibility(
         &state.config,
+        &state.opening_switch,
         &state.db,
         &state.lnd,
         kind,
@@ -1502,7 +1508,7 @@ async fn handle_claim(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {
             ("checking", None, true)
         } else if owed_state.active_attempt_state.is_some() {
             ("opening", None, true)
-        } else if !state.config.channel.opening_enabled {
+        } else if !state.opening_switch.is_enabled() {
             ("paused", None, false)
         } else if let Some(retry_at) = channels::compute_backoff_retry_at(
             owed_state.recent_failed,
@@ -1770,6 +1776,23 @@ pub(crate) fn error_response(
     resp
 }
 
+/// Parses `body` as a top-level JSON object and deserializes it into `T`.
+///
+/// Rejects non-object top-level JSON values (such as arrays, which `serde_json` would
+/// otherwise map onto struct fields by position) while preserving `serde_json`'s direct
+/// struct deserialization (including duplicate-field rejection and `deny_unknown_fields`).
+pub(crate) fn parse_json_object<T: DeserializeOwned>(body: &[u8]) -> Result<T, ()> {
+    // RFC 8259 Section 2 JSON whitespace: space, tab, LF, CR.
+    let first = body
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+    if first != Some(b'{') {
+        return Err(());
+    }
+    serde_json::from_slice(body).map_err(|_| ())
+}
+
 pub(crate) fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
     let (status, bytes) = match serde_json::to_vec(body) {
         Ok(b) => (status, Bytes::from(b)),
@@ -1910,5 +1933,48 @@ mod tests {
             .collect();
         assert!(limiter.counts.lock().unwrap().is_empty());
         drop(proxy_guards);
+    }
+
+    #[test]
+    fn parse_json_object_requires_object_and_rejects_arrays_primitives_and_unknown_fields() {
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct SampleBody {
+            paused: bool,
+            #[serde(default)]
+            note: Option<String>,
+        }
+
+        // JSON array (which serde_json would otherwise map onto struct fields by position).
+        assert!(parse_json_object::<SampleBody>(br#"[true, null]"#).is_err());
+        assert!(parse_json_object::<SampleBody>(br#"  [true, "note"]"#).is_err());
+        assert!(parse_json_object::<SampleBody>(br#"[]"#).is_err());
+
+        // Non-object JSON primitives.
+        assert!(parse_json_object::<SampleBody>(br#""hello""#).is_err());
+        assert!(parse_json_object::<SampleBody>(br#"42"#).is_err());
+        assert!(parse_json_object::<SampleBody>(br#"true"#).is_err());
+        assert!(parse_json_object::<SampleBody>(br#"null"#).is_err());
+        assert!(parse_json_object::<SampleBody>(b"").is_err());
+
+        // Object with unknown field or duplicate field.
+        assert!(parse_json_object::<SampleBody>(br#"{"paused": true, "extra": 1}"#).is_err());
+        assert!(parse_json_object::<SampleBody>(br#"{"paused": true, "paused": false}"#).is_err());
+
+        // Valid JSON object (with and without leading whitespace).
+        assert_eq!(
+            parse_json_object::<SampleBody>(br#"{"paused": true}"#),
+            Ok(SampleBody {
+                paused: true,
+                note: None,
+            })
+        );
+        assert_eq!(
+            parse_json_object::<SampleBody>(b" \n\t {\"paused\": false, \"note\": \"ok\"} \r\n"),
+            Ok(SampleBody {
+                paused: false,
+                note: Some("ok".to_string()),
+            })
+        );
     }
 }

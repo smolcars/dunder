@@ -6,6 +6,7 @@ use lnd_grpc_rust::lnrpc::channel_point::FundingTxid;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 
+use crate::ChannelOpeningSwitch;
 use crate::config::Config;
 use crate::db::{
     ChannelOpenAttempt, ChannelRequest, CommittedRequests, Db, DbError, FailureKind,
@@ -511,48 +512,43 @@ pub fn decide_reconcile(
                 });
             }
 
-            // 3. Baselines must parse cleanly as JSON string arrays.
-            let (Some(open_baseline), Some(closed_baseline)) = (
-                parse_baseline_channel_points(&attempt.baseline_open_channel_points),
-                parse_baseline_channel_points(&attempt.baseline_closed_channel_points),
-            ) else {
-                return ReconcileDecision::LeaveUnknown(UnknownReason::CorruptBaseline);
-            };
-
-            // 4. Every channel with the peer must carry a channel point, and every open or
-            // pending-open channel point must be in the open baseline.
-            for ch in &snapshot.open_channels {
-                let Some(cp) = ch.channel_point.as_deref() else {
-                    return ReconcileDecision::LeaveUnknown(UnknownReason::UnidentifiedPeerChannel);
+            // 3-5. Baselines must parse cleanly, every channel with the peer must carry a
+            // channel point, no closing channel may carry this attempt's memo, and every
+            // channel point must be explained by the attempt's baselines.
+            if let Err(failure) = check_snapshot_against_attempt_baselines(
+                snapshot,
+                &attempt.id,
+                &attempt.baseline_open_channel_points,
+                &attempt.baseline_closed_channel_points,
+            ) {
+                let reason = match failure {
+                    SnapshotBaselineFailure::MatchingMemo {
+                        channel_point: Some(channel_point),
+                        in_closing: true,
+                    } => UnknownReason::MatchingMemoInClosingChannel { channel_point },
+                    SnapshotBaselineFailure::MatchingMemo {
+                        channel_point: None,
+                        ..
+                    } => UnknownReason::UnidentifiedPeerChannel,
+                    SnapshotBaselineFailure::MatchingMemo {
+                        channel_point: Some(_),
+                        in_closing: false,
+                    } => {
+                        // Step 1 already verified no open/pending-open channel carries the memo.
+                        UnknownReason::UnidentifiedPeerChannel
+                    }
+                    SnapshotBaselineFailure::CorruptBaseline => UnknownReason::CorruptBaseline,
+                    SnapshotBaselineFailure::UnidentifiedPeerChannel => {
+                        UnknownReason::UnidentifiedPeerChannel
+                    }
+                    SnapshotBaselineFailure::UnexpectedOpenChannel { channel_point } => {
+                        UnknownReason::UnexpectedOpenChannel { channel_point }
+                    }
+                    SnapshotBaselineFailure::UnexpectedClosedChannel { channel_point } => {
+                        UnknownReason::UnexpectedClosedChannel { channel_point }
+                    }
                 };
-                if !open_baseline.contains(cp) {
-                    return ReconcileDecision::LeaveUnknown(UnknownReason::UnexpectedOpenChannel {
-                        channel_point: cp.to_string(),
-                    });
-                }
-            }
-
-            // 5. Every waiting-close, force-closing, or closed channel must carry a channel
-            // point, must not carry this attempt's memo, and must appear in either the closed
-            // baseline or the open baseline (a pre-existing channel that closed since).
-            for ch in &snapshot.closed_channels {
-                let Some(cp) = ch.channel_point.as_deref() else {
-                    return ReconcileDecision::LeaveUnknown(UnknownReason::UnidentifiedPeerChannel);
-                };
-                if ch.memo.as_deref() == Some(expected_memo.as_str()) {
-                    return ReconcileDecision::LeaveUnknown(
-                        UnknownReason::MatchingMemoInClosingChannel {
-                            channel_point: cp.to_string(),
-                        },
-                    );
-                }
-                if !closed_baseline.contains(cp) && !open_baseline.contains(cp) {
-                    return ReconcileDecision::LeaveUnknown(
-                        UnknownReason::UnexpectedClosedChannel {
-                            channel_point: cp.to_string(),
-                        },
-                    );
-                }
+                return ReconcileDecision::LeaveUnknown(reason);
             }
 
             // 6. The channel lists are clean. They only show channels that exist: a funding
@@ -564,6 +560,184 @@ pub fn decide_reconcile(
 
             ReconcileDecision::CancelConfirmedDead
         }
+    }
+}
+
+/// Shared result of checking a peer's channel snapshot against one open attempt's memo and
+/// baselines (conditions 3 to 5 of reconciliation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapshotBaselineFailure {
+    MatchingMemo {
+        channel_point: Option<String>,
+        in_closing: bool,
+    },
+    CorruptBaseline,
+    UnidentifiedPeerChannel,
+    UnexpectedOpenChannel {
+        channel_point: String,
+    },
+    UnexpectedClosedChannel {
+        channel_point: String,
+    },
+}
+
+fn check_snapshot_against_attempt_baselines(
+    snapshot: &PeerChannelsSnapshot,
+    attempt_id: &str,
+    baseline_open_json: &str,
+    baseline_closed_json: &str,
+) -> Result<(), SnapshotBaselineFailure> {
+    let expected_memo = attempt_memo(attempt_id);
+
+    // Check memos across open and closing/closed lists first: a channel carrying this
+    // attempt's memo proves this attempt opened a channel even if a baseline is corrupt.
+    for ch in &snapshot.open_channels {
+        if ch.memo.as_deref() == Some(expected_memo.as_str()) {
+            return Err(SnapshotBaselineFailure::MatchingMemo {
+                channel_point: ch.channel_point.clone(),
+                in_closing: false,
+            });
+        }
+    }
+    for ch in &snapshot.closed_channels {
+        if ch.memo.as_deref() == Some(expected_memo.as_str()) {
+            return Err(SnapshotBaselineFailure::MatchingMemo {
+                channel_point: ch.channel_point.clone(),
+                in_closing: true,
+            });
+        }
+    }
+
+    // Baselines must parse cleanly as JSON string arrays.
+    let (Some(open_baseline), Some(closed_baseline)) = (
+        parse_baseline_channel_points(baseline_open_json),
+        parse_baseline_channel_points(baseline_closed_json),
+    ) else {
+        return Err(SnapshotBaselineFailure::CorruptBaseline);
+    };
+
+    // Every open or pending-open channel with the peer must carry a channel point and appear
+    // in the open baseline.
+    for ch in &snapshot.open_channels {
+        let Some(cp) = ch.channel_point.as_deref() else {
+            return Err(SnapshotBaselineFailure::UnidentifiedPeerChannel);
+        };
+        if !open_baseline.contains(cp) {
+            return Err(SnapshotBaselineFailure::UnexpectedOpenChannel {
+                channel_point: cp.to_string(),
+            });
+        }
+    }
+
+    // Every waiting-close, force-closing, or closed channel must carry a channel point and
+    // appear in either the closed baseline or the open baseline (a pre-existing channel that
+    // closed since).
+    for ch in &snapshot.closed_channels {
+        let Some(cp) = ch.channel_point.as_deref() else {
+            return Err(SnapshotBaselineFailure::UnidentifiedPeerChannel);
+        };
+        if !closed_baseline.contains(cp) && !open_baseline.contains(cp) {
+            return Err(SnapshotBaselineFailure::UnexpectedClosedChannel {
+                channel_point: cp.to_string(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Why a peer's channel snapshot refuses a manual refund of a request with sent attempts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefundChannelCheckFailure {
+    /// A channel in lnd's open, pending-open, or closing lists carries the memo of an
+    /// earlier sent attempt of this request.
+    MatchingMemo {
+        attempt_id: String,
+        channel_point: String,
+    },
+    /// One of the sent attempt's stored baselines could not be parsed.
+    CorruptBaseline { attempt_id: String },
+    /// lnd returned a channel with this wallet without a channel point.
+    UnidentifiedPeerChannel { attempt_id: String },
+    /// An open or pending-open channel with this wallet is not in the attempt's open baseline.
+    UnexpectedOpenChannel {
+        attempt_id: String,
+        channel_point: String,
+    },
+    /// A waiting-close, force-closing, or closed channel with this wallet is not in the
+    /// attempt's closed or open baselines.
+    UnexpectedClosedChannel {
+        attempt_id: String,
+        channel_point: String,
+    },
+}
+
+/// Checks a peer's channel snapshot against every sent open attempt (`failure_kind.is_some()`)
+/// of a request before recording a refund.
+///
+/// Shares the exact memo and baseline comparison with [`decide_reconcile`] (conditions 3 to
+/// 5). Attempts cancelled while `reserved` (`failure_kind.is_none()`) never reached lnd and
+/// are skipped. A memo match on any sent attempt takes precedence over an unexplained channel
+/// or corrupt baseline on another attempt.
+pub fn check_refund_attempts_against_channels(
+    snapshot: &PeerChannelsSnapshot,
+    attempts: &[ChannelOpenAttempt],
+) -> Result<(), RefundChannelCheckFailure> {
+    let mut first_other_failure: Option<RefundChannelCheckFailure> = None;
+
+    for attempt in attempts {
+        if attempt.failure_kind.is_none() {
+            continue;
+        }
+        if let Err(err) = check_snapshot_against_attempt_baselines(
+            snapshot,
+            &attempt.id,
+            &attempt.baseline_open_channel_points,
+            &attempt.baseline_closed_channel_points,
+        ) {
+            match err {
+                SnapshotBaselineFailure::MatchingMemo { channel_point, .. } => {
+                    return Err(RefundChannelCheckFailure::MatchingMemo {
+                        attempt_id: attempt.id.clone(),
+                        channel_point: channel_point
+                            .unwrap_or_else(|| "(no channel point)".to_string()),
+                    });
+                }
+                SnapshotBaselineFailure::CorruptBaseline => {
+                    first_other_failure.get_or_insert(RefundChannelCheckFailure::CorruptBaseline {
+                        attempt_id: attempt.id.clone(),
+                    });
+                }
+                SnapshotBaselineFailure::UnidentifiedPeerChannel => {
+                    first_other_failure.get_or_insert(
+                        RefundChannelCheckFailure::UnidentifiedPeerChannel {
+                            attempt_id: attempt.id.clone(),
+                        },
+                    );
+                }
+                SnapshotBaselineFailure::UnexpectedOpenChannel { channel_point } => {
+                    first_other_failure.get_or_insert(
+                        RefundChannelCheckFailure::UnexpectedOpenChannel {
+                            attempt_id: attempt.id.clone(),
+                            channel_point,
+                        },
+                    );
+                }
+                SnapshotBaselineFailure::UnexpectedClosedChannel { channel_point } => {
+                    first_other_failure.get_or_insert(
+                        RefundChannelCheckFailure::UnexpectedClosedChannel {
+                            attempt_id: attempt.id.clone(),
+                            channel_point,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    match first_other_failure {
+        Some(failure) => Err(failure),
+        None => Ok(()),
     }
 }
 
@@ -825,6 +999,7 @@ pub async fn run_worker(
     config: Config,
     db: Db,
     lnd: Lnd,
+    opening_switch: ChannelOpeningSwitch,
     timings: ChannelTimings,
     wake: std::sync::Arc<Notify>,
     mut shutdown_rx: oneshot::Receiver<()>,
@@ -839,7 +1014,7 @@ pub async fn run_worker(
             log::info!("channel worker stopped cleanly");
             return;
         }
-        () = Box::pin(run_pass(&config, &db, &lnd, timings, &mut state)) => {}
+        () = Box::pin(run_pass(&config, &db, &lnd, &opening_switch, timings, &mut state)) => {}
     }
 
     loop {
@@ -856,7 +1031,7 @@ pub async fn run_worker(
         tokio::select! {
             biased;
             _ = &mut shutdown_rx => break,
-            () = Box::pin(run_pass(&config, &db, &lnd, timings, &mut state)) => {}
+            () = Box::pin(run_pass(&config, &db, &lnd, &opening_switch, timings, &mut state)) => {}
         }
     }
 
@@ -1012,6 +1187,7 @@ async fn run_pass(
     config: &Config,
     db: &Db,
     lnd: &Lnd,
+    opening_switch: &ChannelOpeningSwitch,
     timings: ChannelTimings,
     state: &mut WorkerState,
 ) {
@@ -1031,7 +1207,7 @@ async fn run_pass(
     let mut ctx = PassCtx::new();
 
     // Step 1: Reconcile every active attempt before considering any new open.
-    // Reconciling runs even when `channel.openingEnabled` is false.
+    // Reconciling runs even when channel opening is disabled or paused.
     let mut active_pubkeys: HashSet<String> = HashSet::new();
     for attempt in &active_attempts {
         record_completed_opens(db, state).await;
@@ -1063,14 +1239,15 @@ async fn run_pass(
         return;
     }
 
-    // Guard 1: opening is switched on.
-    if !config.channel.opening_enabled {
+    // Guard 1: opening is switched on (both config and runtime switch allow it).
+    if !opening_switch.is_enabled() {
+        let detail = if !opening_switch.config_enabled() {
+            "channel.openingEnabled is false"
+        } else {
+            "channel opening is paused"
+        };
         for req in &openable {
-            state.log_guard_once(
-                req,
-                GuardSkipReason::OpeningDisabled,
-                "channel.openingEnabled is false",
-            );
+            state.log_guard_once(req, GuardSkipReason::OpeningDisabled, detail);
         }
         return;
     }
@@ -1078,6 +1255,9 @@ async fn run_pass(
     for req in openable {
         record_completed_opens(db, state).await;
         if ctx.lnd_failed {
+            return;
+        }
+        if !opening_switch.is_enabled() {
             return;
         }
         if state.in_flight_attempts.len() >= MAX_CONCURRENT_OPENS {
@@ -2204,6 +2384,183 @@ mod tests {
         assert_eq!(
             earlier_attempt_channel(&closing, &earlier),
             Some("late:2".to_string())
+        );
+    }
+
+    #[test]
+    fn check_refund_attempts_against_channels_checks_baselines_memos_and_skips_reserved() {
+        let sent_attempt = |id: &str, open_baseline: &str, closed_baseline: &str| {
+            let mut a = sample_attempt(OpenAttemptState::Cancelled, Some(FailureKind::Rejected));
+            a.id = id.to_string();
+            a.baseline_open_channel_points = open_baseline.to_string();
+            a.baseline_closed_channel_points = closed_baseline.to_string();
+            a
+        };
+        let reserved_cancelled = |id: &str| {
+            let mut a = sample_attempt(OpenAttemptState::Cancelled, None);
+            a.id = id.to_string();
+            a.baseline_open_channel_points = "not-json".to_string();
+            a.baseline_closed_channel_points = "not-json".to_string();
+            a
+        };
+
+        let id1 = "11111111111111111111111111111111";
+        let id2 = "22222222222222222222222222222222";
+        let id_reserved = "33333333333333333333333333333333";
+
+        let base_attempt = sent_attempt(id1, r#"["aaaa:0","bbbb:1"]"#, r#"["cccc:2"]"#);
+
+        // 1. All channels in baselines pass (including a pre-existing open channel that
+        // closed since: bbbb:1 moved from open baseline to closed_channels).
+        let clean = PeerChannelsSnapshot {
+            open_channels: vec![ObservedChannel {
+                channel_point: Some("aaaa:0".to_string()),
+                memo: None,
+            }],
+            closed_channels: vec![
+                ObservedChannel {
+                    channel_point: Some("bbbb:1".to_string()),
+                    memo: None,
+                },
+                ObservedChannel {
+                    channel_point: Some("cccc:2".to_string()),
+                    memo: None,
+                },
+            ],
+            pending_open_count: 0,
+        };
+        assert_eq!(
+            check_refund_attempts_against_channels(&clean, std::slice::from_ref(&base_attempt)),
+            Ok(())
+        );
+
+        // 2. Closed channel not in either baseline refuses (covers lnd ClosedChannels
+        // omitting memos).
+        let mut unexpected_closed = clean.clone();
+        unexpected_closed.closed_channels.push(ObservedChannel {
+            channel_point: Some("dddd:3".to_string()),
+            memo: None,
+        });
+        assert_eq!(
+            check_refund_attempts_against_channels(
+                &unexpected_closed,
+                std::slice::from_ref(&base_attempt),
+            ),
+            Err(RefundChannelCheckFailure::UnexpectedClosedChannel {
+                attempt_id: id1.to_string(),
+                channel_point: "dddd:3".to_string(),
+            })
+        );
+
+        // 3. Open channel not in open baseline refuses.
+        let mut unexpected_open = clean.clone();
+        unexpected_open.open_channels.push(ObservedChannel {
+            channel_point: Some("eeee:4".to_string()),
+            memo: None,
+        });
+        assert_eq!(
+            check_refund_attempts_against_channels(
+                &unexpected_open,
+                std::slice::from_ref(&base_attempt),
+            ),
+            Err(RefundChannelCheckFailure::UnexpectedOpenChannel {
+                attempt_id: id1.to_string(),
+                channel_point: "eeee:4".to_string(),
+            })
+        );
+
+        // 4. Channel carrying the attempt's memo (open or closing) refuses with MatchingMemo.
+        let mut open_memo = clean.clone();
+        open_memo.open_channels.push(ObservedChannel {
+            channel_point: Some("ffff:5".to_string()),
+            memo: Some(attempt_memo(id1)),
+        });
+        assert_eq!(
+            check_refund_attempts_against_channels(&open_memo, std::slice::from_ref(&base_attempt)),
+            Err(RefundChannelCheckFailure::MatchingMemo {
+                attempt_id: id1.to_string(),
+                channel_point: "ffff:5".to_string(),
+            })
+        );
+
+        let mut closing_memo = clean.clone();
+        closing_memo.closed_channels.push(ObservedChannel {
+            channel_point: Some("ffff:6".to_string()),
+            memo: Some(attempt_memo(id1)),
+        });
+        assert_eq!(
+            check_refund_attempts_against_channels(
+                &closing_memo,
+                std::slice::from_ref(&base_attempt),
+            ),
+            Err(RefundChannelCheckFailure::MatchingMemo {
+                attempt_id: id1.to_string(),
+                channel_point: "ffff:6".to_string(),
+            })
+        );
+
+        // 5. Across multiple sent attempts, a memo match on a later attempt takes precedence
+        // over an unexplained channel on an earlier attempt.
+        let second_attempt = sent_attempt(id2, r#"["aaaa:0"]"#, r#"[]"#);
+        let mut second_memo = clean.clone();
+        second_memo.open_channels.push(ObservedChannel {
+            channel_point: Some("9999:0".to_string()),
+            memo: Some(attempt_memo(id2)),
+        });
+        assert_eq!(
+            check_refund_attempts_against_channels(
+                &second_memo,
+                &[base_attempt.clone(), second_attempt],
+            ),
+            Err(RefundChannelCheckFailure::MatchingMemo {
+                attempt_id: id2.to_string(),
+                channel_point: "9999:0".to_string(),
+            })
+        );
+
+        // 6. An attempt cancelled while `reserved` (`failure_kind: None`) is not checked,
+        // even if its baseline is unreadable and unexpected channels exist.
+        let reserved_only = [reserved_cancelled(id_reserved)];
+        assert_eq!(
+            check_refund_attempts_against_channels(&unexpected_closed, &reserved_only),
+            Ok(())
+        );
+        // Combined with a clean sent attempt, the reserved-cancelled attempt is still skipped.
+        assert_eq!(
+            check_refund_attempts_against_channels(
+                &clean,
+                &[reserved_cancelled(id_reserved), base_attempt.clone()]
+            ),
+            Ok(())
+        );
+
+        // 7. Corrupt baseline on a sent attempt refuses.
+        let bad_open_baseline = sent_attempt(id1, "not-json", "[]");
+        assert_eq!(
+            check_refund_attempts_against_channels(&clean, &[bad_open_baseline]),
+            Err(RefundChannelCheckFailure::CorruptBaseline {
+                attempt_id: id1.to_string(),
+            })
+        );
+        let bad_closed_baseline = sent_attempt(id1, r#"["aaaa:0","bbbb:1"]"#, "{bad");
+        assert_eq!(
+            check_refund_attempts_against_channels(&clean, &[bad_closed_baseline]),
+            Err(RefundChannelCheckFailure::CorruptBaseline {
+                attempt_id: id1.to_string(),
+            })
+        );
+
+        // 8. Any channel lacking a channel point refuses.
+        let mut missing_cp = clean;
+        missing_cp.closed_channels.push(ObservedChannel {
+            channel_point: None,
+            memo: None,
+        });
+        assert_eq!(
+            check_refund_attempts_against_channels(&missing_cp, &[base_attempt]),
+            Err(RefundChannelCheckFailure::UnidentifiedPeerChannel {
+                attempt_id: id1.to_string(),
+            })
         );
     }
 

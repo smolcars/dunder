@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::hex;
+use crate::http::parse_json_object;
 use crate::rate_limit::{
     ConsumeError, FixedWindowLimiter, RateLimitExceeded, ReplayCache, ReplayError,
 };
@@ -102,6 +103,33 @@ struct RawSignedMessageHeader {
     data: serde::de::IgnoredAny,
 }
 
+struct RequireJsonObject;
+
+impl<'de> Deserialize<'de> for RequireJsonObject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjVisitor;
+        impl<'de> serde::de::Visitor<'de> for ObjVisitor {
+            type Value = RequireJsonObject;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(RequireJsonObject)
+            }
+        }
+        deserializer.deserialize_map(ObjVisitor)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSignedMessage<T> {
@@ -161,7 +189,7 @@ pub fn parse_signed_request<T: DeserializeOwned>(
 ) -> Result<ParsedSignedRequest<T>, SignedRequestError> {
     // 1. Shape and sizes.
     let raw_body: RawSignedBody =
-        serde_json::from_slice(body).map_err(|_| SignedRequestError::MalformedBody)?;
+        parse_json_object(body).map_err(|()| SignedRequestError::MalformedBody)?;
 
     if raw_body.message.is_empty() || raw_body.message.len() > MAX_MESSAGE_BYTES {
         return Err(SignedRequestError::MessageSize);
@@ -180,8 +208,8 @@ pub fn parse_signed_request<T: DeserializeOwned>(
     }
 
     // 2. Endpoint, domain, timestamp, and nonce.
-    let header: RawSignedMessageHeader = serde_json::from_str(&raw_body.message)
-        .map_err(|_| SignedRequestError::MalformedMessage)?;
+    let header: RawSignedMessageHeader = parse_json_object(raw_body.message.as_bytes())
+        .map_err(|()| SignedRequestError::MalformedMessage)?;
 
     if header.endpoint != expected_endpoint {
         return Err(SignedRequestError::InvalidEndpoint);
@@ -199,9 +227,12 @@ pub fn parse_signed_request<T: DeserializeOwned>(
         return Err(SignedRequestError::InvalidNonce);
     }
 
-    // 3. Endpoint data parsing (runs before any lnd call).
-    let parsed_msg: RawSignedMessage<T> =
-        serde_json::from_str(&raw_body.message).map_err(|_| SignedRequestError::InvalidData)?;
+    // 3. Endpoint data parsing (runs before any lnd call). Verify `data` is a JSON object
+    // (not an array mapped by position onto struct fields) before deserializing into `T`.
+    let _: RawSignedMessage<RequireJsonObject> = parse_json_object(raw_body.message.as_bytes())
+        .map_err(|()| SignedRequestError::InvalidData)?;
+    let parsed_msg: RawSignedMessage<T> = parse_json_object(raw_body.message.as_bytes())
+        .map_err(|()| SignedRequestError::InvalidData)?;
 
     Ok(ParsedSignedRequest {
         message: raw_body.message,
@@ -553,6 +584,51 @@ mod tests {
         assert_eq!(
             parse_signed_request::<TestData>(
                 &make_body(&dup_opt_data, "sig", &pk),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW,
+                STARTED_AT,
+            ),
+            Err(SignedRequestError::InvalidData)
+        );
+
+        // JSON arrays in outer body, inner message, or data are rejected.
+        let valid_msg = make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "0123456789abcdef");
+        let array_outer = serde_json::to_vec(&serde_json::json!([valid_msg, "sig", pk])).unwrap();
+        assert_eq!(
+            parse_signed_request::<TestData>(
+                &array_outer,
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW,
+                STARTED_AT,
+            ),
+            Err(SignedRequestError::MalformedBody)
+        );
+        let array_inner = serde_json::json!([
+            TEST_ENDPOINT,
+            TEST_DOMAIN,
+            NOW,
+            "0123456789abcdef",
+            { "amountSat": 100_000 }
+        ])
+        .to_string();
+        assert_eq!(
+            parse_signed_request::<TestData>(
+                &make_body(&array_inner, "sig", &pk),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW,
+                STARTED_AT,
+            ),
+            Err(SignedRequestError::MalformedMessage)
+        );
+        let array_data = format!(
+            r#"{{"endpoint":"{TEST_ENDPOINT}","domain":"{TEST_DOMAIN}","timestamp":{NOW},"nonce":"0123456789abcdef","data":[100000,null]}}"#
+        );
+        assert_eq!(
+            parse_signed_request::<TestData>(
+                &make_body(&array_data, "sig", &pk),
                 TEST_ENDPOINT,
                 TEST_DOMAIN,
                 NOW,

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::Full;
@@ -11,15 +12,20 @@ use crate::admin::auth::{
     CompleteLoginOutcome, CrossSiteError, FetchSiteDecision, LOGIN_NONCE_LEN, MAX_LOGIN_APPROVALS,
     RecordApprovalOutcome, build_clear_session_cookie_header, build_session_cookie_header,
     check_authenticated_fetch_site, check_same_origin, extract_session_cookie, hash_session_token,
-    is_https_via_trusted_proxy, validate_admin_name,
+    is_https_via_trusted_proxy, validate_action_note, validate_admin_name,
+    validate_optional_action_note,
 };
+use crate::channels::{RefundChannelCheckFailure, check_refund_attempts_against_channels};
 use crate::db::{
-    Admin, AdminChannelRequest, AdminOverview, AdminRequestHtlc, AdminSession, AdminWriteOutcome,
-    ChannelOpenAttempt, InsertAdminOutcome, OpenAttemptCursor, OpenAttemptState,
-    RemoveAdminOutcome, RequestState, insert_admin_in_tx, remove_admin_in_tx,
+    Admin, AdminAction, AdminChannelRequest, AdminOverview, AdminRequestHtlc, AdminSession,
+    AdminWriteOutcome, ChannelOpenAttempt, DbError, InsertAdminOutcome, OpenAttemptCursor,
+    OpenAttemptState, RefundRequestOutcome, RemoveAdminOutcome, RequestKind, RequestState,
+    ReturnToSettledOutcome, SetChannelOpeningOutcome, insert_admin_in_tx, refund_request_in_tx,
+    remove_admin_in_tx, return_request_to_settled_in_tx, set_channel_opening_paused_in_tx,
 };
 use crate::http::{
-    HttpState, error_response, internal_error_response, json_response, read_request_body,
+    HttpState, error_response, internal_error_response, json_response, parse_json_object,
+    read_request_body,
 };
 use crate::lnd::{
     PendingChannelsSummary, PendingForceClosingChannelInfo, PendingOpenChannelInfo,
@@ -42,17 +48,24 @@ const PATH_OPEN_ATTEMPTS_PREFIX: &str = "/admin/api/open-attempts/";
 const PATH_PENDING_CHANNELS: &str = "/admin/api/pending-channels";
 const PATH_ADMINS: &str = "/admin/api/admins";
 const PATH_ADMINS_PREFIX: &str = "/admin/api/admins/";
+const PATH_ACTIONS: &str = "/admin/api/actions";
+const PATH_CHANNEL_OPENING: &str = "/admin/api/channel-opening";
 
 pub const DEFAULT_PAGE_LIMIT: usize = 50;
 pub const MAX_PAGE_LIMIT: usize = 100;
 const MAX_REQUEST_DETAIL_HTLCS: usize = 500;
 const MAX_REQUEST_DETAIL_ATTEMPTS: usize = 100;
+const MAX_REQUEST_DETAIL_ACTIONS: usize = 100;
 const MAX_ADMINS_LIST: usize = 1_000;
 
 /// Short deadline for the admin `PendingChannels` RPC so a slow lnd degrades cleanly to
 /// `200 OK` with `lndAvailable: false` even when `lnd.callTimeoutSecs` exceeds the HTTP
 /// request timeout.
 const ADMIN_PENDING_CHANNELS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest the channel reads before a refund may take (four lnd calls). Below the HTTP
+/// request timeout, so the admin gets an answer that says nothing was recorded.
+const ADMIN_REFUND_LND_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Returns true for paths under `/admin/api/`.
 pub fn is_admin_api_path(raw_path: &str) -> bool {
@@ -84,9 +97,13 @@ enum SessionRoute<'a> {
     Overview,
     RequestsList,
     RequestDetail(&'a str),
+    RequestRefund(&'a str),
+    RequestReturnToSettled(&'a str),
     OpenAttemptsList,
     OpenAttemptDetail(&'a str),
     PendingChannels,
+    ActionsList,
+    ChannelOpening,
     Admins,
     AdminDelete(&'a str),
 }
@@ -109,11 +126,25 @@ impl<'a> AdminRoute<'a> {
             PATH_REQUESTS => Self::Session(SessionRoute::RequestsList),
             PATH_OPEN_ATTEMPTS => Self::Session(SessionRoute::OpenAttemptsList),
             PATH_PENDING_CHANNELS => Self::Session(SessionRoute::PendingChannels),
+            PATH_ACTIONS => Self::Session(SessionRoute::ActionsList),
+            PATH_CHANNEL_OPENING => Self::Session(SessionRoute::ChannelOpening),
             PATH_ADMINS => Self::Session(SessionRoute::Admins),
             _ => {
                 let one_segment =
                     |rest: &'a str| !rest.is_empty() && !rest.contains('/') && !rest.contains('%');
                 if let Some(rest) = raw_path.strip_prefix(PATH_REQUESTS_PREFIX) {
+                    if let Some((id, sub)) = rest.split_once('/') {
+                        if !one_segment(id) {
+                            return None;
+                        }
+                        return match sub {
+                            "refund" => Some(Self::Session(SessionRoute::RequestRefund(id))),
+                            "return-to-settled" => {
+                                Some(Self::Session(SessionRoute::RequestReturnToSettled(id)))
+                            }
+                            _ => None,
+                        };
+                    }
                     return one_segment(rest)
                         .then_some(Self::Session(SessionRoute::RequestDetail(rest)));
                 }
@@ -141,6 +172,11 @@ impl<'a> AdminRoute<'a> {
         match self {
             Self::Public(
                 PublicRoute::LoginStart | PublicRoute::LoginComplete | PublicRoute::Logout,
+            )
+            | Self::Session(
+                SessionRoute::ChannelOpening
+                | SessionRoute::RequestRefund(_)
+                | SessionRoute::RequestReturnToSettled(_),
             ) => "POST",
             Self::Public(PublicRoute::LoginCallback)
             | Self::Session(
@@ -150,7 +186,8 @@ impl<'a> AdminRoute<'a> {
                 | SessionRoute::RequestDetail(_)
                 | SessionRoute::OpenAttemptsList
                 | SessionRoute::OpenAttemptDetail(_)
-                | SessionRoute::PendingChannels,
+                | SessionRoute::PendingChannels
+                | SessionRoute::ActionsList,
             ) => "GET",
             Self::Session(SessionRoute::Admins) => "GET, POST",
             Self::Session(SessionRoute::AdminDelete(_)) => "DELETE",
@@ -286,7 +323,7 @@ async fn dispatch_authenticated(
 ) -> Response<Full<Bytes>> {
     let takes_query = matches!(
         route,
-        SessionRoute::RequestsList | SessionRoute::OpenAttemptsList
+        SessionRoute::RequestsList | SessionRoute::OpenAttemptsList | SessionRoute::ActionsList
     );
     if !takes_query && let Err(resp) = reject_unexpected_query(req.uri().query()) {
         return resp;
@@ -297,9 +334,31 @@ async fn dispatch_authenticated(
         SessionRoute::Overview => handle_overview(state).await,
         SessionRoute::RequestsList => handle_list_requests(state, req.uri().query()).await,
         SessionRoute::RequestDetail(id_str) => handle_request_detail(state, id_str).await,
+        SessionRoute::RequestRefund(id_str) => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_refund_request(state, &auth, id_str, &body).await
+        }
+        SessionRoute::RequestReturnToSettled(id_str) => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_return_to_settled(state, &auth, id_str, &body).await
+        }
         SessionRoute::OpenAttemptsList => handle_list_open_attempts(state, req.uri().query()).await,
         SessionRoute::OpenAttemptDetail(id_str) => handle_open_attempt_detail(state, id_str).await,
         SessionRoute::PendingChannels => handle_pending_channels(state).await,
+        SessionRoute::ActionsList => handle_list_actions(state, req.uri().query()).await,
+        SessionRoute::ChannelOpening => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_set_channel_opening(state, &auth, &body).await
+        }
         SessionRoute::Admins if *req.method() == Method::GET => handle_list_admins(state).await,
         SessionRoute::Admins => {
             let body = match read_request_body(req).await {
@@ -341,7 +400,7 @@ fn parse_optional_empty_json(body: &[u8]) -> Result<(), Response<Full<Bytes>>> {
     if body.is_empty() {
         return Ok(());
     }
-    serde_json::from_slice::<EmptyObject>(body).map_err(|_| {
+    parse_json_object::<EmptyObject>(body).map_err(|()| {
         error_response(
             StatusCode::BAD_REQUEST,
             "INVALID_REQUEST",
@@ -679,9 +738,9 @@ async fn handle_login_complete(state: &HttpState, req: Request<Incoming>) -> Res
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let parsed: LoginCompleteBody = match serde_json::from_slice(&body) {
+    let parsed: LoginCompleteBody = match parse_json_object(&body) {
         Ok(v) => v,
-        Err(_) => {
+        Err(()) => {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "INVALID_REQUEST",
@@ -863,6 +922,8 @@ struct OwedOverviewDto {
 struct OverviewResponse {
     status: &'static str,
     channel_opening_enabled: bool,
+    channel_opening_config_enabled: bool,
+    channel_opening_paused: bool,
     requests_by_state: RequestsByStateDto,
     owed: OwedOverviewDto,
     review_count: u64,
@@ -883,11 +944,19 @@ async fn handle_overview(state: &HttpState) -> Response<Full<Bytes>> {
         Err(()) => return internal_error_response(),
     };
 
+    // Read the switch fields directly outside the 5-second counts cache so toggling
+    // channel opening is visible immediately.
+    let config_enabled = state.opening_switch.config_enabled();
+    let paused = state.opening_switch.is_paused();
+    let effective_enabled = config_enabled && !paused;
+
     json_response(
         StatusCode::OK,
         &OverviewResponse {
             status: "OK",
-            channel_opening_enabled: state.config.channel.opening_enabled,
+            channel_opening_enabled: effective_enabled,
+            channel_opening_config_enabled: config_enabled,
+            channel_opening_paused: paused,
             requests_by_state: RequestsByStateDto {
                 registered: overview.registered,
                 settling: overview.settling,
@@ -1047,6 +1116,34 @@ impl From<ChannelOpenAttempt> for AdminOpenAttemptDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct AdminActionDto {
+    id: i64,
+    admin_pubkey: String,
+    admin_name: String,
+    action: &'static str,
+    request_id: Option<i64>,
+    amount_msat: Option<i64>,
+    note: Option<String>,
+    created_at: i64,
+}
+
+impl From<AdminAction> for AdminActionDto {
+    fn from(a: AdminAction) -> Self {
+        Self {
+            id: a.id,
+            admin_pubkey: a.admin_pubkey,
+            admin_name: a.admin_name,
+            action: a.action.as_str(),
+            request_id: a.request_id,
+            amount_msat: a.amount_msat,
+            note: a.note,
+            created_at: a.created_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RequestsListResponse {
     status: &'static str,
     requests: Vec<AdminRequestDto>,
@@ -1058,10 +1155,13 @@ struct RequestsListResponse {
 struct RequestDetailResponse {
     status: &'static str,
     request: AdminRequestDto,
+    received_msat: i64,
     htlcs: Vec<AdminHtlcDto>,
     htlcs_truncated: bool,
     open_attempts: Vec<AdminOpenAttemptDto>,
     open_attempts_truncated: bool,
+    actions: Vec<AdminActionDto>,
+    actions_truncated: bool,
 }
 
 struct RequestsQuery {
@@ -1177,6 +1277,7 @@ async fn handle_request_detail(state: &HttpState, id_str: &str) -> Response<Full
             request_id,
             MAX_REQUEST_DETAIL_HTLCS,
             MAX_REQUEST_DETAIL_ATTEMPTS,
+            MAX_REQUEST_DETAIL_ACTIONS,
         )
         .await
     {
@@ -1200,6 +1301,7 @@ async fn handle_request_detail(state: &HttpState, id_str: &str) -> Response<Full
         &RequestDetailResponse {
             status: "OK",
             request: AdminRequestDto::from(detail.request),
+            received_msat: detail.received_msat,
             htlcs: detail.htlcs.into_iter().map(AdminHtlcDto::from).collect(),
             htlcs_truncated: detail.htlcs_truncated,
             open_attempts: detail
@@ -1208,6 +1310,12 @@ async fn handle_request_detail(state: &HttpState, id_str: &str) -> Response<Full
                 .map(AdminOpenAttemptDto::from)
                 .collect(),
             open_attempts_truncated: detail.open_attempts_truncated,
+            actions: detail
+                .actions
+                .into_iter()
+                .map(AdminActionDto::from)
+                .collect(),
+            actions_truncated: detail.actions_truncated,
         },
     )
 }
@@ -1599,9 +1707,9 @@ async fn handle_add_admin(
     auth: &AuthenticatedAdmin,
     body: &[u8],
 ) -> Response<Full<Bytes>> {
-    let parsed: AddAdminBody = match serde_json::from_slice(body) {
+    let parsed: AddAdminBody = match parse_json_object(body) {
         Ok(v) => v,
-        Err(_) => {
+        Err(()) => {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "INVALID_REQUEST",
@@ -1734,6 +1842,813 @@ async fn handle_delete_admin(
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActionsListResponse {
+    status: &'static str,
+    actions: Vec<AdminActionDto>,
+    next_before_id: Option<i64>,
+}
+
+struct ActionsQuery {
+    before_id: Option<i64>,
+    limit: usize,
+}
+
+fn parse_actions_query(query: Option<&str>) -> Option<ActionsQuery> {
+    let mut before_id: Option<i64> = None;
+    let mut limit: Option<usize> = None;
+
+    if let Some(q) = query
+        && !q.is_empty()
+    {
+        for pair in q.split('&') {
+            let (name, value) = pair.split_once('=')?;
+            if value.is_empty() {
+                return None;
+            }
+            match name {
+                "beforeId" => {
+                    if before_id.is_some() {
+                        return None;
+                    }
+                    before_id = Some(parse_positive_i64(value)?);
+                }
+                "limit" => {
+                    if limit.is_some() {
+                        return None;
+                    }
+                    limit = Some(parse_page_limit(value)?);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    Some(ActionsQuery {
+        before_id,
+        limit: limit.unwrap_or(DEFAULT_PAGE_LIMIT),
+    })
+}
+
+async fn handle_list_actions(state: &HttpState, query: Option<&str>) -> Response<Full<Bytes>> {
+    let Some(parsed) = parse_actions_query(query) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Invalid query parameters for actions list.",
+            None,
+        );
+    };
+
+    let page = match state
+        .db
+        .list_admin_actions(parsed.before_id, parsed.limit)
+        .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            log::error!("failed to list admin actions: {err}");
+            return internal_error_response();
+        }
+    };
+
+    json_response(
+        StatusCode::OK,
+        &ActionsListResponse {
+            status: "OK",
+            actions: page.actions.into_iter().map(AdminActionDto::from).collect(),
+            next_before_id: page.next_before_id,
+        },
+    )
+}
+
+/// Side effects applied inside the database worker task immediately after an admin action
+/// commits, so dropping the HTTP request cannot leave stale caches or un-woken workers.
+#[derive(Debug, Clone, Copy, Default)]
+struct AdminActionEffects {
+    set_opening_paused: Option<bool>,
+    invalidate_service_status: bool,
+    invalidate_admin_overview: bool,
+    wake_channel_worker: bool,
+    wake_payment_worker: bool,
+}
+
+/// Shared handles needed to apply [`AdminActionEffects`] inside a `Db::call` closure.
+struct AdminActionHandles {
+    opening_switch: crate::ChannelOpeningSwitch,
+    service_status_cache: crate::cache::SingleFlightCache<
+        (),
+        crate::http::ServiceStatusResponse,
+        crate::http::ServiceStatusResponse,
+    >,
+    admin_overview_cache: crate::cache::SingleFlightCache<(), AdminOverview, ()>,
+    channel_wake: Arc<tokio::sync::Notify>,
+    payment_wake: Arc<tokio::sync::Notify>,
+}
+
+impl AdminActionHandles {
+    fn from_state(state: &HttpState) -> Self {
+        Self {
+            opening_switch: state.opening_switch.clone(),
+            service_status_cache: state.service_status_cache.clone(),
+            admin_overview_cache: state.admin_overview_cache.clone(),
+            channel_wake: Arc::clone(&state.channel_wake),
+            payment_wake: Arc::clone(&state.payment_wake),
+        }
+    }
+
+    fn apply(&self, effects: AdminActionEffects) {
+        if let Some(paused) = effects.set_opening_paused {
+            self.opening_switch.set_paused(paused);
+        }
+        if effects.invalidate_service_status {
+            self.service_status_cache.invalidate();
+        }
+        if effects.invalidate_admin_overview {
+            self.admin_overview_cache.invalidate();
+        }
+        if effects.wake_channel_worker {
+            self.channel_wake.notify_one();
+        }
+        if effects.wake_payment_worker {
+            self.payment_wake.notify_one();
+        }
+    }
+}
+
+/// Runs an authenticated admin action transaction and applies any post-commit side effects
+/// (switch update, cache invalidations, worker wakes) inside the same blocking DB job so
+/// that dropping the HTTP connection after dispatch cannot lose them.
+async fn run_admin_action_with_handles<T, F, E>(
+    db: &crate::db::Db,
+    handles: AdminActionHandles,
+    token_hash: String,
+    write: F,
+    after_commit: E,
+) -> Result<AdminWriteOutcome<T>, DbError>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Transaction<'_>, &AdminSession, i64) -> Result<T, DbError>
+        + Send
+        + 'static,
+    E: FnOnce(&T) -> Option<AdminActionEffects> + Send + 'static,
+{
+    db.with_authenticated_admin_tx_and_after_commit(token_hash, write, move |done| {
+        if let Some(effects) = after_commit(done) {
+            handles.apply(effects);
+        }
+    })
+    .await
+}
+
+async fn run_admin_action<T, F, E>(
+    state: &HttpState,
+    auth: &AuthenticatedAdmin,
+    write: F,
+    after_commit: E,
+) -> Result<AdminWriteOutcome<T>, DbError>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Transaction<'_>, &AdminSession, i64) -> Result<T, DbError>
+        + Send
+        + 'static,
+    E: FnOnce(&T) -> Option<AdminActionEffects> + Send + 'static,
+{
+    run_admin_action_with_handles(
+        &state.db,
+        AdminActionHandles::from_state(state),
+        auth.token_hash.clone(),
+        write,
+        after_commit,
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetChannelOpeningBody {
+    paused: bool,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChannelOpeningResponse {
+    status: &'static str,
+    channel_opening_enabled: bool,
+    channel_opening_config_enabled: bool,
+    channel_opening_paused: bool,
+    changed: bool,
+    action: Option<AdminActionDto>,
+}
+
+/// Changes the runtime pause flag for channel opening.
+///
+/// The settle gate is held across the commit (see
+/// [`crate::ChannelOpeningSwitch::lock_settle_gate`]): the payment worker holds it while it
+/// reads a preimage and begins its settle call, so no settle is begun once a pause has
+/// committed. The worker does not hold it while the gRPC client connects or lnd answers,
+/// so the wait here is short, and a call begun just before can still reach lnd afterwards. The guard moves into the database job, which keeps it until the write has
+/// committed or been refused even if this request goes away meanwhile.
+async fn set_channel_opening(
+    db: &crate::db::Db,
+    handles: AdminActionHandles,
+    token_hash: String,
+    admin_pubkey: String,
+    paused: bool,
+    note: Option<String>,
+) -> Result<AdminWriteOutcome<SetChannelOpeningOutcome>, DbError> {
+    let config_enabled = handles.opening_switch.config_enabled();
+    let settle_gate = handles.opening_switch.lock_settle_gate().await;
+    run_admin_action_with_handles(
+        db,
+        handles,
+        token_hash,
+        move |tx, session, now| {
+            set_channel_opening_paused_in_tx(tx, session, paused, note.as_deref(), now)
+        },
+        move |outcome| {
+            // Runs after the commit: from here the stored flag stops a settle by itself.
+            drop(settle_gate);
+            if !outcome.changed {
+                return None;
+            }
+            let effective_enabled = config_enabled && !outcome.paused;
+            log::info!(
+                "channel opening {} by={} (config_enabled={} effective_enabled={})",
+                if outcome.paused { "paused" } else { "resumed" },
+                admin_pubkey,
+                config_enabled,
+                effective_enabled,
+            );
+            Some(AdminActionEffects {
+                set_opening_paused: Some(outcome.paused),
+                invalidate_service_status: true,
+                invalidate_admin_overview: false,
+                wake_channel_worker: !outcome.paused,
+                wake_payment_worker: !outcome.paused,
+            })
+        },
+    )
+    .await
+}
+
+async fn handle_set_channel_opening(
+    state: &HttpState,
+    auth: &AuthenticatedAdmin,
+    body: &[u8],
+) -> Response<Full<Bytes>> {
+    let parsed: SetChannelOpeningBody = match parse_json_object(body) {
+        Ok(v) => v,
+        Err(()) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+                "Request body must be a JSON object with a boolean paused field and optional note.",
+                None,
+            );
+        }
+    };
+
+    let note = match validate_optional_action_note(parsed.note.as_deref()) {
+        Ok(trimmed) => trimmed.map(str::to_string),
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+                "Note must be at most 500 bytes and contain no control characters.",
+                None,
+            );
+        }
+    };
+
+    let config_enabled = state.opening_switch.config_enabled();
+    match set_channel_opening(
+        &state.db,
+        AdminActionHandles::from_state(state),
+        auth.token_hash.clone(),
+        auth.session.pubkey.clone(),
+        parsed.paused,
+        note,
+    )
+    .await
+    {
+        Ok(AdminWriteOutcome::Unauthorized) => unauthorized_response(),
+        Ok(AdminWriteOutcome::Done(outcome)) => {
+            let effective_enabled = config_enabled && !outcome.paused;
+            json_response(
+                StatusCode::OK,
+                &ChannelOpeningResponse {
+                    status: "OK",
+                    channel_opening_enabled: effective_enabled,
+                    channel_opening_config_enabled: config_enabled,
+                    channel_opening_paused: outcome.paused,
+                    changed: outcome.changed,
+                    action: outcome.action.map(AdminActionDto::from),
+                },
+            )
+        }
+        Err(err) => {
+            log::error!("failed to update channel opening pause flag: {err}");
+            internal_error_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActionNoteBody {
+    note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefundRequestBody {
+    note: String,
+    amount_msat: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RefundRequestResponse {
+    status: &'static str,
+    request: AdminRequestDto,
+    received_msat: i64,
+    action: AdminActionDto,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestActionResponse {
+    status: &'static str,
+    request: AdminRequestDto,
+    action: AdminActionDto,
+}
+
+fn parse_request_id_param(id_str: &str) -> Result<i64, Response<Full<Bytes>>> {
+    parse_positive_i64(id_str).ok_or_else(|| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Request id must be a positive integer.",
+            None,
+        )
+    })
+}
+
+fn parse_validated_action_note(note: &str) -> Result<String, Response<Full<Bytes>>> {
+    validate_action_note(note)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+                "Note must be non-empty, at most 500 bytes, and contain no control characters.",
+                None,
+            )
+        })
+}
+
+fn parse_request_action_inputs(
+    id_str: &str,
+    body: &[u8],
+) -> Result<(i64, String), Response<Full<Bytes>>> {
+    let request_id = parse_request_id_param(id_str)?;
+    let parsed: ActionNoteBody = parse_json_object(body).map_err(|()| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Request body must be a JSON object with a required note field.",
+            None,
+        )
+    })?;
+    let note = parse_validated_action_note(&parsed.note)?;
+    Ok((request_id, note))
+}
+
+fn parse_refund_inputs(
+    id_str: &str,
+    body: &[u8],
+) -> Result<(i64, String, i64), Response<Full<Bytes>>> {
+    let request_id = parse_request_id_param(id_str)?;
+    let parsed: RefundRequestBody = parse_json_object(body).map_err(|()| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Request body must be a JSON object with required note and integer amountMsat fields.",
+            None,
+        )
+    })?;
+    if parsed.amount_msat < 0 {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "amountMsat must be a non-negative integer.",
+            None,
+        ));
+    }
+    let note = parse_validated_action_note(&parsed.note)?;
+    Ok((request_id, note, parsed.amount_msat))
+}
+
+fn request_not_refundable_response(
+    state: RequestState,
+    kind: RequestKind,
+) -> Response<Full<Bytes>> {
+    let reason = format!("Request of kind {kind} in state {state} cannot be refunded.");
+    error_response(
+        StatusCode::CONFLICT,
+        "REQUEST_NOT_REFUNDABLE",
+        &reason,
+        None,
+    )
+}
+
+fn pending_payment_parts_response() -> Response<Full<Bytes>> {
+    error_response(
+        StatusCode::CONFLICT,
+        "PENDING_PAYMENT_PARTS",
+        "Request still has pending payment parts.",
+        None,
+    )
+}
+
+fn lnd_unavailable_for_refund_response() -> Response<Full<Bytes>> {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "LND_UNAVAILABLE",
+        "lnd could not be asked whether a channel exists for this request. Nothing was recorded; try again.",
+        None,
+    )
+}
+
+async fn handle_refund_request(
+    state: &HttpState,
+    auth: &AuthenticatedAdmin,
+    id_str: &str,
+    body: &[u8],
+) -> Response<Full<Bytes>> {
+    let (request_id, note, amount_msat) = match parse_refund_inputs(id_str, body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    // A refund must never follow a channel. Before asking lnd, every attempt of the request
+    // must already be `cancelled`; then for every attempt that was actually sent
+    // (`failure_kind IS NOT NULL`), lnd's channel snapshot must match the attempt's baselines
+    // and carry no attempt memo (same check as `decide_reconcile` conditions 3 to 5). Inside
+    // the write transaction, the attempts must still be exactly those checked (all cancelled).
+    let precheck = match state.db.load_refund_precheck(request_id).await {
+        Ok(Some(precheck)) => precheck,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "Request not found.",
+                None,
+            );
+        }
+        Err(err) => {
+            log::error!("failed to read request_id={request_id} before a refund: {err}");
+            return internal_error_response();
+        }
+    };
+    // Answered here as well as inside the write, in the same order, so that a request that
+    // cannot be refunded anyway (one already refunded, for example) is told so, not what
+    // lnd shows today.
+    if !precheck
+        .state
+        .can_transition_to(RequestState::Refunded, precheck.kind)
+    {
+        return request_not_refundable_response(precheck.state, precheck.kind);
+    }
+    if precheck.has_pending_part {
+        return pending_payment_parts_response();
+    }
+    if precheck
+        .attempts
+        .iter()
+        .any(|attempt| attempt.state != OpenAttemptState::Cancelled)
+    {
+        return error_response(
+            StatusCode::CONFLICT,
+            "ACTIVE_OPEN_ATTEMPT",
+            "Request has an active or opened channel open attempt.",
+            None,
+        );
+    }
+
+    let has_sent_attempt = precheck
+        .attempts
+        .iter()
+        .any(|attempt| attempt.failure_kind.is_some());
+    if has_sent_attempt {
+        let snapshot = match tokio::time::timeout(
+            ADMIN_REFUND_LND_CHECK_TIMEOUT,
+            state.lnd.peer_channels_snapshot(&precheck.pubkey),
+        )
+        .await
+        {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(err)) => {
+                log::warn!(
+                    "refund of request_id={request_id} refused: lnd channel read failed: {err}"
+                );
+                return lnd_unavailable_for_refund_response();
+            }
+            Err(_) => {
+                log::warn!("refund of request_id={request_id} refused: lnd channel read timed out");
+                return lnd_unavailable_for_refund_response();
+            }
+        };
+        if let Err(failure) = check_refund_attempts_against_channels(&snapshot, &precheck.attempts)
+        {
+            return match failure {
+                RefundChannelCheckFailure::MatchingMemo {
+                    attempt_id,
+                    channel_point,
+                } => {
+                    log::error!(
+                        "refund of request_id={request_id} refused: channel {channel_point} carries the memo of earlier attempt {attempt_id}"
+                    );
+                    let reason = format!(
+                        "Channel {channel_point} was opened for this request by an earlier attempt. The request was paid with that channel and cannot be refunded."
+                    );
+                    error_response(
+                        StatusCode::CONFLICT,
+                        "CHANNEL_EXISTS_FOR_REQUEST",
+                        &reason,
+                        None,
+                    )
+                }
+                RefundChannelCheckFailure::UnexpectedOpenChannel {
+                    attempt_id,
+                    channel_point,
+                } => {
+                    log::error!(
+                        "refund of request_id={request_id} refused: open channel {channel_point} is not in earlier attempt {attempt_id} open baseline"
+                    );
+                    let reason = format!(
+                        "Channel {channel_point} with this wallet appeared since earlier attempt {attempt_id} and cannot be explained. Nothing was recorded."
+                    );
+                    error_response(
+                        StatusCode::CONFLICT,
+                        "UNEXPLAINED_WALLET_CHANNEL",
+                        &reason,
+                        None,
+                    )
+                }
+                RefundChannelCheckFailure::UnexpectedClosedChannel {
+                    attempt_id,
+                    channel_point,
+                } => {
+                    log::error!(
+                        "refund of request_id={request_id} refused: closed or closing channel {channel_point} is not in earlier attempt {attempt_id} baselines"
+                    );
+                    let reason = format!(
+                        "Closed or closing channel {channel_point} with this wallet appeared since earlier attempt {attempt_id} and cannot be explained. Nothing was recorded."
+                    );
+                    error_response(
+                        StatusCode::CONFLICT,
+                        "UNEXPLAINED_WALLET_CHANNEL",
+                        &reason,
+                        None,
+                    )
+                }
+                RefundChannelCheckFailure::UnidentifiedPeerChannel { attempt_id } => {
+                    log::error!(
+                        "refund of request_id={request_id} refused: lnd reported a channel without a channel point while checking attempt {attempt_id}"
+                    );
+                    error_response(
+                        StatusCode::CONFLICT,
+                        "UNEXPLAINED_WALLET_CHANNEL",
+                        "lnd reported a channel with this wallet without a channel point, so earlier open attempts cannot be verified. Nothing was recorded.",
+                        None,
+                    )
+                }
+                RefundChannelCheckFailure::CorruptBaseline { attempt_id } => {
+                    log::error!(
+                        "refund of request_id={request_id} refused: stored baseline for earlier attempt {attempt_id} is unreadable"
+                    );
+                    let reason = format!(
+                        "Stored channel baseline for earlier open attempt {attempt_id} could not be parsed. Nothing was recorded."
+                    );
+                    error_response(
+                        StatusCode::CONFLICT,
+                        "UNEXPLAINED_WALLET_CHANNEL",
+                        &reason,
+                        None,
+                    )
+                }
+            };
+        }
+    }
+    let checked_attempt_ids: Vec<String> = precheck.attempts.into_iter().map(|a| a.id).collect();
+    let admin_pubkey = auth.session.pubkey.clone();
+
+    match run_admin_action(
+        state,
+        auth,
+        move |tx, session, now| {
+            refund_request_in_tx(
+                tx,
+                session,
+                request_id,
+                &note,
+                amount_msat,
+                &checked_attempt_ids,
+                now,
+            )
+        },
+        move |outcome| {
+            let RefundRequestOutcome::Refunded {
+                request,
+                from_state,
+                received_msat,
+                ..
+            } = outcome
+            else {
+                return None;
+            };
+            log::info!(
+                "admin recorded refund request_id={} kind={} pubkey={} from={} amount_msat={} received_msat={} by={}",
+                request.id,
+                request.kind,
+                request.pubkey,
+                from_state,
+                amount_msat,
+                received_msat,
+                admin_pubkey,
+            );
+            Some(AdminActionEffects {
+                set_opening_paused: None,
+                invalidate_service_status: false,
+                invalidate_admin_overview: true,
+                wake_channel_worker: false,
+                wake_payment_worker: false,
+            })
+        },
+    )
+    .await
+    {
+        Ok(AdminWriteOutcome::Unauthorized) => unauthorized_response(),
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::Refunded {
+            request,
+            action,
+            received_msat,
+            ..
+        })) => json_response(
+            StatusCode::OK,
+            &RefundRequestResponse {
+                status: "OK",
+                request: AdminRequestDto::from(*request),
+                received_msat,
+                action: AdminActionDto::from(*action),
+            },
+        ),
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::NotFound)) => error_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "Request not found.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::NotRefundableState { state, kind })) => {
+            request_not_refundable_response(state, kind)
+        }
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::PendingPaymentParts)) => {
+            pending_payment_parts_response()
+        }
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::ActiveOpenAttempt)) => error_response(
+            StatusCode::CONFLICT,
+            "ACTIVE_OPEN_ATTEMPT",
+            "Request has an active or opened channel open attempt.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::AttemptsChanged)) => error_response(
+            StatusCode::CONFLICT,
+            "OPEN_ATTEMPTS_CHANGED",
+            "The request's open attempts changed while the refund was being checked. Try again.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::AmountExceedsReceived {
+            amount_msat,
+            received_msat,
+        })) => {
+            let reason = format!(
+                "Refund amount ({amount_msat} msat) exceeds settled amount received ({received_msat} msat)."
+            );
+            error_response(
+                StatusCode::CONFLICT,
+                "REFUND_AMOUNT_EXCEEDS_RECEIVED",
+                &reason,
+                None,
+            )
+        }
+        Err(err) => {
+            log::error!("failed to record refund for request_id={request_id}: {err}");
+            internal_error_response()
+        }
+    }
+}
+
+async fn handle_return_to_settled(
+    state: &HttpState,
+    auth: &AuthenticatedAdmin,
+    id_str: &str,
+    body: &[u8],
+) -> Response<Full<Bytes>> {
+    let (request_id, note) = match parse_request_action_inputs(id_str, body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let admin_pubkey = auth.session.pubkey.clone();
+    match run_admin_action(
+        state,
+        auth,
+        move |tx, session, now| {
+            return_request_to_settled_in_tx(tx, session, request_id, &note, now)
+        },
+        move |outcome| {
+            let ReturnToSettledOutcome::Returned { request, .. } = outcome else {
+                return None;
+            };
+            log::info!(
+                "admin returned request to settled request_id={} kind={} pubkey={} by={}",
+                request.id,
+                request.kind,
+                request.pubkey,
+                admin_pubkey,
+            );
+            Some(AdminActionEffects {
+                set_opening_paused: None,
+                invalidate_service_status: false,
+                invalidate_admin_overview: true,
+                wake_channel_worker: true,
+                wake_payment_worker: false,
+            })
+        },
+    )
+    .await
+    {
+        Ok(AdminWriteOutcome::Unauthorized) => unauthorized_response(),
+        Ok(AdminWriteOutcome::Done(ReturnToSettledOutcome::Returned { request, action })) => {
+            json_response(
+                StatusCode::OK,
+                &RequestActionResponse {
+                    status: "OK",
+                    request: AdminRequestDto::from(*request),
+                    action: AdminActionDto::from(*action),
+                },
+            )
+        }
+        Ok(AdminWriteOutcome::Done(ReturnToSettledOutcome::NotFound)) => error_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "Request not found.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(ReturnToSettledOutcome::NotInReview { state })) => {
+            let reason = format!(
+                "Request is in state {state}; only requests in review can be returned to settled."
+            );
+            error_response(StatusCode::CONFLICT, "REQUEST_NOT_IN_REVIEW", &reason, None)
+        }
+        Ok(AdminWriteOutcome::Done(ReturnToSettledOutcome::PendingPaymentParts)) => error_response(
+            StatusCode::CONFLICT,
+            "PENDING_PAYMENT_PARTS",
+            "Request still has pending payment parts.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(ReturnToSettledOutcome::InsufficientSettledAmount {
+            settled_msat,
+            invoice_amount_msat,
+        })) => {
+            let reason = format!(
+                "Settled payment parts sum to {settled_msat} msat, which is less than invoiceAmountMsat ({invoice_amount_msat} msat)."
+            );
+            error_response(
+                StatusCode::CONFLICT,
+                "INSUFFICIENT_SETTLED_AMOUNT",
+                &reason,
+                None,
+            )
+        }
+        Ok(AdminWriteOutcome::Done(ReturnToSettledOutcome::ActiveOpenAttempt)) => error_response(
+            StatusCode::CONFLICT,
+            "ACTIVE_OPEN_ATTEMPT",
+            "Request has an active or opened channel open attempt.",
+            None,
+        ),
+        Err(err) => {
+            log::error!("failed to return request_id={request_id} to settled: {err}");
+            internal_error_response()
+        }
+    }
+}
+
 fn parse_positive_i64(raw: &str) -> Option<i64> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1834,11 +2749,78 @@ mod tests {
             .unwrap(),
             serde_json::to_value(&RequestDetailResponse {
                 status: "OK",
-                request: AdminRequestDto::from(req),
+                request: AdminRequestDto::from(req.clone()),
+                received_msat: 100_000_000,
                 htlcs: vec![AdminHtlcDto::from(htlc)],
                 htlcs_truncated: false,
                 open_attempts: vec![AdminOpenAttemptDto::from(attempt.clone())],
                 open_attempts_truncated: false,
+                actions: vec![AdminActionDto::from(AdminAction {
+                    id: 1,
+                    admin_pubkey: format!("02{}", "b".repeat(64)),
+                    admin_name: "Alice".to_string(),
+                    action: crate::db::AdminActionKind::ReturnToSettled,
+                    request_id: Some(7),
+                    amount_msat: None,
+                    note: Some("verified on-chain claim".to_string()),
+                    created_at: 1_731_628_950,
+                })],
+                actions_truncated: false,
+            })
+            .unwrap(),
+            serde_json::to_value(&ActionsListResponse {
+                status: "OK",
+                actions: vec![AdminActionDto::from(AdminAction {
+                    id: 1,
+                    admin_pubkey: format!("02{}", "b".repeat(64)),
+                    admin_name: "Alice".to_string(),
+                    action: crate::db::AdminActionKind::PauseChannelOpening,
+                    request_id: None,
+                    amount_msat: None,
+                    note: Some("incident".to_string()),
+                    created_at: 1_731_628_950,
+                })],
+                next_before_id: None,
+            })
+            .unwrap(),
+            serde_json::to_value(&ChannelOpeningResponse {
+                status: "OK",
+                channel_opening_enabled: false,
+                channel_opening_config_enabled: true,
+                channel_opening_paused: true,
+                changed: true,
+                action: None,
+            })
+            .unwrap(),
+            serde_json::to_value(&RefundRequestResponse {
+                status: "OK",
+                request: AdminRequestDto::from(req.clone()),
+                received_msat: 100_000_000,
+                action: AdminActionDto::from(AdminAction {
+                    id: 2,
+                    admin_pubkey: format!("02{}", "b".repeat(64)),
+                    admin_name: "Alice".to_string(),
+                    action: crate::db::AdminActionKind::RefundRequest,
+                    request_id: Some(7),
+                    amount_msat: Some(100_000_000),
+                    note: Some("refunded by hand".to_string()),
+                    created_at: 1_731_628_960,
+                }),
+            })
+            .unwrap(),
+            serde_json::to_value(&RequestActionResponse {
+                status: "OK",
+                request: AdminRequestDto::from(req),
+                action: AdminActionDto::from(AdminAction {
+                    id: 3,
+                    admin_pubkey: format!("02{}", "b".repeat(64)),
+                    admin_name: "Alice".to_string(),
+                    action: crate::db::AdminActionKind::ReturnToSettled,
+                    request_id: Some(7),
+                    amount_msat: None,
+                    note: Some("returned to settled".to_string()),
+                    created_at: 1_731_628_970,
+                }),
             })
             .unwrap(),
             serde_json::to_value(&OpenAttemptsListResponse {
@@ -1855,6 +2837,8 @@ mod tests {
             serde_json::to_value(&OverviewResponse {
                 status: "OK",
                 channel_opening_enabled: true,
+                channel_opening_config_enabled: true,
+                channel_opening_paused: false,
                 requests_by_state: RequestsByStateDto {
                     registered: 1,
                     settling: 0,
@@ -1929,12 +2913,31 @@ mod tests {
             AdminRoute::match_exact("/admin/api/requests/42"),
             Some(AdminRoute::Session(SessionRoute::RequestDetail("42")))
         );
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/requests/42/refund"),
+            Some(AdminRoute::Session(SessionRoute::RequestRefund("42")))
+        );
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/requests/42/return-to-settled"),
+            Some(AdminRoute::Session(SessionRoute::RequestReturnToSettled(
+                "42"
+            )))
+        );
         assert_eq!(AdminRoute::match_exact("/admin/api/requests/"), None);
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/requests/42/refund/"),
+            None
+        );
         assert_eq!(
             AdminRoute::match_exact("/admin/api/requests/42/extra"),
             None
         );
         assert_eq!(AdminRoute::match_exact("/admin/api/requests/4%32"), None);
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/requests/4%32/refund"),
+            None
+        );
+        assert_eq!(AdminRoute::match_exact("/admin/api/requests//refund"), None);
         assert_eq!(
             AdminRoute::match_exact("/admin/api/open-attempts/00%30"),
             None
@@ -1948,9 +2951,14 @@ mod tests {
             "/admin/api/session",
             "/admin/api/overview",
             "/admin/api/requests",
+            "/admin/api/requests/42",
+            "/admin/api/requests/42/refund",
+            "/admin/api/requests/42/return-to-settled",
             "/admin/api/open-attempts",
             "/admin/api/open-attempts/00000000000000000000000000000000",
             "/admin/api/pending-channels",
+            "/admin/api/actions",
+            "/admin/api/channel-opening",
             "/admin/api/admins",
             "/admin/api/admins/02aa",
         ] {
@@ -2024,5 +3032,331 @@ mod tests {
                     .to_vec()
             })
         }
+    }
+
+    #[tokio::test]
+    async fn aborted_admin_action_still_invalidates_cache_and_wakes_workers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::ChannelOpeningSwitch;
+        use crate::cache::SingleFlightCache;
+        use crate::db::{Db, create_admin_session, insert_admin};
+
+        let db = Db::open_in_memory().unwrap();
+        let admin_pk = format!("02{}", "a".repeat(64));
+        let token_hash = "1".repeat(64);
+        let now = crate::time::unix_now_secs();
+
+        // Seed admin, active session, and start paused so resuming commits a real change.
+        let admin_pk_seed = admin_pk.clone();
+        let token_hash_seed = token_hash.clone();
+        db.call(move |conn| {
+            insert_admin(conn, &admin_pk_seed, "Alice", now)?;
+            assert!(create_admin_session(conn, &token_hash_seed, &admin_pk_seed, &|| now)?.is_some());
+            conn.execute(
+                "UPDATE runtime_setting SET channel_opening_paused = 1, updated_at = ?1 WHERE id = 1",
+                rusqlite::params![now],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let opening_switch = ChannelOpeningSwitch::new(true, true);
+        let service_status_cache =
+            SingleFlightCache::new(Duration::from_secs(30), Duration::from_secs(3));
+        let admin_overview_cache = SingleFlightCache::new(Duration::from_secs(5), Duration::ZERO);
+        let channel_wake = Arc::new(tokio::sync::Notify::new());
+        let payment_wake = Arc::new(tokio::sync::Notify::new());
+
+        // Populate both caches before starting the action.
+        let overview_loads = Arc::new(AtomicUsize::new(0));
+        let first_overview = admin_overview_cache
+            .get_or_load((), || {
+                let loads = Arc::clone(&overview_loads);
+                async move {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    Ok(AdminOverview::default())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(first_overview, AdminOverview::default());
+        assert_eq!(overview_loads.load(Ordering::SeqCst), 1);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let handles = AdminActionHandles {
+            opening_switch: opening_switch.clone(),
+            service_status_cache: service_status_cache.clone(),
+            admin_overview_cache: admin_overview_cache.clone(),
+            channel_wake: Arc::clone(&channel_wake),
+            payment_wake: Arc::clone(&payment_wake),
+        };
+        let action_db = db.clone();
+        let action_token = token_hash.clone();
+        let caller = tokio::spawn(async move {
+            run_admin_action_with_handles(
+                &action_db,
+                handles,
+                action_token,
+                move |tx, session, ts| {
+                    started_tx.send(()).ok();
+                    release_rx.recv().ok();
+                    set_channel_opening_paused_in_tx(tx, session, false, Some("resume"), ts)
+                },
+                |outcome| {
+                    outcome.changed.then_some(AdminActionEffects {
+                        set_opening_paused: Some(outcome.paused),
+                        invalidate_service_status: true,
+                        invalidate_admin_overview: true,
+                        wake_channel_worker: !outcome.paused,
+                        wake_payment_worker: !outcome.paused,
+                    })
+                },
+            )
+            .await
+        });
+
+        // Wait until the blocking database job has started, then drop/abort the HTTP caller.
+        tokio::task::spawn_blocking(move || started_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        caller.abort();
+        let _ = caller.await;
+
+        // Before the write finishes, the cache is still warm and the switch is still paused.
+        let still_cached = admin_overview_cache
+            .get_or_load((), || {
+                let loads = Arc::clone(&overview_loads);
+                async move {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    Ok(AdminOverview::default())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(still_cached, AdminOverview::default());
+        assert_eq!(overview_loads.load(Ordering::SeqCst), 1);
+        assert!(opening_switch.is_paused());
+
+        // Let the database job commit and finish; `db.close()` waits for the closure and its
+        // post-commit side effects to complete.
+        release_tx.send(()).unwrap();
+        db.close().await;
+
+        // Switch updated, cache invalidated, and both worker wakes arrived despite abort.
+        assert!(!opening_switch.is_paused());
+        assert!(opening_switch.is_enabled());
+
+        let reloaded = admin_overview_cache
+            .get_or_load((), || {
+                let loads = Arc::clone(&overview_loads);
+                async move {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    Ok(AdminOverview::default())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(reloaded, AdminOverview::default());
+        assert_eq!(
+            overview_loads.load(Ordering::SeqCst),
+            2,
+            "cache must have been invalidated after commit even though caller was aborted"
+        );
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), channel_wake.notified())
+                .await
+                .is_ok(),
+            "channel worker wake must arrive even though caller was aborted"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), payment_wake.notified())
+                .await
+                .is_ok(),
+            "payment worker wake must arrive even though caller was aborted"
+        );
+    }
+
+    /// A pause and the beginning of a settle exclude each other: no settle is begun once a
+    /// pause has committed, whichever of the two comes first, and a pause does not wait
+    /// for lnd to answer a call that was begun before it.
+    #[tokio::test]
+    async fn no_settle_is_begun_after_a_pause_and_a_pause_never_waits_for_lnd() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::ChannelOpeningSwitch;
+        use crate::cache::SingleFlightCache;
+        use crate::db::{
+            Db, NewChannelRequest, TransitionDetails, create_admin_session, insert_admin,
+            insert_channel_request, transition_request_state,
+        };
+        use crate::payments::settle_unless_paused;
+        use crate::preimage::Preimage;
+
+        let db = Db::open_in_memory().unwrap();
+        let admin_pk = format!("02{}", "a".repeat(64));
+        let token_hash = "2".repeat(64);
+        let now = crate::time::unix_now_secs();
+
+        // An admin with a session, and one request whose decision to settle is stored.
+        let admin_pk_seed = admin_pk.clone();
+        let token_hash_seed = token_hash.clone();
+        let request_id = db
+            .call(move |conn| {
+                insert_admin(conn, &admin_pk_seed, "Alice", now)?;
+                assert!(
+                    create_admin_session(conn, &token_hash_seed, &admin_pk_seed, &|| now)?
+                        .is_some()
+                );
+                let preimage = Preimage::from_bytes([0x5a; 32]);
+                let id = insert_channel_request(
+                    conn,
+                    &NewChannelRequest {
+                        kind: crate::db::RequestKind::Purchase,
+                        pubkey: format!("03{}", "b".repeat(64)),
+                        payment_hash: preimage.payment_hash_hex(),
+                        preimage,
+                        invoice: Some("lnbc1gate".to_string()),
+                        lnd_add_index: Some(7),
+                        invoice_amount_msat: 5_000_000,
+                        fee_msat: 5_000_000,
+                        capacity_sat: 200_000,
+                        push_sat: 0,
+                        created_at: now,
+                        expires_at: now + 600,
+                    },
+                )?;
+                assert!(transition_request_state(
+                    conn,
+                    id,
+                    RequestState::Registered,
+                    RequestState::Settling,
+                    &TransitionDetails {
+                        now,
+                        ..Default::default()
+                    },
+                )?);
+                Ok(id)
+            })
+            .await
+            .unwrap();
+
+        let opening_switch = ChannelOpeningSwitch::new(true, false);
+        let service_status_cache =
+            SingleFlightCache::new(Duration::from_secs(30), Duration::from_secs(3));
+        let admin_overview_cache = SingleFlightCache::new(Duration::from_secs(5), Duration::ZERO);
+        let handles = || AdminActionHandles {
+            opening_switch: opening_switch.clone(),
+            service_status_cache: service_status_cache.clone(),
+            admin_overview_cache: admin_overview_cache.clone(),
+            channel_wake: Arc::new(tokio::sync::Notify::new()),
+            payment_wake: Arc::new(tokio::sync::Notify::new()),
+        };
+        let set_opening = |paused: bool| {
+            let db = db.clone();
+            let handles = handles();
+            let token_hash = token_hash.clone();
+            let admin_pk = admin_pk.clone();
+            tokio::spawn(async move {
+                set_channel_opening(&db, handles, token_hash, admin_pk, paused, None).await
+            })
+        };
+        let sent = Arc::new(AtomicUsize::new(0));
+        let short = Duration::from_millis(100);
+
+        // 1. Both sides wait for the gate. While the test holds it, a pause does not commit
+        // and the payment worker neither reads the preimage nor starts a call.
+        let held = opening_switch.lock_settle_gate().await;
+        let mut pause = set_opening(true);
+        assert!(tokio::time::timeout(short, &mut pause).await.is_err());
+        assert!(!db.is_channel_opening_paused().await.unwrap());
+        let mut settle = {
+            let db = db.clone();
+            let opening_switch = opening_switch.clone();
+            let sent = Arc::clone(&sent);
+            tokio::spawn(async move {
+                settle_unless_paused(&db, &opening_switch, request_id, |_preimage| async move {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            })
+        };
+        assert!(tokio::time::timeout(short, &mut settle).await.is_err());
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+
+        // The pause was first in line: it commits, and the settle that follows it reads no
+        // preimage and starts no call.
+        drop(held);
+        assert!(matches!(
+            pause.await.unwrap().unwrap(),
+            AdminWriteOutcome::Done(ref done) if done.changed && done.paused
+        ));
+        assert!(settle.await.unwrap().is_ok());
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        assert!(opening_switch.is_paused());
+
+        // 2. Opening is resumed. A settle call is started under the gate, and the gate is
+        // free again while lnd has not answered.
+        assert!(matches!(
+            set_opening(false).await.unwrap().unwrap(),
+            AdminWriteOutcome::Done(ref done) if done.changed && !done.paused
+        ));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel::<()>();
+        let settle = {
+            let db = db.clone();
+            let opening_switch = opening_switch.clone();
+            let sent = Arc::clone(&sent);
+            tokio::spawn(async move {
+                let gate = opening_switch.clone();
+                settle_unless_paused(&db, &opening_switch, request_id, |_preimage| async move {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send(gate.settle_gate_is_held()).ok();
+                    answer_rx.await.ok();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        assert!(
+            started_rx.await.unwrap(),
+            "the settle call must be started while the gate is held"
+        );
+        assert!(!opening_switch.settle_gate_is_held());
+
+        // A pause now commits at once; it does not wait for lnd's answer to that call.
+        let outcome = tokio::time::timeout(Duration::from_secs(5), set_opening(true))
+            .await
+            .expect("a pause must not wait for a settle call that is under way")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            AdminWriteOutcome::Done(ref done) if done.changed && done.paused
+        ));
+        assert!(db.is_channel_opening_paused().await.unwrap());
+        answer_tx.send(()).unwrap();
+        assert!(settle.await.unwrap().is_ok());
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+
+        // 3. After the pause no settle call is started, and that does not depend on the
+        // in-memory copy of the flag: the read of the preimage itself returns nothing.
+        for in_memory_paused in [true, false] {
+            opening_switch.set_paused(in_memory_paused);
+            let sent_later = Arc::clone(&sent);
+            settle_unless_paused(&db, &opening_switch, request_id, |_preimage| async move {
+                sent_later.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
     }
 }
