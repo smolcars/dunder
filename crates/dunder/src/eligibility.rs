@@ -214,19 +214,15 @@ pub fn has_enough_htlc_expiry(
 }
 
 /// Pure hold-time watchdog check: returns true when the payment has been held strictly
-/// longer than `max_hold_secs` since `earliest_accept_time_secs`.
+/// longer than `max_hold_secs` since `held_since_secs`.
 ///
 /// Never overflows or panics, including if the wall clock steps backwards behind
-/// `earliest_accept_time_secs`.
-pub const fn hold_time_exceeded(
-    earliest_accept_time_secs: i64,
-    now_secs: i64,
-    max_hold_secs: u64,
-) -> bool {
-    if now_secs <= earliest_accept_time_secs {
+/// `held_since_secs`.
+pub const fn hold_time_exceeded(held_since_secs: i64, now_secs: i64, max_hold_secs: u64) -> bool {
+    if now_secs <= held_since_secs {
         return false;
     }
-    now_secs.abs_diff(earliest_accept_time_secs) > max_hold_secs
+    now_secs.abs_diff(held_since_secs) > max_hold_secs
 }
 
 /// Runs all held-payment checks from `docs/design.md` for an accepted hold invoice:

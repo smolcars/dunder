@@ -130,7 +130,7 @@ All must pass, or the invoice is cancelled and the payer refunded:
 - The wallet has no other request that is paid but not yet opened, and no pending channel with Dunder.
 - Every part of the payment has enough blocks left before it expires for lnd to claim it on-chain if needed.
 
-A payment that has been held longer than a configured time (`invoice.maxHoldSecs`) without a decision to settle is cancelled, whether the checks could not be completed (lnd is unreachable, for example) or Dunder was not running. The time counts from when lnd accepted the first part.
+A payment that has been held longer than a configured time (`invoice.maxHoldSecs`) without a decision to settle is cancelled, whether the checks could not be completed (lnd is unreachable, for example) or Dunder was not running. The time counts from when lnd accepted the last part, which is when the payment became complete; lnd's own wait for the parts of a multi-part payment (up to two minutes) comes before it.
 
 Dunder absorbs any rise in the on-chain fee between registration and payment. The rise is bounded by the fee ceiling and the invoice's 10 minute expiry.
 

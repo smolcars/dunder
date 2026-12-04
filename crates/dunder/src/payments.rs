@@ -56,7 +56,7 @@ pub enum LndInvoiceStatus {
 pub enum CancelReason {
     InvoiceMismatch(String),
     CheckFailed(HeldCheckFailure),
-    HoldTimeExceeded { earliest_accept_time_secs: i64 },
+    HoldTimeExceeded { held_since_secs: i64 },
     SettlingInvoiceReopened,
 }
 
@@ -65,11 +65,9 @@ impl fmt::Display for CancelReason {
         match self {
             Self::InvoiceMismatch(msg) => write!(f, "invoice does not match stored row: {msg}"),
             Self::CheckFailed(failure) => write!(f, "held-payment check failed: {failure}"),
-            Self::HoldTimeExceeded {
-                earliest_accept_time_secs,
-            } => write!(
+            Self::HoldTimeExceeded { held_since_secs } => write!(
                 f,
-                "payment held past maxHoldSecs since {earliest_accept_time_secs} without a decision to settle"
+                "payment held past maxHoldSecs since {held_since_secs} without a decision to settle"
             ),
             Self::SettlingInvoiceReopened => {
                 write!(f, "settling invoice returned to open state on lnd")
@@ -163,12 +161,15 @@ pub fn verify_accepted_invoice_matches_row<'a>(
     Ok(accepted_htlcs)
 }
 
-/// The time lnd accepted the first of the held parts; the hold-time limit counts from it.
-fn earliest_accept_time_secs(accepted_htlcs: &[&LndInvoiceHtlc]) -> i64 {
+/// When the held payment became complete: the time lnd accepted the last of its parts.
+/// The hold-time limit counts from it. lnd itself waits up to two minutes for the parts
+/// of a multi-part payment, and that wait is not Dunder's to count. Nothing is added to
+/// an invoice once it is `ACCEPTED`, so this time does not move.
+fn held_since_secs(accepted_htlcs: &[&LndInvoiceHtlc]) -> i64 {
     accepted_htlcs
         .iter()
         .map(|h| h.accept_time_secs)
-        .min()
+        .max()
         .unwrap_or(0)
 }
 
@@ -274,16 +275,14 @@ pub fn decide_step(
 
                     // The hold-time limit comes first: a payment held too long is
                     // cancelled even if the checks would now pass.
-                    let earliest_accept_time_secs = earliest_accept_time_secs(&accepted_htlcs);
+                    let held_since_secs = held_since_secs(&accepted_htlcs);
                     if eligibility::hold_time_exceeded(
-                        earliest_accept_time_secs,
+                        held_since_secs,
                         now_secs,
                         timings.max_hold_secs,
                     ) {
                         return PaymentStep::CancelInvoice {
-                            reason: CancelReason::HoldTimeExceeded {
-                                earliest_accept_time_secs,
-                            },
+                            reason: CancelReason::HoldTimeExceeded { held_since_secs },
                         };
                     }
 
@@ -528,7 +527,7 @@ async fn advance(
                         // Every other check was passed when the decision was stored.
                         Some(eligibility::check_htlc_expiry(config, lnd, &expiry_heights).await)
                     } else if eligibility::hold_time_exceeded(
-                        earliest_accept_time_secs(&accepted_htlcs),
+                        held_since_secs(&accepted_htlcs),
                         time::unix_now_secs(),
                         timings.max_hold_secs,
                     ) {
@@ -1034,10 +1033,12 @@ mod tests {
         mpp_inv.htlcs = vec![
             // Earlier cancelled attempt must NOT trigger the hold watchdog.
             sample_htlc(LndHtlcState::Cancelled, 100_000_000, NOW - 500),
-            sample_htlc(LndHtlcState::Accepted, 60_000_000, NOW - 60),
-            sample_htlc(LndHtlcState::Accepted, 40_000_000, NOW - 10),
+            // The first part arrived long before the payment was complete; lnd's wait for
+            // the rest does not count against the hold time.
+            sample_htlc(LndHtlcState::Accepted, 60_000_000, NOW - 170),
+            sample_htlc(LndHtlcState::Accepted, 40_000_000, NOW - 60),
         ];
-        // Earliest accepted HTLC is at NOW - 60 -> held == maxHoldSecs (60) -> still noop.
+        // The last accepted HTLC is at NOW - 60 -> held == maxHoldSecs (60) -> still noop.
         assert_eq!(
             decide_step(
                 &row,
@@ -1066,7 +1067,7 @@ mod tests {
                 ),
                 PaymentStep::CancelInvoice {
                     reason: CancelReason::HoldTimeExceeded {
-                        earliest_accept_time_secs: NOW - 60,
+                        held_since_secs: NOW - 60,
                     },
                 }
             );
