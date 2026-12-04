@@ -1,0 +1,151 @@
+pub mod config;
+pub mod db;
+pub mod hex;
+pub mod lnd;
+pub mod logging;
+pub mod random;
+pub mod time;
+
+use std::fmt;
+
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::config::{Config, ConfigError};
+use crate::db::{Db, DbError};
+use crate::lnd::{Lnd, LndError, NodeInfo};
+
+#[derive(Debug)]
+pub enum AppError {
+    Config(ConfigError),
+    Db(DbError),
+    Lnd(LndError),
+    Shutdown(tokio::task::JoinError),
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(err) => write!(f, "{err}"),
+            Self::Db(err) => write!(f, "database initialization failed: {err}"),
+            Self::Lnd(err) => write!(f, "lnd initialization failed: {err}"),
+            Self::Shutdown(err) => write!(f, "shutdown task failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for AppError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(err) => Some(err),
+            Self::Db(err) => Some(err),
+            Self::Lnd(err) => Some(err),
+            Self::Shutdown(err) => Some(err),
+        }
+    }
+}
+
+impl From<ConfigError> for AppError {
+    fn from(err: ConfigError) -> Self {
+        Self::Config(err)
+    }
+}
+
+impl From<DbError> for AppError {
+    fn from(err: DbError) -> Self {
+        Self::Db(err)
+    }
+}
+
+impl From<LndError> for AppError {
+    fn from(err: LndError) -> Self {
+        Self::Lnd(err)
+    }
+}
+
+/// Entry point for running Dunder in-process (used by both the binary and e2e tests).
+pub struct App;
+
+pub struct AppHandle {
+    db: Db,
+    lnd: Lnd,
+    node_info: NodeInfo,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl fmt::Debug for AppHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppHandle")
+            .field("node_info", &self.node_info)
+            .finish_non_exhaustive()
+    }
+}
+
+impl App {
+    /// Validates config, initializes logging, opens and migrates SQLite, connects to lnd,
+    /// verifies required lnd settings, and starts the daemon lifecycle handle.
+    pub async fn start(config: Config) -> Result<AppHandle, AppError> {
+        config.validate()?;
+        logging::init(config.parsed_log_level());
+
+        log::info!("opening database at {}", config.database_path);
+        let db = Db::open(&config.database_path).await?;
+
+        log::info!("connecting to lnd at {}", config.lnd.grpc_address);
+        let lnd = Lnd::connect(&config.lnd).await?;
+        let node_info = lnd.get_info().await?;
+        log::info!(
+            "connected to lnd pubkey={} alias={:?} version={} synced_to_chain={} synced_to_graph={} block_height={}",
+            node_info.identity_pubkey,
+            node_info.alias,
+            node_info.version,
+            node_info.synced_to_chain,
+            node_info.synced_to_graph,
+            node_info.block_height
+        );
+
+        if !node_info.store_final_htlc_resolutions {
+            return Err(LndError::StoreFinalHtlcResolutionsDisabled {
+                details: "GetInfo reported store_final_htlc_resolutions=false".to_string(),
+            }
+            .into());
+        }
+        log::info!("verified lnd store-final-htlc-resolutions=true");
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = shutdown_rx.await;
+            log::info!("dunder stopped cleanly");
+        });
+
+        Ok(AppHandle {
+            db,
+            lnd,
+            node_info,
+            shutdown_tx: Some(shutdown_tx),
+            task,
+        })
+    }
+}
+
+impl AppHandle {
+    pub fn node_info(&self) -> &NodeInfo {
+        &self.node_info
+    }
+
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    pub fn lnd(&self) -> &Lnd {
+        &self.lnd
+    }
+
+    pub async fn shutdown(mut self) -> Result<(), AppError> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.task.await.map_err(AppError::Shutdown)
+    }
+}

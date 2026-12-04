@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dunder",
+    "crates/e2e",
+]
+default-members = ["crates/dunder"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[workspace.dependencies]
+getrandom = { version = "0.2", features = ["std"] }
+lnd_grpc_rust = "2.16.0"
+log = "0.4"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false }
+
+[profile.release]
+overflow-checks = true
+
+# lnd_grpc_rust 2.16.0 on crates.io trusts the system CA store and skips hostname
+# checks, so any CA-signed certificate passes for lnd and receives the macaroon.
+# Fixed in https://github.com/niteshbalusu11/lnd-grpc-rust/pull/7. Pinned to that
+# commit until a fixed release is published; then delete this and bump the version.
+[patch.crates-io]
+lnd_grpc_rust = { git = "https://github.com/niteshbalusu11/lnd-grpc-rust", rev = "62fbfbd6071338a77bf8058187e63735ca6d8c06" }

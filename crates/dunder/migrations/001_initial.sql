@@ -1,0 +1,245 @@
+-- Initial Dunder schema (version 1).
+-- Units:
+--   *_msat: integer millisatoshi (Lightning payment amounts and fees)
+--   *_sat:  integer satoshi (on-chain amounts, channel sizes, pushed amounts)
+--   *_at:   integer Unix timestamp in seconds (UTC)
+
+CREATE TABLE channel_request (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL
+        CHECK (kind IN ('receive', 'purchase')),
+    pubkey TEXT NOT NULL
+        CHECK (length(pubkey) = 66 AND pubkey = lower(pubkey) AND pubkey NOT GLOB '*[^0-9a-f]*'),
+    payment_hash TEXT NOT NULL UNIQUE
+        CHECK (length(payment_hash) = 64 AND payment_hash = lower(payment_hash) AND payment_hash NOT GLOB '*[^0-9a-f]*'),
+    preimage TEXT NOT NULL UNIQUE
+        CHECK (length(preimage) = 64 AND preimage = lower(preimage) AND preimage NOT GLOB '*[^0-9a-f]*'),
+    invoice TEXT NULL,
+    invoice_amount_msat INTEGER NOT NULL
+        CHECK (invoice_amount_msat >= 0),
+    fee_msat INTEGER NOT NULL
+        CHECK (fee_msat >= 0),
+    capacity_sat INTEGER NOT NULL
+        CHECK (capacity_sat > 0),
+    push_sat INTEGER NOT NULL
+        CHECK (push_sat >= 0),
+    state TEXT NOT NULL
+        CHECK (state IN ('registered', 'settling', 'settled', 'opened', 'cancelled', 'review', 'refunded')),
+    -- What lnd reported as paid when the invoice settled (its amt_paid_msat). It does not
+    -- shrink if a part later fails: a shortfall is read from request_htlc.resolution.
+    amount_paid_msat INTEGER NULL
+        CHECK (amount_paid_msat IS NULL OR amount_paid_msat >= 0),
+    channel_point TEXT NULL,
+    note TEXT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    settled_at INTEGER NULL,
+    opened_at INTEGER NULL,
+
+    UNIQUE (id, pubkey, capacity_sat, push_sat),
+    CHECK (push_sat < capacity_sat),
+    CHECK (kind != 'purchase' OR (push_sat = 0 AND fee_msat = invoice_amount_msat)),
+    CHECK (kind != 'receive' OR (push_sat <= invoice_amount_msat / 1000 AND fee_msat <= invoice_amount_msat - push_sat * 1000)),
+    CHECK (state != 'opened' OR (channel_point IS NOT NULL AND length(trim(channel_point)) > 0)),
+    CHECK (state = 'opened' OR channel_point IS NULL),
+    CHECK (state NOT IN ('settled', 'opened', 'review', 'refunded') OR (amount_paid_msat IS NOT NULL AND amount_paid_msat >= invoice_amount_msat)),
+    CHECK (state IN ('settled', 'opened', 'review', 'refunded') OR amount_paid_msat IS NULL)
+) STRICT;
+
+CREATE INDEX idx_channel_request_pubkey ON channel_request(pubkey);
+CREATE INDEX idx_channel_request_state ON channel_request(state);
+
+CREATE TABLE request_htlc (
+    request_id INTEGER NOT NULL
+        REFERENCES channel_request(id),
+    -- Stored as unsigned 64-bit decimal text because lnd alias channel IDs exceed
+    -- SQLite's signed 64-bit INTEGER range.
+    chan_id TEXT NOT NULL
+        CHECK (length(chan_id) > 0 AND chan_id NOT GLOB '*[^0-9]*'),
+    htlc_index TEXT NOT NULL
+        CHECK (length(htlc_index) > 0 AND htlc_index NOT GLOB '*[^0-9]*'),
+    amount_msat INTEGER NOT NULL
+        CHECK (amount_msat >= 0),
+    expiry_height INTEGER NOT NULL
+        CHECK (expiry_height >= 0),
+    resolution TEXT NOT NULL
+        CHECK (resolution IN ('pending', 'settled', 'failed')),
+
+    PRIMARY KEY (chan_id, htlc_index)
+) STRICT;
+
+CREATE INDEX idx_request_htlc_request_id ON request_htlc(request_id);
+
+CREATE TABLE channel_open_attempt (
+    id TEXT PRIMARY KEY
+        CHECK (length(id) = 32 AND id = lower(id) AND id NOT GLOB '*[^0-9a-f]*'),
+    request_id INTEGER NOT NULL,
+    pubkey TEXT NOT NULL
+        CHECK (length(pubkey) = 66 AND pubkey = lower(pubkey) AND pubkey NOT GLOB '*[^0-9a-f]*'),
+    state TEXT NOT NULL
+        CHECK (state IN ('reserved', 'sent', 'unknown', 'opened', 'cancelled')),
+    capacity_sat INTEGER NOT NULL
+        CHECK (capacity_sat > 0),
+    push_sat INTEGER NOT NULL
+        CHECK (push_sat >= 0 AND push_sat < capacity_sat),
+    zero_conf INTEGER NOT NULL
+        CHECK (zero_conf IN (0, 1)),
+    taproot INTEGER NOT NULL
+        CHECK (taproot IN (0, 1)),
+    baseline_open_channel_points TEXT NOT NULL,
+    baseline_closed_channel_points TEXT NOT NULL,
+    channel_point TEXT NULL,
+    failure_kind TEXT NULL
+        CHECK (failure_kind IS NULL OR failure_kind IN ('rejected', 'ambiguous')),
+    error TEXT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+
+    CHECK (state != 'opened' OR (channel_point IS NOT NULL AND length(trim(channel_point)) > 0)),
+    CHECK (state = 'opened' OR channel_point IS NULL),
+    FOREIGN KEY (request_id, pubkey, capacity_sat, push_sat)
+        REFERENCES channel_request (id, pubkey, capacity_sat, push_sat)
+) STRICT;
+
+-- At most one active open attempt per wallet pubkey.
+CREATE UNIQUE INDEX idx_channel_open_attempt_active_pubkey
+    ON channel_open_attempt(pubkey)
+    WHERE state IN ('reserved', 'sent', 'unknown');
+
+-- At most one active or opened attempt per request (a request is paid out at most once).
+CREATE UNIQUE INDEX idx_channel_open_attempt_active_or_opened_request
+    ON channel_open_attempt(request_id)
+    WHERE state IN ('reserved', 'sent', 'unknown', 'opened');
+
+CREATE TRIGGER trg_channel_open_attempt_before_insert
+BEFORE INSERT ON channel_open_attempt
+BEGIN
+    SELECT RAISE(ABORT, 'channel_open_attempt must start in reserved state')
+    WHERE NEW.state != 'reserved';
+
+    SELECT RAISE(ABORT, 'channel_open_attempt requires request in settled state')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM channel_request
+        WHERE id = NEW.request_id AND state = 'settled'
+    );
+END;
+
+CREATE TRIGGER trg_channel_request_state_transition
+BEFORE UPDATE OF state ON channel_request
+BEGIN
+    SELECT RAISE(ABORT, 'disallowed channel_request state transition')
+    WHERE NOT (
+        (OLD.state = 'registered' AND NEW.state IN ('settling', 'cancelled'))
+        OR (OLD.state = 'settling' AND NEW.state IN ('settled', 'cancelled'))
+        OR (OLD.state = 'settled' AND NEW.state IN ('opened', 'review'))
+        OR (OLD.state = 'settled' AND NEW.state = 'refunded' AND OLD.kind = 'purchase' AND NEW.kind = 'purchase')
+        OR (OLD.state = 'review' AND NEW.state IN ('settled', 'refunded'))
+    );
+
+    SELECT RAISE(ABORT, 'channel_request state may only change to opened while an open attempt is active or opened')
+    WHERE NEW.state != 'opened'
+      AND EXISTS (
+          SELECT 1 FROM channel_open_attempt
+          WHERE request_id = OLD.id
+            AND state IN ('reserved', 'sent', 'unknown', 'opened')
+      );
+
+    SELECT RAISE(ABORT, 'channel_request cannot become opened without a matching opened attempt')
+    WHERE NEW.state = 'opened'
+      AND NOT EXISTS (
+          SELECT 1 FROM channel_open_attempt
+          WHERE request_id = OLD.id
+            AND state = 'opened'
+            AND channel_point = NEW.channel_point
+      );
+END;
+
+-- The terms of a request are fixed at registration.
+CREATE TRIGGER trg_channel_request_terms_are_fixed
+BEFORE UPDATE ON channel_request
+BEGIN
+    -- Compared on every update rather than with UPDATE OF: SQLite's rowid aliases
+    -- (rowid, oid, _rowid_) would otherwise change `id` without firing the trigger.
+    SELECT RAISE(ABORT, 'channel_request terms cannot change after registration')
+    WHERE NEW.id IS NOT OLD.id
+       OR NEW.kind IS NOT OLD.kind
+       OR NEW.pubkey IS NOT OLD.pubkey
+       OR NEW.payment_hash IS NOT OLD.payment_hash
+       OR NEW.preimage IS NOT OLD.preimage
+       OR NEW.invoice_amount_msat IS NOT OLD.invoice_amount_msat
+       OR NEW.fee_msat IS NOT OLD.fee_msat
+       OR NEW.capacity_sat IS NOT OLD.capacity_sat
+       OR NEW.push_sat IS NOT OLD.push_sat;
+END;
+
+-- What was paid and which channel was opened cannot be rewritten once recorded.
+CREATE TRIGGER trg_channel_request_outcome_is_fixed
+BEFORE UPDATE OF amount_paid_msat, channel_point ON channel_request
+BEGIN
+    SELECT RAISE(ABORT, 'channel_request amount_paid_msat and channel_point cannot change once set')
+    WHERE (OLD.amount_paid_msat IS NOT NULL AND NEW.amount_paid_msat IS NOT OLD.amount_paid_msat)
+       OR (OLD.channel_point IS NOT NULL AND NEW.channel_point IS NOT OLD.channel_point);
+END;
+
+-- An open attempt keeps its request and terms, only moves forward, and never changes once
+-- it is opened or cancelled. Without this, cancelling an opened attempt would free its
+-- request for a second payout.
+CREATE TRIGGER trg_channel_open_attempt_before_update
+BEFORE UPDATE ON channel_open_attempt
+BEGIN
+    SELECT RAISE(ABORT, 'channel_open_attempt identity and terms cannot change')
+    WHERE NEW.id IS NOT OLD.id
+       OR NEW.request_id IS NOT OLD.request_id
+       OR NEW.pubkey IS NOT OLD.pubkey
+       OR NEW.capacity_sat IS NOT OLD.capacity_sat
+       OR NEW.push_sat IS NOT OLD.push_sat;
+
+    SELECT RAISE(ABORT, 'disallowed channel_open_attempt state transition')
+    WHERE NEW.state IS NOT OLD.state
+      AND NOT (
+          (OLD.state = 'reserved' AND NEW.state IN ('sent', 'cancelled'))
+          OR (OLD.state = 'sent' AND NEW.state IN ('opened', 'unknown', 'cancelled'))
+          OR (OLD.state = 'unknown' AND NEW.state IN ('opened', 'cancelled'))
+      );
+
+    SELECT RAISE(ABORT, 'channel_open_attempt channel_point cannot change once set')
+    WHERE OLD.channel_point IS NOT NULL AND NEW.channel_point IS NOT OLD.channel_point;
+END;
+
+-- Requests, payment parts and open attempts are the record of what Dunder owes and has paid.
+CREATE TRIGGER trg_channel_request_no_delete
+BEFORE DELETE ON channel_request
+BEGIN
+    SELECT RAISE(ABORT, 'channel_request rows cannot be deleted');
+END;
+
+CREATE TRIGGER trg_request_htlc_no_delete
+BEFORE DELETE ON request_htlc
+BEGIN
+    SELECT RAISE(ABORT, 'request_htlc rows cannot be deleted');
+END;
+
+CREATE TRIGGER trg_channel_open_attempt_no_delete
+BEFORE DELETE ON channel_open_attempt
+BEGIN
+    SELECT RAISE(ABORT, 'channel_open_attempt rows cannot be deleted');
+END;
+
+CREATE TABLE admin (
+    pubkey TEXT PRIMARY KEY
+        CHECK (length(pubkey) = 66 AND pubkey = lower(pubkey) AND pubkey NOT GLOB '*[^0-9a-f]*'),
+    name TEXT NOT NULL
+        CHECK (length(trim(name)) > 0),
+    created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE admin_session (
+    token_hash TEXT PRIMARY KEY
+        CHECK (length(token_hash) = 64 AND token_hash = lower(token_hash) AND token_hash NOT GLOB '*[^0-9a-f]*'),
+    pubkey TEXT NOT NULL
+        REFERENCES admin(pubkey) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+) STRICT;

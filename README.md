@@ -2,7 +2,7 @@
 
 Dunder is a Lightning Service Provider (LSP) for [Blixt Wallet](https://blixtwallet.github.io), built on lnd. This repository is a rewrite in Rust of the original TypeScript version, [hsjoberg/dunder-lsp](https://github.com/hsjoberg/dunder-lsp).
 
-**Status: planning. There is no code yet.** See [TODO.md](TODO.md) for the work list and [docs/design.md](docs/design.md) for the design.
+**Status: in development (M1 foundations complete).** See [TODO.md](TODO.md) for the work list and [docs/design.md](docs/design.md) for the design.
 
 ## What it does
 
@@ -25,3 +25,12 @@ In both cases Dunder creates the invoice and holds the payment until it has chec
 - The database schema is new; this is not a drop-in replacement.
 - The admin dashboard is rebuilt as a small SolidJS app.
 - The wallet API changes, so Blixt Wallet needs a matching update.
+
+## Run it
+
+Copy [config.example.json](config.example.json), adjust the lnd paths and policy values for your node, and ensure lnd is started with `store-final-htlc-resolutions=true`. A relative `databasePath` is resolved against the config file's directory (the database file is created with mode `0600`):
+
+```sh
+cargo build --release
+./target/release/dunder --config config.json
+```

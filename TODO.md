@@ -2,33 +2,49 @@
 
 The work list for the Rust rewrite. The design behind it is in [docs/design.md](docs/design.md). "A" is receive on demand and "B" is buy a channel.
 
-## 0. Foundations
+Each milestone below is one pull request. Tick items off in the pull request that lands them.
 
-- [ ] Cargo workspace: `dunder` (binary) and a separate `e2e` crate, so `spawn-lnd`'s Docker and HTTP dependencies never compile in the normal test job
-- [ ] Pin the Rust toolchain
-- [ ] Use one version of `lnd_grpc_rust` everywhere (`spawn-lnd` depends on 2.15; the latest is 2.16.0)
-- [ ] Choose the minimal stack. Proposed: tokio, axum, `rusqlite` with bundled SQLite, serde and serde_json. Hex, rate limiting and caches written by hand
-- [ ] Config file, validated at startup: fee ceilings, fee subsidy, minimum payment multiplier, maximum payment, zero-conf, taproot, rate limits, trusted proxy, B's size limits and pricing, an on/off switch each for A and B
-- [ ] lnd client wrapper: connect, timeouts, streams that reconnect
+## M1. Foundations
 
-## 1. Database
+- [x] Cargo workspace: `dunder` (library and binary) and a separate `e2e` crate, so `spawn-lnd`'s Docker and HTTP dependencies never compile in the normal test job
+- [x] Pin the Rust toolchain
+- [x] Use one version of `lnd_grpc_rust` everywhere
+- [x] Minimal stack: tokio, `rusqlite` with bundled SQLite, serde and serde_json. Hex, logging, errors and time handling written by hand
+- [x] Config: one JSON file, validated at startup, unknown keys rejected. Covers fee ceilings, fee subsidy, minimum payment multiplier, maximum payment, zero-conf, taproot, rate limits, trusted proxy, B's size limits and pricing, an on/off switch each for A and B
+- [x] lnd client wrapper: connect, timeouts on every call
+- [x] At startup, check that lnd has `store-final-htlc-resolutions` turned on
+- [x] Database: `channel_request`, `request_htlc` (the parts of a payment), `channel_open_attempt`, `admin`, `admin_session`
+- [x] Amounts as integers: millisatoshi for Lightning payment amounts, satoshi for on-chain values, channel sizes and pushed amounts, with unit-suffixed names
+- [x] One active open attempt per wallet, enforced by a unique index
+- [x] Request states and the allowed moves between them, enforced in one place (see docs/design.md)
+- [x] Migrations embedded in the binary, with a test
+- [x] CI: format, lint and unit tests in one job; end-to-end tests in another; cache keyed on `Cargo.lock`; trimmed debug info; jobs run only when relevant files change
+- [x] End-to-end crate with one smoke test: Dunder starts against a `spawn-lnd` node
 
-- [ ] `channel_request`: kind (A or B), wallet pubkey, invoice hash, invoice amount, fee, channel size, pushed amount, state, timestamps. Fee, size and pushed amount are fixed at registration
-- [ ] `channel_open_attempt`, `admin`, `admin_session`
-- [ ] Amounts as integers in millisatoshi
-- [ ] One active open attempt per wallet, enforced by a unique index
-- [ ] Request states: registered → accepted → settled → opening → opened, or cancelled, or owed
-- [ ] Migrations embedded in the binary, with a test
+## M2. Wallet API
 
-## 2. Hold-invoice flow
+- [ ] HTTP server
+- [ ] Signed requests: endpoint, domain, timestamp within 30 seconds, nonce accepted once. Signature checked with lnd's `VerifyMessage`
+- [ ] Rate limits: per wallet pubkey, per client IP behind a trusted proxy, cap on unpaid requests per wallet
+- [ ] CORS on the wallet API only, never on admin
+- [ ] `info`, `service-status` (including B's price and size limits), `estimate-fee` (cached for 30 seconds)
+- [ ] Fee maths for A and B
+- [ ] `register` (A) and `purchase` (B): verify, check, store the request, create the hold invoice, return it
+- [ ] `check-status`, `claim`
+- [ ] docs/api.md: the wallet API, for the Blixt Wallet change
+- [ ] End-to-end: a registered invoice can be paid and is held; a forged or replayed request is rejected
 
-- [ ] `/register` (A) and `/purchase` (B): verify the signature, limits, fee ceiling, wallet connected, on-chain balance; create the hold invoice; return it
-- [ ] Invoice subscription: when a payment is held, run the checks again; cancel on failure, otherwise record, settle and open
-- [ ] Watchdog: cancel any invoice held longer than a set time without a recorded decision to settle
-- [ ] On restart, compare every unfinished request with lnd's invoice state
-- [ ] Confirm by end-to-end test that lnd handles multi-part payments, cancels a held payment before it expires, and claims a settled payment on-chain if the payer stalls
+## M3. Payment handling
 
-## 3. Channel opening
+- [ ] The one function that advances a request, driven by lnd's invoice state
+- [ ] Invoice subscription and a timer both call it; so does startup
+- [ ] Checks while the payment is held; cancel on failure
+- [ ] Record the decision, settle, confirm with lnd, store the payment's parts
+- [ ] Wait for every part to be final; send to `review` if a part is not settled
+- [ ] Watchdog: cancel any invoice held longer than the configured time without a decision to settle
+- [ ] End-to-end: paid and settled; wallet offline, so the payer is refunded; Dunder restarts while a payment is held
+
+## M4. Channel opening
 
 This is where funds move. Port the original's logic with care.
 
@@ -37,54 +53,37 @@ This is where funds move. Port the original's logic with care.
 - [ ] Private channel. Size and pushed amount come from the request
 - [ ] Zero-conf and taproot options
 - [ ] Guards: on/off switch, fee ceiling, balance minus anchor reserve, no other pending channel to the peer, backoff after failures
-- [ ] Owed payouts: `/claim`, retry when the wallet reconnects (rate limited), background loop
-- [ ] B: an admin can mark an owed channel as refunded
+- [ ] Owed payouts: `claim`, retry when the wallet reconnects (rate limited), background timer
+- [ ] End-to-end: A with a single payment and with a multi-part payment; B; the wallet rejects the channel; Dunder restarts mid-flow
+- [ ] End-to-end: Dunder's balance never drops without a matching settled, final payment
 
-## 4. Wallet API
-
-- [ ] `service-status` (including B's price and size limits), `register`, `purchase`, `check-status`, `claim`, `getInfo`, `estimateFee` (cached for 30 seconds)
-- [ ] Signed requests: endpoint, domain, timestamp within 30 seconds, nonce accepted once
-- [ ] Rate limits: per wallet pubkey, per client IP behind a trusted proxy, cap on unpaid requests per wallet
-- [ ] CORS on the wallet API only, never on admin
-
-## 5. Node policy
+## M5. Node policy
 
 - [ ] Reject public-to-public forwards with a small interceptor: no state, no money, lets a forward through when it cannot tell
+- [ ] End-to-end: a public-to-public forward fails; a forward to a private channel succeeds
 - [ ] Blixt users only: parked, see docs/design.md
 
-## 6. Admin
+## M6. Admin API
 
 - [ ] Login with LNURL-auth; sessions with idle and absolute timeouts; same-origin checks; Secure cookie
 - [ ] Command to create the first admin
-- [ ] API: requests, open attempts (with a safe cancel for stuck ones), pending channels, owed payouts, admins, on/off switch state
-- [ ] Dashboard in SolidJS and Vite, built to static files and served by Dunder. Confirm SolidJS 2.0 is a stable release before pinning it
-- [ ] Views: owed-payout warning, charts of requests and opens by kind, on-chain balance, the lists above
+- [ ] API: requests, open attempts (with a safe cancel for stuck ones), pending channels, owed payouts, requests in review, admins, on/off switch state
+- [ ] B: an admin can mark an owed request as refunded
 
-## 7. Tests
+## M7. Admin dashboard
 
-- [ ] Unit: request state machine, fee maths, signed-request parsing, rate limits
-- [ ] End-to-end with `spawn-lnd` (payer → Dunder → wallet):
-  - [ ] A: single payment, multi-part payment
-  - [ ] B: purchase paid and channel opened
-  - [ ] Refunds: wallet offline, fee above the ceiling, underpayment, expired invoice
-  - [ ] Failures: wallet rejects the channel, Dunder restarts mid-flow, lnd restarts mid-flow
-- [ ] A test that Dunder's balance never drops without a matching settled invoice
+- [ ] SolidJS and Vite, built to static files and served by Dunder. Confirm SolidJS 2.0 is a stable release before pinning it
+- [ ] Views: owed-payout and review warnings, charts of requests and opens by kind, on-chain balance, the lists from the admin API
+- [ ] CI job for the frontend, run only when its files change
 
-## 8. CI
-
-- [ ] Separate jobs for format and lint, unit tests, end-to-end tests and frontend, each run only when relevant files change
-- [ ] Cache keyed on `Cargo.lock`, a fast linker, trimmed debug info, `cargo-nextest`
-- [ ] Cache the bitcoind and lnd Docker images for end-to-end tests
-- [ ] Dependency audit on a schedule, not on every push
-
-## 9. Operations and cutover
+## M8. Operations and cutover
 
 - [ ] Restricted lnd macaroon: list the RPCs Dunder calls
 - [ ] `lnd.conf` notes, reverse proxy notes, Dockerfile
-- [ ] Cutover: pay out everything owed on the original instance, and ship the Blixt Wallet change, before switching
+- [ ] Dependency audit in CI on a schedule, not on every push
+- [ ] Cutover notes: pay out everything owed on the original instance, and ship the Blixt Wallet change, before switching
 
 ## Open questions
 
-- [ ] Pricing for B
-- [ ] Refund process for B
 - [ ] How to restrict the node to Blixt users
+- [ ] The default numbers for B's pricing
