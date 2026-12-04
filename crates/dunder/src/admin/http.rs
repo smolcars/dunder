@@ -67,6 +67,19 @@ const ADMIN_PENDING_CHANNELS_TIMEOUT: Duration = Duration::from_secs(10);
 /// request timeout, so the admin gets an answer that says nothing was recorded.
 const ADMIN_REFUND_LND_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long a request to `raw_path` may take beyond the usual limit.
+///
+/// A change of the pause switch waits for a settle call that is under way, which can last
+/// one lnd call timeout (see `set_channel_opening`). Its limit is raised by that much so
+/// the admin normally gets the real answer; the change is carried out either way.
+pub fn extra_request_time(raw_path: &str, lnd_call_timeout_secs: u64) -> Duration {
+    if raw_path == PATH_CHANNEL_OPENING {
+        Duration::from_secs(lnd_call_timeout_secs)
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// Returns true for paths under `/admin/api/`.
 pub fn is_admin_api_path(raw_path: &str) -> bool {
     raw_path.starts_with(ADMIN_API_PREFIX)
@@ -2050,9 +2063,35 @@ struct ChannelOpeningResponse {
 /// [`crate::ChannelOpeningSwitch::lock_settle_gate`]): the payment worker holds it while it
 /// reads a preimage and settles, so the change waits for a settle that is on its way and
 /// stops every later one. The guard moves into the database job, which keeps it until the
-/// write has committed or been refused even if this request goes away meanwhile.
+/// write has committed or been refused.
+///
+/// The wait for the gate can last as long as one call to lnd, which may be longer than
+/// the request that asked for the change lives. So the wait and the write run in a task
+/// of their own: a pause that an admin has sent is carried out even if the request times
+/// out or its connection goes away first.
 async fn set_channel_opening(
     db: &crate::db::Db,
+    handles: AdminActionHandles,
+    token_hash: String,
+    admin_pubkey: String,
+    paused: bool,
+    note: Option<String>,
+) -> Result<AdminWriteOutcome<SetChannelOpeningOutcome>, DbError> {
+    let db = db.clone();
+    tokio::spawn(set_channel_opening_under_gate(
+        db,
+        handles,
+        token_hash,
+        admin_pubkey,
+        paused,
+        note,
+    ))
+    .await
+    .map_err(DbError::TaskJoin)?
+}
+
+async fn set_channel_opening_under_gate(
+    db: crate::db::Db,
     handles: AdminActionHandles,
     token_hash: String,
     admin_pubkey: String,
@@ -2062,7 +2101,7 @@ async fn set_channel_opening(
     let config_enabled = handles.opening_switch.config_enabled();
     let settle_gate = handles.opening_switch.lock_settle_gate().await;
     run_admin_action_with_handles(
-        db,
+        &db,
         handles,
         token_hash,
         move |tx, session, now| {
@@ -2265,6 +2304,15 @@ fn request_not_refundable_response(
     )
 }
 
+fn pending_payment_parts_response() -> Response<Full<Bytes>> {
+    error_response(
+        StatusCode::CONFLICT,
+        "PENDING_PAYMENT_PARTS",
+        "Request still has pending payment parts.",
+        None,
+    )
+}
+
 fn lnd_unavailable_for_refund_response() -> Response<Full<Bytes>> {
     error_response(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -2305,13 +2353,17 @@ async fn handle_refund_request(
             return internal_error_response();
         }
     };
-    // Answered here as well as inside the write, so that a request that cannot be refunded
-    // anyway (one already refunded, for example) is told so, not what lnd shows today.
+    // Answered here as well as inside the write, in the same order, so that a request that
+    // cannot be refunded anyway (one already refunded, for example) is told so, not what
+    // lnd shows today.
     if !precheck
         .state
         .can_transition_to(RequestState::Refunded, precheck.kind)
     {
         return request_not_refundable_response(precheck.state, precheck.kind);
+    }
+    if precheck.has_pending_part {
+        return pending_payment_parts_response();
     }
     if precheck
         .attempts
@@ -2503,12 +2555,9 @@ async fn handle_refund_request(
         Ok(AdminWriteOutcome::Done(RefundRequestOutcome::NotRefundableState { state, kind })) => {
             request_not_refundable_response(state, kind)
         }
-        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::PendingPaymentParts)) => error_response(
-            StatusCode::CONFLICT,
-            "PENDING_PAYMENT_PARTS",
-            "Request still has pending payment parts.",
-            None,
-        ),
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::PendingPaymentParts)) => {
+            pending_payment_parts_response()
+        }
         Ok(AdminWriteOutcome::Done(RefundRequestOutcome::ActiveOpenAttempt)) => error_response(
             StatusCode::CONFLICT,
             "ACTIVE_OPEN_ATTEMPT",
@@ -3285,16 +3334,25 @@ mod tests {
         assert!(!db.is_channel_opening_paused().await.unwrap());
         assert!(!opening_switch.is_paused());
 
+        // The request that asked for the pause gives up (its time limit, or its connection).
+        // The pause is not lost with it.
+        pause.abort();
+        let _ = pause.await;
+
         // lnd answers the settle; only then does the pause commit.
         answer_tx.send(()).unwrap();
         assert!(settle.await.unwrap().is_ok());
-        let outcome = pause.await.unwrap().unwrap();
-        assert!(matches!(
-            outcome,
-            AdminWriteOutcome::Done(ref done) if done.changed && done.paused
-        ));
-        assert!(db.is_channel_opening_paused().await.unwrap());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !db.is_channel_opening_paused().await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the pause must commit once the settle call has ended");
         assert!(opening_switch.is_paused());
+        let actions = db.list_admin_actions(None, 10).await.unwrap().actions;
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].admin_pubkey, admin_pk);
 
         // After the pause no settle is sent, and that does not depend on the in-memory copy
         // of the flag: the read of the preimage itself returns nothing.

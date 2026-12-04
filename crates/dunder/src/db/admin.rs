@@ -164,6 +164,7 @@ pub struct RefundPrecheck {
     pub pubkey: String,
     pub state: RequestState,
     pub kind: RequestKind,
+    pub has_pending_part: bool,
     /// Every open attempt the request has ever had, in any state, ordered by `id ASC`.
     pub attempts: Vec<ChannelOpenAttempt>,
 }
@@ -1309,6 +1310,7 @@ pub fn load_refund_precheck(
         pubkey: req.pubkey,
         state: req.state,
         kind: req.kind,
+        has_pending_part: has_pending_htlc_part(conn, request_id)?,
         attempts: list_all_request_open_attempts_by_id(conn, request_id)?,
     }))
 }
