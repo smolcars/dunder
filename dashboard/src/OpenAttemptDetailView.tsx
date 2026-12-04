@@ -205,20 +205,37 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
 
-      // If an action form or review is open for a channel and lnd reloaded, refresh that
-      // channel's displayed attributes (or close the form if lnd no longer lists it).
+      // A form or review step open for a channel shows that channel's row. After a load it
+      // shows the row lnd reports now, and it stays open only while the action is still one
+      // this page would offer for that row: the review step must never show a row as
+      // current that is not, nor ask for confirmation of an action that no longer applies.
       if (currentForm !== null && currentForm.phase !== "sending") {
-        const targetCp =
+        const target =
           currentForm.phase === "editing" || currentForm.phase === "refused"
-            ? currentForm.draft.channelPoint
+            ? currentForm.draft
             : currentForm.phase === "reviewing"
-              ? currentForm.payload.channelPoint
+              ? currentForm.payload
               : null;
-        if (targetCp !== null) {
-          const fresh = resp.channels.find((c) => c.channelPoint === targetCp);
-          if (fresh === undefined) {
+        if (target !== null) {
+          const fresh = resp.channels.find((c) => c.channelPoint === target.channelPoint);
+          const offered =
+            fresh === undefined
+              ? false
+              : target.kind === "acknowledge"
+                ? getChannelRowActions(resp, fresh).acknowledge
+                : getChannelRowActions(resp, fresh).markOpened;
+          if (fresh === undefined || !offered) {
             setNoteError(null);
             setForm(null);
+            setWriteNotice({
+              kind: "closed",
+              badge: "Form closed",
+              subject: `Open attempt ${shortenMiddle(id)}`,
+              summary:
+                fresh === undefined
+                  ? `Nothing was sent. lnd no longer lists channel ${target.channelPoint} for this wallet, so the form for it was closed.`
+                  : `Nothing was sent. What Dunder and lnd report changed, and "${target.kind === "acknowledge" ? "Acknowledge channel" : "Mark opened"}" no longer applies to channel ${target.channelPoint}, so the form for it was closed. See the current rows below.`,
+            });
           } else if (currentForm.phase === "editing" || currentForm.phase === "refused") {
             setForm(updateDraft(currentForm, { ...currentForm.draft, channel: fresh }));
           } else if (currentForm.phase === "reviewing") {

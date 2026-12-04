@@ -18,7 +18,11 @@ export function focusOnMount(el: HTMLElement): void {
 }
 
 export interface PageWriteNotice {
-  readonly kind: "done" | "unknown";
+  /**
+   * `done` and `unknown` are outcomes of a write. `closed` says that a form was closed
+   * without anything being sent, because the data it was about changed.
+   */
+  readonly kind: "done" | "unknown" | "closed";
   readonly badge: string;
   readonly subject: string;
   readonly summary: string;
@@ -53,11 +57,15 @@ export function WriteOutcomeBanner(props: {
             bannerEl = el;
           }}
           tabindex={-1}
-          role={n().kind === "done" ? "status" : "alert"}
+          role={n().kind === "unknown" ? "alert" : "status"}
           class={[
             "alert",
             "focus-panel",
-            n().kind === "done" ? "alert-ok" : "alert-danger",
+            n().kind === "done"
+              ? "alert-ok"
+              : n().kind === "closed"
+                ? "alert-warn"
+                : "alert-danger",
           ]}
           data-outcome={n().kind}
         >
