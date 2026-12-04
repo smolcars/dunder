@@ -18,9 +18,11 @@ use futures_core::Stream;
 use lnd_grpc_rust::lnrpc::channel_point::FundingTxid;
 use lnd_grpc_rust::lnrpc::{
     AddressType, ChannelAcceptRequest, ChannelAcceptResponse, ConnectPeerRequest, GetInfoRequest,
-    LightningAddress, ListChannelsRequest, ListUnspentRequest, NewAddressRequest,
-    OpenChannelRequest, PendingChannelsRequest, SignMessageRequest, WalletBalanceRequest,
+    Hop, HtlcAttempt, Invoice, LightningAddress, ListChannelsRequest, ListUnspentRequest,
+    MppRecord, NewAddressRequest, OpenChannelRequest, PendingChannelsRequest, Route,
+    SignMessageRequest, WalletBalanceRequest,
 };
+use lnd_grpc_rust::routerrpc::SendToRouteRequest;
 use lnd_grpc_rust::{LndClient, LndClientError, LndNodeClients, LndNodeConfig};
 use serde_json::{Value, json};
 use spawn_lnd::{
@@ -1869,6 +1871,81 @@ pub async fn sign_wallet_request(
         "signature": signature,
         "pubkey": claimed_pubkey,
     }))
+}
+
+/// Parameters for [`send_two_hop_forward`].
+pub struct TwoHopForward<'a> {
+    pub dunder_pub: &'a str,
+    pub recipient_pub: &'a str,
+    pub in_chan_id: u64,
+    pub out_chan_id: u64,
+    pub amount_sat: i64,
+    pub block_height: u32,
+}
+
+/// Builds a two-hop `payer -> dunder -> recipient` route by hand (explicit hop pubkeys,
+/// so no gossip sync is needed) and sends a payment to `recipient_lnd`'s fresh invoice via
+/// `SendToRouteV2`.
+pub async fn send_two_hop_forward(
+    payer_lnd: &mut LndClient,
+    recipient_lnd: &mut LndClient,
+    params: TwoHopForward<'_>,
+) -> Result<HtlcAttempt, BoxError> {
+    let inv = recipient_lnd
+        .lightning()
+        .add_invoice(Invoice {
+            value: params.amount_sat,
+            cltv_expiry: 40,
+            memo: "node policy forward test".to_string(),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+
+    let amt_msat = params.amount_sat * 1_000;
+    let fee_msat = 5_000i64;
+    let final_expiry = params.block_height + 60;
+    let total_time_lock = final_expiry + 100;
+
+    let route = Route {
+        total_time_lock,
+        total_amt_msat: amt_msat + fee_msat,
+        total_fees_msat: fee_msat,
+        hops: vec![
+            Hop {
+                chan_id: params.in_chan_id,
+                pub_key: params.dunder_pub.to_string(),
+                amt_to_forward_msat: amt_msat,
+                fee_msat,
+                expiry: final_expiry,
+                ..Default::default()
+            },
+            Hop {
+                chan_id: params.out_chan_id,
+                pub_key: params.recipient_pub.to_string(),
+                amt_to_forward_msat: amt_msat,
+                fee_msat: 0,
+                expiry: final_expiry,
+                mpp_record: Some(MppRecord {
+                    payment_addr: inv.payment_addr,
+                    total_amt_msat: amt_msat,
+                }),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let attempt = payer_lnd
+        .router()
+        .send_to_route_v2(SendToRouteRequest {
+            payment_hash: inv.r_hash,
+            route: Some(route),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    Ok(attempt)
 }
 
 /// Re-export so test files do not need direct `spawn-lnd` imports for error handling.

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,10 +9,13 @@ use dunder::lnd::{InvoiceLookup, Lnd, LndHtlcState, LndInvoiceState};
 use dunder::payments::PaymentWorkerTimings;
 use dunder::{App, AppHandle};
 use dunder_e2e::{
-    AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, dunder_lnd_node,
-    sign_wallet_request, wallet_lnd_node, with_cluster, write_dunder_config,
+    AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, TwoHopForward,
+    dunder_lnd_node, send_two_hop_forward, sign_wallet_request, wallet_lnd_node, with_cluster,
+    write_dunder_config,
 };
 use lnd_grpc_rust::LndClient;
+use lnd_grpc_rust::lnrpc::failure::FailureCode;
+use lnd_grpc_rust::lnrpc::htlc_attempt::HtlcStatus;
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
 use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
 use lnd_grpc_rust::lnrpc::{
@@ -22,14 +26,23 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use spawn_lnd::NodeConfig;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-/// Transparent loopback TCP forwarder placed in front of Dunder's lnd gRPC port so the
-/// test can forcibly sever all active HTTP/2 connections (and thus all live
-/// `SubscribeSingleInvoice` streams) while keeping TLS verified end-to-end.
+struct ProxiedConn {
+    handle: JoinHandle<()>,
+    freeze_tx: oneshot::Sender<oneshot::Sender<()>>,
+}
+
+/// Transparent loopback TCP forwarder placed in front of Dunder's lnd gRPC port so tests
+/// can either forcibly sever active HTTP/2 connections (`drop_connections`) or freeze them
+/// silently (`freeze_connections`) without closing the side towards Dunder, while keeping
+/// TLS verified end-to-end and serving new connections normally.
 struct TcpProxy {
     listen_addr: String,
-    connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    active_conns: Arc<Mutex<Vec<ProxiedConn>>>,
+    frozen_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    total_accepted: Arc<AtomicU64>,
     accept_task: JoinHandle<()>,
 }
 
@@ -37,32 +50,52 @@ impl TcpProxy {
     async fn start(upstream: String) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let listen_addr = listener.local_addr()?.to_string();
-        let connections: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
-        let conns_for_accept = Arc::clone(&connections);
+        let active_conns: Arc<Mutex<Vec<ProxiedConn>>> = Arc::new(Mutex::new(Vec::new()));
+        let frozen_handles: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let total_accepted = Arc::new(AtomicU64::new(0));
+        let conns_for_accept = Arc::clone(&active_conns);
+        let accepted_for_task = Arc::clone(&total_accepted);
 
         let accept_task = tokio::spawn(async move {
             loop {
                 let Ok((mut client, _)) = listener.accept().await else {
                     break;
                 };
+                accepted_for_task.fetch_add(1, Ordering::Release);
                 let upstream = upstream.clone();
+                let (freeze_tx, freeze_rx) = oneshot::channel::<oneshot::Sender<()>>();
                 let handle = tokio::spawn(async move {
                     let Ok(mut server) = TcpStream::connect(&upstream).await else {
                         return;
                     };
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    tokio::select! {
+                        biased;
+                        Ok(ack_tx) = freeze_rx => {
+                            // Stop copying in both directions and close the upstream side
+                            // so lnd releases the old interceptor stream, while keeping
+                            // Dunder's socket open and silent (no FIN/RST) until this task
+                            // is aborted on proxy shutdown.
+                            drop(server);
+                            let _ = ack_tx.send(());
+                            std::future::pending::<()>().await;
+                            drop(client);
+                        }
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                    }
                 });
                 let mut guard = conns_for_accept
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.retain(|h| !h.is_finished());
-                guard.push(handle);
+                guard.retain(|c| !c.handle.is_finished());
+                guard.push(ProxiedConn { handle, freeze_tx });
             }
         });
 
         Ok(Self {
             listen_addr,
-            connections,
+            active_conns,
+            frozen_handles,
+            total_accepted,
             accept_task,
         })
     }
@@ -71,24 +104,77 @@ impl TcpProxy {
         &self.listen_addr
     }
 
-    /// Aborts every forwarded TCP connection and waits for all tasks to exit so the
-    /// sockets are closed before returning. Returns how many live connections were dropped.
-    async fn drop_connections(&self) -> usize {
-        let handles: Vec<JoinHandle<()>> = {
+    fn accepted_connections(&self) -> u64 {
+        self.total_accepted.load(Ordering::Acquire)
+    }
+
+    /// Freezes every currently active TCP connection: stops copying bytes in both
+    /// directions and closes the upstream side toward lnd, while holding Dunder's side
+    /// open and silent until [`Self::stop`] or [`Self::drop_connections`]. New
+    /// connections accepted afterwards are forwarded normally. Returns how many live
+    /// connections were frozen.
+    async fn freeze_connections(&self) -> usize {
+        let conns: Vec<ProxiedConn> = {
             let mut guard = self
-                .connections
+                .active_conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        let mut frozen = 0;
+        let mut acks = Vec::new();
+        let mut parked = Vec::new();
+        for conn in conns {
+            if conn.handle.is_finished() {
+                continue;
+            }
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if conn.freeze_tx.send(ack_tx).is_ok() {
+                frozen += 1;
+                acks.push(ack_rx);
+                parked.push(conn.handle);
+            }
+        }
+        for ack_rx in acks {
+            let _ = ack_rx.await;
+        }
+        let mut frozen_guard = self
+            .frozen_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        frozen_guard.extend(parked);
+        frozen
+    }
+
+    /// Aborts every forwarded (active and frozen) TCP connection and waits for all tasks
+    /// to exit so the sockets are closed before returning. Returns how many live
+    /// connections were dropped.
+    async fn drop_connections(&self) -> usize {
+        let active: Vec<JoinHandle<()>> = {
+            let mut guard = self
+                .active_conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+                .into_iter()
+                .map(|c| c.handle)
+                .collect()
+        };
+        let frozen: Vec<JoinHandle<()>> = {
+            let mut guard = self
+                .frozen_handles
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
         let mut dropped = 0;
-        for handle in &handles {
+        for handle in active.iter().chain(frozen.iter()) {
             if !handle.is_finished() {
                 dropped += 1;
             }
             handle.abort();
         }
-        for handle in handles {
+        for handle in active.into_iter().chain(frozen) {
             let _ = handle.await;
         }
         dropped
@@ -271,6 +357,9 @@ async fn wait_for_cancelled(
 /// 5. Dunder's connections to lnd are dropped while an invoice is unpaid -> the stream is
 ///    re-opened, and its message about a later payment wakes the worker long before the slow
 ///    timer would.
+/// 6. Dunder's connections to lnd go silent without closing (frozen proxy) -> HTTP/2
+///    keepalive tears down the dead connections and reconnects so the node-policy HTLC
+///    interceptor rejects public-to-public forwards again within 60 s.
 #[tokio::test]
 async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
     let nodes = [
@@ -278,15 +367,17 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         wallet_lnd_node("wallet1"),
         wallet_lnd_node("wallet2"),
         NodeConfig::new("payer"),
+        // Public-only peer for scenario 6 (keepalive recovery of the node-policy interceptor).
+        NodeConfig::new("router"),
     ];
 
     with_cluster(nodes, |cluster| async move {
         let temp_dir = TempDir::new("payments").expect("create temp dir");
 
         cluster
-            .fund_nodes_with_amount(["dunder", "dunder", "dunder", "payer"], 0.1)
+            .fund_nodes_with_amount(["dunder", "dunder", "dunder", "dunder", "payer"], 0.1)
             .await
-            .expect("fund dunder (3 UTXOs) and payer");
+            .expect("fund dunder (4 UTXOs) and payer");
         cluster
             .open_channel_with_amount("payer", "dunder", 500_000)
             .await
@@ -314,6 +405,12 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             .lnd()
             .public_key
             .clone();
+        let router_pubkey = cluster
+            .node("router")
+            .expect("router node")
+            .lnd()
+            .public_key
+            .clone();
 
         let (mut config, _config_path) =
             write_dunder_config(&cluster, "dunder", temp_dir.path()).expect("write dunder config");
@@ -333,7 +430,8 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         let mut dunder_lnd = clients.get_cloned("dunder").expect("dunder client");
         let mut wallet1_lnd = clients.get_cloned("wallet1").expect("wallet1 client");
         let mut wallet2_lnd = clients.get_cloned("wallet2").expect("wallet2 client");
-        let payer_lnd = clients.get_cloned("payer").expect("payer client");
+        let mut payer_lnd = clients.get_cloned("payer").expect("payer client");
+        let mut router_lnd = clients.get_cloned("router").expect("router client");
 
         // Hold wallet1's channel open during scenario 2 so reg1 stays in `settled` while
         // scenario 2 verifies INCOMPLETE_PAID_REQUEST; then release it to complete opening.
@@ -918,6 +1016,187 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             balance_after_5,
             initial_balance_sat + amount1_sat as i64 + amount4_sat as i64 + amount5_sat as i64,
             "dunder channel balance must rise by the third settled invoice amount too"
+        );
+
+        // --- Scenario 6 (M8b keepalive): silent/frozen lnd connection recovers ---
+        //
+        // What lnd v0.21.8-beta does while the interceptor connection is silent (verified in
+        // `lnrpc/routerrpc/router_server.go`, `lnrpc/routerrpc/forward_interceptor.go`,
+        // `htlcswitch/interceptable_switch.go`, `htlcswitch/held_htlc_set.go`, and `config.go`):
+        // - While lnd's side of the TCP connection is still open (before lnd's server-side
+        //   keepalive fires after `grpc.server-ping-time=1m` + `grpc.server-ping-timeout=20s`
+        //   = up to 80 s), `forwardInterceptorActive` stays 1 (new `HtlcInterceptor` calls
+        //   fail with `interceptor already exists`) and lnd holds every intercepted forward in
+        //   `heldHtlcSet` waiting for an answer on the stalled stream until the stream drops
+        //   or the HTLC reaches `auto_fail_height`.
+        // - Once lnd's side of the stream closes (here `freeze_connections` closes the
+        //   upstream socket while keeping Dunder's socket open and silent, modeling a
+        //   half-open fault where Dunder receives no FIN/RST):
+        //   - Without `--requireinterceptor` (default): `setInterceptor(nil)` calls
+        //     `heldHtlcSet.releaseAllOffChainHeld()` to resume held off-chain forwards and
+        //     forwards new HTLCs normally without the policy until a new interceptor registers.
+        //   - With `--requireinterceptor`: `setInterceptor(nil)` retains already-held forwards
+        //     (replaying them when an interceptor reconnects) and `forwardOffChain` fails new
+        //     non-replay forwards immediately with `TEMPORARY_CHANNEL_FAILURE`.
+        //
+        // Without HTTP/2 keepalive on Dunder's gRPC connections, Dunder's frozen sockets stay
+        // open indefinitely, the interceptor never reconnects, and public-to-public forwards
+        // keep succeeding past the 60 s bound. With keepalive (20 s interval + 10 s timeout,
+        // `while_idle=false`), `stream_client` tears down after ~30 s and reconnects after 1 s
+        // backoff, and `client` tears down its frozen pooled connection on the first
+        // `ListChannels` reload (which triggers an immediate ping since 20 s already elapsed,
+        // timing out 10 s later), so the policy refuses forwards again in ~42-45 s (< 60 s).
+        assert!(
+            config.node_policy.reject_public_to_public_forwards,
+            "scenario 6 requires node policy enabled"
+        );
+        cluster
+            .open_channel_with_amount("dunder", "router", 200_000)
+            .await
+            .expect("open confirmed public dunder -> router channel");
+
+        let dunder_pubkey = app.node_info().identity_pubkey.clone();
+        let pub_in_chan = payer_lnd
+            .lightning()
+            .list_channels(ListChannelsRequest {
+                peer: dunder::hex::decode(&dunder_pubkey).expect("decode dunder pubkey"),
+                ..Default::default()
+            })
+            .await
+            .expect("list payer channels")
+            .into_inner()
+            .channels
+            .into_iter()
+            .find(|ch| !ch.private && ch.active && ch.local_balance >= 50_000)
+            .expect("active public payer -> dunder channel");
+
+        let pub_out_chan = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let chans = dunder_lnd
+                    .lightning()
+                    .list_channels(ListChannelsRequest {
+                        peer: dunder::hex::decode(&router_pubkey).expect("decode router pubkey"),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("list dunder -> router channels")
+                    .into_inner()
+                    .channels;
+                if let Some(ch) = chans
+                    .into_iter()
+                    .find(|ch| !ch.private && ch.active && ch.local_balance >= 50_000)
+                {
+                    return ch;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for active public dunder -> router channel");
+
+        let block_height = app.lnd().block_height().await.expect("block height");
+        let is_policy_rejection = |attempt: &lnd_grpc_rust::lnrpc::HtlcAttempt| {
+            attempt.status == HtlcStatus::Failed as i32
+                && attempt.failure.as_ref().is_some_and(|f| {
+                    f.code == FailureCode::TemporaryChannelFailure as i32
+                        && f.failure_source_index == 1
+                })
+        };
+
+        // 1. Before freezing: public-to-public forward is refused by Dunder's interceptor.
+        let before_freeze = send_two_hop_forward(
+            &mut payer_lnd,
+            &mut router_lnd,
+            TwoHopForward {
+                dunder_pub: &dunder_pubkey,
+                recipient_pub: &router_pubkey,
+                in_chan_id: pub_in_chan.chan_id,
+                out_chan_id: pub_out_chan.chan_id,
+                amount_sat: 1_000,
+                block_height,
+            },
+        )
+        .await
+        .expect("send pre-freeze forward");
+        assert!(
+            is_policy_rejection(&before_freeze),
+            "public-to-public forward must be refused before freeze, got: {before_freeze:?}"
+        );
+
+        // 2. Freeze all proxy connections (Dunder's sockets stay open and silent).
+        let conns_before_freeze = lnd_proxy.accepted_connections();
+        let frozen_count = lnd_proxy.freeze_connections().await;
+        assert!(
+            frozen_count >= 1,
+            "expected at least one active lnd gRPC connection to freeze"
+        );
+        let freeze_started = Instant::now();
+
+        // Confirm lnd released the old interceptor during the gap (without --requireinterceptor,
+        // a forward succeeds while Dunder's side is still parked on the silent socket).
+        let during_gap = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let attempt = send_two_hop_forward(
+                    &mut payer_lnd,
+                    &mut router_lnd,
+                    TwoHopForward {
+                        dunder_pub: &dunder_pubkey,
+                        recipient_pub: &router_pubkey,
+                        in_chan_id: pub_in_chan.chan_id,
+                        out_chan_id: pub_out_chan.chan_id,
+                        amount_sat: 1_000,
+                        block_height,
+                    },
+                )
+                .await
+                .expect("send during-gap forward");
+                if attempt.status == HtlcStatus::Succeeded as i32 {
+                    return attempt;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("expected forward to succeed while interceptor connection is frozen");
+        assert_eq!(during_gap.status, HtlcStatus::Succeeded as i32);
+
+        // 3. Poll until keepalive closes the frozen connections, Dunder reconnects over new
+        // TCP connections, and the public-to-public forward is refused again (within 60 s).
+        let recovery_bound = Duration::from_secs(60);
+        let recovered_after = tokio::time::timeout(recovery_bound, async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+                let attempt = send_two_hop_forward(
+                    &mut payer_lnd,
+                    &mut router_lnd,
+                    TwoHopForward {
+                        dunder_pub: &dunder_pubkey,
+                        recipient_pub: &router_pubkey,
+                        in_chan_id: pub_in_chan.chan_id,
+                        out_chan_id: pub_out_chan.chan_id,
+                        amount_sat: 1_000,
+                        block_height,
+                    },
+                )
+                .await
+                .expect("send recovery probe forward");
+                if is_policy_rejection(&attempt) {
+                    return freeze_started.elapsed();
+                }
+            }
+        })
+        .await
+        .expect(
+            "scenario 6: node-policy interceptor did not recover from frozen lnd connection within 60s",
+        );
+        assert!(
+            lnd_proxy.accepted_connections() > conns_before_freeze,
+            "expected Dunder to open a new connection through the proxy after freeze"
+        );
+        eprintln!(
+            "scenario 6 (keepalive freeze recovery): policy enforced again after {recovered_after:?} (frozen={frozen_count}, conns {}->{})",
+            conns_before_freeze,
+            lnd_proxy.accepted_connections()
         );
 
         wallet1_acceptor.stop().await;
