@@ -2,15 +2,18 @@ import { For, Show, createMemo, createSignal, onSettled } from "solid-js";
 
 import { formatInteger, formatSat } from "./amounts.ts";
 import {
+  type AdminIdentity,
   ApiError,
   type NodeResponse,
   type OverviewResponse,
   type RequestsByState,
   type SessionResponse,
+  type SetChannelOpeningResponse,
   classifyApiError,
   getNode,
   getOverview,
   getSession,
+  setChannelOpening,
 } from "./api.ts";
 import {
   type ClockReading,
@@ -22,6 +25,26 @@ import {
 import { CopyButton } from "./CopyButton.tsx";
 import { openAttemptsHash, requestsHash } from "./router.ts";
 import { formatClockTime } from "./time.ts";
+import { validateOptionalNote } from "./validation.ts";
+import {
+  ActingAdminLine,
+  NoteField,
+  type PageWriteNotice,
+  RefusalAlert,
+  WriteOutcomeBanner,
+  focusOnMount,
+} from "./WriteFeedback.tsx";
+import {
+  type WriteFormState,
+  backToEditing,
+  beginSend,
+  createEditingState,
+  enterReview,
+  finishSendDone,
+  finishSendRefused,
+  finishSendUnknown,
+  updateDraft,
+} from "./writeState.ts";
 
 /**
  * Why the node panel has no data: Dunder asked lnd and got no usable answer (`lnd` is true:
@@ -33,8 +56,21 @@ interface NodeLoadError {
 }
 
 export interface OverviewViewProps {
+  readonly actingAdmin: AdminIdentity;
   readonly onSessionUpdated: (session: SessionResponse) => void;
 }
+
+interface SwitchDraft {
+  readonly paused: boolean;
+  readonly note: string;
+}
+
+interface SwitchPayload {
+  readonly paused: boolean;
+  readonly note: string | null;
+}
+
+type SwitchFormState = WriteFormState<SwitchDraft, SwitchPayload, SetChannelOpeningResponse>;
 
 interface StateRow {
   readonly key: keyof RequestsByState;
@@ -66,19 +102,39 @@ export function OverviewView(props: OverviewViewProps) {
   const [overviewUpdated, setOverviewUpdated] = createSignal<string | null>(null);
   const [nodeUpdated, setNodeUpdated] = createSignal<string | null>(null);
 
+  // Pause/resume form state lives solely in memory and is independent of auto-refresh.
+  let currentSwitchForm: SwitchFormState | null = null;
+  const [switchForm, setSwitchFormSignal] = createSignal<SwitchFormState | null>(null);
+  const [noteError, setNoteError] = createSignal<string | null>(null);
+  const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(null);
+
+  const setSwitchForm = (next: SwitchFormState | null): void => {
+    currentSwitchForm = next;
+    setSwitchFormSignal(next);
+  };
+
   // When the last real input happened, on both clocks (see refresh.ts). It is written in
   // one place only, `noteInput`.
   let lastActivity: ClockReading | null = null;
   // When the last load started, on both clocks; `null` before the first.
   let lastLoadStart: ClockReading | null = null;
+  let loadSeq = 0;
   let inFlight = false;
   let disposed = false;
   let activeAbort: AbortController | null = null;
 
-  const loadAll = async (): Promise<void> => {
-    if (disposed || inFlight) {
+  const loadAll = async (force = false): Promise<void> => {
+    if (disposed) {
       return;
     }
+    if (inFlight && !force) {
+      return;
+    }
+    if (activeAbort !== null) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
+    const seq = ++loadSeq;
     inFlight = true;
     lastLoadStart = readClocks();
     setRefreshing(true);
@@ -86,6 +142,8 @@ export function OverviewView(props: OverviewViewProps) {
     const controller = new AbortController();
     activeAbort = controller;
     let rateLimitedMsg: string | null = null;
+
+    const isCurrentLoad = (): boolean => !disposed && seq === loadSeq;
 
     // What a failed request means for its panel: the text to show, or `null` when the panel
     // is to be left as it is. A failed load removes what the panel showed (old counts or
@@ -119,7 +177,7 @@ export function OverviewView(props: OverviewViewProps) {
     // and warnings must not wait for it. None of these handlers throws.
     const sessionLoad = getSession(controller.signal).then(
       (session) => {
-        if (!disposed) {
+        if (isCurrentLoad()) {
           props.onSessionUpdated(session);
         }
       },
@@ -129,7 +187,7 @@ export function OverviewView(props: OverviewViewProps) {
     );
     const overviewLoad = getOverview(controller.signal).then(
       (loaded) => {
-        if (disposed) {
+        if (!isCurrentLoad()) {
           return;
         }
         setOverview(loaded);
@@ -138,7 +196,7 @@ export function OverviewView(props: OverviewViewProps) {
       },
       (reason: unknown) => {
         const failed = failure(reason, "Failed to load overview from Dunder.");
-        if (!disposed && failed !== null) {
+        if (isCurrentLoad() && failed !== null) {
           setOverview(null);
           setOverviewError(failed.message);
         }
@@ -146,7 +204,7 @@ export function OverviewView(props: OverviewViewProps) {
     );
     const nodeLoad = getNode(controller.signal).then(
       (loaded) => {
-        if (disposed) {
+        if (!isCurrentLoad()) {
           return;
         }
         setNode(loaded);
@@ -155,7 +213,7 @@ export function OverviewView(props: OverviewViewProps) {
       },
       (reason: unknown) => {
         const failed = failure(reason, "Failed to load node status from Dunder.");
-        if (!disposed && failed !== null) {
+        if (isCurrentLoad() && failed !== null) {
           setNode(null);
           setNodeError(failed);
         }
@@ -163,12 +221,130 @@ export function OverviewView(props: OverviewViewProps) {
     );
     await Promise.all([sessionLoad, overviewLoad, nodeLoad]);
 
+    if (!isCurrentLoad()) {
+      return;
+    }
     inFlight = false;
+    setRefreshing(false);
+    setRateLimitMessage(rateLimitedMsg);
+  };
+
+  const openSwitchForm = (targetPaused: boolean): void => {
+    setNoteError(null);
+    setSwitchForm(createEditingState<SwitchDraft>({ paused: targetPaused, note: "" }));
+  };
+
+  const closeSwitchForm = (): void => {
+    if (currentSwitchForm?.phase === "sending") {
+      return;
+    }
+    setNoteError(null);
+    setSwitchForm(null);
+  };
+
+  const handleNoteInput = (value: string): void => {
+    if (currentSwitchForm === null) {
+      return;
+    }
+    setNoteError(null);
+    if (currentSwitchForm.phase === "editing" || currentSwitchForm.phase === "refused") {
+      setSwitchForm(
+        updateDraft(currentSwitchForm, { ...currentSwitchForm.draft, note: value }),
+      );
+    }
+  };
+
+  const handleReviewSwitch = (): void => {
+    if (
+      currentSwitchForm === null ||
+      (currentSwitchForm.phase !== "editing" && currentSwitchForm.phase !== "refused")
+    ) {
+      return;
+    }
+    const checked = validateOptionalNote(currentSwitchForm.draft.note);
+    if (!checked.ok) {
+      setNoteError(checked.error);
+      return;
+    }
+    setNoteError(null);
+    setSwitchForm(
+      enterReview(currentSwitchForm, {
+        paused: currentSwitchForm.draft.paused,
+        note: checked.value,
+      }),
+    );
+  };
+
+  const handleConfirmSwitch = async (): Promise<void> => {
+    if (currentSwitchForm === null) {
+      return;
+    }
+    const started = beginSend(currentSwitchForm);
+    if (!started.accepted) {
+      return;
+    }
+    setSwitchForm(started.nextState);
+    const { paused, note } = started.payload;
+
+    const outcome = await setChannelOpening(paused, note);
     if (disposed) {
       return;
     }
-    setRefreshing(false);
-    setRateLimitMessage(rateLimitedMsg);
+    if (outcome.kind === "unauthorized") {
+      return;
+    }
+    if (outcome.kind === "done") {
+      const doneState = finishSendDone(currentSwitchForm!, outcome.data);
+      setSwitchForm(doneState.phase === "done" ? null : doneState);
+      const data = outcome.data;
+      if (!data.changed) {
+        setWriteNotice({
+          kind: "done",
+          badge: "Already so",
+          subject: "Channel opening",
+          summary: data.channelOpeningPaused
+            ? "Channel opening was already paused; nothing was recorded."
+            : "Channel opening was already running; nothing was recorded.",
+        });
+      } else {
+        setWriteNotice({
+          kind: "done",
+          badge: "Recorded",
+          subject: "Channel opening",
+          summary: data.channelOpeningPaused
+            ? "Channel opening paused at runtime."
+            : "Channel opening resumed at runtime.",
+          actionId: data.action?.id ?? null,
+          detail:
+            !data.channelOpeningPaused && !data.channelOpeningConfigEnabled
+              ? "Channel opening remains off because channel.openingEnabled is false in config."
+              : null,
+        });
+      }
+      void loadAll(true);
+      return;
+    }
+    if (outcome.kind === "refused") {
+      setSwitchForm(
+        finishSendRefused(currentSwitchForm!, {
+          httpStatus: outcome.httpStatus,
+          code: outcome.code,
+          explanation: outcome.explanation,
+          reason: outcome.reason,
+        }),
+      );
+      return;
+    }
+    // Unknown outcome: close the form, show notice without retry, and reload from server.
+    finishSendUnknown(currentSwitchForm!, outcome.message);
+    setSwitchForm(null);
+    setWriteNotice({
+      kind: "unknown",
+      badge: "Outcome not known",
+      subject: paused ? "Pause channel opening" : "Resume channel opening",
+      summary: outcome.message,
+    });
+    void loadAll(true);
   };
 
   /** Records real input and ends the idle pause. Returns whether the page was paused. */
@@ -309,6 +485,197 @@ export function OverviewView(props: OverviewViewProps) {
         </div>
       </div>
 
+      <Show when={writeNotice()}>
+        <div class="warnings-stack">
+          <WriteOutcomeBanner
+            notice={writeNotice()}
+            onDismiss={() => setWriteNotice(null)}
+          />
+        </div>
+      </Show>
+
+      <Show when={switchForm()}>
+        {(form) => (
+          <section class="overview-action-wrap" aria-label="Channel opening control">
+            <Show when={form().phase === "editing" || form().phase === "refused"}>
+              <div class="action-card" data-form="channel-opening">
+                <div class="action-card-header">
+                  <h3 class="action-card-title">
+                    {(form() as Extract<SwitchFormState, { phase: "editing" | "refused" }>).draft
+                      .paused
+                      ? "Pause channel opening"
+                      : "Resume channel opening"}
+                  </h3>
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    onClick={closeSwitchForm}
+                  >
+                    Cancel
+                  </button>
+                </div>
+
+                <Show
+                  when={
+                    overview() !== null &&
+                    !overview()!.channelOpeningConfigEnabled &&
+                    !(form() as Extract<SwitchFormState, { phase: "editing" | "refused" }>).draft
+                      .paused
+                  }
+                >
+                  <p class="inline-warning-box">
+                    Channel opening is disabled in config (channel.openingEnabled = false).
+                    Resuming the runtime pause here cannot turn channel opening on; change the
+                    config file and restart Dunder.
+                  </p>
+                </Show>
+
+                <Show when={form().phase === "refused"}>
+                  <RefusalAlert
+                    refusal={
+                      (form() as Extract<SwitchFormState, { phase: "refused" }>).refusal
+                    }
+                  />
+                </Show>
+
+                <form
+                  class="action-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleReviewSwitch();
+                  }}
+                >
+                  <NoteField
+                    id="channel-opening-note"
+                    label="Note (optional)"
+                    value={
+                      (form() as Extract<SwitchFormState, { phase: "editing" | "refused" }>).draft
+                        .note
+                    }
+                    required={false}
+                    placeholder={
+                      (form() as Extract<SwitchFormState, { phase: "editing" | "refused" }>).draft
+                        .paused
+                        ? "Optional reason for pausing (e.g. on-chain fee spike)"
+                        : "Optional reason for resuming"
+                    }
+                    error={noteError()}
+                    disabled={false}
+                    onInput={handleNoteInput}
+                    onEnter={handleReviewSwitch}
+                  />
+                  <div class="form-actions">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onClick={closeSwitchForm}
+                    >
+                      Cancel
+                    </button>
+                    <button type="submit" class="btn btn-primary btn-sm">
+                      {(form() as Extract<SwitchFormState, { phase: "editing" | "refused" }>).draft
+                        .paused
+                        ? "Review pause…"
+                        : "Review resume…"}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </Show>
+
+            <Show when={form().phase === "reviewing" || form().phase === "sending"}>
+              {(() => {
+                const payload = () =>
+                  (form() as Extract<SwitchFormState, { phase: "reviewing" | "sending" }>).payload;
+                const isSending = () => form().phase === "sending";
+                return (
+                  <div
+                    ref={focusOnMount}
+                    tabindex={-1}
+                    class={["review-box", "focus-panel", { "review-box-danger": payload().paused }]}
+                    data-review="channel-opening"
+                  >
+                    <h3 class="review-heading">
+                      {payload().paused
+                        ? "Confirm pause channel opening"
+                        : "Confirm resume channel opening"}
+                    </h3>
+
+                    <p
+                      class={[
+                        "review-consequence",
+                        { "review-consequence-warn": !payload().paused },
+                      ]}
+                    >
+                      {payload().paused
+                        ? "New register and purchase requests will be refused, held payments will be cancelled (including a settling payment whose settle has not yet begun), and already-settled requests will wait until resumed. A settle or channel open already under way can still finish. The pause survives restarts."
+                        : "Resuming clears the runtime pause switch. Dunder will accept new requests and open channels for settled requests that are waiting."}
+                    </p>
+
+                    <Show
+                      when={
+                        !payload().paused &&
+                        overview() !== null &&
+                        !overview()!.channelOpeningConfigEnabled
+                      }
+                    >
+                      <p class="inline-warning-box">
+                        Channel opening is disabled in config (channel.openingEnabled = false).
+                        Resuming here cannot turn it on until the config is changed and Dunder is
+                        restarted.
+                      </p>
+                    </Show>
+
+                    <dl class="kv-list review-kv">
+                      <dt>Target</dt>
+                      <dd>Runtime channel-opening pause switch</dd>
+                      <dt>New setting</dt>
+                      <dd class="mono">
+                        {payload().paused ? "paused = true (pause)" : "paused = false (resume)"}
+                      </dd>
+                      <dt>Note</dt>
+                      <dd class="wrap-cell">
+                        {payload().note !== null ? payload().note : <span class="muted">(none)</span>}
+                      </dd>
+                    </dl>
+
+                    <ActingAdminLine admin={props.actingAdmin} />
+
+                    <div class="form-actions">
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled={isSending()}
+                        onClick={() => {
+                          if (currentSwitchForm !== null) {
+                            setSwitchForm(backToEditing(currentSwitchForm));
+                          }
+                        }}
+                      >
+                        Back to edit
+                      </button>
+                      <button
+                        type="button"
+                        class={["btn", "btn-sm", payload().paused ? "btn-danger" : "btn-primary"]}
+                        disabled={isSending()}
+                        data-confirm="channel-opening"
+                        onClick={() => void handleConfirmSwitch()}
+                      >
+                        {isSending()
+                          ? "Sending…"
+                          : payload().paused
+                            ? "Pause channel opening"
+                            : "Resume channel opening"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+            </Show>
+          </section>
+        )}
+      </Show>
+
       <Show when={rateLimitMessage()}>
         {(msg) => (
           <div class="warnings-stack">
@@ -446,14 +813,27 @@ export function OverviewView(props: OverviewViewProps) {
             </h3>
             <Show when={overview()}>
               {(ov) => (
-                <span
-                  class={[
-                    "status-pill",
-                    ov().channelOpeningEnabled ? "status-ok" : "status-warn",
-                  ]}
-                >
-                  {ov().channelOpeningEnabled ? "Opening active" : "Opening off"}
-                </span>
+                <div class="channel-opening-bar">
+                  <span
+                    class={[
+                      "status-pill",
+                      ov().channelOpeningEnabled ? "status-ok" : "status-warn",
+                    ]}
+                  >
+                    {ov().channelOpeningEnabled ? "Opening active" : "Opening off"}
+                  </span>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={switchForm() !== null}
+                    data-open-action="channel-opening"
+                    onClick={() => openSwitchForm(!ov().channelOpeningPaused)}
+                  >
+                    {ov().channelOpeningPaused
+                      ? "Resume channel opening"
+                      : "Pause channel opening"}
+                  </button>
+                </div>
               )}
             </Show>
           </div>
@@ -519,7 +899,15 @@ export function OverviewView(props: OverviewViewProps) {
                   <dt>Config switch</dt>
                   <dd>{ov().channelOpeningConfigEnabled ? "Enabled" : "Disabled"}</dd>
                   <dt>Runtime pause</dt>
-                  <dd>{ov().channelOpeningPaused ? "Paused" : "Running"}</dd>
+                  <dd>
+                    {ov().channelOpeningPaused ? "Paused" : "Running"}
+                    <Show when={!ov().channelOpeningConfigEnabled && ov().channelOpeningPaused}>
+                      {" "}
+                      <span class="panel-meta">
+                        (resuming here cannot turn channel opening on while disabled in config)
+                      </span>
+                    </Show>
+                  </dd>
                 </dl>
               </div>
             )}

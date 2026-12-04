@@ -337,7 +337,10 @@ export function App() {
 
             <Switch>
               <Match when={route().view === "overview"}>
-                <OverviewView onSessionUpdated={adoptSession} />
+                <OverviewView
+                  actingAdmin={session().admin}
+                  onSessionUpdated={adoptSession}
+                />
               </Match>
               <Match when={requestsRoute()}>
                 {(r) => (
