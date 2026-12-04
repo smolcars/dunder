@@ -2,7 +2,7 @@
 
 Dunder is a Lightning Service Provider (LSP) for [Blixt Wallet](https://blixtwallet.github.io), built on lnd. This repository is a rewrite in Rust of the original TypeScript version, [hsjoberg/dunder-lsp](https://github.com/hsjoberg/dunder-lsp).
 
-**Status: in development (M1 foundations and M2 wallet API complete).** See [TODO.md](TODO.md) for the work list, [docs/design.md](docs/design.md) for the design, and [docs/api.md](docs/api.md) for the wallet API.
+**Status: in development (M1 foundations, M2 wallet API, and M3 payment handling complete).** See [TODO.md](TODO.md) for the work list, [docs/design.md](docs/design.md) for the design, and [docs/api.md](docs/api.md) for the wallet API.
 
 ## What it does
 
@@ -33,6 +33,9 @@ Copy [config.example.json](config.example.json) and adjust the lnd paths and pol
 What Dunder needs around it:
 
 - lnd started with `store-final-htlc-resolutions=true`. Dunder refuses to start without it.
+- lnd must keep cancelled invoices: leave `gc-canceled-invoices-on-startup` and `gc-canceled-invoices-on-the-fly` off. Dunder learns that a payer was refunded by reading the cancelled invoice.
+- lnd's clock and Dunder's in step (run them on the same host, or keep both synchronised). Dunder cancels a payment held longer than `invoice.maxHoldSecs`, measured from lnd's timestamp.
+- One Dunder process per database. A running Dunder holds a lock on a `.lock` file beside the database (named after the database file's real path, if `databasePath` is a symlink), and a second one refuses to start.
 - lnd's `max-commit-fee-rate-anchors` left at its default of 10 sat/vB. If you raise it, raise `receive.extraChannelCapacitySat` as well: allow 281 sat for each sat/vB, plus 2,000 sat.
 - A TLS-terminating reverse proxy in front, listed in `limits.trustedProxies`. Dunder serves plain HTTP.
 - `publicDomain` written the way a URL parser prints it: no default port, no leading zeros in the port, an IP address in its usual full form.

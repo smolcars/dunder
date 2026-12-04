@@ -1,54 +1,19 @@
 use std::time::Duration;
 
 use dunder::{App, AppHandle};
-use dunder_e2e::{TempDir, dunder_lnd_node, with_cluster, write_dunder_config};
+use dunder_e2e::{
+    TempDir, dunder_lnd_node, sign_wallet_request, with_cluster, write_dunder_config,
+};
 use lnd_grpc_rust::LndClient;
-use lnd_grpc_rust::invoicesrpc::CancelInvoiceMsg;
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
 use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
 use lnd_grpc_rust::lnrpc::{
-    AddressType, DisconnectPeerRequest, EstimateFeeRequest, ListInvoiceRequest, ListPeersRequest,
-    NewAddressRequest, PaymentHash, SignMessageRequest,
+    AddressType, EstimateFeeRequest, ListInvoiceRequest, NewAddressRequest, PaymentHash,
 };
 use lnd_grpc_rust::routerrpc::SendPaymentRequest;
 use reqwest::Client;
 use serde_json::{Value, json};
 use spawn_lnd::NodeConfig;
-
-const TEST_DOMAIN: &str = "dunder.test";
-
-async fn sign_wallet_request(
-    signer: &mut LndClient,
-    claimed_pubkey: &str,
-    endpoint: &str,
-    data: Value,
-) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-    let nonce = dunder::random::random_hex::<16>()?;
-    let message = json!({
-        "endpoint": endpoint,
-        "domain": TEST_DOMAIN,
-        "timestamp": dunder::time::unix_now_secs(),
-        "nonce": nonce,
-        "data": data,
-    })
-    .to_string();
-
-    let signature = signer
-        .lightning()
-        .sign_message(SignMessageRequest {
-            msg: message.as_bytes().to_vec(),
-            single_hash: false,
-        })
-        .await?
-        .into_inner()
-        .signature;
-
-    Ok(json!({
-        "message": message,
-        "signature": signature,
-        "pubkey": claimed_pubkey,
-    }))
-}
 
 async fn db_request_count(app: &AppHandle) -> Result<i64, dunder::db::DbError> {
     app.db()
@@ -76,12 +41,12 @@ async fn lnd_invoice_count(
         .len())
 }
 
-/// Runs the M2 wallet API end-to-end scenario on one shared 3-node regtest cluster:
+/// Runs the wallet API end-to-end scenario on one shared 3-node regtest cluster:
 /// - `dunder`: Dunder's lnd node (`--store-final-htlc-resolutions`), funded on-chain.
 /// - `wallet`: Blixt-like wallet node connected to `dunder` as a peer with no channel.
 /// - `payer`: Lightning payer node with a confirmed channel to `dunder`.
 #[tokio::test]
-async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
+async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
     let nodes = [
         dunder_lnd_node("dunder"),
         NodeConfig::new("wallet"),
@@ -100,11 +65,6 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
             .open_channel_with_amount("payer", "dunder", 500_000)
             .await
             .expect("open confirmed payer -> dunder channel");
-        // Wallet connects as a peer with no channel.
-        cluster
-            .connect_peer("wallet", "dunder")
-            .await
-            .expect("connect wallet peer to dunder");
 
         let dunder_pubkey = cluster
             .node("dunder")
@@ -237,6 +197,39 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
             .expect("POST oversize body");
         assert_eq!(oversize_resp.status(), 413);
 
+        // --- Bad case 1: Wallet not connected to Dunder's node ---
+        let disconnected_body = sign_wallet_request(
+            &mut wallet_lnd,
+            &wallet_pubkey,
+            "/api/v1/register",
+            json!({ "amountSat": 100_000 }),
+        )
+        .await
+        .expect("sign disconnected");
+        let disconnected_resp = http
+            .post(format!("{base_url}/api/v1/register"))
+            .json(&disconnected_body)
+            .send()
+            .await
+            .expect("POST register while disconnected");
+        assert_eq!(disconnected_resp.status(), 400);
+        let disconnected_json: Value = disconnected_resp
+            .json()
+            .await
+            .expect("parse disconnected error");
+        assert_eq!(disconnected_json["code"], "PEER_NOT_CONNECTED");
+        assert_eq!(db_request_count(&app).await.expect("db count"), 0);
+        assert_eq!(
+            lnd_invoice_count(&mut dunder_lnd).await.expect("lnd count"),
+            0
+        );
+
+        // Connect wallet as a peer with no channel.
+        cluster
+            .connect_peer("wallet", "dunder")
+            .await
+            .expect("connect wallet peer to dunder");
+
         // --- Good case 1: Wallet registers (Product A) ---
         let register_amount_sat = 100_000u64;
         let register_body = sign_wallet_request(
@@ -287,7 +280,7 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
             1
         );
 
-        // --- Bad case: Exact same signed body replayed immediately ---
+        // --- Bad case 2: Exact same signed body replayed immediately ---
         let replay_resp = http
             .post(format!("{base_url}/api/v1/register"))
             .json(&register_body)
@@ -304,71 +297,13 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
             1
         );
 
-        // --- Payer pays the registered hold invoice; lnd holds it in ACCEPTED ---
-        let mut payer_for_task = payer_lnd.clone();
-        let pay_req_for_task = reg_payment_request.clone();
-        let payment_task = tokio::spawn(async move {
-            let mut stream = payer_for_task
-                .router()
-                .send_payment_v2(SendPaymentRequest {
-                    payment_request: pay_req_for_task,
-                    timeout_seconds: 60,
-                    fee_limit_sat: 10_000,
-                    ..Default::default()
-                })
-                .await
-                .expect("start SendPaymentV2")
-                .into_inner();
-
-            let mut final_status = None;
-            while let Some(update) = stream.message().await.expect("payment stream message") {
-                if update.status == PaymentStatus::Succeeded as i32
-                    || update.status == PaymentStatus::Failed as i32
-                {
-                    final_status = Some(update.status);
-                    break;
-                }
-            }
-            final_status
-        });
-
-        let reg_hash_bytes = dunder::hex::decode(&reg_payment_hash).expect("decode payment hash");
-        let held_invoice = tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let inv = dunder_lnd
-                    .lightning()
-                    .lookup_invoice(PaymentHash {
-                        r_hash: reg_hash_bytes.clone(),
-                        ..Default::default()
-                    })
-                    .await
-                    .expect("LookupInvoice")
-                    .into_inner();
-                if inv.state == InvoiceState::Accepted as i32 {
-                    return inv;
-                }
-                assert_ne!(
-                    inv.state,
-                    InvoiceState::Settled as i32,
-                    "M2 must never settle an invoice"
-                );
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .expect("timed out waiting for hold invoice to reach ACCEPTED");
-
-        assert_eq!(held_invoice.state, InvoiceState::Accepted as i32);
-        assert_eq!(held_invoice.value_msat, reg_invoice_amount_msat);
-        assert_eq!(held_invoice.amt_paid_msat, reg_invoice_amount_msat);
-
-        // Verify the stored database row agrees directly with the response and lnd invoice.
+        // Verify the stored database row and check-status agree (and preimage is never exposed).
         let reg_hash_for_db = reg_payment_hash.clone();
         let db_row = app
             .db()
             .call(move |conn| {
                 let row = conn.query_row(
-                    "SELECT kind, pubkey, invoice, invoice_amount_msat, fee_msat, capacity_sat, push_sat, state, expires_at
+                    "SELECT kind, pubkey, invoice, lnd_add_index, invoice_amount_msat, fee_msat, capacity_sat, push_sat, state, expires_at
                      FROM channel_request
                      WHERE payment_hash = ?1",
                     [reg_hash_for_db],
@@ -377,12 +312,13 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
                             row.get::<_, String>(0)?,
                             row.get::<_, String>(1)?,
                             row.get::<_, Option<String>>(2)?,
-                            row.get::<_, i64>(3)?,
+                            row.get::<_, Option<i64>>(3)?,
                             row.get::<_, i64>(4)?,
                             row.get::<_, i64>(5)?,
                             row.get::<_, i64>(6)?,
-                            row.get::<_, String>(7)?,
-                            row.get::<_, i64>(8)?,
+                            row.get::<_, i64>(7)?,
+                            row.get::<_, String>(8)?,
+                            row.get::<_, i64>(9)?,
                         ))
                     },
                 )?;
@@ -393,44 +329,13 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
         assert_eq!(db_row.0, "receive");
         assert_eq!(db_row.1, wallet_pubkey);
         assert_eq!(db_row.2.as_deref(), Some(reg_payment_request.as_str()));
-        assert_eq!(db_row.3, reg_invoice_amount_msat);
-        assert_eq!(db_row.4, (reg_fee_sat * 1000) as i64);
-        assert_eq!(db_row.5, reg_capacity_sat);
-        assert_eq!(db_row.6, reg_push_sat);
-        assert_eq!(db_row.7, "registered");
-        assert_eq!(db_row.8, reg_expires_at);
-
-        // Verify DB row, invoice, and check-status all agree (and preimage is never exposed).
-        let check_body = sign_wallet_request(
-            &mut wallet_lnd,
-            &wallet_pubkey,
-            "/api/v1/check-status",
-            json!({}),
-        )
-        .await
-        .expect("sign check-status");
-        let check_resp = http
-            .post(format!("{base_url}/api/v1/check-status"))
-            .json(&check_body)
-            .send()
-            .await
-            .expect("POST /api/v1/check-status");
-        assert_eq!(check_resp.status(), 200);
-        let check_json: Value = check_resp.json().await.expect("parse check-status JSON");
-        assert_eq!(check_json["status"], "OK");
-        let reqs = check_json["requests"].as_array().expect("requests array");
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0]["paymentHash"], reg_payment_hash);
-        assert_eq!(reqs[0]["kind"], "receive");
-        assert_eq!(reqs[0]["state"], "registered");
-        assert_eq!(reqs[0]["invoiceAmountMsat"], reg_invoice_amount_msat);
-        assert_eq!(reqs[0]["feeMsat"], (reg_fee_sat * 1000) as i64);
-        assert_eq!(reqs[0]["capacitySat"], reg_capacity_sat);
-        assert_eq!(reqs[0]["pushSat"], reg_push_sat);
-        assert_eq!(reqs[0]["expiresAt"], reg_expires_at);
-        assert_eq!(reqs[0]["paymentRequest"], reg_payment_request);
-        assert!(reqs[0]["channelPoint"].is_null());
-        assert!(reqs[0].get("preimage").is_none());
+        assert!(db_row.3.is_some_and(|idx| idx > 0));
+        assert_eq!(db_row.4, reg_invoice_amount_msat);
+        assert_eq!(db_row.5, (reg_fee_sat * 1000) as i64);
+        assert_eq!(db_row.6, reg_capacity_sat);
+        assert_eq!(db_row.7, reg_push_sat);
+        assert_eq!(db_row.8, "registered");
+        assert_eq!(db_row.9, reg_expires_at);
 
         // Another wallet (payer) sees none of wallet's rows.
         let payer_check = sign_wallet_request(
@@ -543,7 +448,7 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
         assert_eq!(rows_before_bad, 2);
         assert_eq!(invoices_before_bad, 2);
 
-        // --- Bad case 1: Signed by payer, claiming wallet's pubkey ---
+        // --- Bad case 3: Signed by payer, claiming wallet's pubkey ---
         let forged_body = sign_wallet_request(
             &mut payer_lnd,
             &wallet_pubkey,
@@ -567,7 +472,7 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
             invoices_before_bad
         );
 
-        // --- Bad case 2: Malformed non-zbase32 signature ---
+        // --- Bad case 4: Malformed non-zbase32 signature ---
         let mut garbage_sig_body = sign_wallet_request(
             &mut wallet_lnd,
             &wallet_pubkey,
@@ -592,7 +497,7 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
             invoices_before_bad
         );
 
-        // --- Bad case 3: Message signed for /api/v1/register posted to /api/v1/purchase ---
+        // --- Bad case 5: Message signed for /api/v1/register posted to /api/v1/purchase ---
         let wrong_ep_body = sign_wallet_request(
             &mut wallet_lnd,
             &wallet_pubkey,
@@ -616,73 +521,93 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
             invoices_before_bad
         );
 
-        // --- Bad case 4: Wallet not connected to Dunder's node ---
-        dunder_lnd
-            .lightning()
-            .disconnect_peer(DisconnectPeerRequest {
-                pub_key: wallet_pubkey.clone(),
+        // --- Payer pays the registered hold invoice; Dunder settles it ---
+        let mut payer_stream = payer_lnd
+            .router()
+            .send_payment_v2(SendPaymentRequest {
+                payment_request: reg_payment_request.clone(),
+                timeout_seconds: 60,
+                fee_limit_sat: 10_000,
+                ..Default::default()
             })
             .await
-            .expect("disconnect wallet peer");
+            .expect("start SendPaymentV2")
+            .into_inner();
 
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let pay_status = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(update) = payer_stream.message().await.expect("payment stream message") {
+                if update.status == PaymentStatus::Succeeded as i32
+                    || update.status == PaymentStatus::Failed as i32
+                {
+                    return Some(update.status);
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for payment to settle");
+        assert_eq!(pay_status, Some(PaymentStatus::Succeeded as i32));
+
+        // Wait for Dunder's DB row to advance from `settling` to `settled`.
+        let reg_hash_for_poll = reg_payment_hash.clone();
+        let amount_paid_msat = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let peers = dunder_lnd
-                    .lightning()
-                    .list_peers(ListPeersRequest { latest_error: true })
+                let hash = reg_hash_for_poll.clone();
+                let (state, paid): (String, Option<i64>) = app
+                    .db()
+                    .call(move |conn| {
+                        Ok(conn.query_row(
+                            "SELECT state, amount_paid_msat FROM channel_request WHERE payment_hash = ?1",
+                            [hash],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?)
+                    })
                     .await
-                    .expect("ListPeers")
-                    .into_inner()
-                    .peers;
-                if !peers.iter().any(|p| p.pub_key == wallet_pubkey) {
-                    break;
+                    .expect("query state");
+                if state == "settled" {
+                    return paid;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await
-        .expect("timed out waiting for wallet disconnect");
+        .expect("timed out waiting for request row to reach settled");
+        assert_eq!(amount_paid_msat, Some(reg_invoice_amount_msat));
 
-        let disconnected_body = sign_wallet_request(
+        // Verify check-status reports `settled` for the paid request and never exposes preimage.
+        let check_body = sign_wallet_request(
             &mut wallet_lnd,
             &wallet_pubkey,
-            "/api/v1/register",
-            json!({ "amountSat": 100_000 }),
+            "/api/v1/check-status",
+            json!({}),
         )
         .await
-        .expect("sign disconnected");
-        let disconnected_resp = http
-            .post(format!("{base_url}/api/v1/register"))
-            .json(&disconnected_body)
+        .expect("sign check-status");
+        let check_resp = http
+            .post(format!("{base_url}/api/v1/check-status"))
+            .json(&check_body)
             .send()
             .await
-            .expect("POST register while disconnected");
-        assert_eq!(disconnected_resp.status(), 400);
-        let disconnected_json: Value = disconnected_resp
-            .json()
-            .await
-            .expect("parse disconnected error");
-        assert_eq!(disconnected_json["code"], "PEER_NOT_CONNECTED");
-        assert_eq!(db_request_count(&app).await.expect("db count"), rows_before_bad);
-        assert_eq!(
-            lnd_invoice_count(&mut dunder_lnd).await.expect("lnd count"),
-            invoices_before_bad
-        );
-
-        // --- Clean teardown: cancel held invoice so payer's payment fails cleanly ---
-        dunder_lnd
-            .invoices()
-            .cancel_invoice(CancelInvoiceMsg {
-                payment_hash: reg_hash_bytes,
-            })
-            .await
-            .expect("cancel held invoice");
-
-        let pay_status = tokio::time::timeout(Duration::from_secs(15), payment_task)
-            .await
-            .expect("payer payment should terminate after cancel")
-            .expect("payer payment task join");
-        assert_eq!(pay_status, Some(PaymentStatus::Failed as i32));
+            .expect("POST /api/v1/check-status");
+        assert_eq!(check_resp.status(), 200);
+        let check_json: Value = check_resp.json().await.expect("parse check-status JSON");
+        assert_eq!(check_json["status"], "OK");
+        let reqs = check_json["requests"].as_array().expect("requests array");
+        assert_eq!(reqs.len(), 2);
+        let reg_item = reqs
+            .iter()
+            .find(|item| item["paymentHash"] == reg_payment_hash)
+            .expect("registered request present in check-status");
+        assert_eq!(reg_item["kind"], "receive");
+        assert_eq!(reg_item["state"], "settled");
+        assert_eq!(reg_item["invoiceAmountMsat"], reg_invoice_amount_msat);
+        assert_eq!(reg_item["feeMsat"], (reg_fee_sat * 1000) as i64);
+        assert_eq!(reg_item["capacitySat"], reg_capacity_sat);
+        assert_eq!(reg_item["pushSat"], reg_push_sat);
+        assert_eq!(reg_item["expiresAt"], reg_expires_at);
+        assert_eq!(reg_item["paymentRequest"], reg_payment_request);
+        assert!(reg_item["channelPoint"].is_null());
+        assert!(reg_item.get("preimage").is_none());
 
         app.shutdown().await.expect("clean dunder shutdown");
         cluster

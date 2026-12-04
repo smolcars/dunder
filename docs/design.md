@@ -43,6 +43,8 @@ So Dunder opens the channel only after lnd reports every part of the payment as 
 
 If a part ends up final but not settled, Dunder received less than the invoice amount. The request goes to `review` and nothing is paid out until an admin decides.
 
+A part that lnd claimed on-chain also sends the request to `review`. lnd records such a part as settled when the claim confirms, and a chain reorganisation could still replace the claim with the payer's timeout. Dunder also paid the on-chain fees of the force close and the claim, so it received less than the part's amount. This only happens after a force close with the payer's side, so an admin checks the claim's depth and returns the request to `settled`. Dunder keeps looking up the pending parts of a request in `review`, so the stored parts show how each one ended.
+
 If the channel open fails after settling, Dunder owes the user. The debt is stored and paid by a later open: when the wallet reconnects, when it calls `/claim`, or from a background loop.
 
 ## Request lifecycle
@@ -55,8 +57,8 @@ Every request has one state.
 | `settling` | The checks passed and the decision to settle is stored. The settle call may or may not have reached lnd. | Not known until lnd is asked |
 | `settled` | lnd reports the invoice settled. Waiting for the payment to become final, then for the channel to open. | Yes |
 | `opened` | The channel exists and its channel point is stored. | No |
-| `cancelled` | lnd reports the invoice cancelled (a check failed, it expired, or it was never paid), or lnd has no invoice for a `registered` request once its expiry plus the lnd call timeout has passed. | No |
-| `review` | The payment was settled but did not arrive in full. An admin decides. | Held |
+| `cancelled` | lnd reports the invoice cancelled (a check failed, it expired, or it was never paid), or lnd has no invoice for a `registered` request once its expiry plus the lnd call timeout and a 5 second margin has passed. | No |
+| `review` | The payment was settled but a part did not arrive, or a part was claimed on-chain. An admin decides. | Held |
 | `refunded` | An admin recorded that the money was returned by hand (B from `settled`; either product from `review`). | No |
 
 Allowed moves between states:
@@ -69,9 +71,9 @@ Allowed moves between states:
 
 Rules that every change to this code must keep:
 
-1. **lnd's invoice state is the truth.** A request becomes `settled` only when lnd reports the invoice settled, and `cancelled` only when lnd reports it cancelled. Dunder never infers either from its own actions or from an error. The one exception is a `registered` request whose invoice creation failed or was interrupted (see rule 3): if lnd has no invoice for a `registered` request once its expiry plus the lnd call timeout has passed, the request is `cancelled`. By then lnd would have the invoice if it had been created, and an invoice lnd does not have cannot be paid.
-2. **One function advances a request.** It reads the stored state and lnd's state and takes the next step. It is safe to call at any time and any number of times: on an invoice event, on a timer, at startup. There is no separate recovery code.
-3. **Store first, then act.** The request row is stored before the invoice is created. The decision to settle is stored before the settle call. The open attempt is stored, and marked as sent, before the open call.
+1. **lnd's invoice state is the truth.** A request becomes `settled` only when lnd reports the invoice settled, and `cancelled` only when lnd reports it cancelled. Dunder never infers either from its own actions or from an error. The one exception is a `registered` request whose invoice creation failed or was interrupted (see rule 3): if lnd has no invoice for a `registered` request once its expiry plus the lnd call timeout and a 5 second margin has passed, the request is `cancelled`. By then lnd would have the invoice if it had been created, and an invoice lnd does not have cannot be paid. A second exception is a `registered` request whose invoice has grown too large to read (an invoice keeps every HTLC ever sent to it, so whoever holds it can grow it): Dunder cancels the invoice unseen and records `cancelled` when lnd confirms the cancel, which lnd does only for an invoice that is not settled. Dunder settles only an invoice small enough (1 MiB) that it can be read back afterwards. One way to grow a settled invoice remains: lnd lets anyone who knows the preimage, which is the payer and every node on the payment's route once the invoice is settled, pay it again, and stores each such payment on the invoice. Each one must pay at least the full invoice amount and is settled to Dunder, and it would take thousands of them before Dunder records the settlement (normally about a second later; longer if lnd is slow or Dunder is stopped). The request would then stay `settling` for an admin to resolve; Dunder would have lost nothing.
+2. **One function advances a request.** It reads the stored state and lnd's state and takes the next step. It is safe to call at any time and any number of times: at startup and on a one-second poll, processing active requests one at a time. A pass learns open and accepted invoice states in bulk from `ListInvoices` with `pending_only = true` starting from the smallest active lnd add index, and looks up rows absent from that list (or every row, if the list call fails) one by one with `LookupInvoice`. There is no invoice subscription and no separate recovery code. Only one Dunder process may use a database: it holds a lock on `<database>.lock` (named after the file's real path, so a symlink reaches the same lock) while it runs, and a second one refuses to start.
+3. **Store first, then act.** The request row is stored before the invoice is created. The decision to settle is stored before the settle call. The open attempt is stored, and marked as sent, before the open call. A stored decision to settle is not carried out blindly later: before every settle call, including a retry after a restart, the payment must still be held in full and every part must still have enough blocks left. Otherwise the invoice is cancelled.
 4. **The terms are fixed at registration.** Fee, channel size and pushed amount are stored with the request and never recomputed. Paying more than the invoice amount does not raise the pushed amount.
 5. **A channel is opened only for a `settled` request whose payment is final,** and at most once per request.
 6. **One open at a time per wallet.**
@@ -105,13 +107,17 @@ The rules above are checked in Rust and again by the database, so a bug in one p
 
 - The allowed moves for requests and for open attempts.
 - One attempt per request that is not `cancelled`, and one active attempt per wallet.
+- A wallet has at most one request in `settling`, `settled` or `review`.
 - Every request has a positive invoice amount (`invoice_amount_msat > 0`), and the fee/push split is exact: `push_sat = 0` and `fee_msat = invoice_amount_msat` for `purchase`; `push_sat > 0` and `fee_msat = invoice_amount_msat - push_sat * 1000` for `receive`.
 - A request's terms, and an attempt's request and terms, cannot change after they are stored.
-- The created invoice, the paid amount, and the channel point cannot change once recorded. The invoice cannot be blank, and a channel point is stored only on an `opened` row.
+- The created invoice, its lnd add index (stored together with the invoice and strictly positive), the paid amount, and the channel point cannot change once recorded. The invoice cannot be blank, and a channel point is stored only on an `opened` row.
+- A payment part (`request_htlc`) can only be recorded for a `settled` request, starts in `pending`, keeps its request, channel, HTLC index, amount and expiry, and its resolution only moves from `pending` to `settled` or `failed`. Whether lnd resolved it in the channel or on-chain is stored with the resolution.
 - A request becomes `opened` only if it has an `opened` attempt with the same channel point.
 - Request, payment-part and open-attempt rows cannot be deleted.
 
-The paid amount stored on a request is what lnd reported when the invoice settled. If a part later fails to arrive, the shortfall is read from the stored parts, not from that amount.
+At startup Dunder compares the database's tables, indexes and triggers with what its migrations create and refuses to run on any difference. Until the first release the initial migration is edited in place, so a database from an earlier development build has to be replaced.
+
+The paid amount stored on a request is the sum of the settled parts stored with it, not lnd's own total, which can include parts of earlier attempts that were cancelled. A request is not recorded as `settled` unless those parts cover the invoice amount. If a part later fails to arrive, the shortfall is read from the stored parts, not from that amount.
 
 ### Checks while the payment is held
 
@@ -124,7 +130,7 @@ All must pass, or the invoice is cancelled and the payer refunded:
 - The wallet has no other request that is paid but not yet opened, and no pending channel with Dunder.
 - Every part of the payment has enough blocks left before it expires for lnd to claim it on-chain if needed.
 
-If the checks cannot be completed (lnd is unreachable, for example), the invoice is cancelled once it has been held longer than a configured time.
+A payment that has been held longer than a configured time (`invoice.maxHoldSecs`) without a decision to settle is cancelled, whether the checks could not be completed (lnd is unreachable, for example) or Dunder was not running. The time counts from when lnd accepted the last part, which is when the payment became complete; lnd's own wait for the parts of a multi-part payment (up to two minutes) comes before it.
 
 Dunder absorbs any rise in the on-chain fee between registration and payment. The rise is bounded by the fee ceiling and the invoice's 10 minute expiry.
 

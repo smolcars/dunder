@@ -36,15 +36,15 @@ Each milestone below is one pull request. Tick items off in the pull request tha
 
 ## M3. Payment handling
 
-- [ ] The one function that advances a request, driven by lnd's invoice state
-- [ ] Invoice subscription and a timer both call it; so does startup
-- [ ] Checks while the payment is held; cancel on failure
-- [ ] Add the two held-payment checks M2's shared check leaves out: no pending channel with the wallet, enough blocks left on every part
-- [ ] Cancel a `registered` request lnd has no invoice for once its expiry plus the lnd call timeout has passed; fill in the payment request of a row whose invoice lnd has but Dunder did not save
-- [ ] Record the decision, settle, confirm with lnd, store the payment's parts
-- [ ] Wait for every part to be final; send to `review` if a part is not settled
-- [ ] Watchdog: cancel any invoice held longer than the configured time without a decision to settle
-- [ ] End-to-end: paid and settled; wallet offline, so the payer is refunded; Dunder restarts while a payment is held
+- [x] The one function that advances a request, driven by lnd's invoice state
+- [x] Startup pass and a one-second poll both call it, one request at a time, using `ListInvoices` (`pending_only = true`) with `LookupInvoice` fallback (no invoice subscription)
+- [x] Checks while the payment is held; cancel on failure
+- [x] Add the two held-payment checks M2's shared check leaves out: no pending channel with the wallet, enough blocks left on every part
+- [x] Cancel a `registered` request lnd has no invoice for once its expiry plus the lnd call timeout and a 5 s margin has passed; fill in the payment request and lnd add index of a row whose invoice lnd has but Dunder did not save
+- [x] Record the decision, settle, confirm with lnd, store the payment's parts
+- [x] Wait for every part to be final; send to `review` if a part is not settled
+- [x] Watchdog: cancel any invoice held longer than the configured time without a decision to settle
+- [x] End-to-end: paid and settled; wallet offline, so the payer is refunded; Dunder restarts while a payment is held
 
 ## M4. Channel opening
 
@@ -55,6 +55,7 @@ This is where funds move. Port the original's logic with care.
 - [ ] Private channel. Size and pushed amount come from the request
 - [ ] Zero-conf and taproot options
 - [ ] Guards: on/off switch, fee ceiling, balance minus anchor reserve, no other pending channel to the peer, backoff after failures
+- [ ] Open only for a `settled` request with no `pending` part (a failed or on-chain part sent it to `review`; only an admin returns it to `settled`)
 - [ ] Owed payouts: `claim`, retry when the wallet reconnects (rate limited), background timer
 - [ ] End-to-end: A with a single payment at the maximum amount (the least Dunder can have left in the channel) and with a multi-part payment; B; the wallet rejects the channel; Dunder restarts mid-flow
 - [ ] End-to-end: Dunder's balance never drops without a matching settled, final payment
@@ -71,6 +72,8 @@ This is where funds move. Port the original's logic with care.
 - [ ] Command to create the first admin
 - [ ] API: requests, open attempts (with a safe cancel for stuck ones), pending channels, owed payouts, requests in review, admins, on/off switch state
 - [ ] B: an admin can mark an owed request as refunded
+- [ ] Requests in review: show each part's outcome and whether it was resolved on-chain; returning a request to `settled` is an admin action only
+- [ ] A `settling` request whose invoice lnd no longer has (lnd deleted it after a cancel), or whose invoice is too large to read, stays `settling` and is logged; give the admin a way to resolve it
 
 ## M7. Admin dashboard
 
