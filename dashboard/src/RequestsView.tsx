@@ -263,13 +263,13 @@ export function RequestsView(props: RequestsViewProps) {
                                 "row-warn": req.state === "settled",
                               }}
                             >
-                              <td>
+                              <td class="nowrap">
                                 <a class="mono strong-link" href={requestDetailHash(req.id)}>
                                   #{req.id}
                                 </a>
                               </td>
-                              <td class="mono">{req.kind}</td>
-                              <td>
+                              <td class="mono nowrap">{req.kind}</td>
+                              <td class="nowrap">
                                 <span class={["status-pill", requestStateTone(req.state)]}>
                                   {req.state}
                                 </span>
@@ -290,7 +290,7 @@ export function RequestsView(props: RequestsViewProps) {
                                   ? formatMsatAsSat(req.amountPaidMsat)
                                   : "—"}
                               </td>
-                              <td class="nowrap">{formatLocalDateTime(req.createdAt)}</td>
+                              <td class="ts-cell">{formatLocalDateTime(req.createdAt)}</td>
                               <td>
                                 <Show
                                   when={req.channelPoint}

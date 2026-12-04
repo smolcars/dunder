@@ -121,7 +121,7 @@ button {
 }
 
 .topbar-inner {
-  max-width: 1120px;
+  max-width: 1248px;
   margin: 0 auto;
   display: flex;
   flex-wrap: wrap;
@@ -172,7 +172,7 @@ button {
 }
 
 .nav-inner {
-  max-width: 1120px;
+  max-width: 1248px;
   margin: 0 auto;
   display: flex;
   flex-wrap: wrap;
@@ -215,7 +215,7 @@ button {
 
 .main {
   width: 100%;
-  max-width: 1120px;
+  max-width: 1248px;
   margin: 0 auto;
   padding: 16px;
   flex: 1;
@@ -352,6 +352,9 @@ button {
 
 .alert-body {
   flex: 1 1 240px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Status toolbar */
@@ -667,23 +670,52 @@ button {
 
 .data-table-dense th,
 .data-table-dense td {
-  padding: 6px 8px;
-  font-size: 13px;
+  padding: 5px 6px;
+  font-size: 12px;
 }
 
 .data-table-dense th {
   white-space: nowrap;
 }
 
+.data-table .mono {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.data-table .mono-wrap {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .nowrap {
   white-space: nowrap;
 }
 
+.ts-cell {
+  min-width: 108px;
+  white-space: normal;
+  font-variant-numeric: tabular-nums;
+}
+
 .wrap-cell {
-  min-width: 160px;
-  max-width: 360px;
+  min-width: 130px;
+  max-width: 300px;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.today-pill {
+  margin-top: 2px;
+  font-size: 10px;
+  padding: 1px 5px;
 }
 
 .id-cell {
@@ -825,12 +857,16 @@ button {
 .verdict-explain {
   margin: 0;
   font-size: 13px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .verdict-reason {
   margin: 0;
   font-size: 13px;
   color: var(--text-muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .sub-heading {

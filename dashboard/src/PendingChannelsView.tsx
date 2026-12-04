@@ -204,12 +204,9 @@ export function PendingChannelsView() {
                             <th>Channel point</th>
                             <th>Peer</th>
                             <th class="num">Capacity</th>
-                            <th class="num">Local</th>
-                            <th class="num">Remote</th>
+                            <th class="num">Local / Remote</th>
                             <th class="num">Commit fee</th>
-                            <th class="num">Confs left</th>
-                            <th class="num">Conf height</th>
-                            <th class="num">Expiry blocks</th>
+                            <th class="num">Confs / Height / Expiry</th>
                             <th>Visibility</th>
                             <th>Memo</th>
                           </tr>
@@ -235,13 +232,23 @@ export function PendingChannelsView() {
                                   </div>
                                 </td>
                                 <td class="num">{formatSat(ch.capacitySat)}</td>
-                                <td class="num">{formatSat(ch.localBalanceSat)}</td>
-                                <td class="num">{formatSat(ch.remoteBalanceSat)}</td>
+                                <td class="num">
+                                  <div class="cell-stack">
+                                    <span>Local: {formatSat(ch.localBalanceSat)}</span>
+                                    <span class="muted">Remote: {formatSat(ch.remoteBalanceSat)}</span>
+                                  </div>
+                                </td>
                                 <td class="num">{formatSat(ch.commitFeeSat)}</td>
-                                <td class="num">{formatInteger(ch.confirmationsUntilActive)}</td>
-                                <td class="num">{formatInteger(ch.confirmationHeight)}</td>
-                                <td class="num">{formatInteger(ch.fundingExpiryBlocks)}</td>
-                                <td>{ch.private ? "Private" : "Public"}</td>
+                                <td class="num">
+                                  <div class="cell-stack">
+                                    <span>{formatInteger(ch.confirmationsUntilActive)} confs left</span>
+                                    <span class="muted">
+                                      Height {formatInteger(ch.confirmationHeight)} · Expiry{" "}
+                                      {formatInteger(ch.fundingExpiryBlocks)} blk
+                                    </span>
+                                  </div>
+                                </td>
+                                <td class="nowrap">{ch.private ? "Private" : "Public"}</td>
                                 <td>
                                   <ChannelMemoCell memo={ch.memo} />
                                 </td>
@@ -272,8 +279,7 @@ export function PendingChannelsView() {
                             <th>Channel point</th>
                             <th>Peer</th>
                             <th class="num">Capacity</th>
-                            <th class="num">Local</th>
-                            <th class="num">Remote</th>
+                            <th class="num">Local / Remote</th>
                             <th class="num">Limbo</th>
                             <th>Closing txid</th>
                             <th>Visibility</th>
@@ -301,8 +307,12 @@ export function PendingChannelsView() {
                                   </div>
                                 </td>
                                 <td class="num">{formatSat(ch.capacitySat)}</td>
-                                <td class="num">{formatSat(ch.localBalanceSat)}</td>
-                                <td class="num">{formatSat(ch.remoteBalanceSat)}</td>
+                                <td class="num">
+                                  <div class="cell-stack">
+                                    <span>Local: {formatSat(ch.localBalanceSat)}</span>
+                                    <span class="muted">Remote: {formatSat(ch.remoteBalanceSat)}</span>
+                                  </div>
+                                </td>
                                 <td class="num">{formatSat(ch.limboBalanceSat)}</td>
                                 <td>
                                   <Show
@@ -317,7 +327,7 @@ export function PendingChannelsView() {
                                     </div>
                                   </Show>
                                 </td>
-                                <td>{ch.private ? "Private" : "Public"}</td>
+                                <td class="nowrap">{ch.private ? "Private" : "Public"}</td>
                                 <td>
                                   <ChannelMemoCell memo={ch.memo} />
                                 </td>
@@ -348,13 +358,10 @@ export function PendingChannelsView() {
                             <th>Channel point</th>
                             <th>Peer</th>
                             <th class="num">Capacity</th>
-                            <th class="num">Local</th>
-                            <th class="num">Remote</th>
-                            <th class="num">Limbo</th>
-                            <th class="num">Recovered</th>
+                            <th class="num">Local / Remote</th>
+                            <th class="num">Limbo / Recovered</th>
                             <th>Closing txid</th>
-                            <th class="num">Maturity height</th>
-                            <th class="num">Blocks left</th>
+                            <th class="num">Maturity</th>
                             <th>Visibility</th>
                             <th>Memo</th>
                           </tr>
@@ -380,10 +387,18 @@ export function PendingChannelsView() {
                                   </div>
                                 </td>
                                 <td class="num">{formatSat(ch.capacitySat)}</td>
-                                <td class="num">{formatSat(ch.localBalanceSat)}</td>
-                                <td class="num">{formatSat(ch.remoteBalanceSat)}</td>
-                                <td class="num">{formatSat(ch.limboBalanceSat)}</td>
-                                <td class="num">{formatSat(ch.recoveredBalanceSat)}</td>
+                                <td class="num">
+                                  <div class="cell-stack">
+                                    <span>Local: {formatSat(ch.localBalanceSat)}</span>
+                                    <span class="muted">Remote: {formatSat(ch.remoteBalanceSat)}</span>
+                                  </div>
+                                </td>
+                                <td class="num">
+                                  <div class="cell-stack">
+                                    <span>Limbo: {formatSat(ch.limboBalanceSat)}</span>
+                                    <span class="muted">Recov: {formatSat(ch.recoveredBalanceSat)}</span>
+                                  </div>
+                                </td>
                                 <td>
                                   <Show
                                     when={ch.closingTxid.length > 0}
@@ -397,9 +412,13 @@ export function PendingChannelsView() {
                                     </div>
                                   </Show>
                                 </td>
-                                <td class="num">{formatInteger(ch.maturityHeight)}</td>
-                                <td class="num">{formatInteger(ch.blocksTilMaturity)}</td>
-                                <td>{ch.private ? "Private" : "Public"}</td>
+                                <td class="num">
+                                  <div class="cell-stack">
+                                    <span>{formatInteger(ch.blocksTilMaturity)} blk left</span>
+                                    <span class="muted">Height {formatInteger(ch.maturityHeight)}</span>
+                                  </div>
+                                </td>
+                                <td class="nowrap">{ch.private ? "Private" : "Public"}</td>
                                 <td>
                                   <ChannelMemoCell memo={ch.memo} />
                                 </td>

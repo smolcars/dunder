@@ -354,7 +354,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                             <tr>
                               <td>
                                 <div class="copy-row">
-                                  <span class="mono">{ack.channelPoint}</span>
+                                  <span class="mono-wrap">{ack.channelPoint}</span>
                                   <CopyButton value={ack.channelPoint} label="Copy channel point" />
                                 </div>
                               </td>
@@ -502,15 +502,15 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                                       >
                                         {(cp) => (
                                           <div class="copy-row">
-                                            <span class="mono">{cp()}</span>
+                                            <span class="mono-wrap">{cp()}</span>
                                             <CopyButton value={cp()} label="Copy channel point" />
                                           </div>
                                         )}
                                       </Show>
                                     </td>
-                                    <td class="mono">{ch.list}</td>
+                                    <td class="mono nowrap">{ch.list}</td>
                                     <td class="num">{formatSat(ch.capacitySat)}</td>
-                                    <td class="mono">{ch.initiator}</td>
+                                    <td class="mono nowrap">{ch.initiator}</td>
                                     <td>
                                       <div class="judgement-cell">
                                         <span

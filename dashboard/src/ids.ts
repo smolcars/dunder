@@ -5,7 +5,7 @@
  * them in full.
  */
 
-export function shortenMiddle(value: string, head = 8, tail = 8): string {
+export function shortenMiddle(value: string, head = 6, tail = 4): string {
   if (value.length <= head + tail + 3) {
     return value;
   }
@@ -16,7 +16,7 @@ export function shortenMiddle(value: string, head = 8, tail = 8): string {
  * Shortens a `txid:vout` channel point by keeping the `:vout` suffix intact and shortening
  * the transaction id in the middle.
  */
-export function shortenChannelPoint(channelPoint: string, head = 8, tail = 6): string {
+export function shortenChannelPoint(channelPoint: string, head = 6, tail = 4): string {
   const colonIdx = channelPoint.lastIndexOf(":");
   if (colonIdx <= 0) {
     return shortenMiddle(channelPoint, head, tail);

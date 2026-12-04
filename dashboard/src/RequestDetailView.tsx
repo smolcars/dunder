@@ -529,7 +529,7 @@ export function RequestDetailView(props: RequestDetailViewProps) {
                               </td>
                               <td class="num">{formatSat(att.capacitySat)}</td>
                               <td class="num">{formatSat(att.pushSat)}</td>
-                              <td class="mono">{att.failureKind ?? "—"}</td>
+                              <td class="mono nowrap">{att.failureKind ?? "—"}</td>
                               <td class="wrap-cell">{att.error ?? "—"}</td>
                               <td>
                                 <Show
@@ -596,8 +596,8 @@ export function RequestDetailView(props: RequestDetailViewProps) {
                         <For each={detail().actions}>
                           {(act) => (
                             <tr>
-                              <td class="mono">#{act.id}</td>
-                              <td class="nowrap">{formatLocalDateTime(act.createdAt)}</td>
+                              <td class="mono nowrap">#{act.id}</td>
+                              <td class="ts-cell">{formatLocalDateTime(act.createdAt)}</td>
                               <td>
                                 <div>{act.adminName}</div>
                                 <div class="id-cell">

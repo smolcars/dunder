@@ -144,8 +144,8 @@ export function ActionsView(props: ActionsViewProps) {
                         <For each={page().actions}>
                           {(act) => (
                             <tr>
-                              <td class="mono">#{act.id}</td>
-                              <td class="nowrap">{formatLocalDateTime(act.createdAt)}</td>
+                              <td class="mono nowrap">#{act.id}</td>
+                              <td class="ts-cell">{formatLocalDateTime(act.createdAt)}</td>
                               <td>
                                 <div>{act.adminName}</div>
                                 <div class="id-cell">
@@ -155,11 +155,11 @@ export function ActionsView(props: ActionsViewProps) {
                                   <CopyButton value={act.adminPubkey} label="Copy admin key" />
                                 </div>
                               </td>
-                              <td>
+                              <td class="nowrap">
                                 <div>{actionKindLabel(act.action)}</div>
                                 <div class="mono panel-meta">{act.action}</div>
                               </td>
-                              <td>
+                              <td class="nowrap">
                                 <Show
                                   when={act.requestId !== null}
                                   fallback={<span class="muted">—</span>}

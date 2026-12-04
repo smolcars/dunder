@@ -33,6 +33,8 @@ function DailyBarChart(props: DailyBarChartProps) {
     return { receive, purchase, total: receive + purchase };
   });
 
+  const tableRows = createMemo(() => [...layout().bars].reverse());
+
   return (
     <section class="panel" aria-label={props.title}>
       <div class="panel-header">
@@ -223,14 +225,14 @@ function DailyBarChart(props: DailyBarChartProps) {
             </tr>
           </thead>
           <tbody>
-            <For each={layout().bars}>
+            <For each={tableRows()}>
               {(bar) => (
                 <tr class={{ "row-today": bar.isToday }}>
-                  <td class="mono nowrap">
-                    {bar.dateUtc}
+                  <td>
+                    <span class="mono nowrap">{bar.dateUtc}</span>
                     <Show when={bar.isToday}>
                       {" "}
-                      <span class="status-pill status-warn">Today (in progress)</span>
+                      <span class="status-pill status-warn today-pill">In progress</span>
                     </Show>
                   </td>
                   <td class="num">{formatInteger(bar.receive)}</td>

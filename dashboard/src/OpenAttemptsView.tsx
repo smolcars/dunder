@@ -198,7 +198,7 @@ export function OpenAttemptsView(props: OpenAttemptsViewProps) {
                                   <CopyButton value={att.id} label={`Copy attempt id ${att.id}`} />
                                 </div>
                               </td>
-                              <td>
+                              <td class="nowrap">
                                 <a class="mono" href={requestDetailHash(att.requestId)}>
                                   #{att.requestId}
                                 </a>
@@ -211,17 +211,17 @@ export function OpenAttemptsView(props: OpenAttemptsViewProps) {
                                   <CopyButton value={att.pubkey} label="Copy wallet public key" />
                                 </div>
                               </td>
-                              <td>
+                              <td class="nowrap">
                                 <span class={["status-pill", openAttemptStateTone(att.state)]}>
                                   {att.state}
                                 </span>
                               </td>
                               <td class="num">{formatSat(att.capacitySat)}</td>
                               <td class="num">{formatSat(att.pushSat)}</td>
-                              <td class="mono">{att.failureKind ?? "—"}</td>
+                              <td class="mono nowrap">{att.failureKind ?? "—"}</td>
                               <td class="wrap-cell">{att.error ?? "—"}</td>
-                              <td class="nowrap">{formatLocalDateTime(att.createdAt)}</td>
-                              <td class="nowrap">{formatLocalDateTime(att.updatedAt)}</td>
+                              <td class="ts-cell">{formatLocalDateTime(att.createdAt)}</td>
+                              <td class="ts-cell">{formatLocalDateTime(att.updatedAt)}</td>
                               <td>
                                 <Show
                                   when={att.channelPoint}

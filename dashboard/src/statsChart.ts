@@ -202,7 +202,7 @@ export function computeChartLayout(
 
   // Choose evenly spaced x-axis labels that never crowd each other, always including
   // the first and last (today) days when there are at least 2 days.
-  const minLabelSpacingPx = 56;
+  const minLabelSpacingPx = 64;
   const maxLabels = Math.max(2, Math.floor(plotWidth / minLabelSpacingPx) + 1);
   const tickIndices: number[] = [];
   if (count === 1) {
@@ -214,9 +214,10 @@ export function computeChartLayout(
   } else {
     const step = Math.ceil((count - 1) / (maxLabels - 1));
     for (let i = 0; i < count - 1; i += step) {
-      // Avoid crowding the final label: drop penultimate tick if too close to the last bar.
+      // Avoid crowding the final right-anchored label: drop penultimate tick unless there
+      // is ample horizontal clearance.
       const distToEndPx = (count - 1 - i) * slotWidth;
-      if (i > 0 && distToEndPx < minLabelSpacingPx * 0.75) {
+      if (i > 0 && distToEndPx < minLabelSpacingPx * 1.25) {
         break;
       }
       tickIndices.push(i);
