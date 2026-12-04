@@ -109,6 +109,10 @@ impl TcpProxy {
     }
 }
 
+/// Fast timer used after the restart in scenario 4: long enough that two passes the timer
+/// started cannot be mistaken for two passes an invoice stream woke.
+const SLOWED_FAST_POLL_INTERVAL: Duration = Duration::from_secs(4);
+
 fn stream_driven_payment_timings() -> PaymentWorkerTimings {
     PaymentWorkerTimings {
         fast_poll_interval: DEFAULT_FAST_POLL_INTERVAL,
@@ -759,10 +763,15 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         assert_eq!(balance_while_held, balance_after_3);
 
         // Start Dunder again on the same database -> startup pass settles the held payment.
+        // From here on the fast timer is slow too, so that scenario 5 can tell a pass that
+        // an invoice stream woke from one that the timer started.
         let app = App::start_with_timings(
             config.clone(),
             ChannelTimings::default(),
-            payment_timings,
+            PaymentWorkerTimings {
+                fast_poll_interval: SLOWED_FAST_POLL_INTERVAL,
+                ..payment_timings
+            },
         )
         .await
         .expect("restart dunder on same database");
@@ -840,7 +849,7 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
 
         // Allow the 1 s reconnect backoff + re-subscription + initial OPEN message to
         // return the stream to live (and the worker back to the 1-hour slow timer).
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(
             lnd_proxy.active_connections() >= 1,
             "expected Dunder to reconnect to lnd after stream drop"
@@ -849,20 +858,53 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         let amount5_sat = 40_000u64;
         let amount5_msat = (amount5_sat * 1000) as i64;
         let pay5_started = Instant::now();
-        let pay5_status = tokio::time::timeout(
-            Duration::from_secs(20),
-            send_payment_to_completion(payer_lnd.clone(), open_payreq),
-        )
+        let pay5_task = tokio::spawn(send_payment_to_completion(
+            payer_lnd.clone(),
+            open_payreq,
+        ));
+
+        // Reaching `settled` takes two passes: one settles the held payment, the next sees
+        // lnd report it settled. On the timer alone they are a fast interval apart, so
+        // getting there sooner means the re-opened stream woke the worker for each.
+        let settled_after = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let hash = open_hash.clone();
+                let state: String = app
+                    .db()
+                    .call(move |conn| {
+                        Ok(conn.query_row(
+                            "SELECT state FROM channel_request WHERE payment_hash = ?1",
+                            [hash],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .await
+                    .expect("read scenario 5 state");
+                if state == "settled" || state == "opened" {
+                    return pay5_started.elapsed();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
         .await
-        .expect("scenario 5 payment timed out after stream drop")
-        .expect("scenario 5 SendPaymentV2");
+        .expect("scenario 5 request never settled");
+        assert!(
+            settled_after < SLOWED_FAST_POLL_INTERVAL - Duration::from_secs(1),
+            "scenario 5: settled after {settled_after:?}; the invoice stream did not wake the worker"
+        );
+
+        let pay5_status = tokio::time::timeout(Duration::from_secs(20), pay5_task)
+            .await
+            .expect("scenario 5 payment timed out after stream drop")
+            .expect("scenario 5 payment task")
+            .expect("scenario 5 SendPaymentV2");
         assert_eq!(pay5_status, Some(PaymentStatus::Succeeded as i32));
 
         let (state5, cp5, htlcs5) = wait_for_final_htlcs(&app, &open_hash, amount5_msat, true)
             .await
             .expect("scenario 5 settled, final, and opened after stream drop");
         eprintln!(
-            "scenario 5 (after stream drop): settled+opened in {:?}, state={state5}",
+            "scenario 5 (after stream drop): settled in {settled_after:?}, opened in {:?}, state={state5}",
             pay5_started.elapsed()
         );
         assert_eq!(state5, "opened");

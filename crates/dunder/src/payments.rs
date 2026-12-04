@@ -70,8 +70,10 @@ pub struct PassSummary {
     /// At least one active request is waiting for payment finality (`settled` or `review`
     /// with a `pending` HTLC part).
     pub has_finality_wait: bool,
-    /// At least one held payment's checks ended undecided and must be retried.
-    pub had_indeterminate_check: bool,
+    /// At least one request was left as it is for a reason other than its invoice being
+    /// open and unpaid (a held payment whose checks gave no answer, an invoice lnd does not
+    /// have yet): it must be looked at again soon.
+    pub has_undecided: bool,
     /// An lnd or database call failed during the pass (or `decide_step` logged an error).
     pub had_error: bool,
     /// At least one `registered` request does not have a live `SubscribeSingleInvoice` stream
@@ -88,7 +90,7 @@ pub const fn next_poll_interval(summary: PassSummary, timings: PaymentWorkerTimi
     if summary.step_taken
         || summary.has_settling
         || summary.has_finality_wait
-        || summary.had_indeterminate_check
+        || summary.has_undecided
         || summary.had_error
         || summary.has_unstreamed_registered
     {
@@ -631,7 +633,7 @@ enum PassOutcome {
 #[derive(Debug, Clone, Copy, Default)]
 struct AdvanceOutcome {
     step_taken: bool,
-    held_check_indeterminate: bool,
+    undecided: bool,
     logged_error: bool,
     stop_stream: bool,
 }
@@ -716,8 +718,8 @@ async fn run_pass(
                 if outcome.step_taken {
                     summary.step_taken = true;
                 }
-                if outcome.held_check_indeterminate {
-                    summary.had_indeterminate_check = true;
+                if outcome.undecided {
+                    summary.has_undecided = true;
                 }
                 if outcome.logged_error {
                     summary.had_error = true;
@@ -913,7 +915,14 @@ async fn advance(
     let step = decide_step(&row, &lnd_status, held_check.as_ref(), now_secs, timings);
     let outcome = AdvanceOutcome {
         step_taken: !matches!(step, PaymentStep::Noop | PaymentStep::LogError(_)),
-        held_check_indeterminate: matches!(held_check, Some(HeldCheckOutcome::Indeterminate(_))),
+        // Nothing was done, and not because the invoice is simply open and unpaid: a held
+        // payment whose checks gave no answer, an invoice lnd does not have yet, an
+        // invoice that was not read. A stream will not announce the moment to look again.
+        undecided: matches!(step, PaymentStep::Noop)
+            && !matches!(
+                &lnd_status,
+                LndInvoiceStatus::Found(inv) if matches!(inv.state, LndInvoiceState::Open)
+            ),
         logged_error: matches!(step, PaymentStep::LogError(_)),
         stop_stream: matches!(
             step,
@@ -2001,9 +2010,9 @@ mod tests {
                 },
             ),
             (
-                "had_indeterminate_check",
+                "has_undecided",
                 PassSummary {
-                    had_indeterminate_check: true,
+                    has_undecided: true,
                     ..Default::default()
                 },
             ),
