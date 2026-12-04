@@ -45,5 +45,7 @@
     "requestsPerIpPerMinute": 120,
     "trustedProxies": []
   },
-  "rejectPublicToPublicForwards": false
+  "nodePolicy": {
+    "rejectPublicToPublicForwards": true
+  }
 }

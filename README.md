@@ -2,7 +2,7 @@
 
 Dunder is a Lightning Service Provider (LSP) for [Blixt Wallet](https://blixtwallet.github.io), built on lnd. This repository is a rewrite in Rust of the original TypeScript version, [hsjoberg/dunder-lsp](https://github.com/hsjoberg/dunder-lsp).
 
-**Status: in development (M1 foundations, M2 wallet API, M3 payment handling, and M4 channel opening complete).** See [TODO.md](TODO.md) for the work list, [docs/design.md](docs/design.md) for the design, and [docs/api.md](docs/api.md) for the wallet API.
+**Status: in development (M1 foundations, M2 wallet API, M3 payment handling, M4 channel opening, and M5 node policy complete).** See [TODO.md](TODO.md) for the work list, [docs/design.md](docs/design.md) for the design, and [docs/api.md](docs/api.md) for the wallet API.
 
 ## What it does
 
@@ -32,6 +32,7 @@ Copy [config.example.json](config.example.json) and adjust the lnd paths and pol
 
 What Dunder needs around it:
 
+- lnd v0.21 or later. Dunder is tested against v0.21.8 and relies on how that version reports invoices, channel-open failures and intercepted forwards.
 - lnd started with `store-final-htlc-resolutions=true`. Dunder refuses to start without it.
 - Matching lnd protocol flags for the configured channel options (Dunder verifies `GetInfo.features` at startup and refuses to start if a required feature is missing):
   - When `channel.zeroConf` is `true`: start lnd with `--protocol.option-scid-alias` and `--protocol.zero-conf` (both are required; `zero-conf` depends on `option-scid-alias`).
@@ -42,6 +43,7 @@ What Dunder needs around it:
 - lnd's clock and Dunder's in step (run them on the same host, or keep both synchronised). Dunder cancels a payment held longer than `invoice.maxHoldSecs`, measured from lnd's timestamp.
 - One Dunder process per database. A running Dunder holds a lock on a `.lock` file beside the database (named after the database file's real path, if `databasePath` is a symlink), and a second one refuses to start.
 - lnd's `max-commit-fee-rate-anchors` left at its default of 10 sat/vB. If you raise it, raise `receive.extraChannelCapacitySat` as well: allow 281 sat for each sat/vB, plus 2,000 sat.
+- Do **not** run lnd with `--requireinterceptor`. When `nodePolicy.rejectPublicToPublicForwards` is `true`, Dunder registers a small HTLC interceptor solely to reject public-to-public forwards; with `--requireinterceptor`, every forward (including payments to wallet users' private channels) would stall or fail whenever Dunder is down or disconnected. Without it, lnd forwards normally while Dunder is away. Set `nodePolicy.rejectPublicToPublicForwards` to `false` to disable the interceptor altogether.
 - A TLS-terminating reverse proxy in front, listed in `limits.trustedProxies`. Dunder serves plain HTTP.
 - `publicDomain` written the way a URL parser prints it: no default port, no leading zeros in the port, an IP address in its usual full form.
 

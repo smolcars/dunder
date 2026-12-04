@@ -18,6 +18,7 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
+futures-core = "0.3"
 getrandom = { version = "0.2", features = ["std"] }
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false }

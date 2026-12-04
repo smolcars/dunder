@@ -9,6 +9,7 @@ pub mod hex;
 pub mod http;
 pub mod lnd;
 pub mod logging;
+pub mod node_policy;
 pub mod payments;
 pub mod preimage;
 pub mod random;
@@ -99,9 +100,11 @@ pub struct AppHandle {
     http_shutdown_tx: Option<oneshot::Sender<()>>,
     payment_shutdown_tx: Option<oneshot::Sender<()>>,
     channel_shutdown_tx: Option<oneshot::Sender<()>>,
+    policy_shutdown_tx: Option<oneshot::Sender<()>>,
     http_task: JoinHandle<()>,
     payment_task: JoinHandle<()>,
     channel_task: JoinHandle<()>,
+    policy_task: Option<JoinHandle<()>>,
 }
 
 impl fmt::Debug for AppHandle {
@@ -222,6 +225,21 @@ impl App {
             .await;
         });
 
+        let (policy_shutdown_tx, policy_task) =
+            if config.node_policy.reject_public_to_public_forwards {
+                log::info!(
+                    "starting node policy HTLC interceptor (rejecting public-to-public forwards)"
+                );
+                let (tx, rx) = oneshot::channel();
+                let policy_lnd = lnd.clone();
+                let task = tokio::spawn(async move {
+                    node_policy::run_worker(policy_lnd, rx).await;
+                });
+                (Some(tx), Some(task))
+            } else {
+                (None, None)
+            };
+
         let server_db = db.clone();
         let server_lnd = lnd.clone();
         let server_node_info = node_info.clone();
@@ -252,9 +270,11 @@ impl App {
             http_shutdown_tx: Some(http_shutdown_tx),
             payment_shutdown_tx: Some(payment_shutdown_tx),
             channel_shutdown_tx: Some(channel_shutdown_tx),
+            policy_shutdown_tx,
             http_task,
             payment_task,
             channel_task,
+            policy_task,
         })
     }
 }
@@ -286,11 +306,25 @@ impl AppHandle {
         if let Some(tx) = self.channel_shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let (http_res, payment_res, channel_res) =
-            tokio::join!(self.http_task, self.payment_task, self.channel_task);
+        if let Some(tx) = self.policy_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let policy_fut = async {
+            match self.policy_task.take() {
+                Some(task) => task.await,
+                None => Ok(()),
+            }
+        };
+        let (http_res, payment_res, channel_res, policy_res) = tokio::join!(
+            self.http_task,
+            self.payment_task,
+            self.channel_task,
+            policy_fut
+        );
         let stopped = http_res
             .and(payment_res)
             .and(channel_res)
+            .and(policy_res)
             .map_err(AppError::Shutdown);
         // The HTTP, payment, and channel tasks are gone, but a database write one of them
         // submitted may still be queued or running. Wait for it, so nothing is written
