@@ -997,7 +997,10 @@ impl Lnd {
     ///
     /// lnd cancels every funding flow it has in progress with a peer when that peer's
     /// connection ends (`server.go` `peerTerminationWatcher` calls
-    /// `fundingMgr.CancelPeerReservations` before the peer is removed from the peer list).
+    /// `fundingMgr.CancelPeerReservations` before the peer is removed from the peer list;
+    /// when a new connection from the same peer replaces the old one, the peer is removed
+    /// first and the cancellation follows). lnd also forgets the peer as one to reconnect
+    /// to, which matters only for a peer lnd dials itself; wallets dial Dunder.
     /// lnd refuses this call when the peer is not connected, and a build of lnd may refuse it
     /// for a peer it has a channel with (`rpcserver.go` `DisconnectPeer`; release builds of
     /// v0.21 allow it, `lncfg/dev.go` says that may change). The caller looks at the peer

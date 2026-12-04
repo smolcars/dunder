@@ -69,9 +69,13 @@ pub const DEFAULT_UNKNOWN_RECHECK_INTERVAL: Duration = Duration::from_secs(10);
 pub const DEFAULT_STUCK_RECHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// How long after the wallet was seen disconnected before the channel lists are read for
-/// the release decision. lnd cancels a peer's funding flows when its connection ends; this
-/// gives a message that was already being handled time to finish.
-pub const DEFAULT_OFFLINE_SETTLE: Duration = Duration::from_secs(5);
+/// the release decision. lnd cancels a peer's funding flows when its connection ends. On an
+/// ordinary disconnect that is done before the peer leaves the peer list; when a second
+/// connection from the same peer replaces the first, the peer leaves the list first and the
+/// cancellation follows once the old connection's tasks have stopped. This wait covers that
+/// gap and gives a message that was already being handled time to finish. It costs
+/// nothing: a released attempt is followed by a backoff many times longer.
+pub const DEFAULT_OFFLINE_SETTLE: Duration = Duration::from_secs(30);
 
 /// How long a request waits after one of the guards that asks lnd (pending channel, fee
 /// estimate, balance, baseline) held it back, before those guards are asked again. Keeps a
@@ -404,10 +408,12 @@ pub enum ReconcileDecision {
 /// lnd shows a funding flow in no RPC until the channel exists, and a peer can keep one
 /// alive without limit (see [`DEFAULT_AMBIGUOUS_RELEASE_DELAY_SECS`]). What does end it for
 /// certain is the peer's connection ending: lnd then cancels every funding flow with that
-/// peer (`server.go` `peerTerminationWatcher` calls `fundingMgr.CancelPeerReservations`
-/// before the peer leaves the peer list), and a flow whose reservation is gone cannot be
-/// completed by a later message. A channel that was completed before that is in lnd's
-/// database and shows in the channel lists.
+/// peer (`server.go` `peerTerminationWatcher` calls `fundingMgr.CancelPeerReservations`:
+/// before the peer leaves the peer list on an ordinary disconnect, shortly after it when a
+/// new connection from the same peer replaces the old one, which is what `offline_settle`
+/// waits out), and a flow whose reservation is gone cannot be completed by a later
+/// message. A channel that was completed before that is in lnd's database and shows in
+/// the channel lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleaseEvidence {
     /// Seconds this process has known the attempt to be `unknown`, by a monotonic clock.
@@ -1623,7 +1629,9 @@ async fn reconcile_attempt(
 /// If the wallet is not connected now, that is the evidence. If it is, lnd is asked to
 /// disconnect it (the wallet reconnects by itself) and the peer list is read until it is
 /// gone. If lnd will not disconnect it, or it is back before it was seen gone, the attempt
-/// waits until the wallet is seen offline on its own, or a human resolves it.
+/// waits until the wallet is seen offline on its own, or a human resolves it. While it
+/// waits, each full re-check (every `stuck_recheck_interval`) asks lnd to disconnect the
+/// wallet again.
 async fn confirm_peer_offline(
     lnd: &Lnd,
     timings: ChannelTimings,
@@ -1631,6 +1639,8 @@ async fn confirm_peer_offline(
     ctx: &mut PassCtx,
     attempt: &ChannelOpenAttempt,
 ) {
+    // The peer list of this pass may have been read before the attempt's delays passed.
+    ctx.peers = None;
     match ctx.is_connected(lnd, &attempt.pubkey).await {
         Ok(false) => {
             state.note_peer_offline(attempt, timings);

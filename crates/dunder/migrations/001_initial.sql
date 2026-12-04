@@ -270,7 +270,8 @@ BEGIN
        OR NEW.taproot IS NOT OLD.taproot
        OR NEW.baseline_open_channel_points IS NOT OLD.baseline_open_channel_points
        OR NEW.baseline_closed_channel_points IS NOT OLD.baseline_closed_channel_points
-       OR NEW.created_at IS NOT OLD.created_at;
+       OR NEW.created_at IS NOT OLD.created_at
+       OR (OLD.failure_kind IS NOT NULL AND NEW.failure_kind IS NOT OLD.failure_kind);
 
     SELECT RAISE(ABORT, 'disallowed channel_open_attempt state transition')
     WHERE NEW.state IS NOT OLD.state

@@ -3624,6 +3624,14 @@ mod tests {
                 Some("peer rejected"),
                 now + 6,
             )?);
+            // The failure kind sets the release delay, so it is fixed once recorded.
+            assert!(
+                conn.execute(
+                    "UPDATE channel_open_attempt SET failure_kind = 'ambiguous' WHERE id = ?1",
+                    params![second.id],
+                )
+                .is_err()
+            );
             assert!(cancel_open_attempt(
                 conn,
                 &second.id,
