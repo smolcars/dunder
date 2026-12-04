@@ -11,9 +11,17 @@ name: Container image
 #   from, and `vX.Y.Z` (or `vX.Y.Z-<pre-release>`) for a version tag. These are fixed: the
 #   job never builds or pushes one that the registry already has.
 # - `edge` points at the newest commit on `master` that has an image, `latest` at the highest
-#   `vX.Y.Z` that has one. A push that changes nothing in the image (documentation, tests)
-#   has no run and no image, so `edge` stays on the commit before it; the same holds for a
-#   commit whose run was skipped or failed, until a later push publishes.
+#   `vX.Y.Z` tag in Git that has one. A push that changes nothing in the image
+#   (documentation, tests) has no run and no image, so `edge` stays on the commit before it;
+#   the same holds for a commit whose run was skipped or failed, until a later push
+#   publishes. Deleting a version's Git tag takes that version out of the running for
+#   `latest` (its image stays): that is how a bad release is withdrawn, and the next
+#   release run moves `latest`.
+#
+# "Is this tag published?" is answered only by the registry saying "not found"; any other
+# answer fails the run. This has not been run against GHCR for a package that does not
+# exist yet. If the very first run fails at that check, its log shows the registry's
+# answer, and that answer has to be added to the check as a second way of saying "absent".
 
 on:
   push:
@@ -23,15 +31,26 @@ on:
     # job without pushing.
     tags:
       - "v*"
-    # What the image is built from (see `.dockerignore`). GitHub applies path filters to
-    # branch pushes only: a `v*` tag always runs.
+    # What the image is built from: the same list as `.dockerignore`, plus the build's own
+    # files. Keep the two in step. GitHub applies path filters to branch pushes only: a
+    # `v*` tag always runs.
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
-      - "crates/dunder/**"
+      - "crates/dunder/Cargo.toml"
+      - "crates/dunder/migrations/**"
+      - "crates/dunder/src/**"
       - "crates/e2e/Cargo.toml"
-      - "dashboard/**"
+      - "dashboard/.bun-version"
+      - "dashboard/package.json"
+      - "dashboard/bun.lock"
+      - "dashboard/bunfig.toml"
+      - "dashboard/index.html"
+      - "dashboard/tsconfig.json"
+      - "dashboard/vite.config.ts"
+      - "dashboard/src/**"
+      - "dashboard/types/**"
       - "Dockerfile"
       - ".dockerignore"
       - ".github/workflows/image.yml"
@@ -167,14 +186,15 @@ jobs:
 
           # Prints the commit an image was built from (its revision label), or nothing when
           # the registry answers that the tag does not exist. Any other answer (a registry
-          # fault, a refused login, an image without the label) fails the step: "absent" is
-          # only ever concluded from the registry saying so.
+          # fault, a refused login, an image whose label is missing, empty or not a commit
+          # hash) fails the step: "absent" is only ever concluded from the registry saying so.
           published_revision() {
             local out
             if out="$(docker buildx imagetools inspect "$1" --format '{{json .Image}}' 2>&1)"; then
               jq -er '[.. | objects | .config? | objects | .Labels? | objects
                        | .["org.opencontainers.image.revision"]? | strings] | unique
-                      | if length == 1 then .[0] else error("no single revision label") end' <<<"$out"
+                      | if length == 1 and (.[0] | test("^[0-9a-f]{40}$")) then .[0]
+                        else error("the image has no single commit hash as its revision label") end' <<<"$out"
             elif [[ "$out" == "ERROR: $1: not found" ]]; then
               return 0
             else
@@ -248,6 +268,9 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The whole history: `edge` is found by walking `master` back from its tip.
+          fetch-depth: 0
 
       - name: Log in to GitHub Container Registry
         env:
@@ -279,15 +302,18 @@ jobs:
             fi
           }
 
-          # Newest first: the last 100 commits of `master`, or every release version.
+          # Newest first: the commits of `master` from its tip back (the walk ends at the
+          # first one that has an image, which is this run's own commit at the latest), or
+          # every release version that could have been published.
           if [[ "$MOVING_TAG" == "edge" ]]; then
-            git fetch --quiet --no-tags --depth=100 origin '+refs/heads/master:refs/remotes/origin/master'
-            candidates="$(git rev-list --first-parent --max-count=100 refs/remotes/origin/master)"
+            git fetch --quiet --no-tags origin '+refs/heads/master:refs/remotes/origin/master'
+            candidates="$(git rev-list --first-parent refs/remotes/origin/master)"
           else
             candidates="$(
               git ls-remote --tags --refs origin 'v*' \
                 | sed 's|^.*refs/tags/||' \
                 | { grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || true; } \
+                | awk 'length($0) <= 128' \
                 | sort -rV
             )"
           fi
