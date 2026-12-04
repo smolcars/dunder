@@ -176,7 +176,7 @@ Response (`200 OK`):
 
 ### `GET /admin/api/overview`
 
-Summary counts for the dashboard front page. Reads SQLite and config only (no lnd calls). Results are cached in memory for up to **5 seconds** (with single-flight coalescing) so repeated dashboard refreshes do not repeatedly scan `channel_request` on the SQLite connection shared with the payment worker.
+Summary counts for the dashboard front page. Reads SQLite, config, and the in-memory runtime switch only (no lnd calls). The database counts are cached in memory for up to **5 seconds** (with single-flight coalescing) so repeated dashboard refreshes do not repeatedly scan `channel_request` on the SQLite connection shared with the payment worker. The three channel-opening switch booleans are read outside that cache, and admin actions that change request states invalidate the cache, so changes are visible immediately.
 
 Response (`200 OK`):
 
@@ -184,6 +184,8 @@ Response (`200 OK`):
 {
   "status": "OK",
   "channelOpeningEnabled": true,
+  "channelOpeningConfigEnabled": true,
+  "channelOpeningPaused": false,
   "requestsByState": {
     "registered": 2,
     "settling": 0,
@@ -202,7 +204,10 @@ Response (`200 OK`):
 }
 ```
 
-`owed.count` is the number of requests in `settled`; `owed.receivePushSat` is the sum of `pushSat` across `settled` `receive` requests.
+- `channelOpeningConfigEnabled`: the `channel.openingEnabled` value from the config file.
+- `channelOpeningPaused`: the persisted runtime pause switch (`runtime_setting.channel_opening_paused`).
+- `channelOpeningEnabled`: the effective combined switch (`channelOpeningConfigEnabled && !channelOpeningPaused`). The API cannot switch opening on when the config says off.
+- `owed.count` is the number of requests in `settled`; `owed.receivePushSat` is the sum of `pushSat` across `settled` `receive` requests.
 
 ### `GET /admin/api/requests`
 
@@ -249,7 +254,7 @@ Response (`200 OK`):
 
 ### `GET /admin/api/requests/<id>`
 
-Returns one channel request by positive integer `<id>`, together with its recorded payment parts (`request_htlc`, up to 500) and open attempts (`channel_open_attempt`, newest first, up to 100).
+Returns one channel request by positive integer `<id>`, together with its recorded payment parts (`request_htlc`, up to 500), open attempts (`channel_open_attempt`, newest first, up to 100), and recorded admin actions (`admin_action`, newest first, up to 100).
 
 Response (`200 OK`):
 
@@ -271,11 +276,15 @@ Response (`200 OK`):
   "openAttempts": [
     { "...": "same shape as GET /admin/api/open-attempts" }
   ],
-  "openAttemptsTruncated": false
+  "openAttemptsTruncated": false,
+  "actions": [
+    { "...": "same shape as GET /admin/api/actions" }
+  ],
+  "actionsTruncated": false
 }
 ```
 
-`chanId` and `htlcIndex` are encoded as unsigned decimal strings because lnd alias short channel IDs exceed JavaScript's `Number.MAX_SAFE_INTEGER`. `offchain` is `null` while `resolution` is `"pending"`, `true` when resolved in the channel, and `false` when resolved on-chain. `htlcsTruncated` and `openAttemptsTruncated` are `true` when more rows exist beyond the 500 / 100 caps.
+`chanId` and `htlcIndex` are encoded as unsigned decimal strings because lnd alias short channel IDs exceed JavaScript's `Number.MAX_SAFE_INTEGER`. `offchain` is `null` while `resolution` is `"pending"`, `true` when resolved in the channel, and `false` when resolved on-chain. `htlcsTruncated`, `openAttemptsTruncated`, and `actionsTruncated` are `true` when more rows exist beyond the 500 / 100 / 100 caps.
 
 ### `GET /admin/api/open-attempts`
 
@@ -364,6 +373,142 @@ Response (`200 OK`) when lnd responds:
 
 If lnd is unreachable or does not answer within this endpoint's 10-second RPC deadline, the endpoint still returns `200 OK` with `"lndAvailable": false`, a generic `"error"` message, `"totalLimboBalanceSat": null`, and empty channel lists so the rest of the dashboard remains usable.
 
+### `GET /admin/api/actions`
+
+Lists recorded money-affecting admin actions newest first (`id DESC`). Each row copies the acting admin's public key and name at the time of the action (so removing an admin later leaves the audit trail intact) and cannot be updated or deleted.
+
+Query parameters (all optional):
+
+- `beforeId`: positive integer cursor; returns rows with `id < beforeId`.
+- `limit`: integer `1` to `100` (default `50`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "actions": [
+    {
+      "id": 12,
+      "adminPubkey": "66-char-lowercase-hex",
+      "adminName": "Alice",
+      "action": "refund_request",
+      "requestId": 42,
+      "note": "Returned 5000 sat on-chain txid ...",
+      "createdAt": 1731628900
+    }
+  ],
+  "nextBeforeId": null
+}
+```
+
+`action` is one of `pause_channel_opening`, `resume_channel_opening`, `refund_request`, `return_to_settled`. `requestId` is `null` for channel-opening switch changes and non-null for request actions.
+
+## Operator action endpoints
+
+All endpoints below require a valid session, exact `Origin`, and `Content-Type: application/json`, and re-verify the acting session inside the `BEGIN IMMEDIATE` write transaction that performs the change and inserts the `admin_action` row. If the session has ended or any precondition fails, nothing is written and no `admin_action` row is recorded. Changes are logged at `info` level with the acting admin's public key.
+
+### `POST /admin/api/channel-opening`
+
+Sets the persisted runtime channel-opening pause flag (`runtime_setting.channel_opening_paused`), which survives restarts. Channel opening is on only when both `channel.openingEnabled` in the config file is `true` and the runtime switch is not paused; the API cannot turn opening on when the config says off.
+
+While paused, behaviour matches `channel.openingEnabled = false`: new `/register` and `/purchase` requests are refused (`503 PRODUCT_DISABLED`), held payments are cancelled (including a `settling` payment whose settle has not yet reached lnd), already-settled requests wait (`/claim` reports `"paused"`), and the database refuses to reserve any new `channel_open_attempt`. Attempts already reserved or sent continue to be reconciled as usual.
+
+Request body:
+
+```json
+{
+  "paused": true,
+  "note": "Pausing during fee spike"
+}
+```
+
+`note` is optional; when provided and non-blank, it is trimmed and must be at most 500 UTF-8 bytes with no control characters (empty or whitespace-only values without control characters are stored as `null`). Setting `paused` to its current value is not an error (`200 OK` with `"changed": false`, `"action": null`) and writes no `admin_action` row. Resuming wakes both the channel worker and the payment worker.
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "channelOpeningEnabled": false,
+  "channelOpeningConfigEnabled": true,
+  "channelOpeningPaused": true,
+  "changed": true,
+  "action": {
+    "id": 11,
+    "adminPubkey": "66-char-lowercase-hex",
+    "adminName": "Alice",
+    "action": "pause_channel_opening",
+    "requestId": null,
+    "note": "Pausing during fee spike",
+    "createdAt": 1731628850
+  }
+}
+```
+
+### `POST /admin/api/requests/<id>/refund`
+
+Records a manual refund for request `<id>`, moving its state to `refunded` and inserting a `refund_request` `admin_action` row in the same transaction.
+
+**Dunder does not pay anything.** The admin must record the refund first via this endpoint and send the money back by hand second, so a late channel open cannot follow a refund.
+
+Request body:
+
+```json
+{
+  "note": "Returned 5000 sat to wallet via bolt11 payment hash ..."
+}
+```
+
+`note` is required (what was paid back, where, and a reference), trimmed, 1 to 500 UTF-8 bytes, with no control characters.
+
+Preconditions checked inside the write transaction (and enforced by database triggers):
+
+- The request is in `review` (either `receive` or `purchase`), or in `settled` with kind `purchase` (a `receive` request in `settled` is not refundable: its payout is the wallet's own money and the channel is how it is paid). Otherwise `409` (`REQUEST_NOT_REFUNDABLE`), including a second refund of an already-`refunded` request.
+- The request has no `pending` payment part (`request_htlc.resolution = 'pending'`). Otherwise `409` (`PENDING_PAYMENT_PARTS`).
+- The request has no open attempt in `reserved`, `sent`, `unknown`, or `opened`. Otherwise `409` (`ACTIVE_OPEN_ATTEMPT`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "request": { "...": "updated request (state: \"refunded\")" },
+  "action": { "...": "recorded refund_request admin_action" }
+}
+```
+
+### `POST /admin/api/requests/<id>/return-to-settled`
+
+Returns a `review` request `<id>` to `settled`, records a `return_to_settled` `admin_action` row in the same transaction, and wakes the channel worker so it can open the channel.
+
+Request body:
+
+```json
+{
+  "note": "Verified on-chain HTLC claim confirmed 12 blocks deep"
+}
+```
+
+`note` is required, trimmed, 1 to 500 UTF-8 bytes, with no control characters.
+
+Preconditions checked inside the write transaction (and enforced by database triggers):
+
+- The request is in `review`. Otherwise `409` (`REQUEST_NOT_IN_REVIEW`).
+- The request has no `pending` payment part. Otherwise `409` (`PENDING_PAYMENT_PARTS`).
+- The `request_htlc` parts recorded as `settled` (including parts claimed on-chain with `offchain = 0`) sum to at least `invoiceAmountMsat` in integer arithmetic. If a failed part left a shortfall, the request cannot return to `settled` and must be refunded instead (`409` `INSUFFICIENT_SETTLED_AMOUNT`).
+- The request has no open attempt in `reserved`, `sent`, `unknown`, or `opened`. Otherwise `409` (`ACTIVE_OPEN_ATTEMPT`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "request": { "...": "updated request (state: \"settled\")" },
+  "action": { "...": "recorded return_to_settled admin_action" }
+}
+```
+
 ## Admin management endpoints
 
 All endpoints below require a valid session. Non-`GET` endpoints also require `Origin` and `Content-Type: application/json`. Changes are logged at `info` level with the acting admin's public key.
@@ -444,6 +589,11 @@ Response (`200 OK`):
 | `405` | `METHOD_NOT_ALLOWED` | Known path called with a disallowed HTTP method. |
 | `409` | `ADMIN_ALREADY_EXISTS` | `POST /admin/api/admins` for a pubkey that is already an admin. |
 | `409` | `LAST_ADMIN` | `DELETE /admin/api/admins/<pubkey>` would remove the last remaining admin. |
+| `409` | `REQUEST_NOT_REFUNDABLE` | `POST /admin/api/requests/<id>/refund` for a request not in `review` and not a `settled` `purchase` (including already-`refunded` requests and `settled` `receive` requests). |
+| `409` | `REQUEST_NOT_IN_REVIEW` | `POST /admin/api/requests/<id>/return-to-settled` for a request whose state is not `review`. |
+| `409` | `PENDING_PAYMENT_PARTS` | Refund or return-to-settled attempted while one or more `request_htlc` parts are still `pending`. |
+| `409` | `ACTIVE_OPEN_ATTEMPT` | Refund or return-to-settled attempted while the request has a `channel_open_attempt` in `reserved`, `sent`, `unknown`, or `opened`. |
+| `409` | `INSUFFICIENT_SETTLED_AMOUNT` | Return-to-settled attempted when the sum of `settled` `request_htlc` parts is less than `invoiceAmountMsat`. |
 | `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds 16 KiB. |
 | `415` | `UNSUPPORTED_MEDIA_TYPE` | Missing or non-JSON `Content-Type` on a non-`GET` admin endpoint. |
 | `429` | `RATE_LIMITED` | Per-IP rate limit exceeded (`Retry-After` header set). |

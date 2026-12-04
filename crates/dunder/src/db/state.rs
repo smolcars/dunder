@@ -223,3 +223,38 @@ impl fmt::Display for HtlcResolution {
         f.write_str(self.as_str())
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdminActionKind {
+    PauseChannelOpening,
+    ResumeChannelOpening,
+    RefundRequest,
+    ReturnToSettled,
+}
+
+impl AdminActionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PauseChannelOpening => "pause_channel_opening",
+            Self::ResumeChannelOpening => "resume_channel_opening",
+            Self::RefundRequest => "refund_request",
+            Self::ReturnToSettled => "return_to_settled",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pause_channel_opening" => Some(Self::PauseChannelOpening),
+            "resume_channel_opening" => Some(Self::ResumeChannelOpening),
+            "refund_request" => Some(Self::RefundRequest),
+            "return_to_settled" => Some(Self::ReturnToSettled),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AdminActionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}

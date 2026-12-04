@@ -145,6 +145,12 @@ CREATE INDEX idx_channel_open_attempt_state_created_at
 CREATE TRIGGER trg_channel_open_attempt_before_insert
 BEFORE INSERT ON channel_open_attempt
 BEGIN
+    SELECT RAISE(ABORT, 'channel_open_attempt refused while channel opening is paused')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM runtime_setting
+        WHERE id = 1 AND channel_opening_paused = 0
+    );
+
     SELECT RAISE(ABORT, 'channel_open_attempt must start in reserved state')
     WHERE NEW.state != 'reserved';
 
@@ -165,6 +171,13 @@ BEGIN
         SELECT 1 FROM request_htlc
         WHERE request_id = NEW.request_id AND resolution = 'pending'
     );
+
+    SELECT RAISE(ABORT, 'channel_open_attempt requires settled payment parts covering invoice_amount_msat')
+    WHERE COALESCE(
+        (SELECT SUM(amount_msat) FROM request_htlc
+         WHERE request_id = NEW.request_id AND resolution = 'settled'),
+        0
+    ) < (SELECT invoice_amount_msat FROM channel_request WHERE id = NEW.request_id);
 END;
 
 CREATE TRIGGER trg_channel_request_state_transition
@@ -195,6 +208,32 @@ BEGIN
             AND state = 'opened'
             AND channel_point = NEW.channel_point
       );
+
+    SELECT RAISE(ABORT, 'channel_request cannot be refunded while a payment part is pending')
+    WHERE NEW.state = 'refunded'
+      AND EXISTS (
+          SELECT 1 FROM request_htlc
+          WHERE request_id = OLD.id
+            AND resolution = 'pending'
+      );
+
+    SELECT RAISE(ABORT, 'channel_request cannot return to settled while a payment part is pending')
+    WHERE OLD.state = 'review'
+      AND NEW.state = 'settled'
+      AND EXISTS (
+          SELECT 1 FROM request_htlc
+          WHERE request_id = OLD.id
+            AND resolution = 'pending'
+      );
+
+    SELECT RAISE(ABORT, 'channel_request cannot return to settled unless settled payment parts cover invoice_amount_msat')
+    WHERE OLD.state = 'review'
+      AND NEW.state = 'settled'
+      AND COALESCE(
+          (SELECT SUM(amount_msat) FROM request_htlc
+           WHERE request_id = OLD.id AND resolution = 'settled'),
+          0
+      ) < OLD.invoice_amount_msat;
 END;
 
 -- The terms of a request are fixed at registration.
@@ -332,3 +371,59 @@ CREATE TABLE admin_session (
 ) STRICT;
 
 CREATE INDEX idx_admin_session_pubkey ON admin_session(pubkey);
+
+-- Singleton row holding operator-toggled runtime settings that persist across restarts.
+CREATE TABLE runtime_setting (
+    id INTEGER PRIMARY KEY
+        CHECK (id = 1),
+    channel_opening_paused INTEGER NOT NULL
+        CHECK (channel_opening_paused IN (0, 1)),
+    updated_at INTEGER NOT NULL
+) STRICT;
+
+INSERT INTO runtime_setting (id, channel_opening_paused, updated_at)
+VALUES (1, 0, 0);
+
+CREATE TRIGGER trg_runtime_setting_no_delete
+BEFORE DELETE ON runtime_setting
+BEGIN
+    SELECT RAISE(ABORT, 'runtime_setting row cannot be deleted');
+END;
+
+-- Append-only audit log of money-affecting admin actions.
+-- Admin pubkey and name are copied at the time (no FK to admin) so the record stays
+-- intact if the admin is later removed.
+CREATE TABLE admin_action (
+    id INTEGER PRIMARY KEY,
+    admin_pubkey TEXT NOT NULL
+        CHECK (length(admin_pubkey) = 66 AND admin_pubkey = lower(admin_pubkey) AND admin_pubkey NOT GLOB '*[^0-9a-f]*'),
+    admin_name TEXT NOT NULL
+        CHECK (length(trim(admin_name)) > 0),
+    action TEXT NOT NULL
+        CHECK (action IN ('pause_channel_opening', 'resume_channel_opening', 'refund_request', 'return_to_settled')),
+    request_id INTEGER NULL
+        REFERENCES channel_request(id),
+    note TEXT NULL
+        CHECK (note IS NULL OR length(trim(note)) > 0),
+    created_at INTEGER NOT NULL,
+
+    CHECK (
+        (action IN ('pause_channel_opening', 'resume_channel_opening') AND request_id IS NULL)
+        OR (action IN ('refund_request', 'return_to_settled') AND request_id IS NOT NULL AND note IS NOT NULL)
+    )
+) STRICT;
+
+CREATE INDEX idx_admin_action_created_at ON admin_action(created_at DESC, id DESC);
+CREATE INDEX idx_admin_action_request_id ON admin_action(request_id, id DESC);
+
+CREATE TRIGGER trg_admin_action_no_update
+BEFORE UPDATE ON admin_action
+BEGIN
+    SELECT RAISE(ABORT, 'admin_action rows cannot be updated');
+END;
+
+CREATE TRIGGER trg_admin_action_no_delete
+BEFORE DELETE ON admin_action
+BEGIN
+    SELECT RAISE(ABORT, 'admin_action rows cannot be deleted');
+END;

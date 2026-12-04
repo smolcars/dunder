@@ -22,6 +22,7 @@ pub mod time;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use tokio::net::TcpListener;
@@ -94,6 +95,49 @@ impl From<LndError> for AppError {
     }
 }
 
+/// Combined config + runtime switch controlling whether Dunder accepts new requests,
+/// settles held payments, and opens new channels.
+///
+/// Channel opening is on only when both `config_enabled` (`channel.openingEnabled`) is
+/// `true` and the runtime `paused` flag (`runtime_setting.channel_opening_paused`) is
+/// `false`. The runtime flag is loaded from SQLite at startup and updated in memory only
+/// after the database transaction that changes it has committed.
+#[derive(Debug, Clone)]
+pub struct ChannelOpeningSwitch {
+    config_enabled: bool,
+    paused: Arc<AtomicBool>,
+}
+
+impl ChannelOpeningSwitch {
+    pub fn new(config_enabled: bool, paused: bool) -> Self {
+        Self {
+            config_enabled,
+            paused: Arc::new(AtomicBool::new(paused)),
+        }
+    }
+
+    /// Config file value (`channel.openingEnabled`).
+    pub const fn config_enabled(&self) -> bool {
+        self.config_enabled
+    }
+
+    /// Runtime pause flag persisted in `runtime_setting.channel_opening_paused`.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// Effective switch: true only when config enables opening and runtime is not paused.
+    pub fn is_enabled(&self) -> bool {
+        self.config_enabled && !self.is_paused()
+    }
+
+    /// Updates the in-memory paused flag. Callers must only call this after the
+    /// corresponding database transaction has committed.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+}
+
 /// Entry point for running Dunder in-process (used by both the binary and e2e tests).
 pub struct App;
 
@@ -147,6 +191,9 @@ impl App {
 
         log::info!("opening database at {}", config.database_path);
         let db = Db::open(&config.database_path).await?;
+        let opening_paused = db.is_channel_opening_paused().await?;
+        let opening_switch =
+            ChannelOpeningSwitch::new(config.channel.opening_enabled, opening_paused);
 
         log::info!("connecting to lnd at {}", config.lnd.grpc_address);
         let lnd = Lnd::connect(&config.lnd).await?;
@@ -171,10 +218,12 @@ impl App {
 
         lnd::verify_channel_features(&node_info, &config.channel)?;
         log::info!(
-            "verified lnd channel features (zero_conf={} taproot={} opening_enabled={})",
+            "verified lnd channel features (zero_conf={} taproot={} opening_enabled={} config_opening_enabled={} runtime_paused={})",
             config.channel.zero_conf,
             config.channel.taproot,
-            config.channel.opening_enabled
+            opening_switch.is_enabled(),
+            opening_switch.config_enabled(),
+            opening_switch.is_paused(),
         );
 
         let listener = TcpListener::bind(&config.listen_addr)
@@ -200,12 +249,14 @@ impl App {
         let channel_config = config.clone();
         let channel_db = db.clone();
         let channel_lnd = lnd.clone();
+        let channel_opening_switch = opening_switch.clone();
         let channel_wake_for_channel_worker = Arc::clone(&channel_worker_wake);
         let channel_task = tokio::spawn(async move {
             channels::run_worker(
                 channel_config,
                 channel_db,
                 channel_lnd,
+                channel_opening_switch,
                 channel_timings,
                 channel_wake_for_channel_worker,
                 channel_shutdown_rx,
@@ -216,6 +267,7 @@ impl App {
         let payment_config = config.clone();
         let payment_db = db.clone();
         let payment_lnd = lnd.clone();
+        let payment_opening_switch = opening_switch.clone();
         let payment_wake_for_payment_worker = Arc::clone(&payment_worker_wake);
         let channel_wake_for_payment_worker = Arc::clone(&channel_worker_wake);
         let payment_task = tokio::spawn(async move {
@@ -223,6 +275,7 @@ impl App {
                 payment_config,
                 payment_db,
                 payment_lnd,
+                payment_opening_switch,
                 payment_timings,
                 payment_wake_for_payment_worker,
                 channel_wake_for_payment_worker,
@@ -257,6 +310,7 @@ impl App {
                     node_info: server_node_info,
                     db: server_db,
                     lnd: server_lnd,
+                    opening_switch,
                     channel_timings,
                     channel_wake: channel_worker_wake,
                     payment_wake: payment_worker_wake,
@@ -338,5 +392,36 @@ impl AppHandle {
         // after this returns.
         self.db.close().await;
         stopped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChannelOpeningSwitch;
+
+    #[test]
+    fn channel_opening_switch_requires_both_config_and_unpaused() {
+        let sw = ChannelOpeningSwitch::new(true, false);
+        assert!(sw.config_enabled());
+        assert!(!sw.is_paused());
+        assert!(sw.is_enabled());
+
+        sw.set_paused(true);
+        assert!(sw.is_paused());
+        assert!(!sw.is_enabled());
+
+        sw.set_paused(false);
+        assert!(!sw.is_paused());
+        assert!(sw.is_enabled());
+
+        // When config disables opening, unpausing cannot turn it on.
+        let disabled = ChannelOpeningSwitch::new(false, true);
+        assert!(!disabled.config_enabled());
+        assert!(disabled.is_paused());
+        assert!(!disabled.is_enabled());
+
+        disabled.set_paused(false);
+        assert!(!disabled.is_paused());
+        assert!(!disabled.is_enabled());
     }
 }

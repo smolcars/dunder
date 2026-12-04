@@ -14,16 +14,21 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::preimage::Preimage;
 
 pub use admin::{
-    Admin, AdminChannelRequest, AdminOpenAttemptsPage, AdminOverview, AdminRequestDetail,
-    AdminRequestHtlc, AdminRequestsPage, AdminSession, AdminWriteOutcome, InsertAdminOutcome,
-    OpenAttemptCursor, RemoveAdminOutcome, SESSION_ABSOLUTE_TIMEOUT_SECS,
-    SESSION_IDLE_TIMEOUT_SECS, SESSION_TOUCH_INTERVAL_SECS, authenticate_admin_session,
-    create_admin_session, delete_admin_session, get_admin_overview, get_admin_request_detail,
-    insert_admin, insert_admin_in_tx, is_admin, list_admin_open_attempts, list_admin_requests,
-    list_admins, remove_admin, remove_admin_in_tx, with_authenticated_admin_tx,
+    Admin, AdminAction, AdminActionsPage, AdminChannelRequest, AdminOpenAttemptsPage,
+    AdminOverview, AdminRequestDetail, AdminRequestHtlc, AdminRequestsPage, AdminSession,
+    AdminWriteOutcome, InsertAdminOutcome, OpenAttemptCursor, RefundRequestOutcome,
+    RemoveAdminOutcome, ReturnToSettledOutcome, SESSION_ABSOLUTE_TIMEOUT_SECS,
+    SESSION_IDLE_TIMEOUT_SECS, SESSION_TOUCH_INTERVAL_SECS, SetChannelOpeningOutcome,
+    authenticate_admin_session, create_admin_session, delete_admin_session, get_admin_overview,
+    get_admin_request_detail, insert_admin, insert_admin_in_tx, is_admin,
+    is_channel_opening_paused, list_admin_actions, list_admin_open_attempts, list_admin_requests,
+    list_admins, refund_request_in_tx, remove_admin, remove_admin_in_tx,
+    return_request_to_settled_in_tx, set_channel_opening_paused_in_tx, with_authenticated_admin_tx,
 };
 pub use migrations::LATEST_SCHEMA_VERSION;
-pub use state::{FailureKind, HtlcResolution, OpenAttemptState, RequestKind, RequestState};
+pub use state::{
+    AdminActionKind, FailureKind, HtlcResolution, OpenAttemptState, RequestKind, RequestState,
+};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -604,15 +609,62 @@ impl Db {
             .await
     }
 
-    /// Loads one request by id with its HTLC parts and open attempts (without preimage).
+    /// Loads one request by id with its HTLC parts, open attempts, and admin actions
+    /// (without preimage).
     pub async fn get_admin_request_detail(
         &self,
         request_id: i64,
         max_htlcs: usize,
         max_attempts: usize,
+        max_actions: usize,
     ) -> Result<Option<AdminRequestDetail>, DbError> {
-        self.call(move |conn| get_admin_request_detail(conn, request_id, max_htlcs, max_attempts))
+        self.call(move |conn| {
+            get_admin_request_detail(conn, request_id, max_htlcs, max_attempts, max_actions)
+        })
+        .await
+    }
+
+    /// Lists recorded admin actions newest first for the admin API.
+    pub async fn list_admin_actions(
+        &self,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<AdminActionsPage, DbError> {
+        self.call(move |conn| list_admin_actions(conn, before_id, limit))
             .await
+    }
+
+    /// Reads the persisted runtime channel-opening pause flag (`runtime_setting`).
+    pub async fn is_channel_opening_paused(&self) -> Result<bool, DbError> {
+        self.call(|conn| is_channel_opening_paused(conn)).await
+    }
+
+    /// Sets `runtime_setting.channel_opening_paused` inside [`with_authenticated_admin_tx`]
+    /// and updates `opening_switch` in memory only after the transaction commits (while still
+    /// holding the connection mutex so concurrent toggles cannot reorder the in-memory flag
+    /// relative to SQLite commits).
+    pub async fn set_channel_opening_paused(
+        &self,
+        token_hash: String,
+        paused: bool,
+        note: Option<String>,
+        opening_switch: crate::ChannelOpeningSwitch,
+    ) -> Result<AdminWriteOutcome<SetChannelOpeningOutcome>, DbError> {
+        self.call(move |conn| {
+            let outcome = with_authenticated_admin_tx(
+                conn,
+                &token_hash,
+                &crate::time::unix_now_secs,
+                |tx, session, now| {
+                    set_channel_opening_paused_in_tx(tx, session, paused, note.as_deref(), now)
+                },
+            )?;
+            if let AdminWriteOutcome::Done(ref done) = outcome {
+                opening_switch.set_paused(done.paused);
+            }
+            Ok(outcome)
+        })
+        .await
     }
 
     /// Lists channel open attempts newest first for the admin API.
@@ -1546,7 +1598,10 @@ pub fn transition_request_state(
         });
     }
 
-    if to == RequestState::Settled && details.amount_paid_msat.is_none() {
+    if from == RequestState::Settling
+        && to == RequestState::Settled
+        && details.amount_paid_msat.is_none()
+    {
         return Err(DbError::MissingTransitionField {
             to,
             field: "amount_paid_msat",
@@ -3518,26 +3573,29 @@ mod tests {
             assert_eq!(read_state(conn, two_part_id), RequestState::Review);
             assert_eq!(active_ids(conn)?, vec![reg_id, settling_id, two_part_id]);
 
-            // An admin returns it to `settled`. The last part then settles in the channel:
-            // it is recorded, and the part that failed earlier does not send the request
-            // back to `review`.
-            assert!(transition_request_state(
-                conn,
-                two_part_id,
-                RequestState::Review,
-                RequestState::Settled,
-                &TransitionDetails {
-                    amount_paid_msat: Some(100_000_000),
-                    now: 1_700_000_130,
-                    ..Default::default()
-                },
-            )?);
+            // While part 1 is still pending, the database refuses returning to `settled`.
+            assert!(
+                transition_request_state(
+                    conn,
+                    two_part_id,
+                    RequestState::Review,
+                    RequestState::Settled,
+                    &TransitionDetails {
+                        now: 1_700_000_125,
+                        ..Default::default()
+                    },
+                )
+                .is_err()
+            );
+
+            // Once part 1 settles in the channel, no part is pending so `two_part_id` leaves
+            // the active set; it stays in `review` because only 50M of the 100M invoice arrived.
             assert_eq!(
                 apply_htlc_resolutions(
                     conn,
                     two_part_id,
                     &[resolved(10, 1, HtlcResolution::Settled, true)],
-                    1_700_000_140,
+                    1_700_000_130,
                 )?,
                 ApplyResolutionsOutcome {
                     updated_parts: 1,
@@ -3545,7 +3603,50 @@ mod tests {
                     no_part_pending: true,
                 }
             );
-            assert_eq!(read_state(conn, two_part_id), RequestState::Settled);
+            assert_eq!(read_state(conn, two_part_id), RequestState::Review);
+            assert_eq!(active_ids(conn)?, vec![reg_id, settling_id]);
+
+            // Because only 50M settled (< 100M invoice), returning to `settled` is still refused.
+            assert!(
+                transition_request_state(
+                    conn,
+                    two_part_id,
+                    RequestState::Review,
+                    RequestState::Settled,
+                    &TransitionDetails {
+                        now: 1_700_000_135,
+                        ..Default::default()
+                    },
+                )
+                .is_err()
+            );
+
+            // `onchain_id` has its full invoice settled on-chain, so an admin can return it
+            // to `settled`. Re-applying its old on-chain part does not send it back to `review`.
+            assert!(transition_request_state(
+                conn,
+                onchain_id,
+                RequestState::Review,
+                RequestState::Settled,
+                &TransitionDetails {
+                    now: 1_700_000_140,
+                    ..Default::default()
+                },
+            )?);
+            assert_eq!(
+                apply_htlc_resolutions(
+                    conn,
+                    onchain_id,
+                    &[resolved(12, 1, HtlcResolution::Settled, false)],
+                    1_700_000_145,
+                )?,
+                ApplyResolutionsOutcome {
+                    updated_parts: 0,
+                    moved_to_review: false,
+                    no_part_pending: true,
+                }
+            );
+            assert_eq!(read_state(conn, onchain_id), RequestState::Settled);
             assert_eq!(active_ids(conn)?, vec![reg_id, settling_id]);
 
             Ok(())

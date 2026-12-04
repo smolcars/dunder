@@ -106,7 +106,8 @@ An attempt can only be created for a `settled` request. A request has at most on
 The rules above are checked in Rust and again by the database, so a bug in one place cannot write a wrong record:
 
 - The allowed moves for requests and for open attempts.
-- An attempt can only be created for a `settled` request that has at least one recorded payment part (`request_htlc`) and no `pending` part, starts as `reserved`, and cannot be modified once `opened` or `cancelled`.
+- A request cannot move to `refunded` while any payment part is `pending`, and cannot move from `review` to `settled` while any part is `pending` or unless the parts recorded as `settled` sum to at least `invoice_amount_msat`.
+- An attempt can only be created while the runtime pause switch (`runtime_setting.channel_opening_paused`) is `0`, for a `settled` request that has at least one recorded payment part (`request_htlc`), no `pending` part, and `settled` parts summing to at least `invoice_amount_msat`. It starts as `reserved`, and cannot be modified once `opened` or `cancelled`.
 - One attempt per request that is not `cancelled`, and one active attempt per wallet.
 - A wallet has at most one request in `settling`, `settled` or `review`.
 - Every request has a positive invoice amount (`invoice_amount_msat > 0`), and the fee/push split is exact: `push_sat = 0` and `fee_msat = invoice_amount_msat` for `purchase`; `push_sat > 0` and `fee_msat = invoice_amount_msat - push_sat * 1000` for `receive`.
@@ -114,7 +115,7 @@ The rules above are checked in Rust and again by the database, so a bug in one p
 - The created invoice, its lnd add index (stored together with the invoice and strictly positive), the paid amount, the channel point, and an attempt's failure kind (it sets the release delay) cannot change once recorded. The invoice cannot be blank, and a channel point is stored only on an `opened` row.
 - A payment part (`request_htlc`) can only be recorded for a `settled` request, starts in `pending`, keeps its request, channel, HTLC index, amount and expiry, and its resolution only moves from `pending` to `settled` or `failed`. Whether lnd resolved it in the channel or on-chain is stored with the resolution.
 - A request becomes `opened` only if it has an `opened` attempt with the same channel point.
-- Request, payment-part and open-attempt rows cannot be deleted.
+- Request, payment-part, open-attempt, `admin_action`, and `runtime_setting` rows cannot be deleted, and `admin_action` rows cannot be updated.
 
 At startup Dunder compares the database's tables, indexes and triggers with what its migrations create and refuses to run on any difference. Until the first release the initial migration is edited in place, so a database from an earlier development build has to be replaced.
 
@@ -124,7 +125,7 @@ The paid amount stored on a request is the sum of the settled parts stored with 
 
 All must pass, or the invoice is cancelled and the payer refunded:
 
-- Channel opening (`channel.openingEnabled`) and the product (A or B) are switched on.
+- Channel opening (both `channel.openingEnabled` in config and the persisted runtime pause switch) and the product (A or B) are switched on.
 - The wallet is connected to Dunder's node.
 - The current on-chain fee estimate, at the rate a channel open would use (one sat/vB above what lnd reports, see guard 5 under "Channel opening"), is within the configured ceilings.
 - The on-chain balance of lnd's `default` account, minus lnd's anchor reserve and minus what is already committed to other unopened requests (`settling`, `settled`, or `review`, each budgeting its channel size, the configured on-chain fee ceiling, and lnd's 10,000 sat per-channel anchor reserve), covers this channel, its estimated fee, and another 10,000 sat anchor reserve.
@@ -141,7 +142,7 @@ One background worker owns all channel opens. It is the only code in Dunder that
 
 On startup the worker runs a reconcile pass before attempting any new open. On each pass it:
 
-1. **Reconciles every active attempt** (`reserved`, `sent`, `unknown`), even when `channel.openingEnabled` is `false`.
+1. **Reconciles every active attempt** (`reserved`, `sent`, `unknown`), even when channel opening is disabled in config or paused at run time.
 2. **Opens channels for openable requests**, oldest first, at most one active attempt per wallet and at most 4 `OpenChannelSync` calls in flight at once (each in its own spawned task so a slow peer does not stall other wallets). When there are no active attempts and no openable requests, the worker makes no lnd calls.
 
 A request is openable only when it is in `settled`, has at least one stored `request_htlc` row, has no `pending` part, and has no attempt in `reserved`, `sent`, `unknown`, or `opened`. Both the worker query and a database insert trigger enforce this.
@@ -150,7 +151,7 @@ A request is openable only when it is in `settled`, has at least one stored `req
 
 All guards must pass in order; a failed guard creates no attempt and is retried on a later pass (logged once per request per reason while it lasts). A request held back by one of the guards that ask lnd about it alone (4 to 6) is not asked about again for 10 seconds. If an lnd call fails, the rest of the pass makes no further lnd calls:
 
-1. **`channel.openingEnabled` is true.** When `false`, new registrations are also refused and held payments are cancelled (including a payment whose decision to settle was stored but not yet carried out); already-settled requests wait, while reconciliation of existing attempts still runs.
+1. **Channel opening is switched on (`channel.openingEnabled` is `true` and the runtime pause switch is not paused).** The runtime pause flag is persisted in `runtime_setting` (so a pause survives a restart), loaded before the workers and HTTP server start, and combined with `channel.openingEnabled` in one shared type (`ChannelOpeningSwitch`) so the API can never turn opening on when the config says off. When either switch disables opening, new registrations and purchases are refused, held payments are cancelled (including a payment whose decision to settle was stored but not yet carried out), and already-settled requests wait while reconciliation of existing attempts still runs. The `channel_open_attempt` insert trigger also refuses new reservations while `channel_opening_paused = 1`, so a pause is final from the moment its transaction commits.
 2. **Wallet is connected as a peer, and has no active attempt.** `ListPeers` is read at most once per pass and only when a request needs it. There is no peer-event subscription: the worker's 1-second poll timer notices when a wallet reconnects, and the backoff rate-limits retries.
 3. **No per-wallet backoff in force.** Backoff is computed solely from stored attempts: count the wallet's sent-then-cancelled attempts (`state = 'cancelled'` and `failure_kind IS NOT NULL`) with `updated_at` within the last 24 hours. With `n >= 1`, no new attempt is allowed before `latest updated_at + min(5 min * 2^(n - 1), 6 h)`.
 4. **No pending-open channel with this peer, and no channel left by an earlier attempt of this request.** The peer's channels are read from lnd (this read is also the new attempt's baseline). If any of them carries the memo of an earlier attempt of the same request, that attempt was released wrongly and the request is not opened again: it is logged for a human.
@@ -286,9 +287,22 @@ The first admin can only be created from the command line on the host running Du
 
 Via the HTTP API (`POST /admin/api/admins`, `DELETE /admin/api/admins/<pubkey>`), every change is logged at `info` level with the acting admin's key, and removing the last remaining admin is refused (`409 LAST_ADMIN`).
 
-### What the admin API cannot do yet (M6a)
+### Admin actions and what is left for M6c
 
-In M6a the admin API is strictly authentication, admin management, and read-only inspection (session info, dashboard overview, paged requests with HTLC parts and open attempts, paged open attempts with baselines and error details, and lnd `PendingChannels`). No endpoint in M6a mutates a `channel_request`, a `channel_open_attempt`, `channel.openingEnabled`, or anything in lnd, and no endpoint ever returns a payment preimage. Operator actions (resolving `unknown` open attempts or stuck `settling`/`settled` requests, recording refunds, returning `review` requests to `settled`, and toggling channel opening) belong to M6b.
+Every money-affecting admin action runs inside `with_authenticated_admin_tx` (re-verifying the acting session inside the same `BEGIN IMMEDIATE` transaction) and inserts an append-only row into `admin_action` (copying the acting admin's public key and name as text with no foreign key, so removing an admin later preserves the audit trail). If a check fails, nothing is written and no action row is recorded.
+
+What the admin API supports now (M6a + M6b):
+
+- **Authentication, admin management, and inspection (M6a):** LNURL-auth login, session inspection, dashboard overview (including config, runtime-paused, and combined channel-opening state), paged requests with HTLC parts, open attempts, and admin actions, paged open attempts, paged `admin_action` audit log, lnd `PendingChannels`, and `GET`/`POST`/`DELETE /admin/api/admins`. No endpoint ever returns a payment preimage.
+- **Runtime pause switch (`POST /admin/api/channel-opening`):** pauses or resumes channel opening in `runtime_setting`, updating the in-memory `ChannelOpeningSwitch` only after SQLite commits, and waking the channel and payment workers on resume. Setting the value it already has is a no-op and writes no action row.
+- **Recording a manual refund (`POST /admin/api/requests/<id>/refund`):** Dunder does not send money; the admin records the refund first (moving the request to `refunded`) and returns funds by hand second, so a late channel open cannot follow a refund (rule 8). Allowed only for a `review` request (either product) or a `settled` `purchase` (a `settled` `receive` is the wallet's own money and is paid via the channel), with no `pending` payment part (until every part is final, nobody knows what arrived) and no `reserved`, `sent`, `unknown`, or `opened` open attempt (the attempt-insert trigger and request-transition trigger mutually exclude a refund and an open attempt in both orders).
+- **Returning a `review` request to `settled` (`POST /admin/api/requests/<id>/return-to-settled`):** allowed only for a `review` request with no `pending` part, no active or opened attempt, and `SUM(amount_msat) WHERE resolution = 'settled' >= invoice_amount_msat` in integer arithmetic (parts claimed on-chain count as `settled` with `offchain = 0`; a shortfall from a failed part cannot return to `settled` and must be refunded). Wakes the channel worker on success; `apply_htlc_resolutions` only sends a request to `review` when a part transitions from `pending` in that call, so old parts never send a returned request back to `review`.
+
+What is left for M6c:
+
+- Safe cancel for stuck `unknown` open attempts and resolving `unknown` attempts by hand.
+- Adopting a channel carrying the memo of an earlier cancelled attempt of a `settled` request.
+- Resolving a `settling` request whose invoice lnd no longer has or whose invoice grew too large to read.
 
 ## Consequences for the wallet
 

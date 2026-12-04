@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::ChannelOpeningSwitch;
 use crate::config::Config;
 use crate::db::{
     ChannelRequest, Db, DbError, HtlcResolution, HtlcResolutionUpdate, NewRequestHtlc,
@@ -674,6 +675,7 @@ async fn run_pass(
     config: &Config,
     db: &Db,
     lnd: &Lnd,
+    opening_switch: &ChannelOpeningSwitch,
     channel_wake: &Notify,
     payment_wake: &Arc<Notify>,
     streams: &mut InvoiceStreams,
@@ -739,7 +741,17 @@ async fn run_pass(
         }
 
         let prefetched = pending_invoices.get(&row.payment_hash);
-        match advance(config, db, lnd, channel_wake, row.id, prefetched).await {
+        match advance(
+            config,
+            db,
+            lnd,
+            opening_switch,
+            channel_wake,
+            row.id,
+            prefetched,
+        )
+        .await
+        {
             Ok(outcome) => {
                 if outcome.step_taken {
                     summary.step_taken = true;
@@ -784,10 +796,12 @@ async fn run_pass(
 /// step is built to recover from: a database write already submitted still completes before
 /// [`Db::close`] returns, and an lnd call that may or may not have gone through is found out
 /// about on the next start.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_worker(
     config: Config,
     db: Db,
     lnd: Lnd,
+    opening_switch: ChannelOpeningSwitch,
     timings: PaymentWorkerTimings,
     payment_wake: Arc<Notify>,
     channel_wake: Arc<Notify>,
@@ -805,6 +819,7 @@ pub async fn run_worker(
                 &config,
                 &db,
                 &lnd,
+                &opening_switch,
                 &channel_wake,
                 &payment_wake,
                 &mut streams,
@@ -849,6 +864,7 @@ async fn advance(
     config: &Config,
     db: &Db,
     lnd: &Lnd,
+    opening_switch: &ChannelOpeningSwitch,
     channel_wake: &Notify,
     request_id: i64,
     prefetched: Option<&LndInvoice>,
@@ -893,12 +909,12 @@ async fn advance(
                     let expiry_heights: Vec<u32> =
                         accepted_htlcs.iter().map(|h| h.expiry_height).collect();
                     let outcome = if row.state == RequestState::Settling {
-                        if config.channel.opening_enabled {
+                        if opening_switch.is_enabled() {
                             // Every other check was passed when the decision was stored.
                             Some(eligibility::check_htlc_expiry(config, lnd, &expiry_heights).await)
                         } else {
-                            // Opening was switched off after the decision to settle was
-                            // stored and before lnd settled. Taking the money now would
+                            // Opening was switched off or paused after the decision to settle
+                            // was stored and before lnd settled. Taking the money now would
                             // leave the wallet waiting for a channel nobody will open.
                             Some(HeldCheckOutcome::Failed(HeldCheckFailure::ProductDisabled(
                                 row.kind,
@@ -915,6 +931,7 @@ async fn advance(
                         Some(
                             eligibility::check_held_payment_eligibility(
                                 config,
+                                opening_switch,
                                 db,
                                 lnd,
                                 &row,

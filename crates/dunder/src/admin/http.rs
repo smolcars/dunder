@@ -11,12 +11,14 @@ use crate::admin::auth::{
     CompleteLoginOutcome, CrossSiteError, FetchSiteDecision, LOGIN_NONCE_LEN, MAX_LOGIN_APPROVALS,
     RecordApprovalOutcome, build_clear_session_cookie_header, build_session_cookie_header,
     check_authenticated_fetch_site, check_same_origin, extract_session_cookie, hash_session_token,
-    is_https_via_trusted_proxy, validate_admin_name,
+    is_https_via_trusted_proxy, validate_action_note, validate_admin_name,
+    validate_optional_action_note,
 };
 use crate::db::{
-    Admin, AdminChannelRequest, AdminOverview, AdminRequestHtlc, AdminSession, AdminWriteOutcome,
-    ChannelOpenAttempt, InsertAdminOutcome, OpenAttemptCursor, OpenAttemptState,
-    RemoveAdminOutcome, RequestState, insert_admin_in_tx, remove_admin_in_tx,
+    Admin, AdminAction, AdminChannelRequest, AdminOverview, AdminRequestHtlc, AdminSession,
+    AdminWriteOutcome, ChannelOpenAttempt, InsertAdminOutcome, OpenAttemptCursor, OpenAttemptState,
+    RefundRequestOutcome, RemoveAdminOutcome, RequestState, ReturnToSettledOutcome,
+    insert_admin_in_tx, refund_request_in_tx, remove_admin_in_tx, return_request_to_settled_in_tx,
 };
 use crate::http::{
     HttpState, error_response, internal_error_response, json_response, read_request_body,
@@ -42,11 +44,14 @@ const PATH_OPEN_ATTEMPTS_PREFIX: &str = "/admin/api/open-attempts/";
 const PATH_PENDING_CHANNELS: &str = "/admin/api/pending-channels";
 const PATH_ADMINS: &str = "/admin/api/admins";
 const PATH_ADMINS_PREFIX: &str = "/admin/api/admins/";
+const PATH_ACTIONS: &str = "/admin/api/actions";
+const PATH_CHANNEL_OPENING: &str = "/admin/api/channel-opening";
 
 pub const DEFAULT_PAGE_LIMIT: usize = 50;
 pub const MAX_PAGE_LIMIT: usize = 100;
 const MAX_REQUEST_DETAIL_HTLCS: usize = 500;
 const MAX_REQUEST_DETAIL_ATTEMPTS: usize = 100;
+const MAX_REQUEST_DETAIL_ACTIONS: usize = 100;
 const MAX_ADMINS_LIST: usize = 1_000;
 
 /// Short deadline for the admin `PendingChannels` RPC so a slow lnd degrades cleanly to
@@ -84,9 +89,13 @@ enum SessionRoute<'a> {
     Overview,
     RequestsList,
     RequestDetail(&'a str),
+    RequestRefund(&'a str),
+    RequestReturnToSettled(&'a str),
     OpenAttemptsList,
     OpenAttemptDetail(&'a str),
     PendingChannels,
+    ActionsList,
+    ChannelOpening,
     Admins,
     AdminDelete(&'a str),
 }
@@ -109,11 +118,25 @@ impl<'a> AdminRoute<'a> {
             PATH_REQUESTS => Self::Session(SessionRoute::RequestsList),
             PATH_OPEN_ATTEMPTS => Self::Session(SessionRoute::OpenAttemptsList),
             PATH_PENDING_CHANNELS => Self::Session(SessionRoute::PendingChannels),
+            PATH_ACTIONS => Self::Session(SessionRoute::ActionsList),
+            PATH_CHANNEL_OPENING => Self::Session(SessionRoute::ChannelOpening),
             PATH_ADMINS => Self::Session(SessionRoute::Admins),
             _ => {
                 let one_segment =
                     |rest: &'a str| !rest.is_empty() && !rest.contains('/') && !rest.contains('%');
                 if let Some(rest) = raw_path.strip_prefix(PATH_REQUESTS_PREFIX) {
+                    if let Some((id, sub)) = rest.split_once('/') {
+                        if !one_segment(id) {
+                            return None;
+                        }
+                        return match sub {
+                            "refund" => Some(Self::Session(SessionRoute::RequestRefund(id))),
+                            "return-to-settled" => {
+                                Some(Self::Session(SessionRoute::RequestReturnToSettled(id)))
+                            }
+                            _ => None,
+                        };
+                    }
                     return one_segment(rest)
                         .then_some(Self::Session(SessionRoute::RequestDetail(rest)));
                 }
@@ -141,6 +164,11 @@ impl<'a> AdminRoute<'a> {
         match self {
             Self::Public(
                 PublicRoute::LoginStart | PublicRoute::LoginComplete | PublicRoute::Logout,
+            )
+            | Self::Session(
+                SessionRoute::ChannelOpening
+                | SessionRoute::RequestRefund(_)
+                | SessionRoute::RequestReturnToSettled(_),
             ) => "POST",
             Self::Public(PublicRoute::LoginCallback)
             | Self::Session(
@@ -150,7 +178,8 @@ impl<'a> AdminRoute<'a> {
                 | SessionRoute::RequestDetail(_)
                 | SessionRoute::OpenAttemptsList
                 | SessionRoute::OpenAttemptDetail(_)
-                | SessionRoute::PendingChannels,
+                | SessionRoute::PendingChannels
+                | SessionRoute::ActionsList,
             ) => "GET",
             Self::Session(SessionRoute::Admins) => "GET, POST",
             Self::Session(SessionRoute::AdminDelete(_)) => "DELETE",
@@ -286,7 +315,7 @@ async fn dispatch_authenticated(
 ) -> Response<Full<Bytes>> {
     let takes_query = matches!(
         route,
-        SessionRoute::RequestsList | SessionRoute::OpenAttemptsList
+        SessionRoute::RequestsList | SessionRoute::OpenAttemptsList | SessionRoute::ActionsList
     );
     if !takes_query && let Err(resp) = reject_unexpected_query(req.uri().query()) {
         return resp;
@@ -297,9 +326,31 @@ async fn dispatch_authenticated(
         SessionRoute::Overview => handle_overview(state).await,
         SessionRoute::RequestsList => handle_list_requests(state, req.uri().query()).await,
         SessionRoute::RequestDetail(id_str) => handle_request_detail(state, id_str).await,
+        SessionRoute::RequestRefund(id_str) => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_refund_request(state, &auth, id_str, &body).await
+        }
+        SessionRoute::RequestReturnToSettled(id_str) => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_return_to_settled(state, &auth, id_str, &body).await
+        }
         SessionRoute::OpenAttemptsList => handle_list_open_attempts(state, req.uri().query()).await,
         SessionRoute::OpenAttemptDetail(id_str) => handle_open_attempt_detail(state, id_str).await,
         SessionRoute::PendingChannels => handle_pending_channels(state).await,
+        SessionRoute::ActionsList => handle_list_actions(state, req.uri().query()).await,
+        SessionRoute::ChannelOpening => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_set_channel_opening(state, &auth, &body).await
+        }
         SessionRoute::Admins if *req.method() == Method::GET => handle_list_admins(state).await,
         SessionRoute::Admins => {
             let body = match read_request_body(req).await {
@@ -863,6 +914,8 @@ struct OwedOverviewDto {
 struct OverviewResponse {
     status: &'static str,
     channel_opening_enabled: bool,
+    channel_opening_config_enabled: bool,
+    channel_opening_paused: bool,
     requests_by_state: RequestsByStateDto,
     owed: OwedOverviewDto,
     review_count: u64,
@@ -883,11 +936,19 @@ async fn handle_overview(state: &HttpState) -> Response<Full<Bytes>> {
         Err(()) => return internal_error_response(),
     };
 
+    // Read the switch fields directly outside the 5-second counts cache so toggling
+    // channel opening is visible immediately.
+    let config_enabled = state.opening_switch.config_enabled();
+    let paused = state.opening_switch.is_paused();
+    let effective_enabled = config_enabled && !paused;
+
     json_response(
         StatusCode::OK,
         &OverviewResponse {
             status: "OK",
-            channel_opening_enabled: state.config.channel.opening_enabled,
+            channel_opening_enabled: effective_enabled,
+            channel_opening_config_enabled: config_enabled,
+            channel_opening_paused: paused,
             requests_by_state: RequestsByStateDto {
                 registered: overview.registered,
                 settling: overview.settling,
@@ -1047,6 +1108,32 @@ impl From<ChannelOpenAttempt> for AdminOpenAttemptDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct AdminActionDto {
+    id: i64,
+    admin_pubkey: String,
+    admin_name: String,
+    action: &'static str,
+    request_id: Option<i64>,
+    note: Option<String>,
+    created_at: i64,
+}
+
+impl From<AdminAction> for AdminActionDto {
+    fn from(a: AdminAction) -> Self {
+        Self {
+            id: a.id,
+            admin_pubkey: a.admin_pubkey,
+            admin_name: a.admin_name,
+            action: a.action.as_str(),
+            request_id: a.request_id,
+            note: a.note,
+            created_at: a.created_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RequestsListResponse {
     status: &'static str,
     requests: Vec<AdminRequestDto>,
@@ -1062,6 +1149,8 @@ struct RequestDetailResponse {
     htlcs_truncated: bool,
     open_attempts: Vec<AdminOpenAttemptDto>,
     open_attempts_truncated: bool,
+    actions: Vec<AdminActionDto>,
+    actions_truncated: bool,
 }
 
 struct RequestsQuery {
@@ -1177,6 +1266,7 @@ async fn handle_request_detail(state: &HttpState, id_str: &str) -> Response<Full
             request_id,
             MAX_REQUEST_DETAIL_HTLCS,
             MAX_REQUEST_DETAIL_ATTEMPTS,
+            MAX_REQUEST_DETAIL_ACTIONS,
         )
         .await
     {
@@ -1208,6 +1298,12 @@ async fn handle_request_detail(state: &HttpState, id_str: &str) -> Response<Full
                 .map(AdminOpenAttemptDto::from)
                 .collect(),
             open_attempts_truncated: detail.open_attempts_truncated,
+            actions: detail
+                .actions
+                .into_iter()
+                .map(AdminActionDto::from)
+                .collect(),
+            actions_truncated: detail.actions_truncated,
         },
     )
 }
@@ -1734,6 +1830,389 @@ async fn handle_delete_admin(
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActionsListResponse {
+    status: &'static str,
+    actions: Vec<AdminActionDto>,
+    next_before_id: Option<i64>,
+}
+
+struct ActionsQuery {
+    before_id: Option<i64>,
+    limit: usize,
+}
+
+fn parse_actions_query(query: Option<&str>) -> Option<ActionsQuery> {
+    let mut before_id: Option<i64> = None;
+    let mut limit: Option<usize> = None;
+
+    if let Some(q) = query
+        && !q.is_empty()
+    {
+        for pair in q.split('&') {
+            let (name, value) = pair.split_once('=')?;
+            if value.is_empty() {
+                return None;
+            }
+            match name {
+                "beforeId" => {
+                    if before_id.is_some() {
+                        return None;
+                    }
+                    before_id = Some(parse_positive_i64(value)?);
+                }
+                "limit" => {
+                    if limit.is_some() {
+                        return None;
+                    }
+                    limit = Some(parse_page_limit(value)?);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    Some(ActionsQuery {
+        before_id,
+        limit: limit.unwrap_or(DEFAULT_PAGE_LIMIT),
+    })
+}
+
+async fn handle_list_actions(state: &HttpState, query: Option<&str>) -> Response<Full<Bytes>> {
+    let Some(parsed) = parse_actions_query(query) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Invalid query parameters for actions list.",
+            None,
+        );
+    };
+
+    let page = match state
+        .db
+        .list_admin_actions(parsed.before_id, parsed.limit)
+        .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            log::error!("failed to list admin actions: {err}");
+            return internal_error_response();
+        }
+    };
+
+    json_response(
+        StatusCode::OK,
+        &ActionsListResponse {
+            status: "OK",
+            actions: page.actions.into_iter().map(AdminActionDto::from).collect(),
+            next_before_id: page.next_before_id,
+        },
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetChannelOpeningBody {
+    paused: bool,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChannelOpeningResponse {
+    status: &'static str,
+    channel_opening_enabled: bool,
+    channel_opening_config_enabled: bool,
+    channel_opening_paused: bool,
+    changed: bool,
+    action: Option<AdminActionDto>,
+}
+
+async fn handle_set_channel_opening(
+    state: &HttpState,
+    auth: &AuthenticatedAdmin,
+    body: &[u8],
+) -> Response<Full<Bytes>> {
+    let parsed: SetChannelOpeningBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+                "Request body must be a JSON object with a boolean paused field and optional note.",
+                None,
+            );
+        }
+    };
+
+    let note = match validate_optional_action_note(parsed.note.as_deref()) {
+        Ok(trimmed) => trimmed.map(str::to_string),
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+                "Note must be at most 500 bytes and contain no control characters.",
+                None,
+            );
+        }
+    };
+
+    match state
+        .db
+        .set_channel_opening_paused(
+            auth.token_hash.clone(),
+            parsed.paused,
+            note,
+            state.opening_switch.clone(),
+        )
+        .await
+    {
+        Ok(AdminWriteOutcome::Unauthorized) => unauthorized_response(),
+        Ok(AdminWriteOutcome::Done(outcome)) => {
+            let config_enabled = state.opening_switch.config_enabled();
+            let effective_enabled = config_enabled && !outcome.paused;
+            if outcome.changed {
+                state.service_status_cache.invalidate();
+                log::info!(
+                    "channel opening {} by={} (config_enabled={} effective_enabled={})",
+                    if outcome.paused { "paused" } else { "resumed" },
+                    auth.session.pubkey,
+                    config_enabled,
+                    effective_enabled,
+                );
+                if !outcome.paused {
+                    state.channel_wake.notify_one();
+                    state.payment_wake.notify_one();
+                }
+            }
+            json_response(
+                StatusCode::OK,
+                &ChannelOpeningResponse {
+                    status: "OK",
+                    channel_opening_enabled: effective_enabled,
+                    channel_opening_config_enabled: config_enabled,
+                    channel_opening_paused: outcome.paused,
+                    changed: outcome.changed,
+                    action: outcome.action.map(AdminActionDto::from),
+                },
+            )
+        }
+        Err(err) => {
+            log::error!("failed to update channel opening pause flag: {err}");
+            internal_error_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActionNoteBody {
+    note: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestActionResponse {
+    status: &'static str,
+    request: AdminRequestDto,
+    action: AdminActionDto,
+}
+
+fn parse_request_action_inputs(
+    id_str: &str,
+    body: &[u8],
+) -> Result<(i64, String), Response<Full<Bytes>>> {
+    let Some(request_id) = parse_positive_i64(id_str) else {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Request id must be a positive integer.",
+            None,
+        ));
+    };
+
+    let parsed: ActionNoteBody = serde_json::from_slice(body).map_err(|_| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Request body must be a JSON object with a required note field.",
+            None,
+        )
+    })?;
+
+    let Some(trimmed_note) = validate_action_note(&parsed.note) else {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Note must be non-empty, at most 500 bytes, and contain no control characters.",
+            None,
+        ));
+    };
+
+    Ok((request_id, trimmed_note.to_string()))
+}
+
+async fn handle_refund_request(
+    state: &HttpState,
+    auth: &AuthenticatedAdmin,
+    id_str: &str,
+    body: &[u8],
+) -> Response<Full<Bytes>> {
+    let (request_id, note) = match parse_request_action_inputs(id_str, body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    match state
+        .db
+        .with_authenticated_admin_tx(auth.token_hash.clone(), move |tx, session, now| {
+            refund_request_in_tx(tx, session, request_id, &note, now)
+        })
+        .await
+    {
+        Ok(AdminWriteOutcome::Unauthorized) => unauthorized_response(),
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::Refunded {
+            request,
+            action,
+            from_state,
+        })) => {
+            state.admin_overview_cache.invalidate();
+            log::info!(
+                "admin recorded refund request_id={} kind={} pubkey={} from={} by={}",
+                request.id,
+                request.kind,
+                request.pubkey,
+                from_state,
+                auth.session.pubkey,
+            );
+            json_response(
+                StatusCode::OK,
+                &RequestActionResponse {
+                    status: "OK",
+                    request: AdminRequestDto::from(*request),
+                    action: AdminActionDto::from(*action),
+                },
+            )
+        }
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::NotFound)) => error_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "Request not found.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::NotRefundableState { state, kind })) => {
+            let reason = format!("Request of kind {kind} in state {state} cannot be refunded.");
+            error_response(
+                StatusCode::CONFLICT,
+                "REQUEST_NOT_REFUNDABLE",
+                &reason,
+                None,
+            )
+        }
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::PendingPaymentParts)) => error_response(
+            StatusCode::CONFLICT,
+            "PENDING_PAYMENT_PARTS",
+            "Request still has pending payment parts.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(RefundRequestOutcome::ActiveOpenAttempt)) => error_response(
+            StatusCode::CONFLICT,
+            "ACTIVE_OPEN_ATTEMPT",
+            "Request has an active or opened channel open attempt.",
+            None,
+        ),
+        Err(err) => {
+            log::error!("failed to record refund for request_id={request_id}: {err}");
+            internal_error_response()
+        }
+    }
+}
+
+async fn handle_return_to_settled(
+    state: &HttpState,
+    auth: &AuthenticatedAdmin,
+    id_str: &str,
+    body: &[u8],
+) -> Response<Full<Bytes>> {
+    let (request_id, note) = match parse_request_action_inputs(id_str, body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    match state
+        .db
+        .with_authenticated_admin_tx(auth.token_hash.clone(), move |tx, session, now| {
+            return_request_to_settled_in_tx(tx, session, request_id, &note, now)
+        })
+        .await
+    {
+        Ok(AdminWriteOutcome::Unauthorized) => unauthorized_response(),
+        Ok(AdminWriteOutcome::Done(ReturnToSettledOutcome::Returned { request, action })) => {
+            state.admin_overview_cache.invalidate();
+            state.channel_wake.notify_one();
+            log::info!(
+                "admin returned request to settled request_id={} kind={} pubkey={} by={}",
+                request.id,
+                request.kind,
+                request.pubkey,
+                auth.session.pubkey,
+            );
+            json_response(
+                StatusCode::OK,
+                &RequestActionResponse {
+                    status: "OK",
+                    request: AdminRequestDto::from(*request),
+                    action: AdminActionDto::from(*action),
+                },
+            )
+        }
+        Ok(AdminWriteOutcome::Done(ReturnToSettledOutcome::NotFound)) => error_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "Request not found.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(ReturnToSettledOutcome::NotInReview { state })) => {
+            let reason = format!(
+                "Request is in state {state}; only requests in review can be returned to settled."
+            );
+            error_response(StatusCode::CONFLICT, "REQUEST_NOT_IN_REVIEW", &reason, None)
+        }
+        Ok(AdminWriteOutcome::Done(ReturnToSettledOutcome::PendingPaymentParts)) => error_response(
+            StatusCode::CONFLICT,
+            "PENDING_PAYMENT_PARTS",
+            "Request still has pending payment parts.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(ReturnToSettledOutcome::InsufficientSettledAmount {
+            settled_msat,
+            invoice_amount_msat,
+        })) => {
+            let reason = format!(
+                "Settled payment parts sum to {settled_msat} msat, which is less than invoiceAmountMsat ({invoice_amount_msat} msat)."
+            );
+            error_response(
+                StatusCode::CONFLICT,
+                "INSUFFICIENT_SETTLED_AMOUNT",
+                &reason,
+                None,
+            )
+        }
+        Ok(AdminWriteOutcome::Done(ReturnToSettledOutcome::ActiveOpenAttempt)) => error_response(
+            StatusCode::CONFLICT,
+            "ACTIVE_OPEN_ATTEMPT",
+            "Request has an active or opened channel open attempt.",
+            None,
+        ),
+        Err(err) => {
+            log::error!("failed to return request_id={request_id} to settled: {err}");
+            internal_error_response()
+        }
+    }
+}
+
 fn parse_positive_i64(raw: &str) -> Option<i64> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1834,11 +2313,58 @@ mod tests {
             .unwrap(),
             serde_json::to_value(&RequestDetailResponse {
                 status: "OK",
-                request: AdminRequestDto::from(req),
+                request: AdminRequestDto::from(req.clone()),
                 htlcs: vec![AdminHtlcDto::from(htlc)],
                 htlcs_truncated: false,
                 open_attempts: vec![AdminOpenAttemptDto::from(attempt.clone())],
                 open_attempts_truncated: false,
+                actions: vec![AdminActionDto::from(AdminAction {
+                    id: 1,
+                    admin_pubkey: format!("02{}", "b".repeat(64)),
+                    admin_name: "Alice".to_string(),
+                    action: crate::db::AdminActionKind::ReturnToSettled,
+                    request_id: Some(7),
+                    note: Some("verified on-chain claim".to_string()),
+                    created_at: 1_731_628_950,
+                })],
+                actions_truncated: false,
+            })
+            .unwrap(),
+            serde_json::to_value(&ActionsListResponse {
+                status: "OK",
+                actions: vec![AdminActionDto::from(AdminAction {
+                    id: 1,
+                    admin_pubkey: format!("02{}", "b".repeat(64)),
+                    admin_name: "Alice".to_string(),
+                    action: crate::db::AdminActionKind::PauseChannelOpening,
+                    request_id: None,
+                    note: Some("incident".to_string()),
+                    created_at: 1_731_628_950,
+                })],
+                next_before_id: None,
+            })
+            .unwrap(),
+            serde_json::to_value(&ChannelOpeningResponse {
+                status: "OK",
+                channel_opening_enabled: false,
+                channel_opening_config_enabled: true,
+                channel_opening_paused: true,
+                changed: true,
+                action: None,
+            })
+            .unwrap(),
+            serde_json::to_value(&RequestActionResponse {
+                status: "OK",
+                request: AdminRequestDto::from(req),
+                action: AdminActionDto::from(AdminAction {
+                    id: 2,
+                    admin_pubkey: format!("02{}", "b".repeat(64)),
+                    admin_name: "Alice".to_string(),
+                    action: crate::db::AdminActionKind::RefundRequest,
+                    request_id: Some(7),
+                    note: Some("refunded by hand".to_string()),
+                    created_at: 1_731_628_960,
+                }),
             })
             .unwrap(),
             serde_json::to_value(&OpenAttemptsListResponse {
@@ -1855,6 +2381,8 @@ mod tests {
             serde_json::to_value(&OverviewResponse {
                 status: "OK",
                 channel_opening_enabled: true,
+                channel_opening_config_enabled: true,
+                channel_opening_paused: false,
                 requests_by_state: RequestsByStateDto {
                     registered: 1,
                     settling: 0,
@@ -1929,12 +2457,31 @@ mod tests {
             AdminRoute::match_exact("/admin/api/requests/42"),
             Some(AdminRoute::Session(SessionRoute::RequestDetail("42")))
         );
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/requests/42/refund"),
+            Some(AdminRoute::Session(SessionRoute::RequestRefund("42")))
+        );
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/requests/42/return-to-settled"),
+            Some(AdminRoute::Session(SessionRoute::RequestReturnToSettled(
+                "42"
+            )))
+        );
         assert_eq!(AdminRoute::match_exact("/admin/api/requests/"), None);
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/requests/42/refund/"),
+            None
+        );
         assert_eq!(
             AdminRoute::match_exact("/admin/api/requests/42/extra"),
             None
         );
         assert_eq!(AdminRoute::match_exact("/admin/api/requests/4%32"), None);
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/requests/4%32/refund"),
+            None
+        );
+        assert_eq!(AdminRoute::match_exact("/admin/api/requests//refund"), None);
         assert_eq!(
             AdminRoute::match_exact("/admin/api/open-attempts/00%30"),
             None
@@ -1948,9 +2495,14 @@ mod tests {
             "/admin/api/session",
             "/admin/api/overview",
             "/admin/api/requests",
+            "/admin/api/requests/42",
+            "/admin/api/requests/42/refund",
+            "/admin/api/requests/42/return-to-settled",
             "/admin/api/open-attempts",
             "/admin/api/open-attempts/00000000000000000000000000000000",
             "/admin/api/pending-channels",
+            "/admin/api/actions",
+            "/admin/api/channel-opening",
             "/admin/api/admins",
             "/admin/api/admins/02aa",
         ] {

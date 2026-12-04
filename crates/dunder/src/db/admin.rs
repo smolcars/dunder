@@ -1,8 +1,8 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    ChannelOpenAttempt, DbError, HtlcResolution, OpenAttemptState, RequestKind, RequestState,
-    decode_open_attempt_row,
+    AdminActionKind, ChannelOpenAttempt, DbError, HtlcResolution, OpenAttemptState, RequestKind,
+    RequestState, TransitionDetails, decode_open_attempt_row, transition_request_state,
 };
 
 /// Admin session idle timeout: 30 minutes without activity.
@@ -104,6 +104,71 @@ pub struct AdminRequestHtlc {
     pub offchain: Option<bool>,
 }
 
+/// Stored `admin_action` audit row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminAction {
+    pub id: i64,
+    pub admin_pubkey: String,
+    pub admin_name: String,
+    pub action: AdminActionKind,
+    pub request_id: Option<i64>,
+    pub note: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminActionsPage {
+    pub actions: Vec<AdminAction>,
+    pub next_before_id: Option<i64>,
+}
+
+/// Outcome of toggling `runtime_setting.channel_opening_paused` inside an authenticated
+/// admin write transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetChannelOpeningOutcome {
+    pub paused: bool,
+    pub changed: bool,
+    pub action: Option<AdminAction>,
+}
+
+/// Outcome of recording a refund for a request inside an authenticated admin write
+/// transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefundRequestOutcome {
+    Refunded {
+        request: Box<AdminChannelRequest>,
+        action: Box<AdminAction>,
+        from_state: RequestState,
+    },
+    NotFound,
+    NotRefundableState {
+        state: RequestState,
+        kind: RequestKind,
+    },
+    PendingPaymentParts,
+    ActiveOpenAttempt,
+}
+
+/// Outcome of returning a `review` request to `settled` inside an authenticated admin
+/// write transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReturnToSettledOutcome {
+    Returned {
+        request: Box<AdminChannelRequest>,
+        action: Box<AdminAction>,
+    },
+    NotFound,
+    NotInReview {
+        state: RequestState,
+    },
+    PendingPaymentParts,
+    InsufficientSettledAmount {
+        settled_msat: i128,
+        invoice_amount_msat: i64,
+    },
+    ActiveOpenAttempt,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminRequestDetail {
     pub request: AdminChannelRequest,
@@ -111,6 +176,8 @@ pub struct AdminRequestDetail {
     pub htlcs_truncated: bool,
     pub open_attempts: Vec<ChannelOpenAttempt>,
     pub open_attempts_truncated: bool,
+    pub actions: Vec<AdminAction>,
+    pub actions_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,13 +704,14 @@ pub fn list_admin_requests(
     })
 }
 
-/// Loads one channel request by id (without `preimage`) along with its `request_htlc` parts
-/// and `channel_open_attempt` rows.
+/// Loads one channel request by id (without `preimage`) along with its `request_htlc` parts,
+/// `channel_open_attempt` rows, and `admin_action` rows.
 pub fn get_admin_request_detail(
     conn: &Connection,
     request_id: i64,
     max_htlcs: usize,
     max_attempts: usize,
+    max_actions: usize,
 ) -> Result<Option<AdminRequestDetail>, DbError> {
     let request = conn
         .query_row(
@@ -661,6 +729,7 @@ pub fn get_admin_request_detail(
     let (htlcs, htlcs_truncated) = list_admin_request_htlcs(conn, request_id, max_htlcs)?;
     let (open_attempts, open_attempts_truncated) =
         list_request_open_attempts(conn, request_id, max_attempts)?;
+    let (actions, actions_truncated) = list_request_admin_actions(conn, request_id, max_actions)?;
 
     Ok(Some(AdminRequestDetail {
         request,
@@ -668,6 +737,8 @@ pub fn get_admin_request_detail(
         htlcs_truncated,
         open_attempts,
         open_attempts_truncated,
+        actions,
+        actions_truncated,
     }))
 }
 
@@ -911,6 +982,399 @@ pub fn get_admin_overview(conn: &Connection) -> Result<AdminOverview, DbError> {
     })?;
 
     Ok(overview)
+}
+
+/// Reads the persisted runtime pause flag from `runtime_setting`.
+pub fn is_channel_opening_paused(conn: &Connection) -> Result<bool, DbError> {
+    let paused: i64 = conn
+        .query_row(
+            "SELECT channel_opening_paused FROM runtime_setting WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::CorruptData("missing runtime_setting row".to_string()))?;
+    match paused {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(DbError::CorruptData(format!(
+            "invalid runtime_setting.channel_opening_paused value {other}"
+        ))),
+    }
+}
+
+fn decode_admin_action_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<AdminAction, DbError>> {
+    let id: i64 = row.get(0)?;
+    let admin_pubkey: String = row.get(1)?;
+    let admin_name: String = row.get(2)?;
+    let action_str: String = row.get(3)?;
+    let request_id: Option<i64> = row.get(4)?;
+    let note: Option<String> = row.get(5)?;
+    let created_at: i64 = row.get(6)?;
+
+    let parsed = AdminActionKind::parse(&action_str)
+        .ok_or_else(|| DbError::CorruptData(format!("unknown admin_action {action_str:?}")))
+        .map(|action| AdminAction {
+            id,
+            admin_pubkey,
+            admin_name,
+            action,
+            request_id,
+            note,
+            created_at,
+        });
+    Ok(parsed)
+}
+
+const ADMIN_ACTION_SELECT: &str =
+    "SELECT id, admin_pubkey, admin_name, action, request_id, note, created_at
+ FROM admin_action";
+
+/// Lists recorded admin actions newest first (`id DESC`), paged by `before_id`.
+pub fn list_admin_actions(
+    conn: &Connection,
+    before_id: Option<i64>,
+    limit: usize,
+) -> Result<AdminActionsPage, DbError> {
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut actions = Vec::new();
+    match before_id {
+        None => {
+            let mut stmt =
+                conn.prepare(&format!("{ADMIN_ACTION_SELECT} ORDER BY id DESC LIMIT ?1"))?;
+            for row in stmt.query_map(params![fetch_limit], decode_admin_action_row)? {
+                actions.push(row??);
+            }
+        }
+        Some(cursor) => {
+            let mut stmt = conn.prepare(&format!(
+                "{ADMIN_ACTION_SELECT} WHERE id < ?1 ORDER BY id DESC LIMIT ?2"
+            ))?;
+            for row in stmt.query_map(params![cursor, fetch_limit], decode_admin_action_row)? {
+                actions.push(row??);
+            }
+        }
+    }
+
+    let next_before_id = if actions.len() > limit {
+        actions.truncate(limit);
+        actions.last().map(|a| a.id)
+    } else {
+        None
+    };
+
+    Ok(AdminActionsPage {
+        actions,
+        next_before_id,
+    })
+}
+
+fn list_request_admin_actions(
+    conn: &Connection,
+    request_id: i64,
+    limit: usize,
+) -> Result<(Vec<AdminAction>, bool), DbError> {
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(&format!(
+        "{ADMIN_ACTION_SELECT} WHERE request_id = ?1 ORDER BY id DESC LIMIT ?2"
+    ))?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(params![request_id, fetch_limit], decode_admin_action_row)? {
+        out.push(row??);
+    }
+    let truncated = out.len() > limit;
+    if truncated {
+        out.truncate(limit);
+    }
+    Ok((out, truncated))
+}
+
+fn insert_admin_action_in_tx(
+    tx: &Transaction<'_>,
+    session: &AdminSession,
+    action: AdminActionKind,
+    request_id: Option<i64>,
+    note: Option<&str>,
+    now: i64,
+) -> Result<AdminAction, DbError> {
+    tx.execute(
+        "INSERT INTO admin_action (admin_pubkey, admin_name, action, request_id, note, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            session.pubkey,
+            session.name,
+            action.as_str(),
+            request_id,
+            note,
+            now
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    Ok(AdminAction {
+        id,
+        admin_pubkey: session.pubkey.clone(),
+        admin_name: session.name.clone(),
+        action,
+        request_id,
+        note: note.map(str::to_string),
+        created_at: now,
+    })
+}
+
+fn load_admin_request(
+    conn: &Connection,
+    request_id: i64,
+) -> Result<Option<AdminChannelRequest>, DbError> {
+    conn.query_row(
+        &format!("{ADMIN_REQUEST_SELECT} WHERE id = ?1"),
+        params![request_id],
+        decode_admin_request_row,
+    )
+    .optional()?
+    .transpose()
+}
+
+fn has_pending_htlc_part(conn: &Connection, request_id: i64) -> Result<bool, DbError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM request_htlc
+             WHERE request_id = ?1 AND resolution = 'pending'
+             LIMIT 1",
+            params![request_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn has_active_or_opened_attempt(conn: &Connection, request_id: i64) -> Result<bool, DbError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM channel_open_attempt
+             WHERE request_id = ?1
+               AND state IN ('reserved', 'sent', 'unknown', 'opened')
+             LIMIT 1",
+            params![request_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Sets `runtime_setting.channel_opening_paused` inside an authenticated
+/// [`with_authenticated_admin_tx`] transaction and inserts an `admin_action` row when the
+/// value changes.
+///
+/// Setting the value it already has is a no-op and writes no `admin_action` row.
+pub fn set_channel_opening_paused_in_tx(
+    tx: &Transaction<'_>,
+    session: &AdminSession,
+    paused: bool,
+    note: Option<&str>,
+    now: i64,
+) -> Result<SetChannelOpeningOutcome, DbError> {
+    let current = is_channel_opening_paused(tx)?;
+    if current == paused {
+        return Ok(SetChannelOpeningOutcome {
+            paused,
+            changed: false,
+            action: None,
+        });
+    }
+
+    let updated = tx.execute(
+        "UPDATE runtime_setting
+         SET channel_opening_paused = ?1, updated_at = ?2
+         WHERE id = 1",
+        params![i64::from(paused), now],
+    )?;
+    if updated != 1 {
+        return Err(DbError::CorruptData(
+            "runtime_setting row missing during update".to_string(),
+        ));
+    }
+
+    let kind = if paused {
+        AdminActionKind::PauseChannelOpening
+    } else {
+        AdminActionKind::ResumeChannelOpening
+    };
+    let action = insert_admin_action_in_tx(tx, session, kind, None, note, now)?;
+
+    Ok(SetChannelOpeningOutcome {
+        paused,
+        changed: true,
+        action: Some(action),
+    })
+}
+
+/// Records a manual refund for `request_id` inside an authenticated
+/// [`with_authenticated_admin_tx`] transaction, moving the request to `refunded` and
+/// inserting a `refund_request` `admin_action` row in the same transaction.
+///
+/// Dunder does not send money: the admin records the refund first so no channel open can
+/// follow, and returns funds by hand second.
+pub fn refund_request_in_tx(
+    tx: &Transaction<'_>,
+    session: &AdminSession,
+    request_id: i64,
+    note: &str,
+    now: i64,
+) -> Result<RefundRequestOutcome, DbError> {
+    let Some(req) = load_admin_request(tx, request_id)? else {
+        return Ok(RefundRequestOutcome::NotFound);
+    };
+
+    if !req
+        .state
+        .can_transition_to(RequestState::Refunded, req.kind)
+    {
+        return Ok(RefundRequestOutcome::NotRefundableState {
+            state: req.state,
+            kind: req.kind,
+        });
+    }
+
+    if has_pending_htlc_part(tx, request_id)? {
+        return Ok(RefundRequestOutcome::PendingPaymentParts);
+    }
+
+    if has_active_or_opened_attempt(tx, request_id)? {
+        return Ok(RefundRequestOutcome::ActiveOpenAttempt);
+    }
+
+    let from_state = req.state;
+    let moved = transition_request_state(
+        tx,
+        request_id,
+        from_state,
+        RequestState::Refunded,
+        &TransitionDetails {
+            note: Some(note.to_string()),
+            now,
+            ..Default::default()
+        },
+    )?;
+    if !moved {
+        return Err(DbError::CorruptData(format!(
+            "refund_request_in_tx CAS failed unexpectedly for request {request_id}"
+        )));
+    }
+
+    let action = insert_admin_action_in_tx(
+        tx,
+        session,
+        AdminActionKind::RefundRequest,
+        Some(request_id),
+        Some(note),
+        now,
+    )?;
+    let updated = load_admin_request(tx, request_id)?.ok_or_else(|| {
+        DbError::CorruptData(format!(
+            "request {request_id} disappeared after refund transition"
+        ))
+    })?;
+
+    Ok(RefundRequestOutcome::Refunded {
+        request: Box::new(updated),
+        action: Box::new(action),
+        from_state,
+    })
+}
+
+/// Returns a `review` request to `settled` inside an authenticated
+/// [`with_authenticated_admin_tx`] transaction, inserting a `return_to_settled`
+/// `admin_action` row in the same transaction.
+///
+/// Allowed only when the request is in `review`, has no `pending` payment part, has no
+/// active or opened attempt, and the sum of its `settled` payment parts (including parts
+/// claimed on-chain) covers `invoice_amount_msat`.
+pub fn return_request_to_settled_in_tx(
+    tx: &Transaction<'_>,
+    session: &AdminSession,
+    request_id: i64,
+    note: &str,
+    now: i64,
+) -> Result<ReturnToSettledOutcome, DbError> {
+    let Some(req) = load_admin_request(tx, request_id)? else {
+        return Ok(ReturnToSettledOutcome::NotFound);
+    };
+
+    if req.state != RequestState::Review {
+        return Ok(ReturnToSettledOutcome::NotInReview { state: req.state });
+    }
+
+    if has_pending_htlc_part(tx, request_id)? {
+        return Ok(ReturnToSettledOutcome::PendingPaymentParts);
+    }
+
+    // Sum settled parts in 128-bit integer arithmetic (no floating point, no i64 overflow).
+    let mut settled_msat: i128 = 0;
+    {
+        let mut stmt = tx.prepare(
+            "SELECT amount_msat FROM request_htlc
+             WHERE request_id = ?1 AND resolution = 'settled'",
+        )?;
+        let rows = stmt.query_map(params![request_id], |row| row.get::<_, i64>(0))?;
+        for row in rows {
+            let amt = row?;
+            if amt < 0 {
+                return Err(DbError::CorruptData(format!(
+                    "negative settled HTLC amount {amt} on request {request_id}"
+                )));
+            }
+            settled_msat += i128::from(amt);
+        }
+    }
+
+    if settled_msat < i128::from(req.invoice_amount_msat) {
+        return Ok(ReturnToSettledOutcome::InsufficientSettledAmount {
+            settled_msat,
+            invoice_amount_msat: req.invoice_amount_msat,
+        });
+    }
+
+    if has_active_or_opened_attempt(tx, request_id)? {
+        return Ok(ReturnToSettledOutcome::ActiveOpenAttempt);
+    }
+
+    let moved = transition_request_state(
+        tx,
+        request_id,
+        RequestState::Review,
+        RequestState::Settled,
+        &TransitionDetails {
+            note: Some(note.to_string()),
+            now,
+            ..Default::default()
+        },
+    )?;
+    if !moved {
+        return Err(DbError::CorruptData(format!(
+            "return_request_to_settled_in_tx CAS failed unexpectedly for request {request_id}"
+        )));
+    }
+
+    let action = insert_admin_action_in_tx(
+        tx,
+        session,
+        AdminActionKind::ReturnToSettled,
+        Some(request_id),
+        Some(note),
+        now,
+    )?;
+    let updated = load_admin_request(tx, request_id)?.ok_or_else(|| {
+        DbError::CorruptData(format!(
+            "request {request_id} disappeared after return-to-settled transition"
+        ))
+    })?;
+
+    Ok(ReturnToSettledOutcome::Returned {
+        request: Box::new(updated),
+        action: Box::new(action),
+    })
 }
 
 #[cfg(test)]
@@ -1370,6 +1834,8 @@ mod tests {
                 "EXPLAIN QUERY PLAN SELECT id FROM channel_open_attempt WHERE request_id = 1 ORDER BY created_at DESC, id DESC LIMIT 50",
                 "EXPLAIN QUERY PLAN SELECT id FROM channel_open_attempt WHERE (created_at, id) < (100, 'aa') ORDER BY created_at DESC, id DESC LIMIT 50",
                 "EXPLAIN QUERY PLAN SELECT id FROM channel_open_attempt WHERE state = 'unknown' AND (created_at, id) < (100, 'aa') ORDER BY created_at DESC, id DESC LIMIT 50",
+                "EXPLAIN QUERY PLAN SELECT id FROM admin_action WHERE id < 10 ORDER BY id DESC LIMIT 50",
+                "EXPLAIN QUERY PLAN SELECT id FROM admin_action WHERE request_id = 1 ORDER BY id DESC LIMIT 50",
             ];
             for sql in plans {
                 let mut stmt = conn.prepare(sql)?;
@@ -1555,26 +2021,699 @@ mod tests {
             assert_eq!(p2.requests[0].id, req1_id);
             assert_eq!(p2.next_before_id, None);
 
-            // Detail returns HTLC offchain flags, open attempts, and accurate truncation flags.
-            let detail = get_admin_request_detail(conn, req1_id, 100, 100)?.unwrap();
+            // Detail returns HTLC offchain flags, open attempts, actions, and accurate truncation flags.
+            let detail = get_admin_request_detail(conn, req1_id, 100, 100, 100)?.unwrap();
             assert_eq!(detail.htlcs.len(), 2);
             assert!(!detail.htlcs_truncated);
             assert_eq!(detail.htlcs[0].offchain, Some(true));
             assert_eq!(detail.open_attempts.len(), 2);
             assert!(!detail.open_attempts_truncated);
             assert_eq!(detail.open_attempts[0].id, attempt_id);
+            assert!(detail.actions.is_empty());
+            assert!(!detail.actions_truncated);
 
-            let truncated = get_admin_request_detail(conn, req1_id, 1, 1)?.unwrap();
+            let truncated = get_admin_request_detail(conn, req1_id, 1, 1, 1)?.unwrap();
             assert_eq!(truncated.htlcs.len(), 1);
             assert!(truncated.htlcs_truncated);
             assert_eq!(truncated.open_attempts.len(), 1);
             assert!(truncated.open_attempts_truncated);
 
-            let exact = get_admin_request_detail(conn, req1_id, 2, 2)?.unwrap();
+            let exact = get_admin_request_detail(conn, req1_id, 2, 2, 1)?.unwrap();
             assert_eq!(exact.htlcs.len(), 2);
             assert!(!exact.htlcs_truncated);
             assert_eq!(exact.open_attempts.len(), 2);
             assert!(!exact.open_attempts_truncated);
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn make_settled_request(
+        conn: &mut Connection,
+        kind: RequestKind,
+        seq: u32,
+        htlcs: &[NewRequestHtlc],
+        now: i64,
+    ) -> i64 {
+        let (invoice_amount_msat, fee_msat, push_sat) = match kind {
+            RequestKind::Receive => (100_000_000, 5_000_000, 95_000),
+            RequestKind::Purchase => (5_000_000, 5_000_000, 0),
+        };
+        let mut preimage_bytes = [0u8; 32];
+        preimage_bytes[0] = 0x77;
+        preimage_bytes[28..32].copy_from_slice(&seq.to_be_bytes());
+        let preimage = Preimage::from_bytes(preimage_bytes);
+        let req_id = insert_channel_request(
+            conn,
+            &NewChannelRequest {
+                kind,
+                pubkey: format!("02{seq:064x}"),
+                payment_hash: preimage.payment_hash_hex(),
+                preimage,
+                invoice: Some(format!("lnbc1req{seq}")),
+                lnd_add_index: Some(u64::from(seq)),
+                invoice_amount_msat,
+                fee_msat,
+                capacity_sat: 200_000,
+                push_sat,
+                created_at: now,
+                expires_at: now + 600,
+            },
+        )
+        .unwrap();
+        assert!(
+            transition_request_state(
+                conn,
+                req_id,
+                RequestState::Registered,
+                RequestState::Settling,
+                &TransitionDetails {
+                    now: now + 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        );
+        assert!(settle_request_with_htlcs(conn, req_id, htlcs, now + 2).unwrap());
+        req_id
+    }
+
+    fn action_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM admin_action", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn refund_and_open_attempt_exclude_each_other_and_enforce_preconditions() {
+        let db = Db::open_in_memory().unwrap();
+        let admin_pk = sample_pk('a');
+        let tok = sample_hash('1');
+        let t0: i64 = 1_731_628_800;
+
+        db.with_conn(|conn| {
+            insert_admin(conn, &admin_pk, "Alice", t0)?;
+            assert!(create_admin_session(conn, &tok, &admin_pk, &|| t0)?.is_some());
+
+            // 1. Order A: open attempt reserved first -> refund refused (in Rust AND by SQL trigger).
+            let req_attempt_first = make_settled_request(
+                conn,
+                RequestKind::Purchase,
+                1,
+                &[NewRequestHtlc {
+                    chan_id: 1001,
+                    htlc_index: 1,
+                    amount_msat: 5_000_000,
+                    expiry_height: 850_000,
+                }],
+                t0,
+            );
+            crate::db::apply_htlc_resolutions(
+                conn,
+                req_attempt_first,
+                &[crate::db::HtlcResolutionUpdate {
+                    chan_id: 1001,
+                    htlc_index: 1,
+                    resolution: HtlcResolution::Settled,
+                    offchain: true,
+                }],
+                t0 + 3,
+            )?;
+            let attempt = NewChannelOpenAttempt {
+                id: format!("{:032x}", 1),
+                request_id: req_attempt_first,
+                pubkey: format!("02{:064x}", 1),
+                capacity_sat: 200_000,
+                push_sat: 0,
+                zero_conf: true,
+                taproot: true,
+                baseline_open_channel_points: "[]".to_string(),
+                baseline_closed_channel_points: "[]".to_string(),
+                created_at: t0 + 4,
+            };
+            insert_channel_open_attempt(conn, &attempt)?;
+
+            let refused_active =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 5, |tx, session, now| {
+                    refund_request_in_tx(tx, session, req_attempt_first, "manual refund", now)
+                })?;
+            assert_eq!(
+                refused_active,
+                AdminWriteOutcome::Done(RefundRequestOutcome::ActiveOpenAttempt)
+            );
+            assert_eq!(action_count(conn), 0);
+            // Direct SQL trigger also refuses it.
+            assert!(
+                conn.execute(
+                    "UPDATE channel_request SET state = 'refunded' WHERE id = ?1",
+                    params![req_attempt_first],
+                )
+                .is_err()
+            );
+
+            // 2. Order B: refund first -> open attempt insert refused by trigger.
+            let req_refund_first = make_settled_request(
+                conn,
+                RequestKind::Purchase,
+                2,
+                &[NewRequestHtlc {
+                    chan_id: 1002,
+                    htlc_index: 1,
+                    amount_msat: 5_000_000,
+                    expiry_height: 850_000,
+                }],
+                t0,
+            );
+            crate::db::apply_htlc_resolutions(
+                conn,
+                req_refund_first,
+                &[crate::db::HtlcResolutionUpdate {
+                    chan_id: 1002,
+                    htlc_index: 1,
+                    resolution: HtlcResolution::Settled,
+                    offchain: true,
+                }],
+                t0 + 3,
+            )?;
+
+            let refunded =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 10, |tx, session, now| {
+                    refund_request_in_tx(tx, session, req_refund_first, "paid back on-chain", now)
+                })?;
+            let action_id = match refunded {
+                AdminWriteOutcome::Done(RefundRequestOutcome::Refunded {
+                    request,
+                    action,
+                    from_state,
+                }) => {
+                    assert_eq!(request.state, RequestState::Refunded);
+                    assert_eq!(from_state, RequestState::Settled);
+                    assert_eq!(action.action, AdminActionKind::RefundRequest);
+                    assert_eq!(action.request_id, Some(req_refund_first));
+                    assert_eq!(action.admin_pubkey, admin_pk);
+                    assert_eq!(action.admin_name, "Alice");
+                    assert_eq!(action.note.as_deref(), Some("paid back on-chain"));
+                    action.id
+                }
+                other => panic!("expected Refunded, got {other:?}"),
+            };
+            assert_eq!(action_count(conn), 1);
+
+            // Now inserting an open attempt for the refunded request is refused by SQL trigger.
+            let attempt_after_refund = NewChannelOpenAttempt {
+                id: format!("{:032x}", 2),
+                request_id: req_refund_first,
+                pubkey: format!("02{:064x}", 2),
+                capacity_sat: 200_000,
+                push_sat: 0,
+                zero_conf: true,
+                taproot: true,
+                baseline_open_channel_points: "[]".to_string(),
+                baseline_closed_channel_points: "[]".to_string(),
+                created_at: t0 + 11,
+            };
+            let attempt_err = insert_channel_open_attempt(conn, &attempt_after_refund)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                attempt_err.contains("settled state"),
+                "expected settled-state trigger failure, got: {attempt_err}"
+            );
+
+            // A second refund of the same request is refused and writes no action row.
+            let second_refund =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 12, |tx, session, now| {
+                    refund_request_in_tx(tx, session, req_refund_first, "refund again", now)
+                })?;
+            assert_eq!(
+                second_refund,
+                AdminWriteOutcome::Done(RefundRequestOutcome::NotRefundableState {
+                    state: RequestState::Refunded,
+                    kind: RequestKind::Purchase,
+                })
+            );
+            assert_eq!(action_count(conn), 1);
+
+            // 3. Refund with a pending part is refused (Rust + SQL trigger) and writes no action.
+            let req_pending = make_settled_request(
+                conn,
+                RequestKind::Purchase,
+                3,
+                &[NewRequestHtlc {
+                    chan_id: 1003,
+                    htlc_index: 1,
+                    amount_msat: 5_000_000,
+                    expiry_height: 850_000,
+                }],
+                t0,
+            );
+            let pending_refused =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 13, |tx, session, now| {
+                    refund_request_in_tx(tx, session, req_pending, "too early", now)
+                })?;
+            assert_eq!(
+                pending_refused,
+                AdminWriteOutcome::Done(RefundRequestOutcome::PendingPaymentParts)
+            );
+            assert_eq!(action_count(conn), 1);
+            let pending_sql_err = conn
+                .execute(
+                    "UPDATE channel_request SET state = 'refunded' WHERE id = ?1",
+                    params![req_pending],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(pending_sql_err.contains("payment part is pending"));
+
+            // 4. Receive (A) request in `settled` is not refundable (Rust + SQL trigger).
+            let req_receive_settled = make_settled_request(
+                conn,
+                RequestKind::Receive,
+                4,
+                &[NewRequestHtlc {
+                    chan_id: 1004,
+                    htlc_index: 1,
+                    amount_msat: 100_000_000,
+                    expiry_height: 850_000,
+                }],
+                t0,
+            );
+            crate::db::apply_htlc_resolutions(
+                conn,
+                req_receive_settled,
+                &[crate::db::HtlcResolutionUpdate {
+                    chan_id: 1004,
+                    htlc_index: 1,
+                    resolution: HtlcResolution::Settled,
+                    offchain: true,
+                }],
+                t0 + 3,
+            )?;
+            let receive_refused =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 14, |tx, session, now| {
+                    refund_request_in_tx(tx, session, req_receive_settled, "wrong kind", now)
+                })?;
+            assert_eq!(
+                receive_refused,
+                AdminWriteOutcome::Done(RefundRequestOutcome::NotRefundableState {
+                    state: RequestState::Settled,
+                    kind: RequestKind::Receive,
+                })
+            );
+            assert_eq!(action_count(conn), 1);
+            assert!(
+                conn.execute(
+                    "UPDATE channel_request SET state = 'refunded' WHERE id = ?1",
+                    params![req_receive_settled],
+                )
+                .is_err()
+            );
+
+            // 5. Action rows cannot be updated or deleted, and survive admin removal.
+            assert!(
+                conn.execute(
+                    "UPDATE admin_action SET note = 'tampered' WHERE id = ?1",
+                    params![action_id],
+                )
+                .is_err()
+            );
+            assert!(
+                conn.execute("DELETE FROM admin_action WHERE id = ?1", params![action_id])
+                    .is_err()
+            );
+            assert_eq!(
+                remove_admin(conn, &admin_pk, false)?,
+                RemoveAdminOutcome::Removed
+            );
+            let detail = get_admin_request_detail(conn, req_refund_first, 10, 10, 10)?.unwrap();
+            assert_eq!(detail.actions.len(), 1);
+            assert_eq!(detail.actions[0].admin_pubkey, admin_pk);
+            assert_eq!(detail.actions[0].admin_name, "Alice");
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn return_to_settled_checks_settled_sum_accepts_onchain_and_ignores_old_parts() {
+        let db = Db::open_in_memory().unwrap();
+        let admin_pk = sample_pk('a');
+        let tok = sample_hash('2');
+        let t0: i64 = 1_731_628_800;
+
+        db.with_conn(|conn| {
+            insert_admin(conn, &admin_pk, "Alice", t0)?;
+            assert!(create_admin_session(conn, &tok, &admin_pk, &|| t0)?.is_some());
+
+            // 1. Shortfall: 60M settled + 40M failed on 100M invoice -> refused (Rust + SQL).
+            let short_req = make_settled_request(
+                conn,
+                RequestKind::Receive,
+                10,
+                &[
+                    NewRequestHtlc {
+                        chan_id: 2001,
+                        htlc_index: 1,
+                        amount_msat: 60_000_000,
+                        expiry_height: 850_000,
+                    },
+                    NewRequestHtlc {
+                        chan_id: 2001,
+                        htlc_index: 2,
+                        amount_msat: 40_000_000,
+                        expiry_height: 850_000,
+                    },
+                ],
+                t0,
+            );
+            let res = crate::db::apply_htlc_resolutions(
+                conn,
+                short_req,
+                &[
+                    crate::db::HtlcResolutionUpdate {
+                        chan_id: 2001,
+                        htlc_index: 1,
+                        resolution: HtlcResolution::Settled,
+                        offchain: true,
+                    },
+                    crate::db::HtlcResolutionUpdate {
+                        chan_id: 2001,
+                        htlc_index: 2,
+                        resolution: HtlcResolution::Failed,
+                        offchain: false,
+                    },
+                ],
+                t0 + 3,
+            )?;
+            assert!(res.moved_to_review);
+
+            let short_out =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 10, |tx, session, now| {
+                    return_request_to_settled_in_tx(tx, session, short_req, "try return", now)
+                })?;
+            assert_eq!(
+                short_out,
+                AdminWriteOutcome::Done(ReturnToSettledOutcome::InsufficientSettledAmount {
+                    settled_msat: 60_000_000,
+                    invoice_amount_msat: 100_000_000,
+                })
+            );
+            assert_eq!(action_count(conn), 0);
+            // SQL trigger enforces the same rule directly.
+            let sql_short_err = conn
+                .execute(
+                    "UPDATE channel_request SET state = 'settled' WHERE id = ?1",
+                    params![short_req],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(sql_short_err.contains("cover invoice_amount_msat"));
+
+            // 2. On-chain settled part makes up the full amount (60M offchain + 40M onchain,
+            // plus an overpaid 10M failed part): accepted, becomes openable, and re-running
+            // apply_htlc_resolutions with the old parts does NOT send it back to `review`.
+            let onchain_req = make_settled_request(
+                conn,
+                RequestKind::Receive,
+                11,
+                &[
+                    NewRequestHtlc {
+                        chan_id: 2002,
+                        htlc_index: 1,
+                        amount_msat: 60_000_000,
+                        expiry_height: 850_000,
+                    },
+                    NewRequestHtlc {
+                        chan_id: 2002,
+                        htlc_index: 2,
+                        amount_msat: 40_000_000,
+                        expiry_height: 850_000,
+                    },
+                    NewRequestHtlc {
+                        chan_id: 2002,
+                        htlc_index: 3,
+                        amount_msat: 10_000_000,
+                        expiry_height: 850_000,
+                    },
+                ],
+                t0,
+            );
+            // Resolve first two parts while part 3 is still pending -> enters review.
+            let partial = crate::db::apply_htlc_resolutions(
+                conn,
+                onchain_req,
+                &[
+                    crate::db::HtlcResolutionUpdate {
+                        chan_id: 2002,
+                        htlc_index: 1,
+                        resolution: HtlcResolution::Settled,
+                        offchain: true,
+                    },
+                    crate::db::HtlcResolutionUpdate {
+                        chan_id: 2002,
+                        htlc_index: 2,
+                        resolution: HtlcResolution::Settled,
+                        offchain: false,
+                    },
+                ],
+                t0 + 4,
+            )?;
+            assert!(partial.moved_to_review);
+            assert!(!partial.no_part_pending);
+
+            // Still has a pending part -> refused (even though settled parts already cover 100M).
+            let pending_out =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 11, |tx, session, now| {
+                    return_request_to_settled_in_tx(tx, session, onchain_req, "too early", now)
+                })?;
+            assert_eq!(
+                pending_out,
+                AdminWriteOutcome::Done(ReturnToSettledOutcome::PendingPaymentParts)
+            );
+            assert_eq!(action_count(conn), 0);
+
+            // Resolve part 3 as failed -> no pending part, settled sum = 60M + 40M = 100M.
+            let final_res = crate::db::apply_htlc_resolutions(
+                conn,
+                onchain_req,
+                &[crate::db::HtlcResolutionUpdate {
+                    chan_id: 2002,
+                    htlc_index: 3,
+                    resolution: HtlcResolution::Failed,
+                    offchain: false,
+                }],
+                t0 + 5,
+            )?;
+            assert!(final_res.no_part_pending);
+
+            let returned =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 12, |tx, session, now| {
+                    return_request_to_settled_in_tx(
+                        tx,
+                        session,
+                        onchain_req,
+                        "on-chain claim confirmed 12 deep",
+                        now,
+                    )
+                })?;
+            match returned {
+                AdminWriteOutcome::Done(ReturnToSettledOutcome::Returned { request, action }) => {
+                    assert_eq!(request.state, RequestState::Settled);
+                    assert_eq!(action.action, AdminActionKind::ReturnToSettled);
+                    assert_eq!(action.request_id, Some(onchain_req));
+                }
+                other => panic!("expected Returned, got {other:?}"),
+            }
+            assert_eq!(action_count(conn), 1);
+
+            // Old on-chain and failed parts must NOT send the returned request back to review.
+            let recheck = crate::db::apply_htlc_resolutions(
+                conn,
+                onchain_req,
+                &[
+                    crate::db::HtlcResolutionUpdate {
+                        chan_id: 2002,
+                        htlc_index: 2,
+                        resolution: HtlcResolution::Settled,
+                        offchain: false,
+                    },
+                    crate::db::HtlcResolutionUpdate {
+                        chan_id: 2002,
+                        htlc_index: 3,
+                        resolution: HtlcResolution::Failed,
+                        offchain: false,
+                    },
+                ],
+                t0 + 13,
+            )?;
+            assert_eq!(recheck.updated_parts, 0);
+            assert!(!recheck.moved_to_review);
+            assert!(recheck.no_part_pending);
+            assert_eq!(
+                crate::db::get_channel_request(conn, onchain_req)?
+                    .unwrap()
+                    .state,
+                RequestState::Settled
+            );
+            assert!(
+                crate::db::list_openable_requests(conn)?
+                    .iter()
+                    .any(|r| r.id == onchain_req)
+            );
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn runtime_pause_blocks_open_attempt_trigger_and_ended_session_writes_nothing() {
+        let db = Db::open_in_memory().unwrap();
+        let admin_pk = sample_pk('a');
+        let tok = sample_hash('3');
+        let t0: i64 = 1_731_628_800;
+
+        db.with_conn(|conn| {
+            insert_admin(conn, &admin_pk, "Alice", t0)?;
+            assert!(create_admin_session(conn, &tok, &admin_pk, &|| t0)?.is_some());
+            assert!(!is_channel_opening_paused(conn)?);
+
+            let req_id = make_settled_request(
+                conn,
+                RequestKind::Purchase,
+                20,
+                &[NewRequestHtlc {
+                    chan_id: 3001,
+                    htlc_index: 1,
+                    amount_msat: 5_000_000,
+                    expiry_height: 850_000,
+                }],
+                t0,
+            );
+            crate::db::apply_htlc_resolutions(
+                conn,
+                req_id,
+                &[crate::db::HtlcResolutionUpdate {
+                    chan_id: 3001,
+                    htlc_index: 1,
+                    resolution: HtlcResolution::Settled,
+                    offchain: true,
+                }],
+                t0 + 3,
+            )?;
+
+            // Pause via authenticated tx -> writes 1 action row and persists flag.
+            let paused =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 10, |tx, session, now| {
+                    set_channel_opening_paused_in_tx(tx, session, true, Some("incident"), now)
+                })?;
+            match paused {
+                AdminWriteOutcome::Done(out) => {
+                    assert!(out.paused);
+                    assert!(out.changed);
+                    assert_eq!(
+                        out.action.as_ref().map(|a| a.action),
+                        Some(AdminActionKind::PauseChannelOpening)
+                    );
+                }
+                other => panic!("expected Done, got {other:?}"),
+            }
+            assert!(is_channel_opening_paused(conn)?);
+            assert_eq!(action_count(conn), 1);
+
+            // Setting paused=true again is a no-op and writes no action row.
+            let noop = with_authenticated_admin_tx(conn, &tok, &|| t0 + 11, |tx, session, now| {
+                set_channel_opening_paused_in_tx(tx, session, true, Some("again"), now)
+            })?;
+            assert_eq!(
+                noop,
+                AdminWriteOutcome::Done(SetChannelOpeningOutcome {
+                    paused: true,
+                    changed: false,
+                    action: None,
+                })
+            );
+            assert_eq!(action_count(conn), 1);
+
+            // Database trigger refuses reserving an open attempt while paused.
+            let attempt = NewChannelOpenAttempt {
+                id: format!("{:032x}", 20),
+                request_id: req_id,
+                pubkey: format!("02{:064x}", 20),
+                capacity_sat: 200_000,
+                push_sat: 0,
+                zero_conf: true,
+                taproot: true,
+                baseline_open_channel_points: "[]".to_string(),
+                baseline_closed_channel_points: "[]".to_string(),
+                created_at: t0 + 12,
+            };
+            let err = insert_channel_open_attempt(conn, &attempt)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("channel opening is paused"),
+                "expected paused trigger error, got: {err}"
+            );
+
+            // runtime_setting row cannot be deleted.
+            assert!(conn.execute("DELETE FROM runtime_setting", []).is_err());
+
+            // End the session, then attempt pause/resume and refund through
+            // with_authenticated_admin_tx -> both return Unauthorized and write nothing.
+            assert!(delete_admin_session(conn, &tok, &|| t0 + 15)?);
+            let unauth_resume =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 16, |tx, session, now| {
+                    set_channel_opening_paused_in_tx(tx, session, false, Some("nope"), now)
+                })?;
+            assert_eq!(unauth_resume, AdminWriteOutcome::Unauthorized);
+            assert!(is_channel_opening_paused(conn)?);
+
+            let unauth_refund =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 17, |tx, session, now| {
+                    refund_request_in_tx(tx, session, req_id, "nope", now)
+                })?;
+            assert_eq!(unauth_refund, AdminWriteOutcome::Unauthorized);
+            assert_eq!(
+                crate::db::get_channel_request(conn, req_id)?.unwrap().state,
+                RequestState::Settled
+            );
+            assert_eq!(action_count(conn), 1);
+
+            // Re-login, resume, verify open attempt now succeeds and actions page newest-first.
+            let tok2 = sample_hash('4');
+            assert!(create_admin_session(conn, &tok2, &admin_pk, &|| t0 + 20)?.is_some());
+            let resumed =
+                with_authenticated_admin_tx(conn, &tok2, &|| t0 + 21, |tx, session, now| {
+                    set_channel_opening_paused_in_tx(tx, session, false, None, now)
+                })?;
+            assert!(matches!(
+                resumed,
+                AdminWriteOutcome::Done(SetChannelOpeningOutcome {
+                    paused: false,
+                    changed: true,
+                    action: Some(_),
+                })
+            ));
+            assert!(!is_channel_opening_paused(conn)?);
+            insert_channel_open_attempt(conn, &attempt)?;
+
+            let page1 = list_admin_actions(conn, None, 1)?;
+            assert_eq!(page1.actions.len(), 1);
+            assert_eq!(
+                page1.actions[0].action,
+                AdminActionKind::ResumeChannelOpening
+            );
+            assert!(page1.next_before_id.is_some());
+
+            let page2 = list_admin_actions(conn, page1.next_before_id, 10)?;
+            assert_eq!(page2.actions.len(), 1);
+            assert_eq!(
+                page2.actions[0].action,
+                AdminActionKind::PauseChannelOpening
+            );
+            assert_eq!(page2.next_before_id, None);
 
             Ok(())
         })

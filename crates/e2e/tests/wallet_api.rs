@@ -1,6 +1,10 @@
 use std::path::Path;
 use std::time::Duration;
 
+use dunder::channels::ChannelTimings;
+use dunder::config::Config;
+use dunder::db::{HtlcResolution, RequestState, TransitionDetails};
+use dunder::payments::PaymentWorkerTimings;
 use dunder::{App, AppHandle};
 use dunder_e2e::{
     AcceptAction, AutoChannelAcceptor, TempDir, dunder_lnd_node, sign_wallet_request,
@@ -10,7 +14,9 @@ use lnd_grpc_rust::LndClient;
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
 use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
 use lnd_grpc_rust::lnrpc::{
-    AddressType, EstimateFeeRequest, ListInvoiceRequest, NewAddressRequest, PaymentHash,
+    AddressType, DisconnectPeerRequest, EstimateFeeRequest, ListChannelsRequest,
+    ListInvoiceRequest, ListPeersRequest, NewAddressRequest, PaymentHash, PendingChannelsRequest,
+    WalletBalanceRequest,
 };
 use lnd_grpc_rust::routerrpc::SendPaymentRequest;
 use openssl::bn::BigNumContext;
@@ -19,7 +25,7 @@ use openssl::ecdsa::EcdsaSig;
 use openssl::nid::Nid;
 use reqwest::Client;
 use serde_json::{Value, json};
-use spawn_lnd::NodeConfig;
+use spawn_lnd::{NodeConfig, SpawnedCluster};
 
 async fn db_request_count(app: &AppHandle) -> Result<i64, dunder::db::DbError> {
     app.db()
@@ -62,9 +68,10 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
     with_cluster(nodes, |cluster| async move {
         let temp_dir = TempDir::new("wallet-api").expect("create temp dir");
 
-        // Fund Dunder (to cover channel capacities + fees) and payer (to open a channel to Dunder).
+        // Fund Dunder with multiple confirmed UTXOs (to cover several channel opens without
+        // waiting on unconfirmed change) and payer (to open a channel to Dunder).
         cluster
-            .fund_nodes(["dunder", "payer"])
+            .fund_nodes_with_amount(["dunder", "dunder", "dunder", "dunder", "payer"], 0.1)
             .await
             .expect("fund dunder and payer");
         cluster
@@ -95,7 +102,17 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
             write_dunder_config(&cluster, "dunder", temp_dir.path()).expect("write dunder config");
         // Trust loopback so the admin login scenario can exercise X-Forwarded-Proto: https.
         config.limits.trusted_proxies = vec!["127.0.0.1".to_string()];
-        let app = App::start(config.clone()).await.expect("start dunder");
+        let channel_timings = ChannelTimings {
+            poll_interval: Duration::from_millis(200),
+            ..ChannelTimings::default()
+        };
+        let app = App::start_with_timings(
+            config.clone(),
+            channel_timings,
+            PaymentWorkerTimings::default(),
+        )
+        .await
+        .expect("start dunder");
         let base_url = format!("http://{}", app.listen_addr());
 
         let clients = cluster.connect_nodes().await.expect("connect lnd clients");
@@ -630,7 +647,7 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
         assert!(reg_item.get("preimage").is_none());
 
         // --- Admin LNURL-auth login, session, cross-site, and read-only API scenario ---
-        Box::pin(run_admin_api_scenario(
+        let (admin_priv, admin_pubkey) = Box::pin(run_admin_api_scenario(
             &http,
             &base_url,
             Path::new(&config.database_path),
@@ -639,6 +656,23 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
         ))
         .await
         .expect("admin API scenario");
+
+        // --- M6b Admin actions scenario: runtime pause/resume, refund, and audit log ---
+        let app = Box::pin(run_admin_actions_scenario(
+            &cluster,
+            &config,
+            channel_timings,
+            app,
+            &http,
+            &mut dunder_lnd,
+            &mut wallet_lnd,
+            &mut payer_lnd,
+            &wallet_pubkey,
+            &admin_priv,
+            &admin_pubkey,
+        ))
+        .await
+        .expect("admin actions scenario");
 
         wallet_acceptor.stop().await;
         app.shutdown().await.expect("clean dunder shutdown");
@@ -671,7 +705,7 @@ async fn run_admin_api_scenario(
     db_path: &Path,
     opened_payment_hash: &str,
     opened_channel_point: &str,
-) -> TestResult {
+) -> TestResult<(EcKey<openssl::pkey::Private>, String)> {
     let origin = "https://dunder.test";
     let (admin_priv, admin_pubkey) = generate_secp256k1_keypair()?;
     let (stranger_priv, stranger_pubkey) = generate_secp256k1_keypair()?;
@@ -935,6 +969,8 @@ async fn run_admin_api_scenario(
         .await?;
     assert_eq!(overview_json["status"], "OK");
     assert_eq!(overview_json["channelOpeningEnabled"], true);
+    assert_eq!(overview_json["channelOpeningConfigEnabled"], true);
+    assert_eq!(overview_json["channelOpeningPaused"], false);
     assert_eq!(overview_json["requestsByState"]["opened"], 1);
     assert_eq!(overview_json["requestsByState"]["registered"], 1);
     assert_eq!(overview_json["owed"]["count"], 0);
@@ -997,6 +1033,8 @@ async fn run_admin_api_scenario(
         .ok_or("missing openAttempts array")?;
     assert_eq!(attempts.len(), 1);
     assert_eq!(detail_json["openAttemptsTruncated"], false);
+    assert_eq!(detail_json["actions"], json!([]));
+    assert_eq!(detail_json["actionsTruncated"], false);
     let attempt_id = attempts[0]["id"].as_str().ok_or("missing attempt id")?;
     assert_eq!(attempts[0]["state"], "opened");
 
@@ -1184,5 +1222,690 @@ async fn run_admin_api_scenario(
         .await?;
     assert_eq!(after_logout.status(), 401);
 
-    Ok(())
+    Ok((admin_priv, admin_pubkey))
+}
+
+async fn admin_login(
+    http: &Client,
+    base_url: &str,
+    origin: &str,
+    admin_priv: &EcKey<openssl::pkey::Private>,
+    admin_pubkey: &str,
+) -> TestResult<String> {
+    let start: Value = http
+        .post(format!("{base_url}/admin/api/login/start"))
+        .header("origin", origin)
+        .header("x-forwarded-proto", "https")
+        .json(&json!({}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(start["status"], "OK");
+    let k1 = start["k1"].as_str().ok_or("missing k1")?;
+    let token = start["token"].as_str().ok_or("missing token")?;
+    let sig = sign_k1_der_hex(admin_priv, k1)?;
+
+    let cb = http
+        .get(format!(
+            "{base_url}/admin/api/login?tag=login&k1={k1}&action=login&sig={sig}&key={admin_pubkey}"
+        ))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(cb.status(), 200);
+
+    let comp = http
+        .post(format!("{base_url}/admin/api/login/complete"))
+        .header("origin", origin)
+        .header("x-forwarded-proto", "https")
+        .json(&json!({ "token": token, "k1": k1 }))
+        .send()
+        .await?;
+    assert_eq!(comp.status(), 200);
+    let cookie = comp
+        .headers()
+        .get("set-cookie")
+        .ok_or("missing Set-Cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("missing cookie pair")?
+        .to_string();
+    Ok(cookie)
+}
+
+async fn send_payment_to_completion(
+    mut payer_lnd: LndClient,
+    payment_request: String,
+) -> Result<Option<i32>, lnd_grpc_rust::LndClientError> {
+    let mut stream = payer_lnd
+        .router()
+        .send_payment_v2(SendPaymentRequest {
+            payment_request,
+            timeout_seconds: 60,
+            fee_limit_sat: 10_000,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+
+    while let Some(update) = stream.message().await? {
+        if update.status == PaymentStatus::Succeeded as i32
+            || update.status == PaymentStatus::Failed as i32
+        {
+            return Ok(Some(update.status));
+        }
+    }
+    Ok(None)
+}
+
+async fn dunder_onchain_total_sat(
+    dunder_lnd: &mut LndClient,
+) -> Result<i64, lnd_grpc_rust::LndClientError> {
+    let wb = dunder_lnd
+        .lightning()
+        .wallet_balance(WalletBalanceRequest {
+            account: "default".to_string(),
+            min_confs: 1,
+        })
+        .await?
+        .into_inner();
+    Ok(wb.total_balance)
+}
+
+async fn peer_open_and_pending_channel_counts(
+    dunder_lnd: &mut LndClient,
+    peer_pubkey: &str,
+) -> Result<(usize, usize), lnd_grpc_rust::LndClientError> {
+    let open = dunder_lnd
+        .lightning()
+        .list_channels(ListChannelsRequest {
+            active_only: false,
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .channels
+        .into_iter()
+        .filter(|ch| ch.remote_pubkey == peer_pubkey)
+        .count();
+    let pending = dunder_lnd
+        .lightning()
+        .pending_channels(PendingChannelsRequest {
+            include_raw_tx: false,
+        })
+        .await?
+        .into_inner()
+        .pending_open_channels
+        .into_iter()
+        .filter(|ch| {
+            ch.channel
+                .as_ref()
+                .is_some_and(|c| c.remote_node_pub == peer_pubkey)
+        })
+        .count();
+    Ok((open, pending))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_admin_actions_scenario(
+    cluster: &SpawnedCluster,
+    config: &Config,
+    channel_timings: ChannelTimings,
+    app: AppHandle,
+    http: &Client,
+    dunder_lnd: &mut LndClient,
+    wallet_lnd: &mut LndClient,
+    payer_lnd: &mut LndClient,
+    wallet_pubkey: &str,
+    admin_priv: &EcKey<openssl::pkey::Private>,
+    admin_pubkey: &str,
+) -> TestResult<AppHandle> {
+    let origin = "https://dunder.test";
+    let base_url = format!("http://{}", app.listen_addr());
+
+    // 1. Wallet purchases a Product B channel while connected, then Dunder restarts after
+    // recording `settling` while the wallet is offline, so the payment settles and becomes
+    // final with no open attempt reserved yet.
+    let pur1_body = sign_wallet_request(
+        wallet_lnd,
+        wallet_pubkey,
+        "/api/v1/purchase",
+        json!({ "capacitySat": 100_000 }),
+    )
+    .await?;
+    let pur1_resp = http
+        .post(format!("{base_url}/api/v1/purchase"))
+        .json(&pur1_body)
+        .send()
+        .await?;
+    assert_eq!(pur1_resp.status(), 200);
+    let pur1_json: Value = pur1_resp.json().await?;
+    assert_eq!(pur1_json["status"], "OK");
+    assert_eq!(pur1_json["pushSat"], 0);
+    let pur1_payreq = pur1_json["paymentRequest"]
+        .as_str()
+        .ok_or("missing pur1 paymentRequest")?
+        .to_string();
+    let pur1_hash = pur1_json["paymentHash"]
+        .as_str()
+        .ok_or("missing pur1 paymentHash")?
+        .to_string();
+    let pur1_hash_bytes = dunder::hex::decode(&pur1_hash)?;
+
+    let pur1_id: i64 = {
+        let h = pur1_hash.clone();
+        app.db()
+            .call(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT id FROM channel_request WHERE payment_hash = ?1",
+                    [h],
+                    |row| row.get(0),
+                )?)
+            })
+            .await?
+    };
+
+    // Stop Dunder while the invoice is open, pay it so lnd holds it (ACCEPTED), disconnect
+    // the wallet, persist the `settling` decision (as after a crash before SettleInvoice),
+    // and restart Dunder. Dunder settles the invoice and confirms finality while the wallet
+    // is disconnected, leaving pur1 in `settled` with zero open attempts.
+    app.shutdown().await?;
+
+    let pay1_handle = tokio::spawn(send_payment_to_completion(payer_lnd.clone(), pur1_payreq));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let inv = dunder_lnd
+                .lightning()
+                .lookup_invoice(PaymentHash {
+                    r_hash: pur1_hash_bytes.clone(),
+                    ..Default::default()
+                })
+                .await?
+                .into_inner();
+            if inv.state == InvoiceState::Accepted as i32 {
+                return Ok::<_, lnd_grpc_rust::LndClientError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+
+    dunder_lnd
+        .lightning()
+        .disconnect_peer(DisconnectPeerRequest {
+            pub_key: wallet_pubkey.to_string(),
+        })
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let peers = dunder_lnd
+                .lightning()
+                .list_peers(ListPeersRequest { latest_error: true })
+                .await?
+                .into_inner()
+                .peers;
+            if !peers.iter().any(|p| p.pub_key == wallet_pubkey) {
+                return Ok::<_, lnd_grpc_rust::LndClientError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+
+    {
+        let db = dunder::db::Db::open(&config.database_path).await?;
+        let moved = db
+            .transition_request_state(
+                pur1_id,
+                RequestState::Registered,
+                RequestState::Settling,
+                TransitionDetails {
+                    now: dunder::time::unix_now_secs(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert!(moved, "pur1 must move registered -> settling");
+        db.close().await;
+    }
+
+    let app = App::start_with_timings(
+        config.clone(),
+        channel_timings,
+        PaymentWorkerTimings::default(),
+    )
+    .await?;
+    let base_url = format!("http://{}", app.listen_addr());
+
+    let pay1_status = tokio::time::timeout(Duration::from_secs(20), pay1_handle).await???;
+    assert_eq!(pay1_status, Some(PaymentStatus::Succeeded as i32));
+
+    // Wait for pur1 to reach `settled` with all HTLC parts final.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let state = app
+                .db()
+                .get_channel_request(pur1_id)
+                .await?
+                .ok_or("pur1 missing")?
+                .state;
+            let htlcs = app.db().list_request_htlcs(pur1_id).await?;
+            if state == RequestState::Settled
+                && !htlcs.is_empty()
+                && htlcs
+                    .iter()
+                    .all(|h| h.resolution == HtlcResolution::Settled)
+            {
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+
+    let attempts_before_pause = app.db().list_request_open_attempt_ids(pur1_id).await?;
+    assert!(
+        attempts_before_pause.is_empty(),
+        "no open attempt may be reserved while wallet is offline"
+    );
+
+    // 2. Admin logs in and pauses channel opening; verify overview updates immediately
+    // (not hidden by the 5s overview cache) and pause persists across a restart.
+    let cookie = admin_login(http, &base_url, origin, admin_priv, admin_pubkey).await?;
+
+    let overview_before: Value = http
+        .get(format!("{base_url}/admin/api/overview"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(overview_before["channelOpeningEnabled"], true);
+    assert_eq!(overview_before["channelOpeningConfigEnabled"], true);
+    assert_eq!(overview_before["channelOpeningPaused"], false);
+    assert_eq!(overview_before["owed"]["count"], 1);
+
+    let pause_resp = http
+        .post(format!("{base_url}/admin/api/channel-opening"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({ "paused": true, "note": "maintenance pause" }))
+        .send()
+        .await?;
+    assert_eq!(pause_resp.status(), 200);
+    let pause_json: Value = pause_resp.json().await?;
+    assert_eq!(pause_json["status"], "OK");
+    assert_eq!(pause_json["channelOpeningEnabled"], false);
+    assert_eq!(pause_json["channelOpeningConfigEnabled"], true);
+    assert_eq!(pause_json["channelOpeningPaused"], true);
+    assert_eq!(pause_json["changed"], true);
+    assert_eq!(pause_json["action"]["action"], "pause_channel_opening");
+
+    // Pausing again when already paused is a no-op and writes no action row.
+    let pause_again: Value = http
+        .post(format!("{base_url}/admin/api/channel-opening"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({ "paused": true, "note": "already paused" }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(pause_again["status"], "OK");
+    assert_eq!(pause_again["changed"], false);
+    assert!(pause_again["action"].is_null());
+
+    // Overview reflects the pause immediately (inside the 5s cache window).
+    let overview_paused: Value = http
+        .get(format!("{base_url}/admin/api/overview"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(overview_paused["channelOpeningEnabled"], false);
+    assert_eq!(overview_paused["channelOpeningConfigEnabled"], true);
+    assert_eq!(overview_paused["channelOpeningPaused"], true);
+
+    // Restart Dunder to verify the runtime pause flag survives restart (and the admin
+    // session cookie stored in SQLite still works).
+    app.shutdown().await?;
+    let app = App::start_with_timings(
+        config.clone(),
+        channel_timings,
+        PaymentWorkerTimings::default(),
+    )
+    .await?;
+    let base_url = format!("http://{}", app.listen_addr());
+
+    let overview_after_restart: Value = http
+        .get(format!("{base_url}/admin/api/overview"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(overview_after_restart["channelOpeningEnabled"], false);
+    assert_eq!(overview_after_restart["channelOpeningConfigEnabled"], true);
+    assert_eq!(overview_after_restart["channelOpeningPaused"], true);
+
+    // 3. Wallet connects while paused -> no attempt is reserved; `/claim` reports `paused`;
+    // a new registration is refused; `service-status` reports unavailable.
+    cluster.connect_peer("wallet", "dunder").await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let peers = dunder_lnd
+                .lightning()
+                .list_peers(ListPeersRequest { latest_error: true })
+                .await?
+                .into_inner()
+                .peers;
+            if peers.iter().any(|p| p.pub_key == wallet_pubkey) {
+                return Ok::<_, lnd_grpc_rust::LndClientError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+
+    let claim_paused_body =
+        sign_wallet_request(wallet_lnd, wallet_pubkey, "/api/v1/claim", json!({})).await?;
+    let claim_paused: Value = http
+        .post(format!("{base_url}/api/v1/claim"))
+        .json(&claim_paused_body)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(claim_paused["status"], "OK");
+    assert_eq!(claim_paused["owed"]["requestId"], pur1_id);
+    assert_eq!(claim_paused["owed"]["status"], "paused");
+
+    let status_paused: Value = http
+        .get(format!("{base_url}/api/v1/service-status"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(status_paused["receive"]["available"], false);
+    assert_eq!(status_paused["purchase"]["available"], false);
+
+    let reg_while_paused_body = sign_wallet_request(
+        wallet_lnd,
+        wallet_pubkey,
+        "/api/v1/register",
+        json!({ "amountSat": 100_000 }),
+    )
+    .await?;
+    let reg_while_paused = http
+        .post(format!("{base_url}/api/v1/register"))
+        .json(&reg_while_paused_body)
+        .send()
+        .await?;
+    assert_eq!(reg_while_paused.status(), 503);
+    let reg_while_paused_json: Value = reg_while_paused.json().await?;
+    assert_eq!(reg_while_paused_json["code"], "PRODUCT_DISABLED");
+
+    // Wait across several channel-worker poll intervals (200 ms each) while wallet is online.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(
+        app.db()
+            .list_request_open_attempt_ids(pur1_id)
+            .await?
+            .is_empty(),
+        "no open attempt may be reserved while paused"
+    );
+    assert_eq!(
+        app.db()
+            .get_channel_request(pur1_id)
+            .await?
+            .ok_or("pur1 missing")?
+            .state,
+        RequestState::Settled
+    );
+
+    // 4. Bad case: refund without a session is refused (401) and writes nothing.
+    let unauth_refund = http
+        .post(format!("{base_url}/admin/api/requests/{pur1_id}/refund"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .json(&json!({ "note": "unauthorized refund attempt" }))
+        .send()
+        .await?;
+    assert_eq!(unauth_refund.status(), 401);
+    assert_eq!(
+        app.db()
+            .get_channel_request(pur1_id)
+            .await?
+            .ok_or("pur1 missing")?
+            .state,
+        RequestState::Settled
+    );
+
+    // Record Dunder's balance and channel count before refund + resume.
+    let onchain_before_refund = dunder_onchain_total_sat(dunder_lnd).await?;
+    let (wallet_open_before, wallet_pending_before) =
+        peer_open_and_pending_channel_counts(dunder_lnd, wallet_pubkey).await?;
+    assert_eq!(wallet_pending_before, 0);
+
+    // 5. Admin records a refund for pur1 while paused.
+    let refund_resp = http
+        .post(format!("{base_url}/admin/api/requests/{pur1_id}/refund"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({ "note": "refunded purchase fee by hand ref=e2e-1" }))
+        .send()
+        .await?;
+    assert_eq!(refund_resp.status(), 200);
+    let refund_json: Value = refund_resp.json().await?;
+    assert_eq!(refund_json["status"], "OK");
+    assert_eq!(refund_json["request"]["id"], pur1_id);
+    assert_eq!(refund_json["request"]["state"], "refunded");
+    assert!(refund_json["request"].get("preimage").is_none());
+    assert_eq!(refund_json["action"]["action"], "refund_request");
+    assert_eq!(refund_json["action"]["requestId"], pur1_id);
+
+    // Bad case: second refund of the same request is refused (409) and writes no action.
+    let second_refund = http
+        .post(format!("{base_url}/admin/api/requests/{pur1_id}/refund"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({ "note": "duplicate refund" }))
+        .send()
+        .await?;
+    assert_eq!(second_refund.status(), 409);
+    let second_refund_json: Value = second_refund.json().await?;
+    assert_eq!(second_refund_json["code"], "REQUEST_NOT_REFUNDABLE");
+
+    // Request detail includes the recorded refund action.
+    let pur1_detail: Value = http
+        .get(format!("{base_url}/admin/api/requests/{pur1_id}"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(pur1_detail["request"]["state"], "refunded");
+    let pur1_actions = pur1_detail["actions"]
+        .as_array()
+        .ok_or("missing pur1 actions")?;
+    assert_eq!(pur1_actions.len(), 1);
+    assert_eq!(pur1_actions[0]["action"], "refund_request");
+
+    // 6. Admin resumes channel opening; wait well past multiple worker passes to prove NO
+    // channel is ever opened for the refunded pur1 and Dunder's balance does not drop.
+    let resume_resp = http
+        .post(format!("{base_url}/admin/api/channel-opening"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({ "paused": false, "note": "resuming after refund" }))
+        .send()
+        .await?;
+    assert_eq!(resume_resp.status(), 200);
+    let resume_json: Value = resume_resp.json().await?;
+    assert_eq!(resume_json["status"], "OK");
+    assert_eq!(resume_json["channelOpeningEnabled"], true);
+    assert_eq!(resume_json["channelOpeningConfigEnabled"], true);
+    assert_eq!(resume_json["channelOpeningPaused"], false);
+    assert_eq!(resume_json["changed"], true);
+    assert_eq!(resume_json["action"]["action"], "resume_channel_opening");
+
+    // Overview immediately reflects the resumed state and updated refunded/owed counts.
+    let overview_resumed: Value = http
+        .get(format!("{base_url}/admin/api/overview"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(overview_resumed["channelOpeningEnabled"], true);
+    assert_eq!(overview_resumed["channelOpeningPaused"], false);
+    assert_eq!(overview_resumed["requestsByState"]["refunded"], 1);
+    assert_eq!(overview_resumed["owed"]["count"], 0);
+
+    // Wait 2.0 s (10 channel-worker poll intervals) and call `/claim`.
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    let claim_after_refund_body =
+        sign_wallet_request(wallet_lnd, wallet_pubkey, "/api/v1/claim", json!({})).await?;
+    let claim_after_refund: Value = http
+        .post(format!("{base_url}/api/v1/claim"))
+        .json(&claim_after_refund_body)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(claim_after_refund["status"], "OK");
+    assert!(claim_after_refund["owed"].is_null());
+
+    assert_eq!(
+        app.db()
+            .get_channel_request(pur1_id)
+            .await?
+            .ok_or("pur1 missing")?
+            .state,
+        RequestState::Refunded
+    );
+    assert!(
+        app.db()
+            .list_request_open_attempt_ids(pur1_id)
+            .await?
+            .is_empty(),
+        "refunded request must never get an open attempt after resume"
+    );
+    let (wallet_open_after_wait, wallet_pending_after_wait) =
+        peer_open_and_pending_channel_counts(dunder_lnd, wallet_pubkey).await?;
+    assert_eq!(
+        wallet_open_after_wait, wallet_open_before,
+        "no new channel may open on lnd for the refunded request"
+    );
+    assert_eq!(wallet_pending_after_wait, 0);
+    let onchain_after_wait = dunder_onchain_total_sat(dunder_lnd).await?;
+    assert_eq!(
+        onchain_after_wait, onchain_before_refund,
+        "Dunder's on-chain balance must not drop for a refunded request"
+    );
+
+    // 7. After resume, a second request opens a channel cleanly.
+    let pur2_body = sign_wallet_request(
+        wallet_lnd,
+        wallet_pubkey,
+        "/api/v1/purchase",
+        json!({ "capacitySat": 100_000 }),
+    )
+    .await?;
+    let pur2_resp = http
+        .post(format!("{base_url}/api/v1/purchase"))
+        .json(&pur2_body)
+        .send()
+        .await?;
+    assert_eq!(pur2_resp.status(), 200);
+    let pur2_json: Value = pur2_resp.json().await?;
+    let pur2_payreq = pur2_json["paymentRequest"]
+        .as_str()
+        .ok_or("missing pur2 paymentRequest")?
+        .to_string();
+    let pur2_hash = pur2_json["paymentHash"]
+        .as_str()
+        .ok_or("missing pur2 paymentHash")?
+        .to_string();
+
+    let pay2_status = tokio::time::timeout(
+        Duration::from_secs(20),
+        send_payment_to_completion(payer_lnd.clone(), pur2_payreq),
+    )
+    .await??;
+    assert_eq!(pay2_status, Some(PaymentStatus::Succeeded as i32));
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let h = pur2_hash.clone();
+            let state: String = app
+                .db()
+                .call(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT state FROM channel_request WHERE payment_hash = ?1",
+                        [h],
+                        |row| row.get(0),
+                    )?)
+                })
+                .await?;
+            if state == "opened" {
+                return Ok::<_, dunder::db::DbError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+
+    // Verify lnd now shows exactly one additional channel with wallet (for pur2, not pur1).
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (open, _) = peer_open_and_pending_channel_counts(dunder_lnd, wallet_pubkey).await?;
+            if open == wallet_open_before + 1 {
+                return Ok::<_, lnd_grpc_rust::LndClientError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+
+    // Verify GET /admin/api/actions returns exactly the 3 real actions newest first.
+    let actions_json: Value = http
+        .get(format!("{base_url}/admin/api/actions?limit=10"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(actions_json["status"], "OK");
+    let actions = actions_json["actions"]
+        .as_array()
+        .ok_or("missing actions array")?;
+    assert_eq!(actions.len(), 3);
+    assert_eq!(actions[0]["action"], "resume_channel_opening");
+    assert_eq!(actions[1]["action"], "refund_request");
+    assert_eq!(actions[1]["requestId"], pur1_id);
+    assert_eq!(actions[2]["action"], "pause_channel_opening");
+    assert!(actions_json["nextBeforeId"].is_null());
+
+    Ok(app)
 }

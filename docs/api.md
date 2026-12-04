@@ -141,8 +141,8 @@ Response (`200 OK`):
 
 Notes:
 
-- `receive.available` and `purchase.available` are both `false` when `channel.openingEnabled` is `false`.
-- `receive.feeSat` and `receive.minPaymentSat` are `null` when receive-on-demand (or `channel.openingEnabled`) is disabled or fee estimation failed.
+- `receive.available` and `purchase.available` are both `false` when `channel.openingEnabled` is `false` or channel opening is paused by an admin.
+- `receive.feeSat` and `receive.minPaymentSat` are `null` when receive-on-demand (or channel opening) is disabled/paused or fee estimation failed.
 - `purchase.onChainFeeSat` is estimated for `purchase.minChannelCapacitySat` and is approximate (`null` when disabled or fee estimation failed). The exact fee for a chosen capacity is computed and returned by `POST /api/v1/purchase`.
 
 ### `GET /api/v1/estimate-fee`
@@ -302,7 +302,7 @@ Response (`200 OK`) when nothing is owed (no request in `settled` or `review`; u
 - `"checking"`: an open call ended without a clear answer, and Dunder is finding out from its node whether the channel exists before it tries again. Dunder only tries again once it has seen the wallet disconnected from its node, so a wallet that stays in this status should disconnect from Dunder's node and connect again. If that does not help, the request needs Dunder's operator.
 - `"underReview"`: the payment was settled but a part of it did not arrive off-chain; Dunder's operator decides what happens. Nothing the wallet does changes this.
 - `"retryAfter"`: a previous open attempt failed and the wallet is in exponential backoff until `retryAtUnix` (Unix seconds, UTC).
-- `"paused"`: the payment is final, no attempt is active, and `channel.openingEnabled` is `false`.
+- `"paused"`: the payment is final, no attempt is active, and channel opening is disabled in config or paused by an admin.
 
 `retryAtUnix` is non-null only when `owed.status` is `"retryAfter"`.
 
@@ -337,7 +337,7 @@ All errors have the shape:
 | `429` | `RATE_LIMITED` | Per-IP or per-wallet request rate limit exceeded (`Retry-After` header set). |
 | `429` | `TOO_MANY_UNPAID_REQUESTS` | Wallet already has `limits.maxUnpaidRequestsPerPubkey` unexpired `registered` requests. |
 | `500` | `INTERNAL_ERROR` | Unexpected internal error (details are logged on the server, never returned). |
-| `503` | `PRODUCT_DISABLED` | Requested product (`receive` or `purchase`) or `channel.openingEnabled` is switched off in config. |
+| `503` | `PRODUCT_DISABLED` | Requested product (`receive` or `purchase`) or channel opening is switched off in config or paused by an admin. |
 | `503` | `FEE_TOO_HIGH` | Current on-chain fee estimate, at the rate a channel open would use (one sat/vB above lnd's estimate), exceeds `onChainFee.maxFeeSat` or `onChainFee.maxFeeRateSatPerVbyte`. |
 | `503` | `INSUFFICIENT_BALANCE` | Dunder's confirmed on-chain balance (minus anchor reserve and committed capacity) does not cover the channel and its fee. |
 | `503` | `SERVICE_UNAVAILABLE` | lnd call failed or timed out, product cannot quote a non-zero invoice, or the replay table is full (includes `Retry-After` when busy). |

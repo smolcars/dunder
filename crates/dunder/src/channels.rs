@@ -6,6 +6,7 @@ use lnd_grpc_rust::lnrpc::channel_point::FundingTxid;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 
+use crate::ChannelOpeningSwitch;
 use crate::config::Config;
 use crate::db::{
     ChannelOpenAttempt, ChannelRequest, CommittedRequests, Db, DbError, FailureKind,
@@ -825,6 +826,7 @@ pub async fn run_worker(
     config: Config,
     db: Db,
     lnd: Lnd,
+    opening_switch: ChannelOpeningSwitch,
     timings: ChannelTimings,
     wake: std::sync::Arc<Notify>,
     mut shutdown_rx: oneshot::Receiver<()>,
@@ -839,7 +841,7 @@ pub async fn run_worker(
             log::info!("channel worker stopped cleanly");
             return;
         }
-        () = Box::pin(run_pass(&config, &db, &lnd, timings, &mut state)) => {}
+        () = Box::pin(run_pass(&config, &db, &lnd, &opening_switch, timings, &mut state)) => {}
     }
 
     loop {
@@ -856,7 +858,7 @@ pub async fn run_worker(
         tokio::select! {
             biased;
             _ = &mut shutdown_rx => break,
-            () = Box::pin(run_pass(&config, &db, &lnd, timings, &mut state)) => {}
+            () = Box::pin(run_pass(&config, &db, &lnd, &opening_switch, timings, &mut state)) => {}
         }
     }
 
@@ -1012,6 +1014,7 @@ async fn run_pass(
     config: &Config,
     db: &Db,
     lnd: &Lnd,
+    opening_switch: &ChannelOpeningSwitch,
     timings: ChannelTimings,
     state: &mut WorkerState,
 ) {
@@ -1031,7 +1034,7 @@ async fn run_pass(
     let mut ctx = PassCtx::new();
 
     // Step 1: Reconcile every active attempt before considering any new open.
-    // Reconciling runs even when `channel.openingEnabled` is false.
+    // Reconciling runs even when channel opening is disabled or paused.
     let mut active_pubkeys: HashSet<String> = HashSet::new();
     for attempt in &active_attempts {
         record_completed_opens(db, state).await;
@@ -1063,14 +1066,15 @@ async fn run_pass(
         return;
     }
 
-    // Guard 1: opening is switched on.
-    if !config.channel.opening_enabled {
+    // Guard 1: opening is switched on (both config and runtime switch allow it).
+    if !opening_switch.is_enabled() {
+        let detail = if !opening_switch.config_enabled() {
+            "channel.openingEnabled is false"
+        } else {
+            "channel opening is paused"
+        };
         for req in &openable {
-            state.log_guard_once(
-                req,
-                GuardSkipReason::OpeningDisabled,
-                "channel.openingEnabled is false",
-            );
+            state.log_guard_once(req, GuardSkipReason::OpeningDisabled, detail);
         }
         return;
     }
@@ -1078,6 +1082,9 @@ async fn run_pass(
     for req in openable {
         record_completed_opens(db, state).await;
         if ctx.lnd_failed {
+            return;
+        }
+        if !opening_switch.is_enabled() {
             return;
         }
         if state.in_flight_attempts.len() >= MAX_CONCURRENT_OPENS {
