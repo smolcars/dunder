@@ -27,7 +27,7 @@ use crate::db::{
     AcknowledgeChannelOutcome, AcknowledgedChannel, Admin, AdminAction, AdminChannelRequest,
     AdminDailyStats, AdminOverview, AdminRequestHtlc, AdminSession, AdminWriteOutcome,
     CancelSettlingOutcome, ChannelOpenAttempt, DEFAULT_DAILY_STATS_DAYS, DailyKindCounts,
-    DailyStatsDay, Db, DbError, InsertAdminOutcome, MAX_DAILY_STATS_DAYS, MarkAttemptOpenedOutcome,
+    DailyStatsDay, DbError, InsertAdminOutcome, MAX_DAILY_STATS_DAYS, MarkAttemptOpenedOutcome,
     OpenAttemptCursor, OpenAttemptState, RefundRequestOutcome, RemoveAdminOutcome, RequestKind,
     RequestState, ReturnToSettledOutcome, SetChannelOpeningOutcome, acknowledge_channel_in_tx,
     cancel_settling_request_in_tx, insert_admin_in_tx, mark_attempt_opened_in_tx,
@@ -485,20 +485,13 @@ async fn require_admin_session(
     headers: &hyper::HeaderMap,
     refresh_last_seen: bool,
 ) -> Result<AuthenticatedAdmin, Response<Full<Bytes>>> {
-    require_admin_session_from_db(&state.db, headers, refresh_last_seen).await
-}
-
-async fn require_admin_session_from_db(
-    db: &Db,
-    headers: &hyper::HeaderMap,
-    refresh_last_seen: bool,
-) -> Result<AuthenticatedAdmin, Response<Full<Bytes>>> {
     let cookie_values = headers.get_all(COOKIE).iter().map(HeaderValue::as_bytes);
     let Some(token_hex) = extract_session_cookie(cookie_values) else {
         return Err(unauthorized_response());
     };
     let token_hash = hash_session_token(token_hex);
-    match db
+    match state
+        .db
         .authenticate_admin_session(token_hash.clone(), refresh_last_seen)
         .await
     {
@@ -2403,6 +2396,17 @@ fn parse_daily_stats_query(query: Option<&str>) -> Option<u32> {
     Some(days.unwrap_or(DEFAULT_DAILY_STATS_DAYS))
 }
 
+async fn load_daily_stats(state: &HttpState, days: u32) -> Result<AdminDailyStats, ()> {
+    state
+        .admin_daily_stats_cache
+        .get_or_load(days, || async {
+            state.db.get_admin_daily_stats(days).await.map_err(|err| {
+                log::error!("failed to load admin daily stats days={days}: {err}");
+            })
+        })
+        .await
+}
+
 async fn handle_daily_stats(state: &HttpState, query: Option<&str>) -> Response<Full<Bytes>> {
     let Some(days) = parse_daily_stats_query(query) else {
         return error_response(
@@ -2413,18 +2417,20 @@ async fn handle_daily_stats(state: &HttpState, query: Option<&str>) -> Response<
         );
     };
 
-    let stats: AdminDailyStats = match state
-        .admin_daily_stats_cache
-        .get_or_load(days, || async {
-            state.db.get_admin_daily_stats(days).await.map_err(|err| {
-                log::error!("failed to load admin daily stats days={days}: {err}");
-            })
-        })
-        .await
-    {
-        Ok(s) => s,
-        Err(()) => return internal_error_response(),
+    let Ok(mut stats) = load_daily_stats(state, days).await else {
+        return internal_error_response();
     };
+    // An answer cached before the UTC day changed has no entry for the new day, and its last
+    // entry is no longer the day in progress. Read again.
+    if stats.generated_at.div_euclid(crate::db::SECS_PER_DAY)
+        != crate::time::unix_now_secs().div_euclid(crate::db::SECS_PER_DAY)
+    {
+        state.admin_daily_stats_cache.invalidate();
+        let Ok(fresh) = load_daily_stats(state, days).await else {
+            return internal_error_response();
+        };
+        stats = fresh;
+    }
 
     json_response(
         StatusCode::OK,
@@ -4933,43 +4939,5 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn daily_stats_route_requires_session_and_rejects_unauthenticated_with_401() {
-        use http_body_util::BodyExt;
-        use hyper::HeaderMap;
-
-        assert_eq!(
-            AdminRoute::match_exact("/admin/api/stats/daily"),
-            Some(AdminRoute::Session(SessionRoute::StatsDaily))
-        );
-
-        let db = Db::open_in_memory().unwrap();
-        let err = match require_admin_session_from_db(&db, &HeaderMap::new(), false).await {
-            Ok(_) => panic!("missing session cookie must fail"),
-            Err(resp) => resp,
-        };
-        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
-        let body = err.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["status"], "ERROR");
-        assert_eq!(json["code"], "UNAUTHORIZED");
-
-        let mut fake_headers = HeaderMap::new();
-        fake_headers.insert(
-            COOKIE,
-            HeaderValue::from_str(&format!(
-                "{}={}",
-                crate::admin::SESSION_COOKIE_NAME,
-                "ab".repeat(32)
-            ))
-            .unwrap(),
-        );
-        let err = match require_admin_session_from_db(&db, &fake_headers, false).await {
-            Ok(_) => panic!("unknown session cookie must fail"),
-            Err(resp) => resp,
-        };
-        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
     }
 }

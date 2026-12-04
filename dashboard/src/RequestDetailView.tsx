@@ -12,58 +12,13 @@ import {
 import { CopyButton } from "./CopyButton.tsx";
 import { shortenChannelPoint, shortenMiddle } from "./ids.ts";
 import { describeLoadError } from "./loadError.ts";
+import { describeReceived } from "./received.ts";
 import { openAttemptDetailHash, requestsHash } from "./router.ts";
 import { RequestGuard } from "./stale.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
 
 export interface RequestDetailViewProps {
   readonly id: number;
-}
-
-interface ReceivedStatement {
-  readonly tone: "status-ok" | "status-warn" | "status-danger";
-  readonly badge: string;
-  readonly summary: string;
-}
-
-function describeReceivedVsInvoice(receivedMsat: number, invoiceAmountMsat: number): ReceivedStatement {
-  if (!Number.isInteger(receivedMsat) || !Number.isInteger(invoiceAmountMsat)) {
-    return {
-      tone: "status-danger",
-      badge: "Invalid",
-      summary: "Amounts could not be compared.",
-    };
-  }
-  const received = BigInt(receivedMsat);
-  const invoiced = BigInt(invoiceAmountMsat);
-  if (received === invoiced) {
-    return {
-      tone: "status-ok",
-      badge: "Full amount",
-      summary: "Full invoice amount was received across settled payment parts.",
-    };
-  }
-  if (received > invoiced) {
-    const extra = received - invoiced;
-    return {
-      tone: "status-ok",
-      badge: "Full amount (overpaid)",
-      summary: `Full invoice amount was received, plus ${formatMsatAsSat(extra)} overpayment (pushed amount stays fixed at registration terms).`,
-    };
-  }
-  const shortfall = invoiced - received;
-  if (received === 0n) {
-    return {
-      tone: "status-warn",
-      badge: "None received",
-      summary: `No settled payment parts recorded yet (shortfall ${formatMsatAsSat(shortfall)}).`,
-    };
-  }
-  return {
-    tone: "status-danger",
-    badge: "Shortfall",
-    summary: `Shortfall of ${formatMsatAsSat(shortfall)} (${formatInteger(shortfall)} msat) below the invoice amount.`,
-  };
 }
 
 export function RequestDetailView(props: RequestDetailViewProps) {
@@ -125,7 +80,13 @@ export function RequestDetailView(props: RequestDetailViewProps) {
     if (d === null) {
       return null;
     }
-    return describeReceivedVsInvoice(d.receivedMsat, d.request.invoiceAmountMsat);
+    return describeReceived({
+      state: d.request.state,
+      receivedMsat: d.receivedMsat,
+      invoiceAmountMsat: d.request.invoiceAmountMsat,
+      htlcs: d.htlcs,
+      htlcsTruncated: d.htlcsTruncated,
+    });
   });
 
   return (
@@ -192,8 +153,13 @@ export function RequestDetailView(props: RequestDetailViewProps) {
                   <span class="badge">In review</span>
                   <span class="alert-body">
                     <span class="alert-title">Manual admin decision required.</span>{" "}
-                    One or more payment parts below failed or resolved on-chain. Highlighted parts
-                    show why this request entered review.
+                    A payment part failed or was resolved on-chain. The parts that caused the
+                    review are marked below.
+                    <Show when={detail().htlcsTruncated}>
+                      {" "}
+                      Only the first {detail().htlcs.length} parts are listed, so the part that
+                      caused it may not be shown.
+                    </Show>
                   </span>
                 </div>
               </Show>
@@ -213,7 +179,7 @@ export function RequestDetailView(props: RequestDetailViewProps) {
 
                 <div class="compare-grid">
                   <div class="stat-box">
-                    <div class="stat-label">Received (settled parts sum)</div>
+                    <div class="stat-label">Recorded as settled (sum of parts)</div>
                     <div class="stat-value">{formatMsatAsSat(detail().receivedMsat)}</div>
                     <div class="panel-meta mono">
                       {formatInteger(detail().receivedMsat)} msat

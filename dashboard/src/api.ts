@@ -755,6 +755,31 @@ function isDailyKindCounts(value: unknown): boolean {
   return isRecord(value) && isNonNegInt(value["receive"]) && isNonNegInt(value["purchase"]);
 }
 
+/**
+ * The statistics page marks the last day as the one in progress and draws the days side by
+ * side: that is only true of `days` consecutive UTC days, oldest first, the last of which
+ * holds the moment the numbers were read.
+ */
+function isConsecutiveUtcDaysEndingAt(
+  daily: readonly { readonly dayStartUnix: number }[],
+  days: number,
+  generatedAt: number,
+): boolean {
+  const first = daily[0];
+  const last = daily[daily.length - 1];
+  return (
+    daily.length === days &&
+    first !== undefined &&
+    last !== undefined &&
+    daily.every(
+      (day, index) =>
+        day.dayStartUnix % 86_400 === 0 && day.dayStartUnix === first.dayStartUnix + index * 86_400,
+    ) &&
+    generatedAt >= last.dayStartUnix &&
+    generatedAt < last.dayStartUnix + 86_400
+  );
+}
+
 function isDailyStatsDay(value: unknown): boolean {
   return (
     isRecord(value) &&
@@ -863,7 +888,11 @@ export const responseShapes = {
     body["days"] <= 90 &&
     isInt(body["generatedAt"]) &&
     isArrayOf(body["daily"], isDailyStatsDay) &&
-    (body["daily"] as readonly unknown[]).length === body["days"],
+    isConsecutiveUtcDaysEndingAt(
+      body["daily"] as readonly { readonly dayStartUnix: number }[],
+      body["days"],
+      body["generatedAt"],
+    ),
 } as const;
 
 function isAbort(err: unknown): boolean {

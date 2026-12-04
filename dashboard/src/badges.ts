@@ -95,11 +95,17 @@ export function judgementLabel(judgement: ChannelJudgement): string {
   }
 }
 
-export function verdictTone(status: VerdictStatus): PillTone {
+/**
+ * A channel carrying the attempt's memo is good news only for an attempt already recorded
+ * as opened. For an `unknown` or cancelled attempt it means the attempt did open a channel
+ * and an admin has to act.
+ */
+export function verdictTone(status: VerdictStatus, attemptState: OpenAttemptState): PillTone {
   switch (status) {
     case "clean":
-    case "matchingMemo":
       return "status-ok";
+    case "matchingMemo":
+      return attemptState === "opened" ? "status-ok" : "status-warn";
     case "matchingMemoInClosingChannel":
       return "status-warn";
     case "corruptBaseline":

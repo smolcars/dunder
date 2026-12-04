@@ -512,6 +512,22 @@ describe("success answers must have the fields the page reads", () => {
       }),
       false,
     );
+    // The page draws the days side by side and marks the last as in progress: a gap, or
+    // numbers read on a later day than the last one listed, must not pass.
+    assert.equal(
+      responseShapes.dailyStats({
+        ...dailyStats,
+        daily: [
+          { ...dailyStats.daily[0], dayStartUnix: 1_731_456_000 },
+          dailyStats.daily[1],
+        ],
+      }),
+      false,
+    );
+    assert.equal(
+      responseShapes.dailyStats({ ...dailyStats, generatedAt: 1_731_715_200 }),
+      false,
+    );
   });
 
   it("refuses unknown enumeration values everywhere", () => {

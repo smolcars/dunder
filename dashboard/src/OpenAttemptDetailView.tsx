@@ -422,7 +422,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                           }
                         >
                           {(v) => (
-                            <span class={["status-pill", verdictTone(v().status)]}>
+                            <span class={["status-pill", verdictTone(v().status, detail().openAttempt.state)]}>
                               {v().status}
                             </span>
                           )}

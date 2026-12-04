@@ -513,22 +513,22 @@ Query parameters (all optional):
 
 - `days`: integer `1` to `90` (default `30`). Any non-integer, out-of-range value, unknown parameter, or repeated parameter returns `400` (`INVALID_REQUEST`).
 
-A day is a UTC day computed in integer arithmetic (`unix_seconds / 86400`, no date functions and no floating point). Every day in the window is present in `daily`, with zeros on days where nothing happened, so clients never have to guess whether a gap means zero or missing data. Today's entry (the last element) covers the UTC day currently in progress.
+A day is a UTC day computed in integer arithmetic (`unix_seconds / 86400`, no date functions and no floating point). Every day in the window is present in `daily`, with zeros on days where nothing happened, so clients never have to guess whether a gap means zero or missing data. The last element is the UTC day that was in progress at `generatedAt`; the `dayStartUnix` values are consecutive multiples of `86400`.
 
 Counts only: no fee or amount totals are returned, because summing fees would read as profit while Dunder does not record actual on-chain channel-opening costs.
 
-Results are cached in memory via `SingleFlightCache`, keyed by `days`, for **60 seconds** on success and **3 seconds** on error. Admin actions do not invalidate this cache; `generatedAt` reports the Unix time (UTC) when the cached counts were read from SQLite.
+Results are cached in memory via `SingleFlightCache`, keyed by `days`, for **60 seconds** on success and **3 seconds** on error. Admin actions do not invalidate this cache; `generatedAt` reports the Unix time (UTC) when the cached counts were read from SQLite. An answer cached before the UTC day changed is not served after it: Dunder reads the counts again, so the last element is always the current UTC day.
 
 Response (`200 OK`):
 
 ```json
 {
   "status": "OK",
-  "days": 30,
+  "days": 2,
   "generatedAt": 1731672000,
   "daily": [
     {
-      "dayStartUnix": 1729123200,
+      "dayStartUnix": 1731542400,
       "requestsCreated": {
         "receive": 0,
         "purchase": 0

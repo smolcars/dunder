@@ -91,7 +91,7 @@ function DailyBarChart(props: DailyBarChartProps) {
           <svg class="legend-swatch" viewBox="0 0 14 14" aria-hidden="true">
             <rect class="chart-today-band" x="1" y="1" width="12" height="12" />
           </svg>
-          <span>Today (UTC day in progress)</span>
+          <span>UTC day in progress when the numbers were read</span>
         </span>
       </div>
 
@@ -306,7 +306,7 @@ export function StatisticsView(props: StatisticsViewProps) {
       lastLoadedKey = key;
       setData(resp);
       setError(null);
-      setLoadedAt(formatClockTime(new Date()));
+      setLoadedAt(formatClockTime(new Date(resp.generatedAt * 1000)));
       setLoading(false);
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
@@ -394,8 +394,8 @@ export function StatisticsView(props: StatisticsViewProps) {
       </div>
 
       <p class="panel-meta">
-        Counts only, grouped into UTC days (midnight to midnight UTC). Today's UTC day is not yet
-        complete.
+        Counts only, grouped into UTC days (midnight to midnight UTC). The last day was still in
+        progress when the numbers were read.
         <Show when={data()}>
           {(d) => (
             <span>
