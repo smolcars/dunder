@@ -19,9 +19,9 @@ use crate::channels::{RefundChannelCheckFailure, check_refund_attempts_against_c
 use crate::db::{
     Admin, AdminAction, AdminChannelRequest, AdminOverview, AdminRequestHtlc, AdminSession,
     AdminWriteOutcome, ChannelOpenAttempt, DbError, InsertAdminOutcome, OpenAttemptCursor,
-    OpenAttemptState, RefundRequestOutcome, RemoveAdminOutcome, RequestState,
-    ReturnToSettledOutcome, insert_admin_in_tx, refund_request_in_tx, remove_admin_in_tx,
-    return_request_to_settled_in_tx, set_channel_opening_paused_in_tx,
+    OpenAttemptState, RefundRequestOutcome, RemoveAdminOutcome, RequestKind, RequestState,
+    ReturnToSettledOutcome, SetChannelOpeningOutcome, insert_admin_in_tx, refund_request_in_tx,
+    remove_admin_in_tx, return_request_to_settled_in_tx, set_channel_opening_paused_in_tx,
 };
 use crate::http::{
     HttpState, error_response, internal_error_response, json_response, parse_json_object,
@@ -2044,6 +2044,56 @@ struct ChannelOpeningResponse {
     action: Option<AdminActionDto>,
 }
 
+/// Changes the runtime pause flag for channel opening.
+///
+/// The settle gate is held across the commit (see
+/// [`crate::ChannelOpeningSwitch::lock_settle_gate`]): the payment worker holds it while it
+/// reads a preimage and settles, so the change waits for a settle that is on its way and
+/// stops every later one. The guard moves into the database job, which keeps it until the
+/// write has committed or been refused even if this request goes away meanwhile.
+async fn set_channel_opening(
+    db: &crate::db::Db,
+    handles: AdminActionHandles,
+    token_hash: String,
+    admin_pubkey: String,
+    paused: bool,
+    note: Option<String>,
+) -> Result<AdminWriteOutcome<SetChannelOpeningOutcome>, DbError> {
+    let config_enabled = handles.opening_switch.config_enabled();
+    let settle_gate = handles.opening_switch.lock_settle_gate().await;
+    run_admin_action_with_handles(
+        db,
+        handles,
+        token_hash,
+        move |tx, session, now| {
+            set_channel_opening_paused_in_tx(tx, session, paused, note.as_deref(), now)
+        },
+        move |outcome| {
+            // Runs after the commit: from here the stored flag stops a settle by itself.
+            drop(settle_gate);
+            if !outcome.changed {
+                return None;
+            }
+            let effective_enabled = config_enabled && !outcome.paused;
+            log::info!(
+                "channel opening {} by={} (config_enabled={} effective_enabled={})",
+                if outcome.paused { "paused" } else { "resumed" },
+                admin_pubkey,
+                config_enabled,
+                effective_enabled,
+            );
+            Some(AdminActionEffects {
+                set_opening_paused: Some(outcome.paused),
+                invalidate_service_status: true,
+                invalidate_admin_overview: false,
+                wake_channel_worker: !outcome.paused,
+                wake_payment_worker: !outcome.paused,
+            })
+        },
+    )
+    .await
+}
+
 async fn handle_set_channel_opening(
     state: &HttpState,
     auth: &AuthenticatedAdmin,
@@ -2074,34 +2124,13 @@ async fn handle_set_channel_opening(
     };
 
     let config_enabled = state.opening_switch.config_enabled();
-    let paused = parsed.paused;
-    let admin_pubkey = auth.session.pubkey.clone();
-    match run_admin_action(
-        state,
-        auth,
-        move |tx, session, now| {
-            set_channel_opening_paused_in_tx(tx, session, paused, note.as_deref(), now)
-        },
-        move |outcome| {
-            if !outcome.changed {
-                return None;
-            }
-            let effective_enabled = config_enabled && !outcome.paused;
-            log::info!(
-                "channel opening {} by={} (config_enabled={} effective_enabled={})",
-                if outcome.paused { "paused" } else { "resumed" },
-                admin_pubkey,
-                config_enabled,
-                effective_enabled,
-            );
-            Some(AdminActionEffects {
-                set_opening_paused: Some(outcome.paused),
-                invalidate_service_status: true,
-                invalidate_admin_overview: false,
-                wake_channel_worker: !outcome.paused,
-                wake_payment_worker: !outcome.paused,
-            })
-        },
+    match set_channel_opening(
+        &state.db,
+        AdminActionHandles::from_state(state),
+        auth.token_hash.clone(),
+        auth.session.pubkey.clone(),
+        parsed.paused,
+        note,
     )
     .await
     {
@@ -2223,6 +2252,19 @@ fn parse_refund_inputs(
     Ok((request_id, note, parsed.amount_msat))
 }
 
+fn request_not_refundable_response(
+    state: RequestState,
+    kind: RequestKind,
+) -> Response<Full<Bytes>> {
+    let reason = format!("Request of kind {kind} in state {state} cannot be refunded.");
+    error_response(
+        StatusCode::CONFLICT,
+        "REQUEST_NOT_REFUNDABLE",
+        &reason,
+        None,
+    )
+}
+
 fn lnd_unavailable_for_refund_response() -> Response<Full<Bytes>> {
     error_response(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -2263,6 +2305,14 @@ async fn handle_refund_request(
             return internal_error_response();
         }
     };
+    // Answered here as well as inside the write, so that a request that cannot be refunded
+    // anyway (one already refunded, for example) is told so, not what lnd shows today.
+    if !precheck
+        .state
+        .can_transition_to(RequestState::Refunded, precheck.kind)
+    {
+        return request_not_refundable_response(precheck.state, precheck.kind);
+    }
     if precheck
         .attempts
         .iter()
@@ -2451,13 +2501,7 @@ async fn handle_refund_request(
             None,
         ),
         Ok(AdminWriteOutcome::Done(RefundRequestOutcome::NotRefundableState { state, kind })) => {
-            let reason = format!("Request of kind {kind} in state {state} cannot be refunded.");
-            error_response(
-                StatusCode::CONFLICT,
-                "REQUEST_NOT_REFUNDABLE",
-                &reason,
-                None,
-            )
+            request_not_refundable_response(state, kind)
         }
         Ok(AdminWriteOutcome::Done(RefundRequestOutcome::PendingPaymentParts)) => error_response(
             StatusCode::CONFLICT,
@@ -3125,5 +3169,145 @@ mod tests {
                 .is_ok(),
             "payment worker wake must arrive even though caller was aborted"
         );
+    }
+
+    /// A pause must not commit while a settle is on its way, and no settle may be sent
+    /// after it has committed. Without the gate the pause in the middle would commit at
+    /// once, with the settle call still under way.
+    #[tokio::test]
+    async fn pause_waits_for_a_settle_under_way_and_stops_every_later_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::ChannelOpeningSwitch;
+        use crate::cache::SingleFlightCache;
+        use crate::db::{
+            Db, NewChannelRequest, TransitionDetails, create_admin_session, insert_admin,
+            insert_channel_request, transition_request_state,
+        };
+        use crate::payments::settle_unless_paused;
+        use crate::preimage::Preimage;
+
+        let db = Db::open_in_memory().unwrap();
+        let admin_pk = format!("02{}", "a".repeat(64));
+        let token_hash = "2".repeat(64);
+        let now = crate::time::unix_now_secs();
+
+        // An admin with a session, and one request whose decision to settle is stored.
+        let admin_pk_seed = admin_pk.clone();
+        let token_hash_seed = token_hash.clone();
+        let request_id = db
+            .call(move |conn| {
+                insert_admin(conn, &admin_pk_seed, "Alice", now)?;
+                assert!(
+                    create_admin_session(conn, &token_hash_seed, &admin_pk_seed, &|| now)?
+                        .is_some()
+                );
+                let preimage = Preimage::from_bytes([0x5a; 32]);
+                let id = insert_channel_request(
+                    conn,
+                    &NewChannelRequest {
+                        kind: crate::db::RequestKind::Purchase,
+                        pubkey: format!("03{}", "b".repeat(64)),
+                        payment_hash: preimage.payment_hash_hex(),
+                        preimage,
+                        invoice: Some("lnbc1gate".to_string()),
+                        lnd_add_index: Some(7),
+                        invoice_amount_msat: 5_000_000,
+                        fee_msat: 5_000_000,
+                        capacity_sat: 200_000,
+                        push_sat: 0,
+                        created_at: now,
+                        expires_at: now + 600,
+                    },
+                )?;
+                assert!(transition_request_state(
+                    conn,
+                    id,
+                    RequestState::Registered,
+                    RequestState::Settling,
+                    &TransitionDetails {
+                        now,
+                        ..Default::default()
+                    },
+                )?);
+                Ok(id)
+            })
+            .await
+            .unwrap();
+
+        let opening_switch = ChannelOpeningSwitch::new(true, false);
+        let handles = AdminActionHandles {
+            opening_switch: opening_switch.clone(),
+            service_status_cache: SingleFlightCache::new(
+                Duration::from_secs(30),
+                Duration::from_secs(3),
+            ),
+            admin_overview_cache: SingleFlightCache::new(Duration::from_secs(5), Duration::ZERO),
+            channel_wake: Arc::new(tokio::sync::Notify::new()),
+            payment_wake: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        // The payment worker's settle: the preimage is read and the call to lnd is under way.
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (under_way_tx, under_way_rx) = tokio::sync::oneshot::channel::<()>();
+        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel::<()>();
+        let settle = {
+            let db = db.clone();
+            let opening_switch = opening_switch.clone();
+            let sent = Arc::clone(&sent);
+            tokio::spawn(async move {
+                settle_unless_paused(&db, &opening_switch, request_id, |_preimage| async move {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    under_way_tx.send(()).ok();
+                    answer_rx.await.ok();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        under_way_rx.await.unwrap();
+
+        // The pause arrives now. It must wait.
+        let mut pause = {
+            let db = db.clone();
+            let admin_pk = admin_pk.clone();
+            let token_hash = token_hash.clone();
+            tokio::spawn(async move {
+                set_channel_opening(&db, handles, token_hash, admin_pk, true, None).await
+            })
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut pause)
+                .await
+                .is_err(),
+            "the pause must not be answered while a settle call is under way"
+        );
+        assert!(!db.is_channel_opening_paused().await.unwrap());
+        assert!(!opening_switch.is_paused());
+
+        // lnd answers the settle; only then does the pause commit.
+        answer_tx.send(()).unwrap();
+        assert!(settle.await.unwrap().is_ok());
+        let outcome = pause.await.unwrap().unwrap();
+        assert!(matches!(
+            outcome,
+            AdminWriteOutcome::Done(ref done) if done.changed && done.paused
+        ));
+        assert!(db.is_channel_opening_paused().await.unwrap());
+        assert!(opening_switch.is_paused());
+
+        // After the pause no settle is sent, and that does not depend on the in-memory copy
+        // of the flag: the read of the preimage itself returns nothing.
+        for in_memory_paused in [true, false] {
+            opening_switch.set_paused(in_memory_paused);
+            let sent_later = Arc::clone(&sent);
+            settle_unless_paused(&db, &opening_switch, request_id, |_preimage| async move {
+                sent_later.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use crate::lnd::{
     InvoiceLookup, Lnd, LndError, LndHtlcState, LndInvoice, LndInvoiceHtlc, LndInvoiceState,
     MAX_SETTLE_INVOICE_BYTES,
 };
+use crate::preimage::Preimage;
 use crate::time;
 
 /// Fast poll interval used when anything in a pass will not announce itself via a live stream.
@@ -1190,17 +1192,39 @@ async fn settle_if_settling(
     opening_switch: &ChannelOpeningSwitch,
     row: &ChannelRequest,
 ) -> Result<(), AdvanceError> {
+    // Do not mark settled from the RPC result; the next pass reads lnd's state.
+    settle_unless_paused(db, opening_switch, row.id, |preimage| async move {
+        lnd.settle_invoice(&preimage).await
+    })
+    .await
+}
+
+/// Reads the preimage of a `settling` request and hands it to `send`, unless channel
+/// opening is paused.
+///
+/// The settle gate is held from before the read until `send` has returned (see
+/// [`ChannelOpeningSwitch::lock_settle_gate`]); a pause holds the same gate across its
+/// commit. The read returns nothing unless the row is `settling` and the stored pause flag
+/// is off, so a pause that committed first stops the settle here: the request stays
+/// `settling`, and the next pass sees the switch off and cancels the held payment.
+pub(crate) async fn settle_unless_paused<F, Fut>(
+    db: &Db,
+    opening_switch: &ChannelOpeningSwitch,
+    request_id: i64,
+    send: F,
+) -> Result<(), AdvanceError>
+where
+    F: FnOnce(Preimage) -> Fut,
+    Fut: Future<Output = Result<(), LndError>>,
+{
+    let _settle_gate = opening_switch.lock_settle_gate().await;
     if !opening_switch.is_enabled() {
         return Ok(());
     }
-    // Re-verified in SQL: returns `None` unless the row is in `settling` and
-    // `runtime_setting.channel_opening_paused = 0`. If paused, the request stays `settling`
-    // and the next pass sees the switch off and cancels the held payment.
-    let Some(preimage) = db.get_settling_preimage(row.id).await? else {
+    let Some(preimage) = db.get_settling_preimage(request_id).await? else {
         return Ok(());
     };
-    // Do not mark settled from the RPC result; the next pass reads lnd's state.
-    lnd.settle_invoice(&preimage).await?;
+    send(preimage).await?;
     Ok(())
 }
 

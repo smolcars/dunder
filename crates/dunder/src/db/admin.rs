@@ -162,6 +162,8 @@ pub enum RefundRequestOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefundPrecheck {
     pub pubkey: String,
+    pub state: RequestState,
+    pub kind: RequestKind,
     /// Every open attempt the request has ever had, in any state, ordered by `id ASC`.
     pub attempts: Vec<ChannelOpenAttempt>,
 }
@@ -1300,18 +1302,13 @@ pub fn load_refund_precheck(
     conn: &Connection,
     request_id: i64,
 ) -> Result<Option<RefundPrecheck>, DbError> {
-    let pubkey: Option<String> = conn
-        .query_row(
-            "SELECT pubkey FROM channel_request WHERE id = ?1",
-            params![request_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(pubkey) = pubkey else {
+    let Some(req) = load_admin_request(conn, request_id)? else {
         return Ok(None);
     };
     Ok(Some(RefundPrecheck {
-        pubkey,
+        pubkey: req.pubkey,
+        state: req.state,
+        kind: req.kind,
         attempts: list_all_request_open_attempts_by_id(conn, request_id)?,
     }))
 }
@@ -3172,7 +3169,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_pause_blocks_preimage_read_and_settling_transition_until_resumed() {
+    fn runtime_pause_blocks_the_preimage_read_and_the_decision_to_settle_until_resumed() {
         let db = Db::open_in_memory().unwrap();
         let admin_pk = sample_pk('a');
         let tok = sample_hash('6');
@@ -3237,25 +3234,27 @@ mod tests {
             // 1. Preimage read returns None for the `settling` row.
             assert_eq!(crate::db::get_settling_preimage(conn, settling_id)?, None);
 
-            // 2. Direct `registered -> settling` transition is refused by the SQLite trigger.
-            let trig_err = transition_request_state(
+            // 2. A payment that lnd shows as settled already is still recorded: that path
+            // moves `registered -> settling` with the plain transition, which a pause does
+            // not refuse. It takes no money; the preimage stays unreadable.
+            let (found_settled_id, _) = make_reg(conn, 62);
+            assert!(transition_request_state(
                 conn,
-                reg_id,
+                found_settled_id,
                 RequestState::Registered,
                 RequestState::Settling,
                 &TransitionDetails {
                     now: t0 + 3,
                     ..Default::default()
                 },
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(
-                trig_err.contains("while channel opening is paused"),
-                "expected pause trigger error, got: {trig_err}"
+            )?);
+            assert_eq!(
+                crate::db::get_settling_preimage(conn, found_settled_id)?,
+                None
             );
 
-            // 3. `begin_settling_request` returns `Paused` (not an error) and leaves row `registered`.
+            // 3. `begin_settling_request`, the decision to settle a held payment, returns
+            // `Paused` (not an error) and leaves the row `registered`.
             assert_eq!(
                 crate::db::begin_settling_request(conn, reg_id, t0 + 3)?,
                 crate::db::BeginSettlingOutcome::Paused

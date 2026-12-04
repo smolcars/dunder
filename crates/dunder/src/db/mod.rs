@@ -1293,9 +1293,11 @@ pub fn get_settling_preimage(
 /// Atomically records `registered -> settling` inside `BEGIN IMMEDIATE` unless runtime
 /// channel opening is paused (`BeginSettlingOutcome::Paused`).
 ///
-/// The `trg_channel_request_state_transition` trigger also refuses `registered -> settling`
-/// while paused; checking inside the same transaction lets the payment worker treat a pause
-/// as "not now" without logging a database error.
+/// This is the decision to settle a held payment, so it is not stored once a pause has
+/// committed. What keeps money from being taken while paused is the preimage read
+/// ([`get_settling_preimage`]), which the database gates itself. The plain transition stays
+/// open while paused for the one other caller: recording a payment that lnd shows as
+/// settled already.
 pub fn begin_settling_request(
     conn: &mut Connection,
     request_id: i64,

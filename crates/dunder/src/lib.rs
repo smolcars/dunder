@@ -106,6 +106,7 @@ impl From<LndError> for AppError {
 pub struct ChannelOpeningSwitch {
     config_enabled: bool,
     paused: Arc<AtomicBool>,
+    settle_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ChannelOpeningSwitch {
@@ -113,7 +114,20 @@ impl ChannelOpeningSwitch {
         Self {
             config_enabled,
             paused: Arc::new(AtomicBool::new(paused)),
+            settle_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Takes the gate that keeps a settle and a change of the pause flag apart.
+    ///
+    /// The payment worker holds it from before it reads a preimage until its settle call
+    /// to lnd has returned. A change of the pause flag holds it across its commit. So a
+    /// pause either commits before the preimage is read, and that read then returns
+    /// nothing, or it waits until the settle call is over: once a pause has been
+    /// answered, no settle is sent. The guard is owned so that the database job can keep
+    /// it when the request that started the job goes away.
+    pub async fn lock_settle_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.settle_gate).lock_owned().await
     }
 
     /// Config file value (`channel.openingEnabled`).

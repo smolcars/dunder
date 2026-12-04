@@ -195,14 +195,6 @@ BEGIN
         OR (OLD.state = 'review' AND NEW.state IN ('settled', 'refunded'))
     );
 
-    SELECT RAISE(ABORT, 'channel_request cannot move to settling while channel opening is paused')
-    WHERE OLD.state = 'registered'
-      AND NEW.state = 'settling'
-      AND NOT EXISTS (
-          SELECT 1 FROM runtime_setting
-          WHERE id = 1 AND channel_opening_paused = 0
-      );
-
     SELECT RAISE(ABORT, 'channel_request state may only change to opened while an open attempt is active or opened')
     WHERE NEW.state != 'opened'
       AND EXISTS (
