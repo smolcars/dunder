@@ -94,11 +94,14 @@ This is where funds move. Port the original's logic with care.
 - [x] SolidJS 2 and Vite dashboard project (`dashboard/`), minimal pinned packages (`npm ci --ignore-scripts`), hand-written LNURL-auth QR encoder, login view, shell, overview page (warnings, requests by state, node status and on-chain balance), and idle-safe auto-refresh
 - [x] CI workflow for the dashboard (`.github/workflows/dashboard.yml`), run only when its files change
 
-### M7b. Lists, detail views, actions, charts, and admin management
+### M7b. Lists, detail views, and statistics
 
-- [ ] Paged lists and detail pages for requests (with HTLC parts, open attempts, and actions), open attempts (with per-channel lnd judgement and baseline verdict), pending channels, and admin action audit log
+- [x] Paged lists and detail pages for requests (with `receivedMsat` comparison, HTLC parts with on-chain/failed review highlights, open attempts, and actions), open attempts (with baseline parsing checks, acknowledged channels, and live lnd verdict and per-channel judgements), pending channels, and the admin action audit log
+- [x] Daily statistics endpoint (`GET /admin/api/stats/daily`, UTC days, counts only, covering indexes, `SingleFlightCache`) and hand-drawn SVG stacked bar charts with exact tables
+
+### M7c. Operator actions and admin management
+
 - [ ] Operator actions UI: pause/resume channel opening, record refund, return from review to settled, acknowledge channel, mark attempt opened, cancel settling request
-- [ ] Charts of requests and channel opens by kind, backed by a daily statistics endpoint
 - [ ] Admin management UI (`GET`/`POST`/`DELETE /admin/api/admins`)
 
 ## M8. Operations and cutover
