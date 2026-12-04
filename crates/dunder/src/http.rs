@@ -1776,6 +1776,23 @@ pub(crate) fn error_response(
     resp
 }
 
+/// Parses `body` as a top-level JSON object and deserializes it into `T`.
+///
+/// Rejects non-object top-level JSON values (such as arrays, which `serde_json` would
+/// otherwise map onto struct fields by position) while preserving `serde_json`'s direct
+/// struct deserialization (including duplicate-field rejection and `deny_unknown_fields`).
+pub(crate) fn parse_json_object<T: DeserializeOwned>(body: &[u8]) -> Result<T, ()> {
+    // RFC 8259 Section 2 JSON whitespace: space, tab, LF, CR.
+    let first = body
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+    if first != Some(b'{') {
+        return Err(());
+    }
+    serde_json::from_slice(body).map_err(|_| ())
+}
+
 pub(crate) fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
     let (status, bytes) = match serde_json::to_vec(body) {
         Ok(b) => (status, Bytes::from(b)),
@@ -1916,5 +1933,48 @@ mod tests {
             .collect();
         assert!(limiter.counts.lock().unwrap().is_empty());
         drop(proxy_guards);
+    }
+
+    #[test]
+    fn parse_json_object_requires_object_and_rejects_arrays_primitives_and_unknown_fields() {
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct SampleBody {
+            paused: bool,
+            #[serde(default)]
+            note: Option<String>,
+        }
+
+        // JSON array (which serde_json would otherwise map onto struct fields by position).
+        assert!(parse_json_object::<SampleBody>(br#"[true, null]"#).is_err());
+        assert!(parse_json_object::<SampleBody>(br#"  [true, "note"]"#).is_err());
+        assert!(parse_json_object::<SampleBody>(br#"[]"#).is_err());
+
+        // Non-object JSON primitives.
+        assert!(parse_json_object::<SampleBody>(br#""hello""#).is_err());
+        assert!(parse_json_object::<SampleBody>(br#"42"#).is_err());
+        assert!(parse_json_object::<SampleBody>(br#"true"#).is_err());
+        assert!(parse_json_object::<SampleBody>(br#"null"#).is_err());
+        assert!(parse_json_object::<SampleBody>(b"").is_err());
+
+        // Object with unknown field or duplicate field.
+        assert!(parse_json_object::<SampleBody>(br#"{"paused": true, "extra": 1}"#).is_err());
+        assert!(parse_json_object::<SampleBody>(br#"{"paused": true, "paused": false}"#).is_err());
+
+        // Valid JSON object (with and without leading whitespace).
+        assert_eq!(
+            parse_json_object::<SampleBody>(br#"{"paused": true}"#),
+            Ok(SampleBody {
+                paused: true,
+                note: None,
+            })
+        );
+        assert_eq!(
+            parse_json_object::<SampleBody>(b" \n\t {\"paused\": false, \"note\": \"ok\"} \r\n"),
+            Ok(SampleBody {
+                paused: false,
+                note: Some("ok".to_string()),
+            })
+        );
     }
 }

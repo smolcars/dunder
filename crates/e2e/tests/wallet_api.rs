@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use dunder::channels::ChannelTimings;
 use dunder::config::Config;
-use dunder::db::{HtlcResolution, RequestState, TransitionDetails};
+use dunder::db::{
+    FailureKind, HtlcResolution, OpenAttemptState, RequestKind, RequestState, TransitionDetails,
+};
 use dunder::payments::PaymentWorkerTimings;
 use dunder::{App, AppHandle};
 use dunder_e2e::{
@@ -1679,7 +1681,7 @@ async fn run_admin_actions_scenario(
         .post(format!("{base_url}/admin/api/requests/{pur1_id}/refund"))
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
-        .json(&json!({ "note": "unauthorized refund attempt" }))
+        .json(&json!({ "note": "unauthorized refund attempt", "amountMsat": 0 }))
         .send()
         .await?;
     assert_eq!(unauth_refund.status(), 401);
@@ -1698,13 +1700,68 @@ async fn run_admin_actions_scenario(
         peer_open_and_pending_channel_counts(dunder_lnd, wallet_pubkey).await?;
     assert_eq!(wallet_pending_before, 0);
 
+    // Read settled amount received from request detail before refunding.
+    let pur1_before_refund: Value = http
+        .get(format!("{base_url}/admin/api/requests/{pur1_id}"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(pur1_before_refund["status"], "OK");
+    let pur1_received_msat = pur1_before_refund["receivedMsat"]
+        .as_i64()
+        .ok_or("missing pur1 receivedMsat")?;
+    assert!(pur1_received_msat > 0);
+    assert_eq!(
+        pur1_received_msat,
+        pur1_before_refund["request"]["invoiceAmountMsat"]
+            .as_i64()
+            .ok_or("missing pur1 invoiceAmountMsat")?
+    );
+
+    // Bad case: refunding 1 msat more than what arrived is refused (409) and writes nothing.
+    let over_refund = http
+        .post(format!("{base_url}/admin/api/requests/{pur1_id}/refund"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({
+            "note": "one msat too much",
+            "amountMsat": pur1_received_msat + 1
+        }))
+        .send()
+        .await?;
+    assert_eq!(over_refund.status(), 409);
+    let over_refund_json: Value = over_refund.json().await?;
+    assert_eq!(over_refund_json["code"], "REFUND_AMOUNT_EXCEEDS_RECEIVED");
+    assert!(
+        over_refund_json["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains(&pur1_received_msat.to_string())),
+        "refusal reason must state received amount: {over_refund_json}"
+    );
+    assert_eq!(
+        app.db()
+            .get_channel_request(pur1_id)
+            .await?
+            .ok_or("pur1 missing")?
+            .state,
+        RequestState::Settled
+    );
+
     // 5. Admin records a refund for pur1 while paused.
     let refund_resp = http
         .post(format!("{base_url}/admin/api/requests/{pur1_id}/refund"))
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
-        .json(&json!({ "note": "refunded purchase fee by hand ref=e2e-1" }))
+        .json(&json!({
+            "note": "refunded purchase fee by hand ref=e2e-1",
+            "amountMsat": pur1_received_msat
+        }))
         .send()
         .await?;
     assert_eq!(refund_resp.status(), 200);
@@ -1712,9 +1769,11 @@ async fn run_admin_actions_scenario(
     assert_eq!(refund_json["status"], "OK");
     assert_eq!(refund_json["request"]["id"], pur1_id);
     assert_eq!(refund_json["request"]["state"], "refunded");
+    assert_eq!(refund_json["receivedMsat"], pur1_received_msat);
     assert!(refund_json["request"].get("preimage").is_none());
     assert_eq!(refund_json["action"]["action"], "refund_request");
     assert_eq!(refund_json["action"]["requestId"], pur1_id);
+    assert_eq!(refund_json["action"]["amountMsat"], pur1_received_msat);
 
     // Bad case: second refund of the same request is refused (409) and writes no action.
     let second_refund = http
@@ -1722,14 +1781,14 @@ async fn run_admin_actions_scenario(
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
-        .json(&json!({ "note": "duplicate refund" }))
+        .json(&json!({ "note": "duplicate refund", "amountMsat": pur1_received_msat }))
         .send()
         .await?;
     assert_eq!(second_refund.status(), 409);
     let second_refund_json: Value = second_refund.json().await?;
     assert_eq!(second_refund_json["code"], "REQUEST_NOT_REFUNDABLE");
 
-    // Request detail includes the recorded refund action.
+    // Request detail includes receivedMsat and the recorded refund action with amountMsat.
     let pur1_detail: Value = http
         .get(format!("{base_url}/admin/api/requests/{pur1_id}"))
         .header("x-forwarded-proto", "https")
@@ -1740,11 +1799,13 @@ async fn run_admin_actions_scenario(
         .json()
         .await?;
     assert_eq!(pur1_detail["request"]["state"], "refunded");
+    assert_eq!(pur1_detail["receivedMsat"], pur1_received_msat);
     let pur1_actions = pur1_detail["actions"]
         .as_array()
         .ok_or("missing pur1 actions")?;
     assert_eq!(pur1_actions.len(), 1);
     assert_eq!(pur1_actions[0]["action"], "refund_request");
+    assert_eq!(pur1_actions[0]["amountMsat"], pur1_received_msat);
 
     // 6. Admin resumes channel opening; wait well past multiple worker passes to prove NO
     // channel is ever opened for the refunded pur1 and Dunder's balance does not drop.
@@ -1886,7 +1947,145 @@ async fn run_admin_actions_scenario(
     })
     .await??;
 
-    // Verify GET /admin/api/actions returns exactly the 3 real actions newest first.
+    // 8. Bad case (lnd baseline check before refund): a settled purchase with a
+    // sent-then-cancelled attempt whose baselines do not contain the wallet's existing
+    // channel must be refused with UNEXPLAINED_WALLET_CHANNEL and record nothing.
+    let ghost_id: i64 = {
+        let pk = wallet_pubkey.to_string();
+        let now = dunder::time::unix_now_secs();
+        app.db()
+            .call(move |conn| {
+                let preimage = dunder::preimage::Preimage::from_bytes([0x42u8; 32]);
+                let payment_hash = preimage.payment_hash_hex();
+                let fee_msat: i64 = 5_000_000;
+                let inserted = dunder::db::insert_channel_request_with_cap(
+                    conn,
+                    &dunder::db::NewChannelRequest {
+                        kind: RequestKind::Purchase,
+                        pubkey: pk.clone(),
+                        payment_hash,
+                        preimage,
+                        invoice: Some("lnbc1ghost".to_string()),
+                        lnd_add_index: Some(999_999),
+                        invoice_amount_msat: fee_msat,
+                        fee_msat,
+                        capacity_sat: 100_000,
+                        push_sat: 0,
+                        created_at: now,
+                        expires_at: now + 600,
+                    },
+                    &|| now,
+                    600,
+                    100,
+                    0,
+                )?;
+                let req_id = match inserted {
+                    dunder::db::InsertRequestOutcome::Inserted { id, .. } => id,
+                    other => {
+                        return Err(dunder::db::DbError::CorruptData(format!(
+                            "unexpected ghost insert outcome: {other:?}"
+                        )));
+                    }
+                };
+                assert!(dunder::db::transition_request_state(
+                    conn,
+                    req_id,
+                    RequestState::Registered,
+                    RequestState::Settling,
+                    &TransitionDetails {
+                        now,
+                        ..Default::default()
+                    },
+                )?);
+                assert!(dunder::db::settle_request_with_htlcs(
+                    conn,
+                    req_id,
+                    &[dunder::db::NewRequestHtlc {
+                        chan_id: 9_999_999,
+                        htlc_index: 1,
+                        amount_msat: fee_msat,
+                        expiry_height: 850_000,
+                    }],
+                    now,
+                )?);
+                dunder::db::apply_htlc_resolutions(
+                    conn,
+                    req_id,
+                    &[dunder::db::HtlcResolutionUpdate {
+                        chan_id: 9_999_999,
+                        htlc_index: 1,
+                        resolution: HtlcResolution::Settled,
+                        offchain: true,
+                    }],
+                    now,
+                )?;
+                let attempt_id = "deadbeefdeadbeefdeadbeefdeadbeef";
+                dunder::db::reserve_channel_open_attempt(
+                    conn,
+                    &dunder::db::NewChannelOpenAttempt {
+                        id: attempt_id.to_string(),
+                        request_id: req_id,
+                        pubkey: pk,
+                        capacity_sat: 100_000,
+                        push_sat: 0,
+                        zero_conf: true,
+                        taproot: true,
+                        baseline_open_channel_points: "[]".to_string(),
+                        baseline_closed_channel_points: "[]".to_string(),
+                        created_at: now,
+                    },
+                )?;
+                assert!(dunder::db::mark_open_attempt_sent(conn, attempt_id, now)?);
+                assert!(dunder::db::mark_open_attempt_unknown(
+                    conn,
+                    attempt_id,
+                    FailureKind::Rejected,
+                    Some("synthetic"),
+                    now,
+                )?);
+                assert!(dunder::db::cancel_open_attempt(
+                    conn,
+                    attempt_id,
+                    OpenAttemptState::Unknown,
+                    None,
+                    now,
+                )?);
+                Ok(req_id)
+            })
+            .await?
+    };
+
+    let ghost_refund = http
+        .post(format!("{base_url}/admin/api/requests/{ghost_id}/refund"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({
+            "note": "should be refused by lnd baseline check",
+            "amountMsat": 5_000_000
+        }))
+        .send()
+        .await?;
+    assert_eq!(ghost_refund.status(), 409);
+    let ghost_refund_json: Value = ghost_refund.json().await?;
+    assert_eq!(ghost_refund_json["code"], "UNEXPLAINED_WALLET_CHANNEL");
+    assert!(
+        ghost_refund_json["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains(':')),
+        "UNEXPLAINED_WALLET_CHANNEL reason must name the unexplained channel point: {ghost_refund_json}"
+    );
+    assert_eq!(
+        app.db()
+            .get_channel_request(ghost_id)
+            .await?
+            .ok_or("ghost request missing")?
+            .state,
+        RequestState::Settled
+    );
+
+    // Verify GET /admin/api/actions returns exactly the 3 real actions newest first,
+    // with amountMsat present on the refund action and null on the switch actions.
     let actions_json: Value = http
         .get(format!("{base_url}/admin/api/actions?limit=10"))
         .header("x-forwarded-proto", "https")
@@ -1902,9 +2101,12 @@ async fn run_admin_actions_scenario(
         .ok_or("missing actions array")?;
     assert_eq!(actions.len(), 3);
     assert_eq!(actions[0]["action"], "resume_channel_opening");
+    assert!(actions[0]["amountMsat"].is_null());
     assert_eq!(actions[1]["action"], "refund_request");
     assert_eq!(actions[1]["requestId"], pur1_id);
+    assert_eq!(actions[1]["amountMsat"], pur1_received_msat);
     assert_eq!(actions[2]["action"], "pause_channel_opening");
+    assert!(actions[2]["amountMsat"].is_null());
     assert!(actions_json["nextBeforeId"].is_null());
 
     Ok(app)

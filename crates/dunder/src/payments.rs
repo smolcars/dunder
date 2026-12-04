@@ -10,8 +10,8 @@ use tokio::task::JoinHandle;
 use crate::ChannelOpeningSwitch;
 use crate::config::Config;
 use crate::db::{
-    ChannelRequest, Db, DbError, HtlcResolution, HtlcResolutionUpdate, NewRequestHtlc,
-    RequestState, TransitionDetails,
+    BeginSettlingOutcome, ChannelRequest, Db, DbError, HtlcResolution, HtlcResolutionUpdate,
+    NewRequestHtlc, RequestState, TransitionDetails,
 };
 use crate::eligibility::{self, HeldCheckFailure, HeldCheckOutcome};
 use crate::hex;
@@ -977,13 +977,14 @@ async fn advance(
                 | PaymentStep::MarkSettled { .. }
         ),
     };
-    execute_step(db, lnd, channel_wake, &row, step, now_secs).await?;
+    execute_step(db, lnd, opening_switch, channel_wake, &row, step, now_secs).await?;
     Ok(outcome)
 }
 
 async fn execute_step(
     db: &Db,
     lnd: &Lnd,
+    opening_switch: &ChannelOpeningSwitch,
     channel_wake: &Notify,
     row: &ChannelRequest,
     step: PaymentStep,
@@ -1098,27 +1099,31 @@ async fn execute_step(
         }
 
         PaymentStep::RecordAndSettle => {
-            // Fixed order of operations: persist `settling` via CAS before calling SettleInvoice.
-            let moved = db
-                .transition_request_state(
-                    row.id,
-                    RequestState::Registered,
-                    RequestState::Settling,
-                    TransitionDetails {
-                        now: now_secs,
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            if !moved {
+            // Re-check the switch right before recording `settling` so a pause that happened
+            // during the held-payment lnd calls does not even attempt a refused write.
+            if !opening_switch.is_enabled() {
                 return Ok(());
+            }
+            // Fixed order of operations: persist `settling` via CAS before calling SettleInvoice.
+            // Also refused atomically in SQLite if a pause committed moments earlier.
+            match db.begin_settling_request(row.id, now_secs).await? {
+                BeginSettlingOutcome::Moved => {}
+                BeginSettlingOutcome::NotMoved => return Ok(()),
+                BeginSettlingOutcome::Paused => {
+                    log::debug!(
+                        "request_id={} payment_hash={} deferring settle decision because channel opening is paused",
+                        row.id,
+                        row.payment_hash
+                    );
+                    return Ok(());
+                }
             }
             log::info!(
                 "request_id={} payment_hash={} state registered -> settling",
                 row.id,
                 row.payment_hash
             );
-            settle_if_settling(db, lnd, row).await
+            settle_if_settling(db, lnd, opening_switch, row).await
         }
 
         PaymentStep::RetrySettle => {
@@ -1126,7 +1131,7 @@ async fn execute_step(
             if row.state != RequestState::Settling {
                 return Ok(());
             }
-            settle_if_settling(db, lnd, row).await
+            settle_if_settling(db, lnd, opening_switch, row).await
         }
 
         PaymentStep::RecordUnexpectedSettle { htlcs } => {
@@ -1179,8 +1184,18 @@ async fn execute_step(
     }
 }
 
-async fn settle_if_settling(db: &Db, lnd: &Lnd, row: &ChannelRequest) -> Result<(), AdvanceError> {
-    // Re-verified in SQL: returns `None` unless the row is in `settling`.
+async fn settle_if_settling(
+    db: &Db,
+    lnd: &Lnd,
+    opening_switch: &ChannelOpeningSwitch,
+    row: &ChannelRequest,
+) -> Result<(), AdvanceError> {
+    if !opening_switch.is_enabled() {
+        return Ok(());
+    }
+    // Re-verified in SQL: returns `None` unless the row is in `settling` and
+    // `runtime_setting.channel_opening_paused = 0`. If paused, the request stays `settling`
+    // and the next pass sees the switch off and cancels the held payment.
     let Some(preimage) = db.get_settling_preimage(row.id).await? else {
         return Ok(());
     };

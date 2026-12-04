@@ -329,14 +329,27 @@ impl Db {
             .await
     }
 
-    /// Reads the payment preimage for `request_id` only if the row is currently in `settling`.
+    /// Reads the payment preimage for `request_id` only if the row is currently in `settling`
+    /// and runtime channel opening is not paused (`runtime_setting.channel_opening_paused = 0`).
     ///
-    /// Keeps preimage reads structurally gated on the persisted settle decision.
+    /// Keeps preimage reads structurally gated on both the persisted settle decision and the
+    /// persisted pause switch.
     pub async fn get_settling_preimage(
         &self,
         request_id: i64,
     ) -> Result<Option<Preimage>, DbError> {
         self.call(move |conn| get_settling_preimage(conn, request_id))
+            .await
+    }
+
+    /// Atomically moves `request_id` from `registered` to `settling` inside `BEGIN IMMEDIATE`
+    /// unless runtime channel opening is paused (`BeginSettlingOutcome::Paused`).
+    pub async fn begin_settling_request(
+        &self,
+        request_id: i64,
+        now: i64,
+    ) -> Result<BeginSettlingOutcome, DbError> {
+        self.call(move |conn| begin_settling_request(conn, request_id, now))
             .await
     }
 
@@ -551,8 +564,38 @@ impl Db {
             + Send
             + 'static,
     {
+        self.with_authenticated_admin_tx_and_after_commit(token_hash, write, |_| {})
+            .await
+    }
+
+    /// Executes an admin write inside a single `BEGIN IMMEDIATE` transaction after
+    /// re-verifying that `token_hash` still names an active session belonging to an
+    /// existing admin within both timeouts, and runs `after_commit` on the blocking task
+    /// immediately after SQLite commits (while still holding the connection mutex).
+    ///
+    /// Because [`Db::call`] runs its closure to completion even if the calling task drops,
+    /// putting in-memory flag updates, cache invalidations, and worker wakes inside
+    /// `after_commit` ensures they are never lost after a committed write.
+    pub async fn with_authenticated_admin_tx_and_after_commit<T, F, A>(
+        &self,
+        token_hash: String,
+        write: F,
+        after_commit: A,
+    ) -> Result<AdminWriteOutcome<T>, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Transaction<'_>, &AdminSession, i64) -> Result<T, DbError>
+            + Send
+            + 'static,
+        A: FnOnce(&T) + Send + 'static,
+    {
         self.call(move |conn| {
-            with_authenticated_admin_tx(conn, &token_hash, &crate::time::unix_now_secs, write)
+            let outcome =
+                with_authenticated_admin_tx(conn, &token_hash, &crate::time::unix_now_secs, write)?;
+            if let AdminWriteOutcome::Done(ref done) = outcome {
+                after_commit(done);
+            }
+            Ok(outcome)
         })
         .await
     }
@@ -634,7 +677,6 @@ impl Db {
             .await
     }
 
-    /// Reads the persisted runtime channel-opening pause flag (`runtime_setting`).
     /// Reads the wallet and the open attempts of a request before a refund is recorded.
     pub async fn load_refund_precheck(
         &self,
@@ -644,36 +686,9 @@ impl Db {
             .await
     }
 
+    /// Reads the persisted runtime channel-opening pause flag (`runtime_setting`).
     pub async fn is_channel_opening_paused(&self) -> Result<bool, DbError> {
         self.call(|conn| is_channel_opening_paused(conn)).await
-    }
-
-    /// Sets `runtime_setting.channel_opening_paused` inside [`with_authenticated_admin_tx`]
-    /// and updates `opening_switch` in memory only after the transaction commits (while still
-    /// holding the connection mutex so concurrent toggles cannot reorder the in-memory flag
-    /// relative to SQLite commits).
-    pub async fn set_channel_opening_paused(
-        &self,
-        token_hash: String,
-        paused: bool,
-        note: Option<String>,
-        opening_switch: crate::ChannelOpeningSwitch,
-    ) -> Result<AdminWriteOutcome<SetChannelOpeningOutcome>, DbError> {
-        self.call(move |conn| {
-            let outcome = with_authenticated_admin_tx(
-                conn,
-                &token_hash,
-                &crate::time::unix_now_secs,
-                |tx, session, now| {
-                    set_channel_opening_paused_in_tx(tx, session, paused, note.as_deref(), now)
-                },
-            )?;
-            if let AdminWriteOutcome::Done(ref done) = outcome {
-                opening_switch.set_paused(done.paused);
-            }
-            Ok(outcome)
-        })
-        .await
     }
 
     /// Lists channel open attempts newest first for the admin API.
@@ -1239,14 +1254,30 @@ pub fn list_request_htlcs(conn: &Connection, request_id: i64) -> Result<Vec<Requ
     Ok(out)
 }
 
-/// Reads the payment preimage for `request_id`, returning `None` unless the row is in `settling`.
+/// Result of attempting to record the `registered -> settling` decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeginSettlingOutcome {
+    Moved,
+    NotMoved,
+    Paused,
+}
+
+/// Reads the payment preimage for `request_id`, returning `None` unless the row is in
+/// `settling` and `runtime_setting.channel_opening_paused = 0`.
 pub fn get_settling_preimage(
     conn: &Connection,
     request_id: i64,
 ) -> Result<Option<Preimage>, DbError> {
     let raw: Option<String> = conn
         .query_row(
-            "SELECT preimage FROM channel_request WHERE id = ?1 AND state = 'settling'",
+            "SELECT preimage
+             FROM channel_request
+             WHERE id = ?1
+               AND state = 'settling'
+               AND EXISTS (
+                   SELECT 1 FROM runtime_setting
+                   WHERE id = 1 AND channel_opening_paused = 0
+               )",
             params![request_id],
             |row| row.get(0),
         )
@@ -1257,6 +1288,39 @@ pub fn get_settling_preimage(
         })
     })
     .transpose()
+}
+
+/// Atomically records `registered -> settling` inside `BEGIN IMMEDIATE` unless runtime
+/// channel opening is paused (`BeginSettlingOutcome::Paused`).
+///
+/// The `trg_channel_request_state_transition` trigger also refuses `registered -> settling`
+/// while paused; checking inside the same transaction lets the payment worker treat a pause
+/// as "not now" without logging a database error.
+pub fn begin_settling_request(
+    conn: &mut Connection,
+    request_id: i64,
+    now: i64,
+) -> Result<BeginSettlingOutcome, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if is_channel_opening_paused(&tx)? {
+        return Ok(BeginSettlingOutcome::Paused);
+    }
+    let moved = transition_request_state(
+        &tx,
+        request_id,
+        RequestState::Registered,
+        RequestState::Settling,
+        &TransitionDetails {
+            now,
+            ..Default::default()
+        },
+    )?;
+    tx.commit()?;
+    if moved {
+        Ok(BeginSettlingOutcome::Moved)
+    } else {
+        Ok(BeginSettlingOutcome::NotMoved)
+    }
 }
 
 /// Atomically moves `request_id` from `settling` to `settled`, inserts every settled HTLC
@@ -2287,6 +2351,16 @@ mod tests {
         .unwrap();
     }
 
+    fn attach_refund_action(conn: &Connection, request_id: i64, amount_msat: i64) {
+        conn.execute(
+            "INSERT INTO admin_action (
+                admin_pubkey, admin_name, action, request_id, amount_msat, note, created_at
+             ) VALUES (?1, 'Test Admin', 'refund_request', ?2, ?3, 'test refund', 1700000050)",
+            params![sample_pubkey('e'), request_id, amount_msat],
+        )
+        .unwrap();
+    }
+
     /// Inserts a request and advances it through valid transitions to `target`.
     fn insert_request_in_state(
         conn: &Connection,
@@ -2336,10 +2410,12 @@ mod tests {
                 attach_final_htlc(conn, id, seq, req.invoice_amount_msat);
                 match kind {
                     RequestKind::Purchase => {
+                        attach_refund_action(conn, id, req.invoice_amount_msat);
                         advance(RequestState::Settled, RequestState::Refunded, &plain);
                     }
                     RequestKind::Receive => {
                         advance(RequestState::Settled, RequestState::Review, &plain);
+                        attach_refund_action(conn, id, req.invoice_amount_msat);
                         advance(RequestState::Review, RequestState::Refunded, &plain);
                     }
                 }
@@ -2417,6 +2493,9 @@ mod tests {
                         if from == RequestState::Settled && to == RequestState::Opened {
                             attach_opened_attempt(conn, &req, id, rust_seq + 10_000, &cp);
                         }
+                        if expected && to == RequestState::Refunded {
+                            attach_refund_action(conn, id, req.invoice_amount_msat);
+                        }
                         let details = TransitionDetails {
                             amount_paid_msat: (to == RequestState::Settled)
                                 .then_some(req.invoice_amount_msat),
@@ -2452,6 +2531,9 @@ mod tests {
                                 sql_seq + 20_000,
                                 &sql_cp,
                             );
+                        }
+                        if expected && to == RequestState::Refunded {
+                            attach_refund_action(conn, sql_id, sql_req.invoice_amount_msat);
                         }
                         let sql_res = conn.execute(
                             "UPDATE channel_request

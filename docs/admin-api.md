@@ -254,7 +254,7 @@ Response (`200 OK`):
 
 ### `GET /admin/api/requests/<id>`
 
-Returns one channel request by positive integer `<id>`, together with its recorded payment parts (`request_htlc`, up to 500), open attempts (`channel_open_attempt`, newest first, up to 100), and recorded admin actions (`admin_action`, newest first, up to 100).
+Returns one channel request by positive integer `<id>`, together with `receivedMsat` (the integer sum of its `request_htlc` parts recorded as `settled`, independent of the 500-row display cap), its recorded payment parts (`request_htlc`, up to 500), open attempts (`channel_open_attempt`, newest first, up to 100), and recorded admin actions (`admin_action`, newest first, up to 100).
 
 Response (`200 OK`):
 
@@ -262,6 +262,7 @@ Response (`200 OK`):
 {
   "status": "OK",
   "request": { "...": "same shape as GET /admin/api/requests" },
+  "receivedMsat": 100000000,
   "htlcs": [
     {
       "chanId": "17592186044416000001",
@@ -394,6 +395,7 @@ Response (`200 OK`):
       "adminName": "Alice",
       "action": "refund_request",
       "requestId": 42,
+      "amountMsat": 5000000,
       "note": "Returned 5000 sat on-chain txid ...",
       "createdAt": 1731628900
     }
@@ -402,17 +404,17 @@ Response (`200 OK`):
 }
 ```
 
-`action` is one of `pause_channel_opening`, `resume_channel_opening`, `refund_request`, `return_to_settled`. `requestId` is `null` for channel-opening switch changes and non-null for request actions.
+`action` is one of `pause_channel_opening`, `resume_channel_opening`, `refund_request`, `return_to_settled`. `requestId` is `null` for channel-opening switch changes and non-null for request actions. `amountMsat` is a non-negative integer for `refund_request` (`0` when closing a `review` request for which nothing arrived) and `null` for all other actions.
 
 ## Operator action endpoints
 
-All endpoints below require a valid session, exact `Origin`, and `Content-Type: application/json`, and re-verify the acting session inside the `BEGIN IMMEDIATE` write transaction that performs the change and inserts the `admin_action` row. If the session has ended or any precondition fails, nothing is written and no `admin_action` row is recorded. Changes are logged at `info` level with the acting admin's public key.
+All endpoints below require a valid session, exact `Origin`, `Content-Type: application/json`, and a JSON object body (JSON arrays and primitives are refused with `400 INVALID_REQUEST`). Every write re-verifies the acting session inside the `BEGIN IMMEDIATE` transaction that performs the change and inserts the `admin_action` row. Post-commit side effects (in-memory switch update, cache invalidations, and worker wakes) run inside the database job immediately after SQLite commits, so a client disconnecting after dispatch cannot leave stale caches or un-woken workers. If the session has ended or any precondition fails, nothing is written and no `admin_action` row is recorded. Changes are logged at `info` level with the acting admin's public key.
 
 ### `POST /admin/api/channel-opening`
 
 Sets the persisted runtime channel-opening pause flag (`runtime_setting.channel_opening_paused`), which survives restarts. Channel opening is on only when both `channel.openingEnabled` in the config file is `true` and the runtime switch is not paused; the API cannot turn opening on when the config says off.
 
-While paused, behaviour matches `channel.openingEnabled = false`: new `/register` and `/purchase` requests are refused (`503 PRODUCT_DISABLED`), held payments are cancelled (including a `settling` payment whose settle has not yet reached lnd), already-settled requests wait (`/claim` reports `"paused"`), and the database refuses to reserve any new `channel_open_attempt`. Attempts already reserved or sent continue to be reconciled as usual.
+While paused, behaviour matches `channel.openingEnabled = false`: new `/register` and `/purchase` requests are refused (`503 PRODUCT_DISABLED`), held payments are cancelled (including a `settling` payment whose settle has not yet been dispatched to lnd), already-settled requests wait (`/claim` reports `"paused"`), and the database refuses both new `registered -> settling` decisions and new `channel_open_attempt` reservations, as well as refusing to read a `settling` preimage while paused. A `SettleInvoice` RPC that was already in flight to lnd when the pause committed cannot be stopped; if it settles, the request waits for a resume. Attempts already reserved or sent continue to be reconciled as usual.
 
 Request body:
 
@@ -440,6 +442,7 @@ Response (`200 OK`):
     "adminName": "Alice",
     "action": "pause_channel_opening",
     "requestId": null,
+    "amountMsat": null,
     "note": "Pausing during fee spike",
     "createdAt": 1731628850
   }
@@ -448,7 +451,7 @@ Response (`200 OK`):
 
 ### `POST /admin/api/requests/<id>/refund`
 
-Records a manual refund for request `<id>`, moving its state to `refunded` and inserting a `refund_request` `admin_action` row in the same transaction.
+Records a manual refund for request `<id>`, inserting a `refund_request` `admin_action` row (carrying `amountMsat`) and moving its state to `refunded` in the same transaction.
 
 **Dunder does not pay anything.** The admin must record the refund first via this endpoint and send the money back by hand second, so a late channel open cannot follow a refund.
 
@@ -456,22 +459,30 @@ Request body:
 
 ```json
 {
-  "note": "Returned 5000 sat to wallet via bolt11 payment hash ..."
+  "note": "Returned 5000 sat to wallet via bolt11 payment hash ...",
+  "amountMsat": 5000000
 }
 ```
 
-`note` is required (what was paid back, where, and a reference), trimmed, 1 to 500 UTF-8 bytes, with no control characters.
+- `note` is required (what was paid back, where, and a reference), trimmed, 1 to 500 UTF-8 bytes, with no control characters.
+- `amountMsat` is required: an integer in millisatoshi with `0 <= amountMsat <= receivedMsat`, where `receivedMsat` is the integer sum of the request's `request_htlc` parts recorded as `settled` (`SUM(amount_msat) WHERE resolution = 'settled'`). Values below `0` or non-integers return `400` (`INVALID_REQUEST`); values above `receivedMsat` return `409` (`REFUND_AMOUNT_EXCEEDS_RECEIVED`) with a reason stating `receivedMsat`.
+- Passing `amountMsat: 0` is how an admin closes a `review` request for which nothing arrived (for example, every payment part failed): nothing is owed back, the state becomes `refunded`, and the action row records `0`.
 
-Checked with lnd before anything is written, when the request has ever had an open attempt:
+Checked before asking lnd and against lnd before anything is written:
 
-- None of the wallet's channels carries the memo of one of the request's open attempts. If one does, an earlier attempt that Dunder gave up as "no channel" did open one, the request was paid with it, and the refund is refused: `409` (`CHANNEL_EXISTS_FOR_REQUEST`, the reason names the channel point). If lnd cannot be asked within 20 seconds: `503` (`LND_UNAVAILABLE`); nothing is recorded.
+- Every open attempt the request has ever had must already be `cancelled`. If any attempt is `reserved`, `sent`, `unknown`, or `opened`: `409` (`ACTIVE_OPEN_ATTEMPT`), without asking lnd.
+- If the request has any sent attempt (`failure_kind IS NOT NULL`; attempts cancelled while `reserved` never reached lnd), Dunder reads the wallet's channels from lnd and runs the same memo and baseline check used by reconciliation (conditions 3 to 5): no channel may lack a channel point, no channel in any list may carry a sent attempt's memo, every open or pending-open channel point must be in the attempt's open baseline, every closing or closed channel point must be in its closed or open baseline, and both baselines must parse cleanly.
+  - If a channel carries a sent attempt's memo: `409` (`CHANNEL_EXISTS_FOR_REQUEST`, the reason names the channel point).
+  - If a channel appeared since the attempt and cannot be explained (including a closed channel whose memo lnd does not return), a channel lacks a channel point, or a baseline is unreadable: `409` (`UNEXPLAINED_WALLET_CHANNEL`, the reason names the channel point when applicable). Nothing is recorded; resolving such a request is part of M6c.
+  - If lnd cannot be asked within 20 seconds: `503` (`LND_UNAVAILABLE`); nothing is recorded.
 
 Preconditions checked inside the write transaction (and enforced by database triggers):
 
 - The request is in `review` (either `receive` or `purchase`), or in `settled` with kind `purchase` (a `receive` request in `settled` is not refundable: its payout is the wallet's own money and the channel is how it is paid). Otherwise `409` (`REQUEST_NOT_REFUNDABLE`), including a second refund of an already-`refunded` request.
 - The request has no `pending` payment part (`request_htlc.resolution = 'pending'`). Otherwise `409` (`PENDING_PAYMENT_PARTS`).
 - The request has no open attempt in `reserved`, `sent`, `unknown`, or `opened`. Otherwise `409` (`ACTIVE_OPEN_ATTEMPT`).
-- The request's open attempts are still the ones lnd was asked about. Otherwise `409` (`OPEN_ATTEMPTS_CHANGED`); send the request again.
+- The request's open attempts are still the exact ones that were checked (all `cancelled`). Otherwise `409` (`OPEN_ATTEMPTS_CHANGED`); send the request again.
+- `amountMsat <= receivedMsat` (the settled HTLC sum). Otherwise `409` (`REFUND_AMOUNT_EXCEEDS_RECEIVED`).
 
 Response (`200 OK`):
 
@@ -479,7 +490,8 @@ Response (`200 OK`):
 {
   "status": "OK",
   "request": { "...": "updated request (state: \"refunded\")" },
-  "action": { "...": "recorded refund_request admin_action" }
+  "receivedMsat": 5000000,
+  "action": { "...": "recorded refund_request admin_action (amountMsat: 5000000)" }
 }
 ```
 
@@ -584,7 +596,7 @@ Response (`200 OK`):
 
 | HTTP status | `code` | Meaning |
 | --- | --- | --- |
-| `400` | `INVALID_REQUEST` | Malformed JSON, unknown or duplicate fields, invalid query parameter, invalid pubkey/name/id. |
+| `400` | `INVALID_REQUEST` | Malformed JSON, non-object JSON body, unknown or duplicate fields, invalid query parameter, negative/non-integer `amountMsat`, invalid pubkey/name/note/id. |
 | `401` | `UNAUTHORIZED` | Missing, invalid, expired, or revoked admin session cookie. |
 | `401` | `INVALID_LOGIN_TOKEN` | `k1` not issued by this process or expired, `token` not belonging to `k1`, or login already completed, on `/admin/api/login/complete`. |
 | `403` | `ADMIN_API_DISABLED` | `publicDomain` is not configured with `https://`, so the admin API is off. |
@@ -598,8 +610,10 @@ Response (`200 OK`):
 | `409` | `REQUEST_NOT_IN_REVIEW` | `POST /admin/api/requests/<id>/return-to-settled` for a request whose state is not `review`. |
 | `409` | `PENDING_PAYMENT_PARTS` | Refund or return-to-settled attempted while one or more `request_htlc` parts are still `pending`. |
 | `409` | `ACTIVE_OPEN_ATTEMPT` | Refund or return-to-settled attempted while the request has a `channel_open_attempt` in `reserved`, `sent`, `unknown`, or `opened`. |
-| `409` | `CHANNEL_EXISTS_FOR_REQUEST` | Refund attempted for a request one of whose open attempts left a channel. |
+| `409` | `CHANNEL_EXISTS_FOR_REQUEST` | Refund attempted for a request one of whose sent open attempts left a channel carrying its memo. |
+| `409` | `UNEXPLAINED_WALLET_CHANNEL` | Refund attempted for a request with a sent open attempt, and a channel with that wallet appeared since the attempt (open or closed) and cannot be explained by its baselines (or a channel lacked a channel point or a baseline was unreadable). Nothing was recorded; resolving such a request is part of M6c. |
 | `409` | `OPEN_ATTEMPTS_CHANGED` | The request's open attempts changed between the check with lnd and the refund write. Nothing was recorded; try again. |
+| `409` | `REFUND_AMOUNT_EXCEEDS_RECEIVED` | Refund attempted with `amountMsat` greater than the sum of `settled` `request_htlc` parts (`receivedMsat`). |
 | `503` | `LND_UNAVAILABLE` | Refund attempted while lnd could not be asked about the wallet's channels. Nothing was recorded. |
 | `409` | `INSUFFICIENT_SETTLED_AMOUNT` | Return-to-settled attempted when the sum of `settled` `request_htlc` parts is less than `invoiceAmountMsat`. |
 | `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds 16 KiB. |

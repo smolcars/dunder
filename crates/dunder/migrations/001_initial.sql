@@ -192,6 +192,14 @@ BEGIN
         OR (OLD.state = 'review' AND NEW.state IN ('settled', 'refunded'))
     );
 
+    SELECT RAISE(ABORT, 'channel_request cannot move to settling while channel opening is paused')
+    WHERE OLD.state = 'registered'
+      AND NEW.state = 'settling'
+      AND NOT EXISTS (
+          SELECT 1 FROM runtime_setting
+          WHERE id = 1 AND channel_opening_paused = 0
+      );
+
     SELECT RAISE(ABORT, 'channel_request state may only change to opened while an open attempt is active or opened')
     WHERE NEW.state != 'opened'
       AND EXISTS (
@@ -215,6 +223,19 @@ BEGIN
           SELECT 1 FROM request_htlc
           WHERE request_id = OLD.id
             AND resolution = 'pending'
+      );
+
+    SELECT RAISE(ABORT, 'channel_request cannot become refunded without a matching refund_request action')
+    WHERE NEW.state = 'refunded'
+      AND NOT EXISTS (
+          SELECT 1 FROM admin_action
+          WHERE request_id = OLD.id
+            AND action = 'refund_request'
+            AND amount_msat <= COALESCE(
+                (SELECT SUM(amount_msat) FROM request_htlc
+                 WHERE request_id = OLD.id AND resolution = 'settled'),
+                0
+            )
       );
 
     SELECT RAISE(ABORT, 'channel_request cannot return to settled while a payment part is pending')
@@ -403,17 +424,59 @@ CREATE TABLE admin_action (
         CHECK (action IN ('pause_channel_opening', 'resume_channel_opening', 'refund_request', 'return_to_settled')),
     request_id INTEGER NULL
         REFERENCES channel_request(id),
+    amount_msat INTEGER NULL
+        CHECK (amount_msat IS NULL OR amount_msat >= 0),
     note TEXT NULL
         CHECK (note IS NULL OR length(trim(note)) > 0),
     created_at INTEGER NOT NULL,
 
     CHECK (
-        (action IN ('pause_channel_opening', 'resume_channel_opening') AND request_id IS NULL)
-        OR (action IN ('refund_request', 'return_to_settled') AND request_id IS NOT NULL AND note IS NOT NULL)
+        (action IN ('pause_channel_opening', 'resume_channel_opening') AND request_id IS NULL AND amount_msat IS NULL)
+        OR (action = 'refund_request' AND request_id IS NOT NULL AND note IS NOT NULL AND amount_msat IS NOT NULL)
+        OR (action = 'return_to_settled' AND request_id IS NOT NULL AND note IS NOT NULL AND amount_msat IS NULL)
     )
 ) STRICT;
 
 CREATE INDEX idx_admin_action_request_id ON admin_action(request_id, id DESC);
+CREATE UNIQUE INDEX idx_admin_action_one_refund_per_request
+    ON admin_action(request_id)
+    WHERE action = 'refund_request';
+
+CREATE TRIGGER trg_admin_action_before_insert
+BEFORE INSERT ON admin_action
+BEGIN
+    SELECT RAISE(ABORT, 'refund_request action requires request in a refundable state')
+    WHERE NEW.action = 'refund_request'
+      AND NOT EXISTS (
+          SELECT 1 FROM channel_request
+          WHERE id = NEW.request_id
+            AND (state = 'review' OR (state = 'settled' AND kind = 'purchase'))
+      );
+
+    SELECT RAISE(ABORT, 'refund_request action refused while a payment part is pending')
+    WHERE NEW.action = 'refund_request'
+      AND EXISTS (
+          SELECT 1 FROM request_htlc
+          WHERE request_id = NEW.request_id
+            AND resolution = 'pending'
+      );
+
+    SELECT RAISE(ABORT, 'refund_request action refused while an open attempt is active or opened')
+    WHERE NEW.action = 'refund_request'
+      AND EXISTS (
+          SELECT 1 FROM channel_open_attempt
+          WHERE request_id = NEW.request_id
+            AND state IN ('reserved', 'sent', 'unknown', 'opened')
+      );
+
+    SELECT RAISE(ABORT, 'refund_request amount_msat exceeds settled payment parts')
+    WHERE NEW.action = 'refund_request'
+      AND NEW.amount_msat > COALESCE(
+          (SELECT SUM(amount_msat) FROM request_htlc
+           WHERE request_id = NEW.request_id AND resolution = 'settled'),
+          0
+      );
+END;
 
 CREATE TRIGGER trg_admin_action_no_update
 BEFORE UPDATE ON admin_action

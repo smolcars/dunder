@@ -112,6 +112,7 @@ pub struct AdminAction {
     pub admin_name: String,
     pub action: AdminActionKind,
     pub request_id: Option<i64>,
+    pub amount_msat: Option<i64>,
     pub note: Option<String>,
     pub created_at: i64,
 }
@@ -139,6 +140,7 @@ pub enum RefundRequestOutcome {
         request: Box<AdminChannelRequest>,
         action: Box<AdminAction>,
         from_state: RequestState,
+        received_msat: i64,
     },
     NotFound,
     NotRefundableState {
@@ -149,14 +151,19 @@ pub enum RefundRequestOutcome {
     ActiveOpenAttempt,
     /// The request's open attempts are not the ones lnd was asked about before the write.
     AttemptsChanged,
+    /// The requested refund amount exceeds the sum of `settled` payment parts.
+    AmountExceedsReceived {
+        amount_msat: i64,
+        received_msat: i128,
+    },
 }
 
 /// What the refund handler reads before it asks lnd about the wallet's channels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefundPrecheck {
     pub pubkey: String,
-    /// Every open attempt the request has ever had, in any state, sorted.
-    pub attempt_ids: Vec<String>,
+    /// Every open attempt the request has ever had, in any state, ordered by `id ASC`.
+    pub attempts: Vec<ChannelOpenAttempt>,
 }
 
 /// Outcome of returning a `review` request to `settled` inside an authenticated admin
@@ -182,6 +189,8 @@ pub enum ReturnToSettledOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminRequestDetail {
     pub request: AdminChannelRequest,
+    /// Sum of the request's `request_htlc` parts recorded as `settled` (integer msat).
+    pub received_msat: i64,
     pub htlcs: Vec<AdminRequestHtlc>,
     pub htlcs_truncated: bool,
     pub open_attempts: Vec<ChannelOpenAttempt>,
@@ -736,6 +745,7 @@ pub fn get_admin_request_detail(
         return Ok(None);
     };
 
+    let received_msat = settled_htlcs_sum_i64(conn, request_id)?;
     let (htlcs, htlcs_truncated) = list_admin_request_htlcs(conn, request_id, max_htlcs)?;
     let (open_attempts, open_attempts_truncated) =
         list_request_open_attempts(conn, request_id, max_attempts)?;
@@ -743,6 +753,7 @@ pub fn get_admin_request_detail(
 
     Ok(Some(AdminRequestDetail {
         request,
+        received_msat,
         htlcs,
         htlcs_truncated,
         open_attempts,
@@ -1021,8 +1032,9 @@ fn decode_admin_action_row(
     let admin_name: String = row.get(2)?;
     let action_str: String = row.get(3)?;
     let request_id: Option<i64> = row.get(4)?;
-    let note: Option<String> = row.get(5)?;
-    let created_at: i64 = row.get(6)?;
+    let amount_msat: Option<i64> = row.get(5)?;
+    let note: Option<String> = row.get(6)?;
+    let created_at: i64 = row.get(7)?;
 
     let parsed = AdminActionKind::parse(&action_str)
         .ok_or_else(|| DbError::CorruptData(format!("unknown admin_action {action_str:?}")))
@@ -1032,6 +1044,7 @@ fn decode_admin_action_row(
             admin_name,
             action,
             request_id,
+            amount_msat,
             note,
             created_at,
         });
@@ -1039,7 +1052,7 @@ fn decode_admin_action_row(
 }
 
 const ADMIN_ACTION_SELECT: &str =
-    "SELECT id, admin_pubkey, admin_name, action, request_id, note, created_at
+    "SELECT id, admin_pubkey, admin_name, action, request_id, amount_msat, note, created_at
  FROM admin_action";
 
 /// Lists recorded admin actions newest first (`id DESC`), paged by `before_id`.
@@ -1106,17 +1119,20 @@ fn insert_admin_action_in_tx(
     session: &AdminSession,
     action: AdminActionKind,
     request_id: Option<i64>,
+    amount_msat: Option<i64>,
     note: Option<&str>,
     now: i64,
 ) -> Result<AdminAction, DbError> {
     tx.execute(
-        "INSERT INTO admin_action (admin_pubkey, admin_name, action, request_id, note, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO admin_action (
+            admin_pubkey, admin_name, action, request_id, amount_msat, note, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             session.pubkey,
             session.name,
             action.as_str(),
             request_id,
+            amount_msat,
             note,
             now
         ],
@@ -1128,8 +1144,39 @@ fn insert_admin_action_in_tx(
         admin_name: session.name.clone(),
         action,
         request_id,
+        amount_msat,
         note: note.map(str::to_string),
         created_at: now,
+    })
+}
+
+/// Sums the `amount_msat` of every `request_htlc` part of `request_id` recorded as `settled`
+/// in 128-bit integer arithmetic (no floating point, no `i64` overflow).
+fn settled_htlcs_sum_msat(conn: &Connection, request_id: i64) -> Result<i128, DbError> {
+    let mut settled_msat: i128 = 0;
+    let mut stmt = conn.prepare(
+        "SELECT amount_msat FROM request_htlc
+         WHERE request_id = ?1 AND resolution = 'settled'",
+    )?;
+    let rows = stmt.query_map(params![request_id], |row| row.get::<_, i64>(0))?;
+    for row in rows {
+        let amt = row?;
+        if amt < 0 {
+            return Err(DbError::CorruptData(format!(
+                "negative settled HTLC amount {amt} on request {request_id}"
+            )));
+        }
+        settled_msat += i128::from(amt);
+    }
+    Ok(settled_msat)
+}
+
+fn settled_htlcs_sum_i64(conn: &Connection, request_id: i64) -> Result<i64, DbError> {
+    let sum = settled_htlcs_sum_msat(conn, request_id)?;
+    i64::try_from(sum).map_err(|_| {
+        DbError::CorruptData(format!(
+            "settled HTLC sum {sum} msat on request {request_id} exceeds i64::MAX"
+        ))
     })
 }
 
@@ -1211,7 +1258,7 @@ pub fn set_channel_opening_paused_in_tx(
     } else {
         AdminActionKind::ResumeChannelOpening
     };
-    let action = insert_admin_action_in_tx(tx, session, kind, None, note, now)?;
+    let action = insert_admin_action_in_tx(tx, session, kind, None, None, note, now)?;
 
     Ok(SetChannelOpeningOutcome {
         paused,
@@ -1231,8 +1278,24 @@ fn request_open_attempt_ids(conn: &Connection, request_id: i64) -> Result<Vec<St
     Ok(out)
 }
 
-/// Reads the wallet and the open attempts of `request_id`, for the check against lnd that
-/// comes before a refund is recorded. `None` when the request does not exist.
+fn list_all_request_open_attempts_by_id(
+    conn: &Connection,
+    request_id: i64,
+) -> Result<Vec<ChannelOpenAttempt>, DbError> {
+    let mut stmt = conn.prepare(&format!(
+        "{ADMIN_OPEN_ATTEMPT_SELECT} WHERE request_id = ?1 ORDER BY id ASC"
+    ))?;
+    let rows = stmt.query_map(params![request_id], decode_open_attempt_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row??);
+    }
+    Ok(out)
+}
+
+/// Reads the wallet and every open attempt of `request_id` (ordered by `id ASC`), for the
+/// check against lnd that comes before a refund is recorded. `None` when the request does
+/// not exist.
 pub fn load_refund_precheck(
     conn: &Connection,
     request_id: i64,
@@ -1249,29 +1312,37 @@ pub fn load_refund_precheck(
     };
     Ok(Some(RefundPrecheck {
         pubkey,
-        attempt_ids: request_open_attempt_ids(conn, request_id)?,
+        attempts: list_all_request_open_attempts_by_id(conn, request_id)?,
     }))
 }
 
 /// Records a manual refund for `request_id` inside an authenticated
-/// [`with_authenticated_admin_tx`] transaction, moving the request to `refunded` and
-/// inserting a `refund_request` `admin_action` row in the same transaction.
+/// [`with_authenticated_admin_tx`] transaction, inserting the `refund_request` `admin_action`
+/// row (with `amount_msat`) and moving the request to `refunded` in the same transaction.
 ///
 /// Dunder does not send money: the admin records the refund first so no channel open can
-/// follow, and returns funds by hand second.
+/// follow, and returns funds by hand second. `amount_msat` must satisfy
+/// `0 <= amount_msat <= received_msat`, where `received_msat` is the sum of `settled`
+/// `request_htlc` parts (`0` closes a `review` request for which nothing arrived).
 ///
-/// `checked_attempt_ids` are the request's open attempts (sorted) for which the caller has
-/// just confirmed with lnd that no channel carries their memo. If the request has other
-/// attempts by now, nothing is written: an attempt lnd was not asked about may have left
-/// a channel, and a refund on top of a channel pays the request twice.
+/// `checked_attempt_ids` are the request's open attempts (sorted, all confirmed `cancelled`
+/// before calling lnd) whose sent attempts were verified against lnd's channel snapshot. If
+/// any active/opened attempt exists or the attempt ids differ now, nothing is written.
 pub fn refund_request_in_tx(
     tx: &Transaction<'_>,
     session: &AdminSession,
     request_id: i64,
     note: &str,
+    amount_msat: i64,
     checked_attempt_ids: &[String],
     now: i64,
 ) -> Result<RefundRequestOutcome, DbError> {
+    if amount_msat < 0 {
+        return Err(DbError::CorruptData(format!(
+            "negative refund amount_msat {amount_msat} for request {request_id}"
+        )));
+    }
+
     let Some(req) = load_admin_request(tx, request_id)? else {
         return Ok(RefundRequestOutcome::NotFound);
     };
@@ -1298,6 +1369,32 @@ pub fn refund_request_in_tx(
         return Ok(RefundRequestOutcome::AttemptsChanged);
     }
 
+    let received_msat_i128 = settled_htlcs_sum_msat(tx, request_id)?;
+    if i128::from(amount_msat) > received_msat_i128 {
+        return Ok(RefundRequestOutcome::AmountExceedsReceived {
+            amount_msat,
+            received_msat: received_msat_i128,
+        });
+    }
+    let received_msat = i64::try_from(received_msat_i128).map_err(|_| {
+        DbError::CorruptData(format!(
+            "settled HTLC sum {received_msat_i128} msat on request {request_id} exceeds i64::MAX"
+        ))
+    })?;
+
+    // Insert the `refund_request` action row BEFORE moving the request to `refunded` so
+    // `trg_channel_request_state_transition` can enforce that no request becomes `refunded`
+    // without a bounded `refund_request` action row in the same transaction.
+    let action = insert_admin_action_in_tx(
+        tx,
+        session,
+        AdminActionKind::RefundRequest,
+        Some(request_id),
+        Some(amount_msat),
+        Some(note),
+        now,
+    )?;
+
     let from_state = req.state;
     let moved = transition_request_state(
         tx,
@@ -1316,14 +1413,6 @@ pub fn refund_request_in_tx(
         )));
     }
 
-    let action = insert_admin_action_in_tx(
-        tx,
-        session,
-        AdminActionKind::RefundRequest,
-        Some(request_id),
-        Some(note),
-        now,
-    )?;
     let updated = load_admin_request(tx, request_id)?.ok_or_else(|| {
         DbError::CorruptData(format!(
             "request {request_id} disappeared after refund transition"
@@ -1334,6 +1423,7 @@ pub fn refund_request_in_tx(
         request: Box::new(updated),
         action: Box::new(action),
         from_state,
+        received_msat,
     })
 }
 
@@ -1363,24 +1453,7 @@ pub fn return_request_to_settled_in_tx(
         return Ok(ReturnToSettledOutcome::PendingPaymentParts);
     }
 
-    // Sum settled parts in 128-bit integer arithmetic (no floating point, no i64 overflow).
-    let mut settled_msat: i128 = 0;
-    {
-        let mut stmt = tx.prepare(
-            "SELECT amount_msat FROM request_htlc
-             WHERE request_id = ?1 AND resolution = 'settled'",
-        )?;
-        let rows = stmt.query_map(params![request_id], |row| row.get::<_, i64>(0))?;
-        for row in rows {
-            let amt = row?;
-            if amt < 0 {
-                return Err(DbError::CorruptData(format!(
-                    "negative settled HTLC amount {amt} on request {request_id}"
-                )));
-            }
-            settled_msat += i128::from(amt);
-        }
-    }
+    let settled_msat = settled_htlcs_sum_msat(tx, request_id)?;
 
     if settled_msat < i128::from(req.invoice_amount_msat) {
         return Ok(ReturnToSettledOutcome::InsufficientSettledAmount {
@@ -1415,6 +1488,7 @@ pub fn return_request_to_settled_in_tx(
         session,
         AdminActionKind::ReturnToSettled,
         Some(request_id),
+        None,
         Some(note),
         now,
     )?;
@@ -2208,7 +2282,15 @@ mod tests {
 
             let refused_active =
                 with_authenticated_admin_tx(conn, &tok, &|| t0 + 5, |tx, session, now| {
-                    refund_request_in_tx(tx, session, req_attempt_first, "manual refund", &[], now)
+                    refund_request_in_tx(
+                        tx,
+                        session,
+                        req_attempt_first,
+                        "manual refund",
+                        5_000_000,
+                        &[],
+                        now,
+                    )
                 })?;
             assert_eq!(
                 refused_active,
@@ -2249,6 +2331,20 @@ mod tests {
                 t0 + 3,
             )?;
 
+            // Direct SQL transition to `refunded` without a matching `refund_request` action
+            // row is refused by trigger.
+            let missing_action_err = conn
+                .execute(
+                    "UPDATE channel_request SET state = 'refunded' WHERE id = ?1",
+                    params![req_refund_first],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                missing_action_err.contains("matching refund_request action"),
+                "expected missing refund action trigger error, got: {missing_action_err}"
+            );
+
             let refunded =
                 with_authenticated_admin_tx(conn, &tok, &|| t0 + 10, |tx, session, now| {
                     refund_request_in_tx(
@@ -2256,6 +2352,7 @@ mod tests {
                         session,
                         req_refund_first,
                         "paid back on-chain",
+                        5_000_000,
                         &[],
                         now,
                     )
@@ -2265,11 +2362,14 @@ mod tests {
                     request,
                     action,
                     from_state,
+                    received_msat,
                 }) => {
                     assert_eq!(request.state, RequestState::Refunded);
                     assert_eq!(from_state, RequestState::Settled);
+                    assert_eq!(received_msat, 5_000_000);
                     assert_eq!(action.action, AdminActionKind::RefundRequest);
                     assert_eq!(action.request_id, Some(req_refund_first));
+                    assert_eq!(action.amount_msat, Some(5_000_000));
                     assert_eq!(action.admin_pubkey, admin_pk);
                     assert_eq!(action.admin_name, "Alice");
                     assert_eq!(action.note.as_deref(), Some("paid back on-chain"));
@@ -2303,7 +2403,15 @@ mod tests {
             // A second refund of the same request is refused and writes no action row.
             let second_refund =
                 with_authenticated_admin_tx(conn, &tok, &|| t0 + 12, |tx, session, now| {
-                    refund_request_in_tx(tx, session, req_refund_first, "refund again", &[], now)
+                    refund_request_in_tx(
+                        tx,
+                        session,
+                        req_refund_first,
+                        "refund again",
+                        5_000_000,
+                        &[],
+                        now,
+                    )
                 })?;
             assert_eq!(
                 second_refund,
@@ -2329,7 +2437,7 @@ mod tests {
             );
             let pending_refused =
                 with_authenticated_admin_tx(conn, &tok, &|| t0 + 13, |tx, session, now| {
-                    refund_request_in_tx(tx, session, req_pending, "too early", &[], now)
+                    refund_request_in_tx(tx, session, req_pending, "too early", 0, &[], now)
                 })?;
             assert_eq!(
                 pending_refused,
@@ -2371,7 +2479,15 @@ mod tests {
             )?;
             let receive_refused =
                 with_authenticated_admin_tx(conn, &tok, &|| t0 + 14, |tx, session, now| {
-                    refund_request_in_tx(tx, session, req_receive_settled, "wrong kind", &[], now)
+                    refund_request_in_tx(
+                        tx,
+                        session,
+                        req_receive_settled,
+                        "wrong kind",
+                        100_000_000,
+                        &[],
+                        now,
+                    )
                 })?;
             assert_eq!(
                 receive_refused,
@@ -2398,9 +2514,12 @@ mod tests {
                 None,
                 t0 + 40,
             )?);
-            let checked = load_refund_precheck(conn, req_attempt_first)?
+            let checked: Vec<String> = load_refund_precheck(conn, req_attempt_first)?
                 .unwrap()
-                .attempt_ids;
+                .attempts
+                .into_iter()
+                .map(|a| a.id)
+                .collect();
             assert_eq!(checked, vec![attempt.id.clone()]);
             let actions_before = action_count(conn);
             for not_checked in [vec![], vec![format!("{:032x}", 99)]] {
@@ -2411,6 +2530,7 @@ mod tests {
                             session,
                             req_attempt_first,
                             "manual refund",
+                            5_000_000,
                             &not_checked,
                             now,
                         )
@@ -2428,6 +2548,7 @@ mod tests {
                         session,
                         req_attempt_first,
                         "manual refund",
+                        5_000_000,
                         &checked,
                         now,
                     )
@@ -2454,9 +2575,230 @@ mod tests {
                 RemoveAdminOutcome::Removed
             );
             let detail = get_admin_request_detail(conn, req_refund_first, 10, 10, 10)?.unwrap();
+            assert_eq!(detail.received_msat, 5_000_000);
             assert_eq!(detail.actions.len(), 1);
             assert_eq!(detail.actions[0].admin_pubkey, admin_pk);
             assert_eq!(detail.actions[0].admin_name, "Alice");
+            assert_eq!(detail.actions[0].amount_msat, Some(5_000_000));
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn refund_amount_is_bounded_by_settled_parts_in_rust_and_sqlite() {
+        let db = Db::open_in_memory().unwrap();
+        let admin_pk = sample_pk('a');
+        let tok = sample_hash('5');
+        let t0: i64 = 1_731_628_800;
+
+        db.with_conn(|conn| {
+            insert_admin(conn, &admin_pk, "Alice", t0)?;
+            assert!(create_admin_session(conn, &tok, &admin_pk, &|| t0)?.is_some());
+
+            // Case 1: every payment part failed -> received = 0.
+            let all_failed = make_settled_request(
+                conn,
+                RequestKind::Receive,
+                50,
+                &[NewRequestHtlc {
+                    chan_id: 5001,
+                    htlc_index: 1,
+                    amount_msat: 100_000_000,
+                    expiry_height: 850_000,
+                }],
+                t0,
+            );
+            let res = crate::db::apply_htlc_resolutions(
+                conn,
+                all_failed,
+                &[crate::db::HtlcResolutionUpdate {
+                    chan_id: 5001,
+                    htlc_index: 1,
+                    resolution: HtlcResolution::Failed,
+                    offchain: false,
+                }],
+                t0 + 2,
+            )?;
+            assert!(res.moved_to_review);
+            assert_eq!(
+                get_admin_request_detail(conn, all_failed, 10, 10, 10)?
+                    .unwrap()
+                    .received_msat,
+                0
+            );
+
+            // Any positive refund amount is refused by Rust and by the SQLite trigger.
+            let pos_refused =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 10, |tx, session, now| {
+                    refund_request_in_tx(tx, session, all_failed, "too high", 1, &[], now)
+                })?;
+            assert_eq!(
+                pos_refused,
+                AdminWriteOutcome::Done(RefundRequestOutcome::AmountExceedsReceived {
+                    amount_msat: 1,
+                    received_msat: 0,
+                })
+            );
+            assert_eq!(action_count(conn), 0);
+
+            let trig_zero_err = conn
+                .execute(
+                    "INSERT INTO admin_action (
+                        admin_pubkey, admin_name, action, request_id, amount_msat, note, created_at
+                     ) VALUES (?1, 'Alice', 'refund_request', ?2, 1, 'direct bypass', ?3)",
+                    params![&admin_pk, all_failed, t0 + 11],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                trig_zero_err.contains("exceeds settled payment parts"),
+                "expected refund bound trigger error, got: {trig_zero_err}"
+            );
+
+            // Refunding 0 closes the review request and records amount_msat = 0.
+            let closed_zero =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 12, |tx, session, now| {
+                    refund_request_in_tx(tx, session, all_failed, "nothing arrived", 0, &[], now)
+                })?;
+            match closed_zero {
+                AdminWriteOutcome::Done(RefundRequestOutcome::Refunded {
+                    request,
+                    action,
+                    received_msat,
+                    ..
+                }) => {
+                    assert_eq!(request.state, RequestState::Refunded);
+                    assert_eq!(received_msat, 0);
+                    assert_eq!(action.amount_msat, Some(0));
+                }
+                other => panic!("expected Refunded with 0, got {other:?}"),
+            }
+
+            // Case 2: partial settlement (60M settled + 40M failed) -> received = 60M.
+            let partial = make_settled_request(
+                conn,
+                RequestKind::Receive,
+                51,
+                &[
+                    NewRequestHtlc {
+                        chan_id: 5002,
+                        htlc_index: 1,
+                        amount_msat: 60_000_000,
+                        expiry_height: 850_000,
+                    },
+                    NewRequestHtlc {
+                        chan_id: 5002,
+                        htlc_index: 2,
+                        amount_msat: 40_000_000,
+                        expiry_height: 850_000,
+                    },
+                ],
+                t0,
+            );
+            crate::db::apply_htlc_resolutions(
+                conn,
+                partial,
+                &[
+                    crate::db::HtlcResolutionUpdate {
+                        chan_id: 5002,
+                        htlc_index: 1,
+                        resolution: HtlcResolution::Settled,
+                        offchain: true,
+                    },
+                    crate::db::HtlcResolutionUpdate {
+                        chan_id: 5002,
+                        htlc_index: 2,
+                        resolution: HtlcResolution::Failed,
+                        offchain: false,
+                    },
+                ],
+                t0 + 2,
+            )?;
+
+            // 1 msat above the settled sum is refused (Rust and trigger).
+            let above_refused =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 13, |tx, session, now| {
+                    refund_request_in_tx(tx, session, partial, "too high", 60_000_001, &[], now)
+                })?;
+            assert_eq!(
+                above_refused,
+                AdminWriteOutcome::Done(RefundRequestOutcome::AmountExceedsReceived {
+                    amount_msat: 60_000_001,
+                    received_msat: 60_000_000,
+                })
+            );
+            let trig_above_err = conn
+                .execute(
+                    "INSERT INTO admin_action (
+                        admin_pubkey, admin_name, action, request_id, amount_msat, note, created_at
+                     ) VALUES (?1, 'Alice', 'refund_request', ?2, 60000001, 'direct bypass', ?3)",
+                    params![&admin_pk, partial, t0 + 14],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(trig_above_err.contains("exceeds settled payment parts"));
+
+            // Table CHECK refuses NULL or negative amount_msat for refund_request, and
+            // non-NULL amount_msat for other actions.
+            assert!(
+                conn.execute(
+                    "INSERT INTO admin_action (
+                        admin_pubkey, admin_name, action, request_id, amount_msat, note, created_at
+                     ) VALUES (?1, 'Alice', 'refund_request', ?2, NULL, 'missing amt', ?3)",
+                    params![&admin_pk, partial, t0 + 14],
+                )
+                .is_err()
+            );
+            assert!(
+                conn.execute(
+                    "INSERT INTO admin_action (
+                        admin_pubkey, admin_name, action, request_id, amount_msat, note, created_at
+                     ) VALUES (?1, 'Alice', 'refund_request', ?2, -1, 'negative amt', ?3)",
+                    params![&admin_pk, partial, t0 + 14],
+                )
+                .is_err()
+            );
+            assert!(
+                conn.execute(
+                    "INSERT INTO admin_action (
+                        admin_pubkey, admin_name, action, request_id, amount_msat, note, created_at
+                     ) VALUES (?1, 'Alice', 'pause_channel_opening', NULL, 0, NULL, ?2)",
+                    params![&admin_pk, t0 + 14],
+                )
+                .is_err()
+            );
+
+            // Exactly at the settled sum is accepted and stored on the action row.
+            let exact =
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 15, |tx, session, now| {
+                    refund_request_in_tx(
+                        tx,
+                        session,
+                        partial,
+                        "returned settled 60M msat",
+                        60_000_000,
+                        &[],
+                        now,
+                    )
+                })?;
+            match exact {
+                AdminWriteOutcome::Done(RefundRequestOutcome::Refunded {
+                    request,
+                    action,
+                    received_msat,
+                    ..
+                }) => {
+                    assert_eq!(request.state, RequestState::Refunded);
+                    assert_eq!(received_msat, 60_000_000);
+                    assert_eq!(action.amount_msat, Some(60_000_000));
+                }
+                other => panic!("expected Refunded at settled sum, got {other:?}"),
+            }
+            let detail = get_admin_request_detail(conn, partial, 10, 10, 10)?.unwrap();
+            assert_eq!(detail.received_msat, 60_000_000);
+            assert_eq!(detail.actions[0].amount_msat, Some(60_000_000));
 
             Ok(())
         })
@@ -2780,7 +3122,7 @@ mod tests {
 
             let unauth_refund =
                 with_authenticated_admin_tx(conn, &tok, &|| t0 + 17, |tx, session, now| {
-                    refund_request_in_tx(tx, session, req_id, "nope", &[], now)
+                    refund_request_in_tx(tx, session, req_id, "nope", 5_000_000, &[], now)
                 })?;
             assert_eq!(unauth_refund, AdminWriteOutcome::Unauthorized);
             assert_eq!(
@@ -2821,7 +3163,126 @@ mod tests {
                 page2.actions[0].action,
                 AdminActionKind::PauseChannelOpening
             );
+            assert_eq!(page2.actions[0].amount_msat, None);
             assert_eq!(page2.next_before_id, None);
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn runtime_pause_blocks_preimage_read_and_settling_transition_until_resumed() {
+        let db = Db::open_in_memory().unwrap();
+        let admin_pk = sample_pk('a');
+        let tok = sample_hash('6');
+        let t0: i64 = 1_731_628_800;
+
+        db.with_conn(|conn| {
+            insert_admin(conn, &admin_pk, "Alice", t0)?;
+            assert!(create_admin_session(conn, &tok, &admin_pk, &|| t0)?.is_some());
+
+            // One request already in `settling`, one still in `registered`.
+            let make_reg = |conn: &Connection, seq: u32| -> (i64, Preimage) {
+                let mut bytes = [0u8; 32];
+                bytes[0] = 0x88;
+                bytes[28..32].copy_from_slice(&seq.to_be_bytes());
+                let preimage = Preimage::from_bytes(bytes);
+                let id = insert_channel_request(
+                    conn,
+                    &NewChannelRequest {
+                        kind: RequestKind::Purchase,
+                        pubkey: format!("02{seq:064x}"),
+                        payment_hash: preimage.payment_hash_hex(),
+                        preimage: preimage.clone(),
+                        invoice: Some(format!("lnbc1pause{seq}")),
+                        lnd_add_index: Some(u64::from(seq)),
+                        invoice_amount_msat: 5_000_000,
+                        fee_msat: 5_000_000,
+                        capacity_sat: 200_000,
+                        push_sat: 0,
+                        created_at: t0,
+                        expires_at: t0 + 600,
+                    },
+                )
+                .unwrap();
+                (id, preimage)
+            };
+
+            let (settling_id, settling_preimage) = make_reg(conn, 60);
+            assert!(transition_request_state(
+                conn,
+                settling_id,
+                RequestState::Registered,
+                RequestState::Settling,
+                &TransitionDetails {
+                    now: t0 + 1,
+                    ..Default::default()
+                },
+            )?);
+            let (reg_id, _reg_preimage) = make_reg(conn, 61);
+
+            // While unpaused, the settling preimage is readable.
+            assert_eq!(
+                crate::db::get_settling_preimage(conn, settling_id)?,
+                Some(settling_preimage.clone())
+            );
+
+            // Pause channel opening.
+            with_authenticated_admin_tx(conn, &tok, &|| t0 + 2, |tx, session, now| {
+                set_channel_opening_paused_in_tx(tx, session, true, Some("pause"), now)
+            })?;
+
+            // While paused:
+            // 1. Preimage read returns None for the `settling` row.
+            assert_eq!(crate::db::get_settling_preimage(conn, settling_id)?, None);
+
+            // 2. Direct `registered -> settling` transition is refused by the SQLite trigger.
+            let trig_err = transition_request_state(
+                conn,
+                reg_id,
+                RequestState::Registered,
+                RequestState::Settling,
+                &TransitionDetails {
+                    now: t0 + 3,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                trig_err.contains("while channel opening is paused"),
+                "expected pause trigger error, got: {trig_err}"
+            );
+
+            // 3. `begin_settling_request` returns `Paused` (not an error) and leaves row `registered`.
+            assert_eq!(
+                crate::db::begin_settling_request(conn, reg_id, t0 + 3)?,
+                crate::db::BeginSettlingOutcome::Paused
+            );
+            assert_eq!(
+                crate::db::get_channel_request(conn, reg_id)?.unwrap().state,
+                RequestState::Registered
+            );
+
+            // Resume channel opening.
+            with_authenticated_admin_tx(conn, &tok, &|| t0 + 4, |tx, session, now| {
+                set_channel_opening_paused_in_tx(tx, session, false, Some("resume"), now)
+            })?;
+
+            // Both work again after resume.
+            assert_eq!(
+                crate::db::get_settling_preimage(conn, settling_id)?,
+                Some(settling_preimage)
+            );
+            assert_eq!(
+                crate::db::begin_settling_request(conn, reg_id, t0 + 5)?,
+                crate::db::BeginSettlingOutcome::Moved
+            );
+            assert_eq!(
+                crate::db::get_channel_request(conn, reg_id)?.unwrap().state,
+                RequestState::Settling
+            );
 
             Ok(())
         })
