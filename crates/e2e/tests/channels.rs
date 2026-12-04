@@ -4,11 +4,11 @@ use std::time::{Duration, Instant};
 use dunder::channels::{ChannelTimings, attempt_memo};
 use dunder::config::Config;
 use dunder::db::{Db, FailureKind, HtlcResolution, OpenAttemptState};
-use dunder::payments::PaymentWorkerTimings;
 use dunder::{App, AppHandle};
 use dunder_e2e::{
-    AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, dunder_lnd_node,
-    sign_wallet_request, wallet_lnd_node, with_cluster, write_dunder_config,
+    AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, TestCluster,
+    dunder_lnd_node, fast_payment_timings, sign_wallet_request, wallet_lnd_node, with_cluster,
+    write_dunder_config,
 };
 use lnd_grpc_rust::LndClient;
 use lnd_grpc_rust::lnrpc::failure::FailureCode;
@@ -21,28 +21,28 @@ use lnd_grpc_rust::lnrpc::{
 use lnd_grpc_rust::routerrpc::{SendPaymentRequest, SendToRouteRequest};
 use reqwest::Client;
 use serde_json::{Value, json};
-use spawn_lnd::{NodeConfig, SpawnedCluster};
+use spawn_lnd::NodeConfig;
 
 type DynResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn test_channel_timings() -> ChannelTimings {
     ChannelTimings {
-        rejected_release_delay_secs: 2,
-        ambiguous_release_delay_secs: 3,
-        backoff_base_secs: 4,
-        backoff_cap_secs: 16,
+        rejected_release_delay_secs: 1,
+        ambiguous_release_delay_secs: 2,
+        backoff_base_secs: 3,
+        backoff_cap_secs: 12,
         backoff_lookback_secs: 3_600,
         open_call_deadline: Duration::from_secs(30),
-        poll_interval: Duration::from_millis(200),
-        unknown_recheck_interval: Duration::from_millis(200),
-        guard_recheck_interval: Duration::from_millis(200),
+        poll_interval: Duration::from_millis(100),
+        unknown_recheck_interval: Duration::from_millis(100),
+        guard_recheck_interval: Duration::from_millis(100),
         stuck_recheck_interval: Duration::from_secs(2),
-        offline_settle: Duration::from_millis(300),
+        offline_settle: Duration::from_millis(150),
     }
 }
 
 struct TestCtx {
-    cluster: SpawnedCluster,
+    cluster: TestCluster,
     config: Config,
     timings: ChannelTimings,
     http: Client,
@@ -375,14 +375,9 @@ async fn scenario_1_max_amount_and_idempotency(
 
     let onchain_before_restart = total_onchain_balance_sat(&mut ctx.dunder_lnd).await?;
     app.shutdown().await?;
-    app = App::start_with_timings(
-        ctx.config.clone(),
-        ctx.timings,
-        PaymentWorkerTimings::default(),
-    )
-    .await?;
+    app = App::start_with_timings(ctx.config.clone(), ctx.timings, fast_payment_timings()).await?;
     let restarted_url = format!("http://{}", app.listen_addr());
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(ctx.timings.poll_interval * 3).await;
 
     let claim1_after = post_claim(
         &ctx.http,
@@ -697,7 +692,7 @@ async fn scenario_3_wallet_rejects_backoff_then_accepts(
 
     // Switch acceptor to Accept and confirm backoff holds off a retry.
     w4_acceptor.set_action(AcceptAction::Accept);
-    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    tokio::time::sleep(Duration::from_millis(750)).await;
     let attempt_count_during_backoff: i64 = app
         .db()
         .call(move |conn| {
@@ -823,12 +818,7 @@ async fn scenario_4a_stop_mid_open_then_accept(
 
     // Restart Dunder: startup reconcile moves `sent -> unknown (ambiguous)`, immediately
     // matches the channel by memo, and finalizes WITHOUT opening a second channel.
-    app = App::start_with_timings(
-        ctx.config.clone(),
-        ctx.timings,
-        PaymentWorkerTimings::default(),
-    )
-    .await?;
+    app = App::start_with_timings(ctx.config.clone(), ctx.timings, fast_payment_timings()).await?;
     let (_, cp4a, attempt4a_id) =
         wait_for_request_opened(&app, &reg4a_hash, Duration::from_secs(15)).await?;
     assert_eq!(attempt4a_id, sent_4a_id);
@@ -917,15 +907,10 @@ async fn scenario_4b_stop_mid_open_then_reject(
     w2_manual.stop().await;
     let w2_auto = AutoChannelAcceptor::start(ctx.wallet2_lnd.clone(), AcceptAction::Accept).await?;
 
-    // Restart Dunder: `sent -> unknown (ambiguous)` -> after the shortened 3s ambiguous
+    // Restart Dunder: `sent -> unknown (ambiguous)` -> after the shortened 2s ambiguous
     // delay Dunder has its node disconnect the wallet, sees it gone, and releases the
     // attempt (clean non-empty baseline) -> backoff -> retry opens 1 channel.
-    app = App::start_with_timings(
-        ctx.config.clone(),
-        ctx.timings,
-        PaymentWorkerTimings::default(),
-    )
-    .await?;
+    app = App::start_with_timings(ctx.config.clone(), ctx.timings, fast_payment_timings()).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let aid = sent_4b_id.clone();
@@ -1330,7 +1315,7 @@ async fn scenario_5_node_policy_forwards(
     let app_off = Box::pin(App::start_with_timings(
         off_config,
         ctx.timings,
-        PaymentWorkerTimings::default(),
+        fast_payment_timings(),
     ))
     .await?;
 
@@ -1360,7 +1345,7 @@ async fn scenario_5_node_policy_forwards(
     Ok(app_off)
 }
 
-async fn setup_test_ctx(cluster: SpawnedCluster, temp_dir: &TempDir) -> DynResult<(TestCtx, i64)> {
+async fn setup_test_ctx(cluster: TestCluster, temp_dir: &TempDir) -> DynResult<(TestCtx, i64)> {
     cluster
         .fund_nodes_with_amount(
             [
@@ -1378,9 +1363,15 @@ async fn setup_test_ctx(cluster: SpawnedCluster, temp_dir: &TempDir) -> DynResul
         .open_channel_with_amount("payer", "dunder", 400_000)
         .await?;
 
-    for alias in ["wallet1", "wallet2", "wallet3", "wallet4", "router"] {
-        cluster.connect_peer(alias, "dunder").await?;
-    }
+    cluster
+        .connect_peers(&[
+            ("wallet1", "dunder"),
+            ("wallet2", "dunder"),
+            ("wallet3", "dunder"),
+            ("wallet4", "dunder"),
+            ("router", "dunder"),
+        ])
+        .await?;
 
     let pubkey_of = |alias: &str| -> DynResult<String> {
         Ok(cluster
@@ -1471,7 +1462,7 @@ async fn channel_opening_lifecycle_reconciliation_and_safety_invariants() {
         let app = Box::pin(App::start_with_timings(
             ctx.config.clone(),
             ctx.timings,
-            PaymentWorkerTimings::default(),
+            fast_payment_timings(),
         ))
         .await
         .expect("start dunder");

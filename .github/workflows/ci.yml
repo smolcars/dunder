@@ -54,30 +54,115 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust toolchain
+      # Pull images directly in parallel with rustup installation instead of caching via
+      # actions/cache: the two images are ~161 MB compressed (~98 MB bitcoin-core:30 +
+      # ~62.5 MB lnd:v0.21.8-beta) vs ~409 MB uncompressed via `docker save`/`docker load`,
+      # and overlapping both pulls with toolchain setup hides the pull latency completely.
+      - name: Install Rust toolchain and pull regtest images
         run: |
+          docker pull lightninglabs/bitcoin-core:30 &
+          p_btc=$!
+          docker pull lightninglabs/lnd:v0.21.8-beta &
+          p_lnd=$!
           rustup toolchain install
           rustc --version
+          wait "$p_btc"
+          wait "$p_lnd"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: e2e
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Clippy (dunder-e2e)
-        run: cargo clippy -p dunder-e2e --all-targets -- -D warnings
-      # Pull images directly in parallel instead of caching via actions/cache:
-      # the two images are ~161 MB compressed (~98 MB bitcoin-core:30 + ~62.5 MB lnd:v0.21.8-beta)
-      # vs ~409 MB uncompressed via `docker save`/`docker load`. Direct parallel pulls over
-      # GitHub's runner network are faster than serial tar save/upload/download/load and avoid
-      # consuming the repository's cache quota.
-      - name: Pull regtest Docker images
+      - name: Compile e2e tests
         run: |
-          docker pull lightninglabs/bitcoin-core:30 &
-          p1=$!
-          docker pull lightninglabs/lnd:v0.21.8-beta &
-          p2=$!
-          wait "$p1" && wait "$p2"
-      - name: End-to-end tests
-        run: cargo test -p dunder-e2e
+          set -euo pipefail
+          cargo test -p dunder-e2e --no-run --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.name)\t\(.executable)"' \
+            > /tmp/e2e-bins.tsv
+          cat /tmp/e2e-bins.tsv
+          test -s /tmp/e2e-bins.tsv
+      - name: End-to-end tests and clippy
+        run: |
+          set -euo pipefail
+          logdir="$(mktemp -d)"
+          trap 'rm -rf "$logdir"' EXIT
+
+          run_logged() {
+            local name="$1"
+            shift
+            local t0 t1 rc
+            t0="$(date +%s)"
+            set +e
+            "$@" >"$logdir/$name.log" 2>&1
+            rc=$?
+            set -e
+            t1="$(date +%s)"
+            echo "$rc $((t1 - t0))" >"$logdir/$name.status"
+            return "$rc"
+          }
+
+          declare -a pids=()
+          declare -A bin_by_name=()
+
+          while IFS=$'\t' read -r name bin; do
+            bin_by_name["$name"]="$bin"
+          done < /tmp/e2e-bins.tsv
+
+          # Schedule three parallel lanes to match a 4-vCPU runner without 4-cluster startup
+          # contention slowing down the critical path (`channels`):
+          #   Lane 1: channels (longest)
+          #   Lane 2: payments -> startup (plus any future extra binaries)
+          #   Lane 3: wallet_api -> clippy (dunder-e2e)
+          lane1() {
+            if [[ -n "${bin_by_name[channels]:-}" ]]; then
+              run_logged channels "${bin_by_name[channels]}"
+            fi
+          }
+          lane2() {
+            local fail=0
+            for t in payments startup; do
+              if [[ -n "${bin_by_name[$t]:-}" ]]; then
+                run_logged "$t" "${bin_by_name[$t]}" || fail=1
+              fi
+            done
+            for t in "${!bin_by_name[@]}"; do
+              case "$t" in
+                channels|payments|startup|wallet_api) ;;
+                *) run_logged "$t" "${bin_by_name[$t]}" || fail=1 ;;
+              esac
+            done
+            return "$fail"
+          }
+          lane3() {
+            local fail=0
+            if [[ -n "${bin_by_name[wallet_api]:-}" ]]; then
+              run_logged wallet_api "${bin_by_name[wallet_api]}" || fail=1
+            fi
+            run_logged clippy cargo clippy -p dunder-e2e --all-targets -- -D warnings || fail=1
+            return "$fail"
+          }
+
+          lane1 & pids+=($!)
+          lane2 & pids+=($!)
+          lane3 & pids+=($!)
+
+          overall=0
+          for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then
+              overall=1
+            fi
+          done
+
+          for status_file in "$logdir"/*.status; do
+            name="$(basename "$status_file" .status)"
+            read -r rc secs < "$status_file"
+            echo "=== $name (exit=$rc, ${secs}s) ==="
+            cat "$logdir/$name.log"
+            if [[ "$rc" -ne 0 ]]; then
+              overall=1
+            fi
+          done
+
+          exit "$overall"
       - name: Check for leftover containers
         if: always()
         run: |
