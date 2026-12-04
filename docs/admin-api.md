@@ -329,16 +329,56 @@ Response (`200 OK`):
 
 ### `GET /admin/api/open-attempts/<id>`
 
-Returns one open attempt by its 32-character lower-case hex `<id>`.
+Returns one open attempt by its 32-character lower-case hex `<id>`, together with its request id and state, whether its stored baselines parse, every channel point an admin has acknowledged as not belonging to this attempt, and—when lnd answers within 20 seconds—the wallet's channels now with Dunder's judgement of each channel and the channel-list verdict computed by the same baseline comparison the worker and refund check use.
 
-Response (`200 OK`):
+Response (`200 OK`) when lnd responds:
 
 ```json
 {
   "status": "OK",
-  "openAttempt": { "...": "same shape as GET /admin/api/open-attempts" }
+  "openAttempt": { "...": "same shape as GET /admin/api/open-attempts" },
+  "requestId": 42,
+  "requestState": "settled",
+  "baselinesParse": true,
+  "acknowledgedChannels": [
+    {
+      "channelPoint": "abcd...:0",
+      "adminPubkey": "66-char-lowercase-hex",
+      "adminName": "Alice",
+      "note": "Wallet opened this channel itself",
+      "createdAt": 1731628900
+    }
+  ],
+  "lndAvailable": true,
+  "error": null,
+  "verdict": {
+    "status": "unexpectedOpenChannel",
+    "channelPoint": "ef01...:0",
+    "reason": "Open or pending-open channel ef01...:0 is not in the attempt's open baseline or acknowledged channels."
+  },
+  "channels": [
+    {
+      "channelPoint": "ef01...:0",
+      "list": "open",
+      "capacitySat": 50000,
+      "initiator": "wallet",
+      "judgement": "unexplained",
+      "otherAttemptId": null,
+      "recordedRequestId": null
+    }
+  ]
 }
 ```
+
+- Each entry in `channels` is deduplicated across lnd's lists (`list` is one of `open`, `pendingOpen`, `closing`, `closed`), with `capacitySat`, `initiator` (`dunder`, `wallet`, or `unknown`), and `judgement` (evaluated in this order):
+  - `attemptMemo`: carries `dunder-payout:<attempt id>`.
+  - `otherAttemptMemo`: carries another attempt's memo (`otherAttemptId` names it).
+  - `baseline`: explained by this attempt's stored baselines.
+  - `acknowledged`: an admin acknowledged this channel point for this attempt.
+  - `recordedElsewhere`: stored as the opened channel point of another attempt or request (`recordedRequestId` names it).
+  - `unexplained`: none of the above.
+- `verdict.status` is one of `clean`, `matchingMemo`, `matchingMemoInClosingChannel`, `corruptBaseline`, `unidentifiedPeerChannel`, `unexpectedOpenChannel`, `unexpectedClosedChannel`.
+- If lnd is unreachable or does not answer within 20 seconds, the endpoint still returns `200 OK` with all stored fields, `"lndAvailable": false`, a generic `"error"`, `"verdict": null`, and `"channels": []`.
 
 ### `GET /admin/api/pending-channels`
 
@@ -395,6 +435,8 @@ Response (`200 OK`):
       "adminName": "Alice",
       "action": "refund_request",
       "requestId": 42,
+      "attemptId": null,
+      "channelPoint": null,
       "amountMsat": 5000000,
       "note": "Returned 5000 sat on-chain txid ...",
       "createdAt": 1731628900
@@ -404,7 +446,7 @@ Response (`200 OK`):
 }
 ```
 
-`action` is one of `pause_channel_opening`, `resume_channel_opening`, `refund_request`, `return_to_settled`. `requestId` is `null` for channel-opening switch changes and non-null for request actions. `amountMsat` is a non-negative integer for `refund_request` (`0` when closing a `review` request for which nothing arrived) and `null` for all other actions.
+`action` is one of `pause_channel_opening`, `resume_channel_opening`, `refund_request`, `return_to_settled`, `acknowledge_channel`, `mark_attempt_opened`, `cancel_settling_request`. `requestId` is `null` for channel-opening switch changes and non-null for all other actions. `attemptId` and `channelPoint` are non-null for `acknowledge_channel` and `mark_attempt_opened` and `null` for all other actions. `amountMsat` is a non-negative integer for `refund_request` (`0` when closing a `review` request for which nothing arrived) and `null` for all other actions.
 
 ## Operator action endpoints
 
@@ -442,6 +484,8 @@ Response (`200 OK`):
     "adminName": "Alice",
     "action": "pause_channel_opening",
     "requestId": null,
+    "attemptId": null,
+    "channelPoint": null,
     "amountMsat": null,
     "note": "Pausing during fee spike",
     "createdAt": 1731628850
@@ -473,9 +517,9 @@ Checked before asking lnd and against lnd before anything is written, in this or
 - The request must be refundable (see the first precondition below). Otherwise `409` (`REQUEST_NOT_REFUNDABLE`), without asking lnd.
 - The request must have no `pending` payment part. Otherwise `409` (`PENDING_PAYMENT_PARTS`), without asking lnd.
 - Every open attempt the request has ever had must already be `cancelled`. If any attempt is `reserved`, `sent`, `unknown`, or `opened`: `409` (`ACTIVE_OPEN_ATTEMPT`), without asking lnd.
-- If the request has any sent attempt (`failure_kind IS NOT NULL`; attempts cancelled while `reserved` never reached lnd), Dunder reads the wallet's channels from lnd and runs the same memo and baseline check used by reconciliation (conditions 3 to 5): no channel may lack a channel point, no channel in any list may carry a sent attempt's memo, every open or pending-open channel point must be in the attempt's open baseline, every closing or closed channel point must be in its closed or open baseline, and both baselines must parse cleanly.
+- If the request has any sent attempt (`failure_kind IS NOT NULL`; attempts cancelled while `reserved` never reached lnd), Dunder reads the wallet's channels from lnd and runs the same memo and baseline check used by reconciliation (conditions 3 to 5): no channel may lack a channel point, no channel in any list may carry a sent attempt's memo, every open or pending-open channel point must be in the attempt's open baseline or acknowledged for that attempt, every closing or closed channel point must be in its closed baseline, open baseline, or acknowledged for that attempt, and both baselines must parse cleanly.
   - If a channel carries a sent attempt's memo: `409` (`CHANNEL_EXISTS_FOR_REQUEST`, the reason names the channel point).
-  - If a channel appeared since the attempt and cannot be explained (including a closed channel whose memo lnd does not return), a channel lacks a channel point, or a baseline is unreadable: `409` (`UNEXPLAINED_WALLET_CHANNEL`, the reason names the channel point when applicable). Nothing is recorded; resolving such a request is part of M6c.
+  - If a channel appeared since the attempt and cannot be explained (including a closed channel whose memo lnd does not return), a channel lacks a channel point, or a baseline is unreadable: `409` (`UNEXPLAINED_WALLET_CHANNEL`, the reason names the channel point when applicable). Nothing is recorded; if the channel was not opened by that attempt, acknowledge it via `POST /admin/api/open-attempts/<attempt id>/acknowledge-channel` first.
   - If lnd cannot be asked within 20 seconds: `503` (`LND_UNAVAILABLE`); nothing is recorded.
 
 Preconditions checked again inside the write transaction (and enforced by database triggers):
@@ -525,6 +569,117 @@ Response (`200 OK`):
   "status": "OK",
   "request": { "...": "updated request (state: \"settled\")" },
   "action": { "...": "recorded return_to_settled admin_action" }
+}
+```
+
+### `POST /admin/api/open-attempts/<id>/acknowledge-channel`
+
+Records that an admin has confirmed a channel with the attempt's wallet was **not** opened by open attempt `<id>` (for example, the wallet opened a channel to Dunder itself while the attempt was unresolved). Stored as an append-only `acknowledge_channel` `admin_action` row carrying `requestId`, `attemptId`, and `channelPoint`; once stored it is never removed.
+
+**This action does not cancel the attempt.** Everywhere a channel point is checked against an attempt's baselines (worker reconciliation and the pre-refund check), acknowledged channel points count as explained. Every other rule (memo checks, both release-delay clocks, seeing the wallet disconnected, corrupt-baseline and missing-channel-point rules) still applies, and the channel worker still decides when to release the attempt. After commit, Dunder invalidates the overview cache and wakes the channel worker.
+
+Request body:
+
+```json
+{
+  "channelPoint": "64-char-lowercase-hex:0",
+  "note": "Wallet opened a 50k sat channel to Dunder itself"
+}
+```
+
+- `channelPoint` must be 64 lower-case hex characters, `:`, and a `u32` output index (no leading zeros except `0`). Otherwise `400` (`INVALID_REQUEST`).
+- `note` is required, trimmed, 1 to 500 UTF-8 bytes, with no control characters.
+
+Preconditions (checked against lnd with a 20-second timeout—`503` `LND_UNAVAILABLE` on failure—and re-checked inside the write transaction where the database can):
+
+- The attempt exists (`404` `NOT_FOUND`) and is `unknown`, or `cancelled` and was sent (`failure_kind IS NOT NULL`). Otherwise `409` (`ATTEMPT_STATE_NOT_ALLOWED`).
+- The attempt's request is not already final (`settled` or `review`). Otherwise `409` (`REQUEST_ALREADY_FINAL`).
+- Acknowledging the same `channelPoint` on the same attempt again is idempotent: returns `200 OK` with `"changed": false`, `"action": null`, and writes nothing.
+- Both stored baselines parse cleanly. Otherwise `409` (`CORRUPT_BASELINE`).
+- The channel is present in lnd's channel lists for the attempt's wallet now. Otherwise `409` (`CHANNEL_NOT_FOUND_ON_LND`).
+- The channel does not carry this attempt's memo. Otherwise `409` (`CHANNEL_CARRIES_ATTEMPT_MEMO`, telling the admin to use `mark-opened`).
+- The channel is not already in the attempt's baselines. Otherwise `409` (`CHANNEL_IN_BASELINE`).
+- The channel does not look like the attempt's own channel: refused with `409` (`CHANNEL_MATCHES_ATTEMPT`) when lnd reports that Dunder opened it (or cannot say who opened it), its capacity equals the attempt's `capacitySat`, and it is not already stored as the `channelPoint` of another open attempt.
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "attemptId": "32-char-lowercase-hex",
+  "channelPoint": "64-char-lowercase-hex:0",
+  "changed": true,
+  "action": { "...": "recorded acknowledge_channel admin_action (or null when changed is false)" }
+}
+```
+
+### `POST /admin/api/open-attempts/<id>/mark-opened`
+
+Marks open attempt `<id>` as `opened` with `channelPoint` and moves its `settled` request to `opened`, inserting a `mark_attempt_opened` `admin_action` row in the same transaction. Used when the attempt did open a channel that lnd can no longer match automatically by memo (the channel closed before reconciliation saw it, or the attempt was cancelled before the channel showed up—including resolving a `settled` request held back by guard 4 because a channel carries the memo of an earlier cancelled attempt). Dunder pays nothing; this closes the payout. After commit, Dunder invalidates the overview cache.
+
+Request body:
+
+```json
+{
+  "channelPoint": "64-char-lowercase-hex:0",
+  "note": "Verified channel opened by this attempt closed before reconciliation"
+}
+```
+
+- `channelPoint` and `note` follow the same validation rules as `acknowledge-channel` (`400` `INVALID_REQUEST`).
+
+Preconditions (checked against lnd with a 20-second timeout—`503` `LND_UNAVAILABLE` on failure—and re-checked inside the write transaction and by database triggers/indexes):
+
+- The attempt exists (`404` `NOT_FOUND`) and is `unknown`, or `cancelled` and was sent (`failure_kind IS NOT NULL`). Never `reserved` or `sent`. Otherwise `409` (`ATTEMPT_STATE_NOT_ALLOWED`).
+- Its request is in `settled` (a request in `review` must first be returned to `settled` via `return-to-settled`). Otherwise `409` (`REQUEST_NOT_SETTLED`).
+- The request has no other attempt in `reserved`, `sent`, `unknown`, or `opened`. Otherwise `409` (`ACTIVE_OPEN_ATTEMPT`).
+- Both stored baselines parse cleanly (`409` `CORRUPT_BASELINE`) and `channelPoint` is in neither baseline (`409` `CHANNEL_IN_BASELINE`).
+- `channelPoint` has not been acknowledged for this attempt (`409` `CHANNEL_ALREADY_ACKNOWLEDGED`).
+- `channelPoint` is not stored on any other open attempt or request (`409` `CHANNEL_POINT_ALREADY_RECORDED`).
+- The channel is present in lnd's lists for the attempt's wallet now (`409` `CHANNEL_NOT_FOUND_ON_LND`).
+- Its capacity equals the attempt's `capacitySat` (`409` `CHANNEL_CAPACITY_MISMATCH`), and lnd does not report that the wallet opened it (`409` `CHANNEL_OPENED_BY_WALLET`).
+- If any channel with the wallet carries this attempt's memo, `channelPoint` must be that exact channel (`409` `ATTEMPT_MEMO_ON_DIFFERENT_CHANNEL`). If `channelPoint` carries another attempt's memo, it is refused (`409` `CHANNEL_CARRIES_OTHER_ATTEMPT_MEMO`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "openAttempt": { "...": "updated open attempt (state: \"opened\", channelPoint set)" },
+  "request": { "...": "updated request (state: \"opened\", channelPoint set)" },
+  "action": { "...": "recorded mark_attempt_opened admin_action" }
+}
+```
+
+### `POST /admin/api/requests/<id>/cancel-settling`
+
+Cancels a `settling` request whose hold invoice lnd no longer has (for example, lnd deleted the cancelled invoice), inserting a `cancel_settling_request` `admin_action` row and moving the request `settling -> cancelled` in one transaction. After commit, Dunder invalidates the overview cache and wakes the payment worker.
+
+Request body:
+
+```json
+{
+  "note": "Confirmed lnd garbage-collected the cancelled hold invoice"
+}
+```
+
+- `note` is required, trimmed, 1 to 500 UTF-8 bytes, with no control characters.
+
+Preconditions:
+
+- The request exists (`404` `NOT_FOUND`) and is in `settling` (checked before asking lnd and again inside the write transaction). Otherwise `409` (`REQUEST_NOT_SETTLING`).
+- lnd is asked via `LookupInvoice` within 20 seconds (`503` `LND_UNAVAILABLE` on RPC error or timeout):
+  - lnd answers `NotFound`: allowed.
+  - lnd has the invoice in any state (`open`, `accepted`, `settled`, `cancelled`): `409` (`INVOICE_EXISTS_ON_LND`); nothing is written because the payment worker handles it.
+  - lnd has the invoice, but it is too large for Dunder to read: `409` (`INVOICE_TOO_LARGE`); nothing is written (there is no cancel action for oversized `settling` invoices—see `docs/design.md`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "request": { "...": "updated request (state: \"cancelled\")" },
+  "action": { "...": "recorded cancel_settling_request admin_action" }
 }
 ```
 
@@ -611,13 +766,30 @@ Response (`200 OK`):
 | `409` | `REQUEST_NOT_REFUNDABLE` | `POST /admin/api/requests/<id>/refund` for a request not in `review` and not a `settled` `purchase` (including already-`refunded` requests and `settled` `receive` requests). |
 | `409` | `REQUEST_NOT_IN_REVIEW` | `POST /admin/api/requests/<id>/return-to-settled` for a request whose state is not `review`. |
 | `409` | `PENDING_PAYMENT_PARTS` | Refund or return-to-settled attempted while one or more `request_htlc` parts are still `pending`. |
-| `409` | `ACTIVE_OPEN_ATTEMPT` | Refund or return-to-settled attempted while the request has a `channel_open_attempt` in `reserved`, `sent`, `unknown`, or `opened`. |
+| `409` | `ACTIVE_OPEN_ATTEMPT` | Refund, return-to-settled, or mark-opened attempted while the request has another `channel_open_attempt` in `reserved`, `sent`, `unknown`, or `opened`. |
 | `409` | `CHANNEL_EXISTS_FOR_REQUEST` | Refund attempted for a request one of whose sent open attempts left a channel carrying its memo. |
-| `409` | `UNEXPLAINED_WALLET_CHANNEL` | Refund attempted for a request with a sent open attempt, and a channel with that wallet appeared since the attempt (open or closed) and cannot be explained by its baselines (or a channel lacked a channel point or a baseline was unreadable). Nothing was recorded; resolving such a request is part of M6c. |
+| `409` | `UNEXPLAINED_WALLET_CHANNEL` | Refund attempted for a request with a sent open attempt, and a channel with that wallet appeared since the attempt (open or closed) and cannot be explained by its baselines or acknowledged channels (or a channel lacked a channel point or a baseline was unreadable). Nothing was recorded. |
 | `409` | `OPEN_ATTEMPTS_CHANGED` | The request's open attempts changed between the check with lnd and the refund write. Nothing was recorded; try again. |
 | `409` | `REFUND_AMOUNT_EXCEEDS_RECEIVED` | Refund attempted with `amountMsat` greater than the sum of `settled` `request_htlc` parts (`receivedMsat`). |
-| `503` | `LND_UNAVAILABLE` | Refund attempted while lnd could not be asked about the wallet's channels. Nothing was recorded. |
 | `409` | `INSUFFICIENT_SETTLED_AMOUNT` | Return-to-settled attempted when the sum of `settled` `request_htlc` parts is less than `invoiceAmountMsat`. |
+| `409` | `ATTEMPT_STATE_NOT_ALLOWED` | `acknowledge-channel` or `mark-opened` attempted on an attempt that is neither `unknown` nor a sent `cancelled` attempt (`failureKind` set). |
+| `409` | `REQUEST_ALREADY_FINAL` | `acknowledge-channel` attempted on an attempt whose request is already in a final state (`opened`, `refunded`, or `cancelled`). |
+| `409` | `REQUEST_NOT_SETTLED` | `mark-opened` attempted on an attempt whose request is not in `settled` state (return a `review` request to `settled` first). |
+| `409` | `CORRUPT_BASELINE` | `acknowledge-channel` or `mark-opened` attempted on an attempt whose stored baselines do not parse cleanly. |
+| `409` | `CHANNEL_NOT_FOUND_ON_LND` | `acknowledge-channel` or `mark-opened` named a `channelPoint` not present in lnd's channel lists for the attempt's wallet. |
+| `409` | `CHANNEL_IN_BASELINE` | `acknowledge-channel` or `mark-opened` named a `channelPoint` already present in the attempt's stored baselines. |
+| `409` | `CHANNEL_CARRIES_ATTEMPT_MEMO` | `acknowledge-channel` named a channel carrying this attempt's memo (use `mark-opened` instead). |
+| `409` | `CHANNEL_MATCHES_ATTEMPT` | `acknowledge-channel` refused because lnd reports Dunder (or unknown) opened the channel, its capacity matches the attempt's `capacitySat`, and it is not stored on another attempt. |
+| `409` | `CHANNEL_ALREADY_ACKNOWLEDGED` | `mark-opened` named a `channelPoint` already acknowledged as not belonging to this attempt. |
+| `409` | `CHANNEL_POINT_ALREADY_RECORDED` | `mark-opened` named a `channelPoint` already stored on another open attempt or request. |
+| `409` | `CHANNEL_CAPACITY_MISMATCH` | `mark-opened` named a channel whose capacity does not equal the attempt's `capacitySat`. |
+| `409` | `CHANNEL_OPENED_BY_WALLET` | `mark-opened` named a channel that lnd reports was opened by the wallet rather than Dunder. |
+| `409` | `ATTEMPT_MEMO_ON_DIFFERENT_CHANNEL` | `mark-opened` refused because a channel with the wallet carries this attempt's memo, so only that channel may be marked opened. |
+| `409` | `CHANNEL_CARRIES_OTHER_ATTEMPT_MEMO` | `mark-opened` named a channel carrying the memo of a different open attempt. |
+| `409` | `REQUEST_NOT_SETTLING` | `cancel-settling` attempted on a request whose state is not `settling`. |
+| `409` | `INVOICE_EXISTS_ON_LND` | `cancel-settling` refused because lnd still has the request's invoice (the payment worker handles it). |
+| `409` | `INVOICE_TOO_LARGE` | `cancel-settling` refused because lnd has the request's invoice but it is too large for Dunder to read. Nothing was written. |
+| `503` | `LND_UNAVAILABLE` | Admin action (`refund`, `acknowledge-channel`, `mark-opened`, or `cancel-settling`) refused because lnd could not be asked within 20 seconds. Nothing was recorded. |
 | `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds 16 KiB. |
 | `415` | `UNSUPPORTED_MEDIA_TYPE` | Missing or non-JSON `Content-Type` on a non-`GET` admin endpoint. |
 | `429` | `RATE_LIMITED` | Per-IP rate limit exceeded (`Retry-After` header set). |

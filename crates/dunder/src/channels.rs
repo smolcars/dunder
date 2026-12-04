@@ -15,7 +15,8 @@ use crate::db::{
 use crate::fees::{self, BalanceCheck};
 use crate::hex;
 use crate::lnd::{
-    Lnd, LndError, ObservedChannel, OpenChannelParams, PeerChannelsSnapshot, WalletBalance,
+    ChannelInitiator, Lnd, LndError, ObservedChannel, ObservedChannelList, OpenChannelParams,
+    PeerChannelsSnapshot, WalletBalance,
 };
 use crate::random;
 use crate::time;
@@ -117,6 +118,30 @@ impl Default for ChannelTimings {
 /// Returns the local lnd channel memo that binds a channel to `attempt_id`.
 pub fn attempt_memo(attempt_id: &str) -> String {
     format!("{CHANNEL_OPEN_MEMO_PREFIX}{attempt_id}")
+}
+
+/// Extracts the attempt id from a Dunder channel memo (`dunder-payout:<attempt_id>`).
+pub fn parse_attempt_memo(memo: Option<&str>) -> Option<&str> {
+    memo.and_then(|m| m.strip_prefix(CHANNEL_OPEN_MEMO_PREFIX))
+        .filter(|id| !id.is_empty())
+}
+
+/// Validates a channel point string: 64 lower-case hex characters, `:`, and a `u32` index
+/// (no leading zeros except for `0`).
+pub fn is_valid_channel_point(raw: &str) -> bool {
+    let Some((txid, index_str)) = raw.split_once(':') else {
+        return false;
+    };
+    if !hex::is_lower_hex(txid, 64) {
+        return false;
+    }
+    if index_str.is_empty()
+        || !index_str.bytes().all(|b| b.is_ascii_digit())
+        || (index_str.len() > 1 && index_str.starts_with('0'))
+    {
+        return false;
+    }
+    index_str.parse::<u32>().is_ok()
 }
 
 /// Parses an lnd `ChannelPoint` into `<64-lowercase-hex-txid>:<output_index>`.
@@ -433,6 +458,7 @@ pub fn decide_reconcile(
     attempt: &ChannelOpenAttempt,
     in_flight: bool,
     snapshot: Option<&PeerChannelsSnapshot>,
+    acknowledged: &HashSet<String>,
     now_secs: i64,
     timings: ChannelTimings,
     evidence: ReleaseEvidence,
@@ -514,12 +540,13 @@ pub fn decide_reconcile(
 
             // 3-5. Baselines must parse cleanly, every channel with the peer must carry a
             // channel point, no closing channel may carry this attempt's memo, and every
-            // channel point must be explained by the attempt's baselines.
+            // channel point must be explained by the attempt's baselines or acknowledgements.
             if let Err(failure) = check_snapshot_against_attempt_baselines(
                 snapshot,
                 &attempt.id,
                 &attempt.baseline_open_channel_points,
                 &attempt.baseline_closed_channel_points,
+                acknowledged,
             ) {
                 let reason = match failure {
                     SnapshotBaselineFailure::MatchingMemo {
@@ -563,10 +590,10 @@ pub fn decide_reconcile(
     }
 }
 
-/// Shared result of checking a peer's channel snapshot against one open attempt's memo and
-/// baselines (conditions 3 to 5 of reconciliation).
+/// Shared result of checking a peer's channel snapshot against one open attempt's memo,
+/// baselines, and admin-acknowledged channel points (conditions 3 to 5 of reconciliation).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SnapshotBaselineFailure {
+pub enum SnapshotBaselineFailure {
     MatchingMemo {
         channel_point: Option<String>,
         in_closing: bool,
@@ -581,16 +608,51 @@ enum SnapshotBaselineFailure {
     },
 }
 
-fn check_snapshot_against_attempt_baselines(
+/// Parses an attempt's stored open and closed channel-point baselines.
+pub fn parse_attempt_baselines(
+    baseline_open_json: &str,
+    baseline_closed_json: &str,
+) -> Option<(HashSet<String>, HashSet<String>)> {
+    Some((
+        parse_baseline_channel_points(baseline_open_json)?,
+        parse_baseline_channel_points(baseline_closed_json)?,
+    ))
+}
+
+/// Returns true iff `channel_point` in `list` is explained by the attempt's baselines
+/// (open/pending-open must be in `open_baseline`; closing/closed may be in either).
+pub fn is_channel_in_attempt_baselines(
+    list: ObservedChannelList,
+    channel_point: &str,
+    open_baseline: &HashSet<String>,
+    closed_baseline: &HashSet<String>,
+) -> bool {
+    if list.is_open_side() {
+        open_baseline.contains(channel_point)
+    } else {
+        closed_baseline.contains(channel_point) || open_baseline.contains(channel_point)
+    }
+}
+
+/// Checks a peer's channel snapshot against one open attempt's memo, stored baselines,
+/// and admin-acknowledged channel points.
+///
+/// This is the single comparison used by reconciliation (`decide_reconcile`), the pre-refund
+/// channel check (`check_refund_attempts_against_channels`), and the admin open-attempt
+/// inspection endpoint. An acknowledgement never makes a channel carrying the attempt's memo
+/// acceptable.
+pub fn check_snapshot_against_attempt_baselines(
     snapshot: &PeerChannelsSnapshot,
     attempt_id: &str,
     baseline_open_json: &str,
     baseline_closed_json: &str,
+    acknowledged: &HashSet<String>,
 ) -> Result<(), SnapshotBaselineFailure> {
     let expected_memo = attempt_memo(attempt_id);
 
     // Check memos across open and closing/closed lists first: a channel carrying this
-    // attempt's memo proves this attempt opened a channel even if a baseline is corrupt.
+    // attempt's memo proves this attempt opened a channel even if a baseline is corrupt or
+    // the channel point was somehow acknowledged.
     for ch in &snapshot.open_channels {
         if ch.memo.as_deref() == Some(expected_memo.as_str()) {
             return Err(SnapshotBaselineFailure::MatchingMemo {
@@ -609,20 +671,19 @@ fn check_snapshot_against_attempt_baselines(
     }
 
     // Baselines must parse cleanly as JSON string arrays.
-    let (Some(open_baseline), Some(closed_baseline)) = (
-        parse_baseline_channel_points(baseline_open_json),
-        parse_baseline_channel_points(baseline_closed_json),
-    ) else {
+    let Some((open_baseline, closed_baseline)) =
+        parse_attempt_baselines(baseline_open_json, baseline_closed_json)
+    else {
         return Err(SnapshotBaselineFailure::CorruptBaseline);
     };
 
     // Every open or pending-open channel with the peer must carry a channel point and appear
-    // in the open baseline.
+    // in the open baseline or the acknowledged set.
     for ch in &snapshot.open_channels {
         let Some(cp) = ch.channel_point.as_deref() else {
             return Err(SnapshotBaselineFailure::UnidentifiedPeerChannel);
         };
-        if !open_baseline.contains(cp) {
+        if !open_baseline.contains(cp) && !acknowledged.contains(cp) {
             return Err(SnapshotBaselineFailure::UnexpectedOpenChannel {
                 channel_point: cp.to_string(),
             });
@@ -630,17 +691,316 @@ fn check_snapshot_against_attempt_baselines(
     }
 
     // Every waiting-close, force-closing, or closed channel must carry a channel point and
-    // appear in either the closed baseline or the open baseline (a pre-existing channel that
-    // closed since).
+    // appear in the closed baseline, the open baseline (a pre-existing channel that closed
+    // since), or the acknowledged set.
     for ch in &snapshot.closed_channels {
         let Some(cp) = ch.channel_point.as_deref() else {
             return Err(SnapshotBaselineFailure::UnidentifiedPeerChannel);
         };
-        if !closed_baseline.contains(cp) && !open_baseline.contains(cp) {
+        if !closed_baseline.contains(cp)
+            && !open_baseline.contains(cp)
+            && !acknowledged.contains(cp)
+        {
             return Err(SnapshotBaselineFailure::UnexpectedClosedChannel {
                 channel_point: cp.to_string(),
             });
         }
+    }
+
+    Ok(())
+}
+
+/// Dunder's judgement of a single observed wallet channel for one open attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelJudgement {
+    /// Carries this attempt's memo (`dunder-payout:<attempt_id>`).
+    AttemptMemo,
+    /// Carries the memo of another attempt.
+    OtherAttemptMemo { attempt_id: String },
+    /// Present in this attempt's stored baselines.
+    Baseline,
+    /// Acknowledged by an admin as not belonging to this attempt.
+    Acknowledged,
+    /// Stored as the opened `channel_point` of another attempt or request.
+    RecordedElsewhere { request_id: i64 },
+    /// None of the above.
+    Unexplained,
+}
+
+impl ChannelJudgement {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::AttemptMemo => "attemptMemo",
+            Self::OtherAttemptMemo { .. } => "otherAttemptMemo",
+            Self::Baseline => "baseline",
+            Self::Acknowledged => "acknowledged",
+            Self::RecordedElsewhere { .. } => "recordedElsewhere",
+            Self::Unexplained => "unexplained",
+        }
+    }
+}
+
+/// Deduplicates channels observed across the four lnd calls in a [`PeerChannelsSnapshot`].
+///
+/// Entries sharing a `channel_point` are merged to the furthest lifecycle list
+/// (`Closed > Closing > Open > PendingOpen`), keeping any non-empty memo and any known
+/// initiator. Entries lacking a `channel_point` are kept as-is.
+pub fn deduplicate_snapshot_channels(snapshot: &PeerChannelsSnapshot) -> Vec<ObservedChannel> {
+    let mut by_point: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<ObservedChannel> = Vec::new();
+
+    for ch in snapshot
+        .open_channels
+        .iter()
+        .chain(snapshot.closed_channels.iter())
+    {
+        let Some(cp) = ch.channel_point.as_ref() else {
+            out.push(ch.clone());
+            continue;
+        };
+        if let Some(&idx) = by_point.get(cp) {
+            let existing = &mut out[idx];
+            if ch.list.lifecycle_rank() > existing.list.lifecycle_rank() {
+                existing.list = ch.list;
+            }
+            let existing_has_memo = existing.memo.as_deref().is_some_and(|m| !m.is_empty());
+            let new_has_memo = ch.memo.as_deref().is_some_and(|m| !m.is_empty());
+            if (!existing_has_memo && new_has_memo)
+                || (existing.memo.is_none() && ch.memo.is_some())
+            {
+                existing.memo.clone_from(&ch.memo);
+            }
+            if existing.capacity_sat == 0 && ch.capacity_sat != 0 {
+                existing.capacity_sat = ch.capacity_sat;
+            }
+            if existing.initiator == ChannelInitiator::Unknown
+                && ch.initiator != ChannelInitiator::Unknown
+            {
+                existing.initiator = ch.initiator;
+            }
+        } else {
+            by_point.insert(cp.clone(), out.len());
+            out.push(ch.clone());
+        }
+    }
+
+    out
+}
+
+/// Computes Dunder's judgement of one observed channel for `attempt_id`.
+pub fn judge_observed_channel(
+    ch: &ObservedChannel,
+    attempt_id: &str,
+    baselines: Option<&(HashSet<String>, HashSet<String>)>,
+    acknowledged: &HashSet<String>,
+    recorded_elsewhere: &HashMap<String, i64>,
+) -> ChannelJudgement {
+    if let Some(memo_attempt_id) = parse_attempt_memo(ch.memo.as_deref()) {
+        if memo_attempt_id == attempt_id {
+            return ChannelJudgement::AttemptMemo;
+        }
+        return ChannelJudgement::OtherAttemptMemo {
+            attempt_id: memo_attempt_id.to_string(),
+        };
+    }
+    if let Some(cp) = ch.channel_point.as_deref() {
+        if let Some((open_b, closed_b)) = baselines
+            && is_channel_in_attempt_baselines(ch.list, cp, open_b, closed_b)
+        {
+            return ChannelJudgement::Baseline;
+        }
+        if acknowledged.contains(cp) {
+            return ChannelJudgement::Acknowledged;
+        }
+        if let Some(&request_id) = recorded_elsewhere.get(cp) {
+            return ChannelJudgement::RecordedElsewhere { request_id };
+        }
+    }
+    ChannelJudgement::Unexplained
+}
+
+/// Returns true when a channel looks like it could have been opened by this attempt:
+/// lnd reports that Dunder opened it (or cannot say who opened it), its capacity equals the
+/// attempt's `capacity_sat`, and it is not stored as the channel point of another attempt.
+///
+/// Acknowledging such a channel as unrelated could pay a request twice, so it is refused.
+pub fn looks_like_attempt_channel(
+    channel: &ObservedChannel,
+    attempt_capacity_sat: i64,
+    is_stored_on_other_attempt: bool,
+) -> bool {
+    channel.initiator != ChannelInitiator::Remote
+        && channel.capacity_sat == attempt_capacity_sat
+        && !is_stored_on_other_attempt
+}
+
+/// Why an admin acknowledgement of `channel_point` is refused against lnd's channel snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcknowledgeChannelCheckError {
+    CorruptBaseline,
+    ChannelNotFoundOnLnd,
+    ChannelInBaseline,
+    ChannelCarriesAttemptMemo,
+    LooksLikeAttemptChannel {
+        initiator: ChannelInitiator,
+        capacity_sat: i64,
+    },
+}
+
+/// Facts observed from lnd for a channel that passed the snapshot check for acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedAcknowledgeChannel {
+    pub observed_list: ObservedChannelList,
+    /// True when lnd attributes alone (initiator != wallet and capacity == attempt capacity)
+    /// match the attempt, meaning the write transaction must also confirm the channel point
+    /// is stored on another attempt.
+    pub matches_lnd_attrs: bool,
+}
+
+/// Checks whether `channel_point` in `snapshot` may be acknowledged as not belonging to
+/// `attempt`.
+pub fn validate_acknowledge_channel_on_snapshot(
+    attempt: &ChannelOpenAttempt,
+    snapshot: &PeerChannelsSnapshot,
+    channel_point: &str,
+    is_stored_on_other_attempt: bool,
+) -> Result<ValidatedAcknowledgeChannel, AcknowledgeChannelCheckError> {
+    let Some((open_baseline, closed_baseline)) = parse_attempt_baselines(
+        &attempt.baseline_open_channel_points,
+        &attempt.baseline_closed_channel_points,
+    ) else {
+        return Err(AcknowledgeChannelCheckError::CorruptBaseline);
+    };
+
+    let deduped = deduplicate_snapshot_channels(snapshot);
+    let Some(channel) = deduped
+        .iter()
+        .find(|ch| ch.channel_point.as_deref() == Some(channel_point))
+    else {
+        return Err(AcknowledgeChannelCheckError::ChannelNotFoundOnLnd);
+    };
+
+    // Check both raw snapshot observations and the merged entry so a memo is never missed.
+    let carries_this_memo = snapshot
+        .open_channels
+        .iter()
+        .chain(snapshot.closed_channels.iter())
+        .any(|obs| {
+            obs.channel_point.as_deref() == Some(channel_point)
+                && parse_attempt_memo(obs.memo.as_deref()) == Some(attempt.id.as_str())
+        });
+    if carries_this_memo {
+        return Err(AcknowledgeChannelCheckError::ChannelCarriesAttemptMemo);
+    }
+
+    if is_channel_in_attempt_baselines(
+        channel.list,
+        channel_point,
+        &open_baseline,
+        &closed_baseline,
+    ) {
+        return Err(AcknowledgeChannelCheckError::ChannelInBaseline);
+    }
+
+    if looks_like_attempt_channel(channel, attempt.capacity_sat, is_stored_on_other_attempt) {
+        return Err(AcknowledgeChannelCheckError::LooksLikeAttemptChannel {
+            initiator: channel.initiator,
+            capacity_sat: channel.capacity_sat,
+        });
+    }
+
+    Ok(ValidatedAcknowledgeChannel {
+        observed_list: channel.list,
+        matches_lnd_attrs: channel.initiator != ChannelInitiator::Remote
+            && channel.capacity_sat == attempt.capacity_sat,
+    })
+}
+
+/// Why marking an attempt opened with `channel_point` is refused against lnd's channel snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkOpenedCheckError {
+    CorruptBaseline,
+    ChannelNotFoundOnLnd,
+    ChannelInBaseline,
+    CapacityMismatch {
+        channel_capacity_sat: i64,
+        attempt_capacity_sat: i64,
+    },
+    OpenedByWallet,
+    AttemptMemoOnDifferentChannel {
+        other_channel_point: Option<String>,
+    },
+    ChannelCarriesOtherAttemptMemo {
+        other_attempt_id: String,
+    },
+}
+
+/// Checks whether `channel_point` in `snapshot` may be used to mark `attempt` as `opened`.
+pub fn validate_mark_opened_on_snapshot(
+    attempt: &ChannelOpenAttempt,
+    snapshot: &PeerChannelsSnapshot,
+    channel_point: &str,
+) -> Result<(), MarkOpenedCheckError> {
+    let Some((open_baseline, closed_baseline)) = parse_attempt_baselines(
+        &attempt.baseline_open_channel_points,
+        &attempt.baseline_closed_channel_points,
+    ) else {
+        return Err(MarkOpenedCheckError::CorruptBaseline);
+    };
+
+    if open_baseline.contains(channel_point) || closed_baseline.contains(channel_point) {
+        return Err(MarkOpenedCheckError::ChannelInBaseline);
+    }
+
+    // If any channel with the wallet carries this attempt's memo, the chosen channel point
+    // must be that exact channel (and no other channel may carry it).
+    for obs in snapshot
+        .open_channels
+        .iter()
+        .chain(snapshot.closed_channels.iter())
+    {
+        if parse_attempt_memo(obs.memo.as_deref()) == Some(attempt.id.as_str())
+            && obs.channel_point.as_deref() != Some(channel_point)
+        {
+            return Err(MarkOpenedCheckError::AttemptMemoOnDifferentChannel {
+                other_channel_point: obs.channel_point.clone(),
+            });
+        }
+    }
+
+    let deduped = deduplicate_snapshot_channels(snapshot);
+    let Some(channel) = deduped
+        .iter()
+        .find(|ch| ch.channel_point.as_deref() == Some(channel_point))
+    else {
+        return Err(MarkOpenedCheckError::ChannelNotFoundOnLnd);
+    };
+
+    // Refuse if this channel carries the memo of any other attempt.
+    for obs in snapshot
+        .open_channels
+        .iter()
+        .chain(snapshot.closed_channels.iter())
+    {
+        if obs.channel_point.as_deref() == Some(channel_point)
+            && let Some(other_id) = parse_attempt_memo(obs.memo.as_deref())
+            && other_id != attempt.id
+        {
+            return Err(MarkOpenedCheckError::ChannelCarriesOtherAttemptMemo {
+                other_attempt_id: other_id.to_string(),
+            });
+        }
+    }
+
+    if channel.capacity_sat != attempt.capacity_sat {
+        return Err(MarkOpenedCheckError::CapacityMismatch {
+            channel_capacity_sat: channel.capacity_sat,
+            attempt_capacity_sat: attempt.capacity_sat,
+        });
+    }
+
+    if channel.initiator == ChannelInitiator::Remote {
+        return Err(MarkOpenedCheckError::OpenedByWallet);
     }
 
     Ok(())
@@ -682,18 +1042,24 @@ pub enum RefundChannelCheckFailure {
 pub fn check_refund_attempts_against_channels(
     snapshot: &PeerChannelsSnapshot,
     attempts: &[ChannelOpenAttempt],
+    acknowledged_by_attempt: &HashMap<String, HashSet<String>>,
 ) -> Result<(), RefundChannelCheckFailure> {
     let mut first_other_failure: Option<RefundChannelCheckFailure> = None;
+    let empty_ack = HashSet::new();
 
     for attempt in attempts {
         if attempt.failure_kind.is_none() {
             continue;
         }
+        let acknowledged = acknowledged_by_attempt
+            .get(&attempt.id)
+            .unwrap_or(&empty_ack);
         if let Err(err) = check_snapshot_against_attempt_baselines(
             snapshot,
             &attempt.id,
             &attempt.baseline_open_channel_points,
             &attempt.baseline_closed_channel_points,
+            acknowledged,
         ) {
             match err {
                 SnapshotBaselineFailure::MatchingMemo { channel_point, .. } => {
@@ -821,6 +1187,10 @@ struct WorkerState {
     /// Requests held back by a guard that asks lnd, and when to ask again.
     guard_recheck_at: HashMap<i64, Instant>,
     last_unknown_reason: HashMap<String, UnknownReasonTag>,
+    /// Number of admin-acknowledged channels last seen for each `unknown` attempt; when a
+    /// new acknowledgement arrives, `unknown_next_check` is cleared so reconciliation runs
+    /// right away instead of waiting for `stuck_recheck_interval`.
+    last_ack_count: HashMap<String, usize>,
 }
 
 impl WorkerState {
@@ -836,6 +1206,7 @@ impl WorkerState {
             last_guard_reason: HashMap::new(),
             guard_recheck_at: HashMap::new(),
             last_unknown_reason: HashMap::new(),
+            last_ack_count: HashMap::new(),
         }
     }
 
@@ -849,6 +1220,8 @@ impl WorkerState {
         self.awaiting_offline
             .retain(|id, _| active_ids.contains(id.as_str()));
         self.last_unknown_reason
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.last_ack_count
             .retain(|id, _| active_ids.contains(id.as_str()));
     }
 
@@ -1545,12 +1918,39 @@ async fn reconcile_attempt(
         peer_seen_offline: false,
     };
 
+    let mut acknowledged: HashSet<String> = HashSet::new();
+
     let snapshot = if attempt.state == OpenAttemptState::Unknown {
         // The monotonic clock for this attempt starts the first time this process sees it.
         let first_seen = *state
             .unknown_first_seen
             .entry(attempt.id.clone())
             .or_insert_with(Instant::now);
+
+        // Read admin-acknowledged channel points on every pass; if an admin acknowledged a
+        // new channel since the last check, drop the stuck-recheck wait so reconciliation
+        // re-evaluates immediately on the wake.
+        acknowledged = match db
+            .list_attempt_acknowledged_channel_points(attempt.id.clone())
+            .await
+        {
+            Ok(set) => set,
+            Err(DbError::Closed) => return true,
+            Err(err) => {
+                log::warn!(
+                    "failed to load acknowledged channels for attempt_id={}: {err}",
+                    attempt.id
+                );
+                return true;
+            }
+        };
+        let prev_ack_count = state
+            .last_ack_count
+            .insert(attempt.id.clone(), acknowledged.len());
+        if prev_ack_count.is_some_and(|prev| prev != acknowledged.len()) {
+            state.unknown_next_check.remove(&attempt.id);
+            state.last_unknown_reason.remove(&attempt.id);
+        }
 
         if state
             .unknown_next_check
@@ -1623,6 +2023,7 @@ async fn reconcile_attempt(
         attempt,
         in_flight,
         snapshot.as_ref(),
+        &acknowledged,
         now_secs,
         timings,
         evidence,
@@ -2016,16 +2417,46 @@ mod tests {
         }
     }
 
+    fn obs(
+        channel_point: Option<&str>,
+        memo: Option<String>,
+        list: ObservedChannelList,
+        capacity_sat: i64,
+        initiator: ChannelInitiator,
+    ) -> ObservedChannel {
+        ObservedChannel {
+            channel_point: channel_point.map(str::to_string),
+            memo,
+            list,
+            capacity_sat,
+            initiator,
+        }
+    }
+
+    fn obs_open(cp: Option<&str>, memo: Option<String>) -> ObservedChannel {
+        obs(
+            cp,
+            memo,
+            ObservedChannelList::Open,
+            1_010_000,
+            ChannelInitiator::Local,
+        )
+    }
+
+    fn obs_closed(cp: Option<&str>, memo: Option<String>) -> ObservedChannel {
+        obs(
+            cp,
+            memo,
+            ObservedChannelList::Closed,
+            1_010_000,
+            ChannelInitiator::Unknown,
+        )
+    }
+
     fn clean_snapshot() -> PeerChannelsSnapshot {
         PeerChannelsSnapshot {
-            open_channels: vec![ObservedChannel {
-                channel_point: Some("aaaa:0".to_string()),
-                memo: Some(String::new()),
-            }],
-            closed_channels: vec![ObservedChannel {
-                channel_point: Some("bbbb:1".to_string()),
-                memo: None,
-            }],
+            open_channels: vec![obs_open(Some("aaaa:0"), Some(String::new()))],
+            closed_channels: vec![obs_closed(Some("bbbb:1"), None)],
             pending_open_count: 0,
         }
     }
@@ -2033,12 +2464,13 @@ mod tests {
     #[test]
     fn reconcile_reserved_sent_and_terminal_states() {
         let timings = ChannelTimings::default();
+        let no_ack = HashSet::new();
 
         // Terminal states are no-ops.
         for terminal in [OpenAttemptState::Opened, OpenAttemptState::Cancelled] {
             let attempt = sample_attempt(terminal, None);
             assert_eq!(
-                decide_reconcile(&attempt, false, None, NOW, timings, READY),
+                decide_reconcile(&attempt, false, None, &no_ack, NOW, timings, READY),
                 ReconcileDecision::Noop
             );
         }
@@ -2046,22 +2478,22 @@ mod tests {
         // `reserved` with no call in flight -> CancelPreSend.
         let reserved = sample_attempt(OpenAttemptState::Reserved, None);
         assert_eq!(
-            decide_reconcile(&reserved, false, None, NOW, timings, READY),
+            decide_reconcile(&reserved, false, None, &no_ack, NOW, timings, READY),
             ReconcileDecision::CancelPreSend
         );
         assert_eq!(
-            decide_reconcile(&reserved, true, None, NOW, timings, READY),
+            decide_reconcile(&reserved, true, None, &no_ack, NOW, timings, READY),
             ReconcileDecision::WaitInFlight
         );
 
         // `sent`: leave if in flight, move to ambiguous if not.
         let sent = sample_attempt(OpenAttemptState::Sent, None);
         assert_eq!(
-            decide_reconcile(&sent, true, None, NOW, timings, READY),
+            decide_reconcile(&sent, true, None, &no_ack, NOW, timings, READY),
             ReconcileDecision::WaitInFlight
         );
         assert_eq!(
-            decide_reconcile(&sent, false, None, NOW, timings, READY),
+            decide_reconcile(&sent, false, None, &no_ack, NOW, timings, READY),
             ReconcileDecision::MarkAmbiguous
         );
     }
@@ -2069,34 +2501,41 @@ mod tests {
     #[test]
     fn reconcile_unknown_only_opens_on_unique_memo_match() {
         let timings = ChannelTimings::default();
+        let no_ack = HashSet::new();
         let mut attempt = sample_attempt(OpenAttemptState::Unknown, Some(FailureKind::Ambiguous));
         // Even immediately after failing (delay NOT elapsed), a unique memo match finalizes.
         attempt.updated_at = NOW;
 
         // Missing snapshot -> LndUnavailable.
         assert_eq!(
-            decide_reconcile(&attempt, false, None, NOW, timings, READY),
+            decide_reconcile(&attempt, false, None, &no_ack, NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::LndUnavailable)
         );
 
         // Single open channel with matching memo -> FinalizeOpened, with no evidence at all.
         let mut snap = clean_snapshot();
-        snap.open_channels.push(ObservedChannel {
-            channel_point: Some("cccc:0".to_string()),
-            memo: Some(attempt_memo(ATTEMPT_ID)),
-        });
+        snap.open_channels
+            .push(obs_open(Some("cccc:0"), Some(attempt_memo(ATTEMPT_ID))));
         let no_evidence = ReleaseEvidence {
             watched_secs: 0,
             peer_seen_offline: false,
         };
         assert_eq!(
-            decide_reconcile(&attempt, false, Some(&snap), NOW, timings, no_evidence),
+            decide_reconcile(
+                &attempt,
+                false,
+                Some(&snap),
+                &no_ack,
+                NOW,
+                timings,
+                no_evidence
+            ),
             ReconcileDecision::FinalizeOpened {
                 channel_point: "cccc:0".to_string()
             }
         );
         assert_eq!(
-            decide_reconcile(&attempt, false, Some(&snap), NOW, timings, READY),
+            decide_reconcile(&attempt, false, Some(&snap), &no_ack, NOW, timings, READY),
             ReconcileDecision::FinalizeOpened {
                 channel_point: "cccc:0".to_string()
             }
@@ -2104,47 +2543,58 @@ mod tests {
 
         // Same channel observed in both ListChannels and PendingChannels (race during
         // pending_open -> open) deduplicates to a single channel point -> FinalizeOpened.
-        snap.open_channels.push(ObservedChannel {
-            channel_point: Some("cccc:0".to_string()),
-            memo: Some(attempt_memo(ATTEMPT_ID)),
-        });
+        snap.open_channels
+            .push(obs_open(Some("cccc:0"), Some(attempt_memo(ATTEMPT_ID))));
         assert_eq!(
-            decide_reconcile(&attempt, false, Some(&snap), NOW, timings, READY),
+            decide_reconcile(&attempt, false, Some(&snap), &no_ack, NOW, timings, READY),
             ReconcileDecision::FinalizeOpened {
                 channel_point: "cccc:0".to_string()
             }
         );
 
         // Two distinct channel points with matching memo -> error, stay unknown.
-        snap.open_channels.push(ObservedChannel {
-            channel_point: Some("dddd:1".to_string()),
-            memo: Some(attempt_memo(ATTEMPT_ID)),
-        });
+        snap.open_channels
+            .push(obs_open(Some("dddd:1"), Some(attempt_memo(ATTEMPT_ID))));
         assert_eq!(
-            decide_reconcile(&attempt, false, Some(&snap), NOW, timings, READY),
+            decide_reconcile(&attempt, false, Some(&snap), &no_ack, NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::MultipleMatchingMemos { count: 2 })
         );
 
         // Matching memo with missing channel point -> stay unknown.
         let mut no_cp_memo = clean_snapshot();
-        no_cp_memo.open_channels.push(ObservedChannel {
-            channel_point: None,
-            memo: Some(attempt_memo(ATTEMPT_ID)),
-        });
+        no_cp_memo
+            .open_channels
+            .push(obs_open(None, Some(attempt_memo(ATTEMPT_ID))));
         assert_eq!(
-            decide_reconcile(&attempt, false, Some(&no_cp_memo), NOW, timings, READY),
+            decide_reconcile(
+                &attempt,
+                false,
+                Some(&no_cp_memo),
+                &no_ack,
+                NOW,
+                timings,
+                READY
+            ),
             ReconcileDecision::LeaveUnknown(UnknownReason::MatchingMemoMissingChannelPoint)
         );
 
         // A new open channel WITHOUT matching memo NEVER yields FinalizeOpened.
         let mut wrong_memo = clean_snapshot();
-        wrong_memo.open_channels.push(ObservedChannel {
-            channel_point: Some("eeee:0".to_string()),
-            memo: Some("dunder-payout:ffffffffffffffffffffffffffffffff".to_string()),
-        });
+        wrong_memo.open_channels.push(obs_open(
+            Some("eeee:0"),
+            Some("dunder-payout:ffffffffffffffffffffffffffffffff".to_string()),
+        ));
         attempt.updated_at = NOW - 3_600;
         assert_eq!(
-            decide_reconcile(&attempt, false, Some(&wrong_memo), NOW, timings, READY),
+            decide_reconcile(
+                &attempt,
+                false,
+                Some(&wrong_memo),
+                &no_ack,
+                NOW,
+                timings,
+                READY
+            ),
             ReconcileDecision::LeaveUnknown(UnknownReason::UnexpectedOpenChannel {
                 channel_point: "eeee:0".to_string()
             })
@@ -2154,20 +2604,21 @@ mod tests {
     #[test]
     fn reconcile_unknown_cancel_requires_delay_and_clean_evidence() {
         let timings = ChannelTimings::default();
+        let no_ack = HashSet::new();
         let snap = clean_snapshot();
 
         // Rejected: 60s delay exact boundary.
         let mut rejected = sample_attempt(OpenAttemptState::Unknown, Some(FailureKind::Rejected));
         rejected.updated_at = NOW - 59;
         assert_eq!(
-            decide_reconcile(&rejected, false, Some(&snap), NOW, timings, READY),
+            decide_reconcile(&rejected, false, Some(&snap), &no_ack, NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::ReleaseDelayNotElapsed {
                 release_at: rejected.updated_at + 60
             })
         );
         rejected.updated_at = NOW - 60;
         assert_eq!(
-            decide_reconcile(&rejected, false, Some(&snap), NOW, timings, READY),
+            decide_reconcile(&rejected, false, Some(&snap), &no_ack, NOW, timings, READY),
             ReconcileDecision::CancelConfirmedDead
         );
 
@@ -2175,14 +2626,14 @@ mod tests {
         let mut ambiguous = sample_attempt(OpenAttemptState::Unknown, Some(FailureKind::Ambiguous));
         ambiguous.updated_at = NOW - 1_799;
         assert_eq!(
-            decide_reconcile(&ambiguous, false, Some(&snap), NOW, timings, READY),
+            decide_reconcile(&ambiguous, false, Some(&snap), &no_ack, NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::ReleaseDelayNotElapsed {
                 release_at: ambiguous.updated_at + 1_800
             })
         );
         ambiguous.updated_at = NOW - 1_800;
         assert_eq!(
-            decide_reconcile(&ambiguous, false, Some(&snap), NOW, timings, READY),
+            decide_reconcile(&ambiguous, false, Some(&snap), &no_ack, NOW, timings, READY),
             ReconcileDecision::CancelConfirmedDead
         );
 
@@ -2197,6 +2648,7 @@ mod tests {
                 &ambiguous,
                 false,
                 Some(&snap),
+                &no_ack,
                 NOW,
                 timings,
                 watched_briefly
@@ -2213,21 +2665,29 @@ mod tests {
         };
         for attempt in [&rejected, &ambiguous] {
             assert_eq!(
-                decide_reconcile(attempt, false, Some(&snap), NOW, timings, still_connected),
+                decide_reconcile(
+                    attempt,
+                    false,
+                    Some(&snap),
+                    &no_ack,
+                    NOW,
+                    timings,
+                    still_connected
+                ),
                 ReconcileDecision::ConfirmPeerOffline
             );
         }
         // Dirty channel lists are reported as such before the wallet is disconnected for nothing.
         let mut dirty_first = clean_snapshot();
-        dirty_first.open_channels.push(ObservedChannel {
-            channel_point: Some("newopen:0".to_string()),
-            memo: Some(String::new()),
-        });
+        dirty_first
+            .open_channels
+            .push(obs_open(Some("newopen:0"), Some(String::new())));
         assert_eq!(
             decide_reconcile(
                 &ambiguous,
                 false,
                 Some(&dirty_first),
+                &no_ack,
                 NOW,
                 timings,
                 still_connected
@@ -2242,14 +2702,8 @@ mod tests {
         let closed_baseline_open = PeerChannelsSnapshot {
             open_channels: vec![],
             closed_channels: vec![
-                ObservedChannel {
-                    channel_point: Some("bbbb:1".to_string()),
-                    memo: None,
-                },
-                ObservedChannel {
-                    channel_point: Some("aaaa:0".to_string()),
-                    memo: Some(String::new()),
-                },
+                obs_closed(Some("bbbb:1"), None),
+                obs_closed(Some("aaaa:0"), Some(String::new())),
             ],
             pending_open_count: 0,
         };
@@ -2258,6 +2712,7 @@ mod tests {
                 &ambiguous,
                 false,
                 Some(&closed_baseline_open),
+                &no_ack,
                 NOW,
                 timings,
                 READY
@@ -2267,12 +2722,19 @@ mod tests {
 
         // Dirty 1: unexpected open/pending-open channel not in open baseline.
         let mut dirty_open = clean_snapshot();
-        dirty_open.open_channels.push(ObservedChannel {
-            channel_point: Some("newopen:0".to_string()),
-            memo: Some(String::new()),
-        });
+        dirty_open
+            .open_channels
+            .push(obs_open(Some("newopen:0"), Some(String::new())));
         assert_eq!(
-            decide_reconcile(&ambiguous, false, Some(&dirty_open), NOW, timings, READY),
+            decide_reconcile(
+                &ambiguous,
+                false,
+                Some(&dirty_open),
+                &no_ack,
+                NOW,
+                timings,
+                READY
+            ),
             ReconcileDecision::LeaveUnknown(UnknownReason::UnexpectedOpenChannel {
                 channel_point: "newopen:0".to_string()
             })
@@ -2280,12 +2742,19 @@ mod tests {
 
         // Dirty 2: unexpected waiting-close/force-closing/closed channel not in open or closed baseline.
         let mut dirty_closed = clean_snapshot();
-        dirty_closed.closed_channels.push(ObservedChannel {
-            channel_point: Some("newclosed:0".to_string()),
-            memo: None,
-        });
+        dirty_closed
+            .closed_channels
+            .push(obs_closed(Some("newclosed:0"), None));
         assert_eq!(
-            decide_reconcile(&ambiguous, false, Some(&dirty_closed), NOW, timings, READY),
+            decide_reconcile(
+                &ambiguous,
+                false,
+                Some(&dirty_closed),
+                &no_ack,
+                NOW,
+                timings,
+                READY
+            ),
             ReconcileDecision::LeaveUnknown(UnknownReason::UnexpectedClosedChannel {
                 channel_point: "newclosed:0".to_string()
             })
@@ -2293,15 +2762,15 @@ mod tests {
 
         // Dirty 3: an open channel lacks a channel point.
         let mut missing_open_cp = clean_snapshot();
-        missing_open_cp.open_channels.push(ObservedChannel {
-            channel_point: None,
-            memo: Some(String::new()),
-        });
+        missing_open_cp
+            .open_channels
+            .push(obs_open(None, Some(String::new())));
         assert_eq!(
             decide_reconcile(
                 &ambiguous,
                 false,
                 Some(&missing_open_cp),
+                &no_ack,
                 NOW,
                 timings,
                 READY
@@ -2311,15 +2780,15 @@ mod tests {
 
         // Dirty 4: a closed/closing channel lacks a channel point.
         let mut missing_closed_cp = clean_snapshot();
-        missing_closed_cp.closed_channels.push(ObservedChannel {
-            channel_point: None,
-            memo: None,
-        });
+        missing_closed_cp
+            .closed_channels
+            .push(obs_closed(None, None));
         assert_eq!(
             decide_reconcile(
                 &ambiguous,
                 false,
                 Some(&missing_closed_cp),
+                &no_ack,
                 NOW,
                 timings,
                 READY
@@ -2329,15 +2798,15 @@ mod tests {
 
         // Dirty 5: closing channel carries this attempt's memo (even if somehow in baseline).
         let mut memo_in_closing = clean_snapshot();
-        memo_in_closing.closed_channels.push(ObservedChannel {
-            channel_point: Some("aaaa:0".to_string()),
-            memo: Some(attempt_memo(ATTEMPT_ID)),
-        });
+        memo_in_closing
+            .closed_channels
+            .push(obs_closed(Some("aaaa:0"), Some(attempt_memo(ATTEMPT_ID))));
         assert_eq!(
             decide_reconcile(
                 &ambiguous,
                 false,
                 Some(&memo_in_closing),
+                &no_ack,
                 NOW,
                 timings,
                 READY
@@ -2351,7 +2820,15 @@ mod tests {
         let mut bad_baseline = ambiguous.clone();
         bad_baseline.baseline_open_channel_points = "not-json".to_string();
         assert_eq!(
-            decide_reconcile(&bad_baseline, false, Some(&snap), NOW, timings, READY),
+            decide_reconcile(
+                &bad_baseline,
+                false,
+                Some(&snap),
+                &no_ack,
+                NOW,
+                timings,
+                READY
+            ),
             ReconcileDecision::LeaveUnknown(UnknownReason::CorruptBaseline)
         );
     }
@@ -2361,26 +2838,21 @@ mod tests {
         let earlier = vec!["11111111111111111111111111111111".to_string()];
         // Nothing with the peer carries an earlier attempt's memo.
         let mut snap = clean_snapshot();
-        snap.open_channels.push(ObservedChannel {
-            channel_point: Some("other:0".to_string()),
-            memo: Some(attempt_memo(ATTEMPT_ID)),
-        });
+        snap.open_channels
+            .push(obs_open(Some("other:0"), Some(attempt_memo(ATTEMPT_ID))));
         assert_eq!(earlier_attempt_channel(&snap, &earlier), None);
         // An open channel does, or a closing one.
         let mut open = clean_snapshot();
-        open.open_channels.push(ObservedChannel {
-            channel_point: Some("late:1".to_string()),
-            memo: Some(attempt_memo(&earlier[0])),
-        });
+        open.open_channels
+            .push(obs_open(Some("late:1"), Some(attempt_memo(&earlier[0]))));
         assert_eq!(
             earlier_attempt_channel(&open, &earlier),
             Some("late:1".to_string())
         );
         let mut closing = clean_snapshot();
-        closing.closed_channels.push(ObservedChannel {
-            channel_point: Some("late:2".to_string()),
-            memo: Some(attempt_memo(&earlier[0])),
-        });
+        closing
+            .closed_channels
+            .push(obs_closed(Some("late:2"), Some(attempt_memo(&earlier[0]))));
         assert_eq!(
             earlier_attempt_channel(&closing, &earlier),
             Some("late:2".to_string())
@@ -2407,44 +2879,40 @@ mod tests {
         let id1 = "11111111111111111111111111111111";
         let id2 = "22222222222222222222222222222222";
         let id_reserved = "33333333333333333333333333333333";
+        let no_acks: HashMap<String, HashSet<String>> = HashMap::new();
 
         let base_attempt = sent_attempt(id1, r#"["aaaa:0","bbbb:1"]"#, r#"["cccc:2"]"#);
 
         // 1. All channels in baselines pass (including a pre-existing open channel that
         // closed since: bbbb:1 moved from open baseline to closed_channels).
         let clean = PeerChannelsSnapshot {
-            open_channels: vec![ObservedChannel {
-                channel_point: Some("aaaa:0".to_string()),
-                memo: None,
-            }],
+            open_channels: vec![obs_open(Some("aaaa:0"), None)],
             closed_channels: vec![
-                ObservedChannel {
-                    channel_point: Some("bbbb:1".to_string()),
-                    memo: None,
-                },
-                ObservedChannel {
-                    channel_point: Some("cccc:2".to_string()),
-                    memo: None,
-                },
+                obs_closed(Some("bbbb:1"), None),
+                obs_closed(Some("cccc:2"), None),
             ],
             pending_open_count: 0,
         };
         assert_eq!(
-            check_refund_attempts_against_channels(&clean, std::slice::from_ref(&base_attempt)),
+            check_refund_attempts_against_channels(
+                &clean,
+                std::slice::from_ref(&base_attempt),
+                &no_acks,
+            ),
             Ok(())
         );
 
         // 2. Closed channel not in either baseline refuses (covers lnd ClosedChannels
         // omitting memos).
         let mut unexpected_closed = clean.clone();
-        unexpected_closed.closed_channels.push(ObservedChannel {
-            channel_point: Some("dddd:3".to_string()),
-            memo: None,
-        });
+        unexpected_closed
+            .closed_channels
+            .push(obs_closed(Some("dddd:3"), None));
         assert_eq!(
             check_refund_attempts_against_channels(
                 &unexpected_closed,
                 std::slice::from_ref(&base_attempt),
+                &no_acks,
             ),
             Err(RefundChannelCheckFailure::UnexpectedClosedChannel {
                 attempt_id: id1.to_string(),
@@ -2454,14 +2922,14 @@ mod tests {
 
         // 3. Open channel not in open baseline refuses.
         let mut unexpected_open = clean.clone();
-        unexpected_open.open_channels.push(ObservedChannel {
-            channel_point: Some("eeee:4".to_string()),
-            memo: None,
-        });
+        unexpected_open
+            .open_channels
+            .push(obs_open(Some("eeee:4"), None));
         assert_eq!(
             check_refund_attempts_against_channels(
                 &unexpected_open,
                 std::slice::from_ref(&base_attempt),
+                &no_acks,
             ),
             Err(RefundChannelCheckFailure::UnexpectedOpenChannel {
                 attempt_id: id1.to_string(),
@@ -2471,12 +2939,15 @@ mod tests {
 
         // 4. Channel carrying the attempt's memo (open or closing) refuses with MatchingMemo.
         let mut open_memo = clean.clone();
-        open_memo.open_channels.push(ObservedChannel {
-            channel_point: Some("ffff:5".to_string()),
-            memo: Some(attempt_memo(id1)),
-        });
+        open_memo
+            .open_channels
+            .push(obs_open(Some("ffff:5"), Some(attempt_memo(id1))));
         assert_eq!(
-            check_refund_attempts_against_channels(&open_memo, std::slice::from_ref(&base_attempt)),
+            check_refund_attempts_against_channels(
+                &open_memo,
+                std::slice::from_ref(&base_attempt),
+                &no_acks,
+            ),
             Err(RefundChannelCheckFailure::MatchingMemo {
                 attempt_id: id1.to_string(),
                 channel_point: "ffff:5".to_string(),
@@ -2484,14 +2955,14 @@ mod tests {
         );
 
         let mut closing_memo = clean.clone();
-        closing_memo.closed_channels.push(ObservedChannel {
-            channel_point: Some("ffff:6".to_string()),
-            memo: Some(attempt_memo(id1)),
-        });
+        closing_memo
+            .closed_channels
+            .push(obs_closed(Some("ffff:6"), Some(attempt_memo(id1))));
         assert_eq!(
             check_refund_attempts_against_channels(
                 &closing_memo,
                 std::slice::from_ref(&base_attempt),
+                &no_acks,
             ),
             Err(RefundChannelCheckFailure::MatchingMemo {
                 attempt_id: id1.to_string(),
@@ -2503,14 +2974,14 @@ mod tests {
         // over an unexplained channel on an earlier attempt.
         let second_attempt = sent_attempt(id2, r#"["aaaa:0"]"#, r#"[]"#);
         let mut second_memo = clean.clone();
-        second_memo.open_channels.push(ObservedChannel {
-            channel_point: Some("9999:0".to_string()),
-            memo: Some(attempt_memo(id2)),
-        });
+        second_memo
+            .open_channels
+            .push(obs_open(Some("9999:0"), Some(attempt_memo(id2))));
         assert_eq!(
             check_refund_attempts_against_channels(
                 &second_memo,
                 &[base_attempt.clone(), second_attempt],
+                &no_acks,
             ),
             Err(RefundChannelCheckFailure::MatchingMemo {
                 attempt_id: id2.to_string(),
@@ -2522,14 +2993,15 @@ mod tests {
         // even if its baseline is unreadable and unexpected channels exist.
         let reserved_only = [reserved_cancelled(id_reserved)];
         assert_eq!(
-            check_refund_attempts_against_channels(&unexpected_closed, &reserved_only),
+            check_refund_attempts_against_channels(&unexpected_closed, &reserved_only, &no_acks),
             Ok(())
         );
         // Combined with a clean sent attempt, the reserved-cancelled attempt is still skipped.
         assert_eq!(
             check_refund_attempts_against_channels(
                 &clean,
-                &[reserved_cancelled(id_reserved), base_attempt.clone()]
+                &[reserved_cancelled(id_reserved), base_attempt.clone()],
+                &no_acks,
             ),
             Ok(())
         );
@@ -2537,14 +3009,14 @@ mod tests {
         // 7. Corrupt baseline on a sent attempt refuses.
         let bad_open_baseline = sent_attempt(id1, "not-json", "[]");
         assert_eq!(
-            check_refund_attempts_against_channels(&clean, &[bad_open_baseline]),
+            check_refund_attempts_against_channels(&clean, &[bad_open_baseline], &no_acks),
             Err(RefundChannelCheckFailure::CorruptBaseline {
                 attempt_id: id1.to_string(),
             })
         );
         let bad_closed_baseline = sent_attempt(id1, r#"["aaaa:0","bbbb:1"]"#, "{bad");
         assert_eq!(
-            check_refund_attempts_against_channels(&clean, &[bad_closed_baseline]),
+            check_refund_attempts_against_channels(&clean, &[bad_closed_baseline], &no_acks),
             Err(RefundChannelCheckFailure::CorruptBaseline {
                 attempt_id: id1.to_string(),
             })
@@ -2552,16 +3024,304 @@ mod tests {
 
         // 8. Any channel lacking a channel point refuses.
         let mut missing_cp = clean;
-        missing_cp.closed_channels.push(ObservedChannel {
-            channel_point: None,
-            memo: None,
-        });
+        missing_cp.closed_channels.push(obs_closed(None, None));
         assert_eq!(
-            check_refund_attempts_against_channels(&missing_cp, &[base_attempt]),
+            check_refund_attempts_against_channels(&missing_cp, &[base_attempt], &no_acks),
             Err(RefundChannelCheckFailure::UnidentifiedPeerChannel {
                 attempt_id: id1.to_string(),
             })
         );
+    }
+
+    #[test]
+    fn baseline_comparison_with_acknowledged_channels_and_memo_precedence() {
+        let mut snap = clean_snapshot();
+        snap.open_channels
+            .push(obs_open(Some("ackopen:0"), Some(String::new())));
+        snap.closed_channels
+            .push(obs_closed(Some("ackclosed:1"), None));
+
+        // Without acknowledgements: fails on unexpected open channel.
+        let empty = HashSet::new();
+        assert_eq!(
+            check_snapshot_against_attempt_baselines(
+                &snap,
+                ATTEMPT_ID,
+                r#"["aaaa:0"]"#,
+                r#"["bbbb:1"]"#,
+                &empty,
+            ),
+            Err(SnapshotBaselineFailure::UnexpectedOpenChannel {
+                channel_point: "ackopen:0".to_string(),
+            })
+        );
+
+        // Only open channel acknowledged: fails on unexpected closed channel.
+        let open_only = HashSet::from(["ackopen:0".to_string()]);
+        assert_eq!(
+            check_snapshot_against_attempt_baselines(
+                &snap,
+                ATTEMPT_ID,
+                r#"["aaaa:0"]"#,
+                r#"["bbbb:1"]"#,
+                &open_only,
+            ),
+            Err(SnapshotBaselineFailure::UnexpectedClosedChannel {
+                channel_point: "ackclosed:1".to_string(),
+            })
+        );
+
+        // Both acknowledged: passes in baseline comparison, reconcile, and refund check.
+        let both = HashSet::from(["ackopen:0".to_string(), "ackclosed:1".to_string()]);
+        assert_eq!(
+            check_snapshot_against_attempt_baselines(
+                &snap,
+                ATTEMPT_ID,
+                r#"["aaaa:0"]"#,
+                r#"["bbbb:1"]"#,
+                &both,
+            ),
+            Ok(())
+        );
+        let attempt = sample_attempt(OpenAttemptState::Unknown, Some(FailureKind::Ambiguous));
+        assert_eq!(
+            decide_reconcile(
+                &attempt,
+                false,
+                Some(&snap),
+                &both,
+                NOW,
+                ChannelTimings::default(),
+                READY,
+            ),
+            ReconcileDecision::CancelConfirmedDead
+        );
+        let mut acks_map = HashMap::new();
+        acks_map.insert(ATTEMPT_ID.to_string(), both.clone());
+        let cancelled = sample_attempt(OpenAttemptState::Cancelled, Some(FailureKind::Rejected));
+        assert_eq!(
+            check_refund_attempts_against_channels(&snap, &[cancelled], &acks_map),
+            Ok(())
+        );
+
+        // A channel carrying the attempt's memo ALWAYS fails even when acknowledged
+        // (both open and closing).
+        let mut memo_open = clean_snapshot();
+        memo_open
+            .open_channels
+            .push(obs_open(Some("ackopen:0"), Some(attempt_memo(ATTEMPT_ID))));
+        assert_eq!(
+            check_snapshot_against_attempt_baselines(
+                &memo_open,
+                ATTEMPT_ID,
+                r#"["aaaa:0"]"#,
+                r#"["bbbb:1"]"#,
+                &both,
+            ),
+            Err(SnapshotBaselineFailure::MatchingMemo {
+                channel_point: Some("ackopen:0".to_string()),
+                in_closing: false,
+            })
+        );
+
+        let mut memo_closing = clean_snapshot();
+        memo_closing.closed_channels.push(obs(
+            Some("ackclosed:1"),
+            Some(attempt_memo(ATTEMPT_ID)),
+            ObservedChannelList::Closing,
+            1_010_000,
+            ChannelInitiator::Local,
+        ));
+        assert_eq!(
+            check_snapshot_against_attempt_baselines(
+                &memo_closing,
+                ATTEMPT_ID,
+                r#"["aaaa:0"]"#,
+                r#"["bbbb:1"]"#,
+                &both,
+            ),
+            Err(SnapshotBaselineFailure::MatchingMemo {
+                channel_point: Some("ackclosed:1".to_string()),
+                in_closing: true,
+            })
+        );
+    }
+
+    #[test]
+    fn channel_judgement_and_looks_like_attempt_channel_rules() {
+        let other_attempt_id = "11111111111111111111111111111111";
+        let baselines = parse_attempt_baselines(r#"["baseopen:0"]"#, r#"["baseclosed:1"]"#);
+        let ack = HashSet::from(["acked:0".to_string()]);
+        let recorded = HashMap::from([("otherreq:0".to_string(), 99i64)]);
+
+        // 1. This attempt's memo wins over everything (even if in baseline or ack).
+        let ch_attempt_memo = obs_open(Some("acked:0"), Some(attempt_memo(ATTEMPT_ID)));
+        assert_eq!(
+            judge_observed_channel(
+                &ch_attempt_memo,
+                ATTEMPT_ID,
+                baselines.as_ref(),
+                &ack,
+                &recorded
+            ),
+            ChannelJudgement::AttemptMemo
+        );
+
+        // 2. Another attempt's memo names that attempt id.
+        let ch_other_memo = obs_open(Some("baseopen:0"), Some(attempt_memo(other_attempt_id)));
+        assert_eq!(
+            judge_observed_channel(
+                &ch_other_memo,
+                ATTEMPT_ID,
+                baselines.as_ref(),
+                &ack,
+                &recorded
+            ),
+            ChannelJudgement::OtherAttemptMemo {
+                attempt_id: other_attempt_id.to_string()
+            }
+        );
+
+        // 3. Baseline: open channel in open baseline, closed channel in open OR closed baseline,
+        //    but an open channel only in closed baseline is NOT explained.
+        let ch_base_open = obs_open(Some("baseopen:0"), Some(String::new()));
+        assert_eq!(
+            judge_observed_channel(
+                &ch_base_open,
+                ATTEMPT_ID,
+                baselines.as_ref(),
+                &ack,
+                &recorded
+            ),
+            ChannelJudgement::Baseline
+        );
+        let ch_base_closed_from_open = obs_closed(Some("baseopen:0"), None);
+        assert_eq!(
+            judge_observed_channel(
+                &ch_base_closed_from_open,
+                ATTEMPT_ID,
+                baselines.as_ref(),
+                &ack,
+                &recorded
+            ),
+            ChannelJudgement::Baseline
+        );
+        let ch_base_closed = obs_closed(Some("baseclosed:1"), None);
+        assert_eq!(
+            judge_observed_channel(
+                &ch_base_closed,
+                ATTEMPT_ID,
+                baselines.as_ref(),
+                &ack,
+                &recorded
+            ),
+            ChannelJudgement::Baseline
+        );
+        let ch_open_in_closed_only = obs_open(Some("baseclosed:1"), Some(String::new()));
+        assert_eq!(
+            judge_observed_channel(
+                &ch_open_in_closed_only,
+                ATTEMPT_ID,
+                baselines.as_ref(),
+                &ack,
+                &recorded
+            ),
+            ChannelJudgement::Unexplained
+        );
+
+        // 4. Acknowledged channel.
+        let ch_acked = obs_open(Some("acked:0"), Some(String::new()));
+        assert_eq!(
+            judge_observed_channel(&ch_acked, ATTEMPT_ID, baselines.as_ref(), &ack, &recorded),
+            ChannelJudgement::Acknowledged
+        );
+
+        // 5. Recorded elsewhere names the request id.
+        let ch_recorded = obs_open(Some("otherreq:0"), None);
+        assert_eq!(
+            judge_observed_channel(
+                &ch_recorded,
+                ATTEMPT_ID,
+                baselines.as_ref(),
+                &ack,
+                &recorded
+            ),
+            ChannelJudgement::RecordedElsewhere { request_id: 99 }
+        );
+
+        // 6. Unexplained (including missing channel point or corrupt baselines).
+        let ch_unexplained = obs_open(Some("mystery:0"), Some(String::new()));
+        assert_eq!(
+            judge_observed_channel(
+                &ch_unexplained,
+                ATTEMPT_ID,
+                baselines.as_ref(),
+                &ack,
+                &recorded
+            ),
+            ChannelJudgement::Unexplained
+        );
+        assert_eq!(
+            judge_observed_channel(&ch_base_open, ATTEMPT_ID, None, &ack, &recorded),
+            ChannelJudgement::Unexplained
+        );
+        let ch_no_cp = obs_open(None, None);
+        assert_eq!(
+            judge_observed_channel(&ch_no_cp, ATTEMPT_ID, baselines.as_ref(), &ack, &recorded),
+            ChannelJudgement::Unexplained
+        );
+
+        // "Looks like the attempt's own channel" rule: all three parts required.
+        let cap = 1_010_000;
+        let dunder_same_cap = obs(
+            Some("c:0"),
+            None,
+            ObservedChannelList::Open,
+            cap,
+            ChannelInitiator::Local,
+        );
+        let unknown_same_cap = obs(
+            Some("c:0"),
+            None,
+            ObservedChannelList::Closed,
+            cap,
+            ChannelInitiator::Unknown,
+        );
+        let wallet_same_cap = obs(
+            Some("c:0"),
+            None,
+            ObservedChannelList::Open,
+            cap,
+            ChannelInitiator::Remote,
+        );
+        let dunder_diff_cap = obs(
+            Some("c:0"),
+            None,
+            ObservedChannelList::Open,
+            cap + 1,
+            ChannelInitiator::Local,
+        );
+
+        // Part 1: Local or Unknown initiator triggers; Remote (wallet) does not.
+        assert!(looks_like_attempt_channel(&dunder_same_cap, cap, false));
+        assert!(looks_like_attempt_channel(&unknown_same_cap, cap, false));
+        assert!(!looks_like_attempt_channel(&wallet_same_cap, cap, false));
+        // Part 2: capacity must match exactly.
+        assert!(!looks_like_attempt_channel(&dunder_diff_cap, cap, false));
+        // Part 3: stored on another attempt clears the match.
+        assert!(!looks_like_attempt_channel(&dunder_same_cap, cap, true));
+        assert!(!looks_like_attempt_channel(&unknown_same_cap, cap, true));
+
+        // Channel point format validation.
+        let valid_txid = "a".repeat(64);
+        assert!(is_valid_channel_point(&format!("{valid_txid}:0")));
+        assert!(is_valid_channel_point(&format!("{valid_txid}:4294967295")));
+        assert!(!is_valid_channel_point(&format!("{valid_txid}:4294967296")));
+        assert!(!is_valid_channel_point(&format!("{valid_txid}:01")));
+        assert!(!is_valid_channel_point(&format!("{valid_txid}:")));
+        assert!(!is_valid_channel_point(&format!("{}:0", "A".repeat(64))));
+        assert!(!is_valid_channel_point(&format!("{}:0", "a".repeat(63))));
+        assert!(!is_valid_channel_point(&format!("{valid_txid}:-1")));
     }
 
     #[test]

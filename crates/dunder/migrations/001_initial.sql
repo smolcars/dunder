@@ -63,6 +63,9 @@ CREATE UNIQUE INDEX idx_channel_request_one_paid_per_wallet ON channel_request(p
 CREATE INDEX idx_channel_request_pubkey_created_at ON channel_request(pubkey, created_at DESC, id DESC);
 CREATE INDEX idx_channel_request_pubkey_id ON channel_request(pubkey, id DESC);
 CREATE INDEX idx_channel_request_state ON channel_request(state);
+CREATE UNIQUE INDEX idx_channel_request_channel_point
+    ON channel_request(channel_point)
+    WHERE channel_point IS NOT NULL;
 
 CREATE TABLE request_htlc (
     request_id INTEGER NOT NULL
@@ -132,6 +135,11 @@ CREATE UNIQUE INDEX idx_channel_open_attempt_active_pubkey
 CREATE UNIQUE INDEX idx_channel_open_attempt_active_or_opened_request
     ON channel_open_attempt(request_id)
     WHERE state IN ('reserved', 'sent', 'unknown', 'opened');
+
+-- A funding channel point can be stored on at most one open attempt.
+CREATE UNIQUE INDEX idx_channel_open_attempt_channel_point
+    ON channel_open_attempt(channel_point)
+    WHERE channel_point IS NOT NULL;
 
 -- Supports per-wallet backoff queries over recently failed (cancelled) attempts.
 CREATE INDEX idx_channel_open_attempt_pubkey_state_updated
@@ -316,13 +324,32 @@ BEGIN
 END;
 
 -- An open attempt keeps its request and terms, only moves forward, and never changes once
--- it is opened or cancelled. Without this, cancelling an opened attempt would free its
+-- it is opened or cancelled, with one narrow exception: a sent cancelled attempt
+-- (`failure_kind IS NOT NULL`) may move `cancelled -> opened` when a matching
+-- `mark_attempt_opened` admin action exists for this attempt and channel point and nothing
+-- else on the row changes. Without this, cancelling an opened attempt would free its
 -- request for a second payout.
 CREATE TRIGGER trg_channel_open_attempt_before_update
 BEFORE UPDATE ON channel_open_attempt
 BEGIN
     SELECT RAISE(ABORT, 'final channel_open_attempt cannot be modified')
-    WHERE OLD.state IN ('opened', 'cancelled');
+    WHERE OLD.state = 'opened'
+       OR (
+           OLD.state = 'cancelled'
+           AND NOT (
+               NEW.state = 'opened'
+               AND OLD.failure_kind IS NOT NULL
+               AND NEW.channel_point IS NOT NULL
+               AND length(trim(NEW.channel_point)) > 0
+               AND NEW.error IS OLD.error
+               AND EXISTS (
+                   SELECT 1 FROM admin_action
+                   WHERE action = 'mark_attempt_opened'
+                     AND attempt_id = OLD.id
+                     AND channel_point = NEW.channel_point
+               )
+           )
+       );
 
     SELECT RAISE(ABORT, 'channel_open_attempt identity and terms cannot change')
     WHERE NEW.id IS NOT OLD.id
@@ -343,6 +370,7 @@ BEGIN
           (OLD.state = 'reserved' AND NEW.state IN ('sent', 'cancelled'))
           OR (OLD.state = 'sent' AND NEW.state IN ('opened', 'unknown'))
           OR (OLD.state = 'unknown' AND NEW.state IN ('opened', 'cancelled'))
+          OR (OLD.state = 'cancelled' AND NEW.state = 'opened')
       );
 
     SELECT RAISE(ABORT, 'channel_open_attempt channel_point cannot change once set')
@@ -416,9 +444,21 @@ CREATE TABLE admin_action (
     admin_name TEXT NOT NULL
         CHECK (length(trim(admin_name)) > 0),
     action TEXT NOT NULL
-        CHECK (action IN ('pause_channel_opening', 'resume_channel_opening', 'refund_request', 'return_to_settled')),
+        CHECK (action IN (
+            'pause_channel_opening',
+            'resume_channel_opening',
+            'refund_request',
+            'return_to_settled',
+            'acknowledge_channel',
+            'mark_attempt_opened',
+            'cancel_settling_request'
+        )),
     request_id INTEGER NULL
         REFERENCES channel_request(id),
+    attempt_id TEXT NULL
+        REFERENCES channel_open_attempt(id),
+    channel_point TEXT NULL
+        CHECK (channel_point IS NULL OR length(trim(channel_point)) > 0),
     amount_msat INTEGER NULL
         CHECK (amount_msat IS NULL OR amount_msat >= 0),
     note TEXT NULL
@@ -426,16 +466,26 @@ CREATE TABLE admin_action (
     created_at INTEGER NOT NULL,
 
     CHECK (
-        (action IN ('pause_channel_opening', 'resume_channel_opening') AND request_id IS NULL AND amount_msat IS NULL)
-        OR (action = 'refund_request' AND request_id IS NOT NULL AND note IS NOT NULL AND amount_msat IS NOT NULL)
-        OR (action = 'return_to_settled' AND request_id IS NOT NULL AND note IS NOT NULL AND amount_msat IS NULL)
+        (action IN ('pause_channel_opening', 'resume_channel_opening')
+            AND request_id IS NULL AND attempt_id IS NULL AND channel_point IS NULL AND amount_msat IS NULL)
+        OR (action = 'refund_request'
+            AND request_id IS NOT NULL AND attempt_id IS NULL AND channel_point IS NULL AND note IS NOT NULL AND amount_msat IS NOT NULL)
+        OR (action IN ('return_to_settled', 'cancel_settling_request')
+            AND request_id IS NOT NULL AND attempt_id IS NULL AND channel_point IS NULL AND note IS NOT NULL AND amount_msat IS NULL)
+        OR (action IN ('acknowledge_channel', 'mark_attempt_opened')
+            AND request_id IS NOT NULL AND attempt_id IS NOT NULL AND channel_point IS NOT NULL AND note IS NOT NULL AND amount_msat IS NULL)
     )
 ) STRICT;
 
 CREATE INDEX idx_admin_action_request_id ON admin_action(request_id, id DESC);
+CREATE INDEX idx_admin_action_attempt_id ON admin_action(attempt_id, id DESC)
+    WHERE attempt_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_admin_action_one_refund_per_request
     ON admin_action(request_id)
     WHERE action = 'refund_request';
+CREATE UNIQUE INDEX idx_admin_action_one_ack_per_attempt_channel
+    ON admin_action(attempt_id, channel_point)
+    WHERE action = 'acknowledge_channel';
 
 CREATE TRIGGER trg_admin_action_before_insert
 BEFORE INSERT ON admin_action
@@ -470,6 +520,69 @@ BEGIN
           (SELECT SUM(amount_msat) FROM request_htlc
            WHERE request_id = NEW.request_id AND resolution = 'settled'),
           0
+      );
+
+    SELECT RAISE(ABORT, 'admin_action request_id must match channel_open_attempt.request_id')
+    WHERE NEW.attempt_id IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM channel_open_attempt
+          WHERE id = NEW.attempt_id AND request_id = NEW.request_id
+      );
+
+    SELECT RAISE(ABORT, 'acknowledge_channel requires an unknown or sent cancelled attempt')
+    WHERE NEW.action = 'acknowledge_channel'
+      AND NOT EXISTS (
+          SELECT 1 FROM channel_open_attempt
+          WHERE id = NEW.attempt_id
+            AND (state = 'unknown' OR (state = 'cancelled' AND failure_kind IS NOT NULL))
+      );
+
+    SELECT RAISE(ABORT, 'acknowledge_channel refused for a request in a final state')
+    WHERE NEW.action = 'acknowledge_channel'
+      AND NOT EXISTS (
+          SELECT 1 FROM channel_request
+          WHERE id = NEW.request_id
+            AND state IN ('settled', 'review')
+      );
+
+    SELECT RAISE(ABORT, 'mark_attempt_opened requires an unknown or sent cancelled attempt')
+    WHERE NEW.action = 'mark_attempt_opened'
+      AND NOT EXISTS (
+          SELECT 1 FROM channel_open_attempt
+          WHERE id = NEW.attempt_id
+            AND (state = 'unknown' OR (state = 'cancelled' AND failure_kind IS NOT NULL))
+      );
+
+    SELECT RAISE(ABORT, 'mark_attempt_opened requires request in settled state')
+    WHERE NEW.action = 'mark_attempt_opened'
+      AND NOT EXISTS (
+          SELECT 1 FROM channel_request
+          WHERE id = NEW.request_id AND state = 'settled'
+      );
+
+    SELECT RAISE(ABORT, 'mark_attempt_opened refused while another attempt of the request is active or opened')
+    WHERE NEW.action = 'mark_attempt_opened'
+      AND EXISTS (
+          SELECT 1 FROM channel_open_attempt
+          WHERE request_id = NEW.request_id
+            AND id != NEW.attempt_id
+            AND state IN ('reserved', 'sent', 'unknown', 'opened')
+      );
+
+    SELECT RAISE(ABORT, 'mark_attempt_opened refused for a channel already acknowledged for this attempt')
+    WHERE NEW.action = 'mark_attempt_opened'
+      AND EXISTS (
+          SELECT 1 FROM admin_action
+          WHERE action = 'acknowledge_channel'
+            AND attempt_id = NEW.attempt_id
+            AND channel_point = NEW.channel_point
+      );
+
+    SELECT RAISE(ABORT, 'cancel_settling_request requires request in settling state')
+    WHERE NEW.action = 'cancel_settling_request'
+      AND NOT EXISTS (
+          SELECT 1 FROM channel_request
+          WHERE id = NEW.request_id AND state = 'settling'
       );
 END;
 

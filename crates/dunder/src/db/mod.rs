@@ -2,6 +2,7 @@ mod admin;
 mod migrations;
 mod state;
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -14,15 +15,21 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::preimage::Preimage;
 
 pub use admin::{
-    Admin, AdminAction, AdminActionsPage, AdminChannelRequest, AdminOpenAttemptsPage,
-    AdminOverview, AdminRequestDetail, AdminRequestHtlc, AdminRequestsPage, AdminSession,
-    AdminWriteOutcome, InsertAdminOutcome, OpenAttemptCursor, RefundPrecheck, RefundRequestOutcome,
-    RemoveAdminOutcome, ReturnToSettledOutcome, SESSION_ABSOLUTE_TIMEOUT_SECS,
-    SESSION_IDLE_TIMEOUT_SECS, SESSION_TOUCH_INTERVAL_SECS, SetChannelOpeningOutcome,
-    authenticate_admin_session, create_admin_session, delete_admin_session, get_admin_overview,
-    get_admin_request_detail, insert_admin, insert_admin_in_tx, is_admin,
-    is_channel_opening_paused, list_admin_actions, list_admin_open_attempts, list_admin_requests,
-    list_admins, load_refund_precheck, refund_request_in_tx, remove_admin, remove_admin_in_tx,
+    AcknowledgeChannelOutcome, AcknowledgedChannel, Admin, AdminAction, AdminActionsPage,
+    AdminChannelRequest, AdminOpenAttemptContext, AdminOpenAttemptsPage, AdminOverview,
+    AdminRequestDetail, AdminRequestHtlc, AdminRequestsPage, AdminSession, AdminWriteOutcome,
+    CancelSettlingOutcome, InsertAdminOutcome, MarkAttemptOpenedOutcome, OpenAttemptCursor,
+    RefundPrecheck, RefundRequestOutcome, RemoveAdminOutcome, ReturnToSettledOutcome,
+    SESSION_ABSOLUTE_TIMEOUT_SECS, SESSION_IDLE_TIMEOUT_SECS, SESSION_TOUCH_INTERVAL_SECS,
+    SetChannelOpeningOutcome, acknowledge_channel_in_tx, authenticate_admin_session,
+    cancel_settling_request_in_tx, create_admin_session, delete_admin_session,
+    find_channel_point_recorded_elsewhere, find_channel_points_recorded_elsewhere,
+    get_admin_overview, get_admin_request, get_admin_request_detail, insert_admin,
+    insert_admin_in_tx, is_admin, is_channel_opening_paused,
+    is_channel_point_stored_on_other_attempt, list_admin_actions, list_admin_open_attempts,
+    list_admin_requests, list_admins, list_attempt_acknowledged_channel_points,
+    list_attempt_acknowledged_channels, load_open_attempt_context, load_refund_precheck,
+    mark_attempt_opened_in_tx, refund_request_in_tx, remove_admin, remove_admin_in_tx,
     return_request_to_settled_in_tx, set_channel_opening_paused_in_tx, with_authenticated_admin_tx,
 };
 pub use migrations::LATEST_SCHEMA_VERSION;
@@ -708,6 +715,83 @@ impl Db {
         attempt_id: String,
     ) -> Result<Option<ChannelOpenAttempt>, DbError> {
         self.call(move |conn| get_channel_open_attempt(conn, &attempt_id))
+            .await
+    }
+
+    /// Loads one open attempt with its request state and admin-acknowledged channels.
+    pub async fn load_open_attempt_context(
+        &self,
+        attempt_id: String,
+    ) -> Result<Option<AdminOpenAttemptContext>, DbError> {
+        self.call(move |conn| load_open_attempt_context(conn, &attempt_id))
+            .await
+    }
+
+    /// Returns the set of channel points acknowledged by an admin for `attempt_id`.
+    pub async fn list_attempt_acknowledged_channel_points(
+        &self,
+        attempt_id: String,
+    ) -> Result<HashSet<String>, DbError> {
+        self.call(move |conn| list_attempt_acknowledged_channel_points(conn, &attempt_id))
+            .await
+    }
+
+    /// Returns true iff `channel_point` is stored on any open attempt other than
+    /// `exclude_attempt_id`.
+    pub async fn is_channel_point_stored_on_other_attempt(
+        &self,
+        exclude_attempt_id: String,
+        channel_point: String,
+    ) -> Result<bool, DbError> {
+        self.call(move |conn| {
+            is_channel_point_stored_on_other_attempt(conn, &exclude_attempt_id, &channel_point)
+        })
+        .await
+    }
+
+    /// Returns `Some(request_id)` if `channel_point` is stored on another attempt or request.
+    pub async fn find_channel_point_recorded_elsewhere(
+        &self,
+        exclude_attempt_id: String,
+        exclude_request_id: i64,
+        channel_point: String,
+    ) -> Result<Option<i64>, DbError> {
+        self.call(move |conn| {
+            find_channel_point_recorded_elsewhere(
+                conn,
+                &exclude_attempt_id,
+                exclude_request_id,
+                &channel_point,
+            )
+        })
+        .await
+    }
+
+    /// Maps each channel point in `channel_points` that is stored on another attempt or
+    /// request to that row's `request_id`.
+    pub async fn find_channel_points_recorded_elsewhere(
+        &self,
+        exclude_attempt_id: String,
+        exclude_request_id: i64,
+        channel_points: Vec<String>,
+    ) -> Result<HashMap<String, i64>, DbError> {
+        self.call(move |conn| {
+            find_channel_points_recorded_elsewhere(
+                conn,
+                &exclude_attempt_id,
+                exclude_request_id,
+                &channel_points,
+            )
+        })
+        .await
+    }
+
+    /// Loads one channel request by id (without `preimage`).
+    pub async fn get_admin_request(
+        &self,
+        request_id: i64,
+    ) -> Result<Option<AdminChannelRequest>, DbError> {
+        self.call(move |conn| get_admin_request(conn, request_id))
             .await
     }
 

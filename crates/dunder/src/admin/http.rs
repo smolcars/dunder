@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,21 +16,30 @@ use crate::admin::auth::{
     is_https_via_trusted_proxy, validate_action_note, validate_admin_name,
     validate_optional_action_note,
 };
-use crate::channels::{RefundChannelCheckFailure, check_refund_attempts_against_channels};
+use crate::channels::{
+    AcknowledgeChannelCheckError, ChannelJudgement, MarkOpenedCheckError,
+    RefundChannelCheckFailure, SnapshotBaselineFailure, check_refund_attempts_against_channels,
+    check_snapshot_against_attempt_baselines, deduplicate_snapshot_channels,
+    is_valid_channel_point, judge_observed_channel, parse_attempt_baselines,
+    validate_acknowledge_channel_on_snapshot, validate_mark_opened_on_snapshot,
+};
 use crate::db::{
-    Admin, AdminAction, AdminChannelRequest, AdminOverview, AdminRequestHtlc, AdminSession,
-    AdminWriteOutcome, ChannelOpenAttempt, DbError, InsertAdminOutcome, OpenAttemptCursor,
+    AcknowledgeChannelOutcome, AcknowledgedChannel, Admin, AdminAction, AdminChannelRequest,
+    AdminOverview, AdminRequestHtlc, AdminSession, AdminWriteOutcome, CancelSettlingOutcome,
+    ChannelOpenAttempt, DbError, InsertAdminOutcome, MarkAttemptOpenedOutcome, OpenAttemptCursor,
     OpenAttemptState, RefundRequestOutcome, RemoveAdminOutcome, RequestKind, RequestState,
-    ReturnToSettledOutcome, SetChannelOpeningOutcome, insert_admin_in_tx, refund_request_in_tx,
-    remove_admin_in_tx, return_request_to_settled_in_tx, set_channel_opening_paused_in_tx,
+    ReturnToSettledOutcome, SetChannelOpeningOutcome, acknowledge_channel_in_tx,
+    cancel_settling_request_in_tx, insert_admin_in_tx, mark_attempt_opened_in_tx,
+    refund_request_in_tx, remove_admin_in_tx, return_request_to_settled_in_tx,
+    set_channel_opening_paused_in_tx,
 };
 use crate::http::{
     HttpState, error_response, internal_error_response, json_response, parse_json_object,
     read_request_body,
 };
 use crate::lnd::{
-    PendingChannelsSummary, PendingForceClosingChannelInfo, PendingOpenChannelInfo,
-    WaitingCloseChannelInfo,
+    ChannelInitiator, InvoiceLookup, LndInvoiceState, PendingChannelsSummary,
+    PendingForceClosingChannelInfo, PendingOpenChannelInfo, WaitingCloseChannelInfo,
 };
 use crate::{hex, lnurl, random};
 
@@ -63,9 +73,10 @@ const MAX_ADMINS_LIST: usize = 1_000;
 /// request timeout.
 const ADMIN_PENDING_CHANNELS_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Longest the channel reads before a refund may take (four lnd calls). Below the HTTP
-/// request timeout, so the admin gets an answer that says nothing was recorded.
-const ADMIN_REFUND_LND_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+/// Longest the lnd reads for admin checks (refund, open-attempt inspection and resolution,
+/// cancel-settling) may take. Below the HTTP request timeout, so the admin gets an answer
+/// that says nothing was recorded.
+const ADMIN_LND_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Returns true for paths under `/admin/api/`.
 pub fn is_admin_api_path(raw_path: &str) -> bool {
@@ -99,8 +110,11 @@ enum SessionRoute<'a> {
     RequestDetail(&'a str),
     RequestRefund(&'a str),
     RequestReturnToSettled(&'a str),
+    RequestCancelSettling(&'a str),
     OpenAttemptsList,
     OpenAttemptDetail(&'a str),
+    OpenAttemptAcknowledgeChannel(&'a str),
+    OpenAttemptMarkOpened(&'a str),
     PendingChannels,
     ActionsList,
     ChannelOpening,
@@ -142,6 +156,9 @@ impl<'a> AdminRoute<'a> {
                             "return-to-settled" => {
                                 Some(Self::Session(SessionRoute::RequestReturnToSettled(id)))
                             }
+                            "cancel-settling" => {
+                                Some(Self::Session(SessionRoute::RequestCancelSettling(id)))
+                            }
                             _ => None,
                         };
                     }
@@ -149,6 +166,20 @@ impl<'a> AdminRoute<'a> {
                         .then_some(Self::Session(SessionRoute::RequestDetail(rest)));
                 }
                 if let Some(rest) = raw_path.strip_prefix(PATH_OPEN_ATTEMPTS_PREFIX) {
+                    if let Some((id, sub)) = rest.split_once('/') {
+                        if !one_segment(id) {
+                            return None;
+                        }
+                        return match sub {
+                            "acknowledge-channel" => Some(Self::Session(
+                                SessionRoute::OpenAttemptAcknowledgeChannel(id),
+                            )),
+                            "mark-opened" => {
+                                Some(Self::Session(SessionRoute::OpenAttemptMarkOpened(id)))
+                            }
+                            _ => None,
+                        };
+                    }
                     return one_segment(rest)
                         .then_some(Self::Session(SessionRoute::OpenAttemptDetail(rest)));
                 }
@@ -176,7 +207,10 @@ impl<'a> AdminRoute<'a> {
             | Self::Session(
                 SessionRoute::ChannelOpening
                 | SessionRoute::RequestRefund(_)
-                | SessionRoute::RequestReturnToSettled(_),
+                | SessionRoute::RequestReturnToSettled(_)
+                | SessionRoute::RequestCancelSettling(_)
+                | SessionRoute::OpenAttemptAcknowledgeChannel(_)
+                | SessionRoute::OpenAttemptMarkOpened(_),
             ) => "POST",
             Self::Public(PublicRoute::LoginCallback)
             | Self::Session(
@@ -348,8 +382,29 @@ async fn dispatch_authenticated(
             };
             handle_return_to_settled(state, &auth, id_str, &body).await
         }
+        SessionRoute::RequestCancelSettling(id_str) => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_cancel_settling_request(state, &auth, id_str, &body).await
+        }
         SessionRoute::OpenAttemptsList => handle_list_open_attempts(state, req.uri().query()).await,
         SessionRoute::OpenAttemptDetail(id_str) => handle_open_attempt_detail(state, id_str).await,
+        SessionRoute::OpenAttemptAcknowledgeChannel(id_str) => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_acknowledge_channel(state, &auth, id_str, &body).await
+        }
+        SessionRoute::OpenAttemptMarkOpened(id_str) => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            handle_mark_attempt_opened(state, &auth, id_str, &body).await
+        }
         SessionRoute::PendingChannels => handle_pending_channels(state).await,
         SessionRoute::ActionsList => handle_list_actions(state, req.uri().query()).await,
         SessionRoute::ChannelOpening => {
@@ -1122,6 +1177,8 @@ struct AdminActionDto {
     admin_name: String,
     action: &'static str,
     request_id: Option<i64>,
+    attempt_id: Option<String>,
+    channel_point: Option<String>,
     amount_msat: Option<i64>,
     note: Option<String>,
     created_at: i64,
@@ -1135,6 +1192,8 @@ impl From<AdminAction> for AdminActionDto {
             admin_name: a.admin_name,
             action: a.action.as_str(),
             request_id: a.request_id,
+            attempt_id: a.attempt_id,
+            channel_point: a.channel_point,
             amount_msat: a.amount_msat,
             note: a.note,
             created_at: a.created_at,
@@ -1330,9 +1389,128 @@ struct OpenAttemptsListResponse {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct AcknowledgedChannelDto {
+    channel_point: String,
+    admin_pubkey: String,
+    admin_name: String,
+    note: String,
+    created_at: i64,
+}
+
+impl From<AcknowledgedChannel> for AcknowledgedChannelDto {
+    fn from(a: AcknowledgedChannel) -> Self {
+        Self {
+            channel_point: a.channel_point,
+            admin_pubkey: a.admin_pubkey,
+            admin_name: a.admin_name,
+            note: a.note,
+            created_at: a.created_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ObservedChannelJudgementDto {
+    channel_point: Option<String>,
+    list: &'static str,
+    capacity_sat: i64,
+    initiator: &'static str,
+    judgement: &'static str,
+    other_attempt_id: Option<String>,
+    recorded_request_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChannelListVerdictDto {
+    status: &'static str,
+    channel_point: Option<String>,
+    reason: Option<String>,
+}
+
+impl ChannelListVerdictDto {
+    fn from_check_result(result: Result<(), SnapshotBaselineFailure>) -> Self {
+        match result {
+            Ok(()) => Self {
+                status: "clean",
+                channel_point: None,
+                reason: None,
+            },
+            Err(SnapshotBaselineFailure::MatchingMemo {
+                channel_point,
+                in_closing: false,
+            }) => {
+                let reason = match channel_point.as_deref() {
+                    Some(cp) => format!("Open or pending-open channel {cp} carries this attempt's memo."),
+                    None => "An open or pending-open channel without a channel point carries this attempt's memo.".to_string(),
+                };
+                Self {
+                    status: "matchingMemo",
+                    channel_point,
+                    reason: Some(reason),
+                }
+            }
+            Err(SnapshotBaselineFailure::MatchingMemo {
+                channel_point,
+                in_closing: true,
+            }) => {
+                let reason = match channel_point.as_deref() {
+                    Some(cp) => format!("Closing channel {cp} carries this attempt's memo."),
+                    None => {
+                        "A closing channel without a channel point carries this attempt's memo."
+                            .to_string()
+                    }
+                };
+                Self {
+                    status: "matchingMemoInClosingChannel",
+                    channel_point,
+                    reason: Some(reason),
+                }
+            }
+            Err(SnapshotBaselineFailure::CorruptBaseline) => Self {
+                status: "corruptBaseline",
+                channel_point: None,
+                reason: Some("Stored channel baselines could not be parsed.".to_string()),
+            },
+            Err(SnapshotBaselineFailure::UnidentifiedPeerChannel) => Self {
+                status: "unidentifiedPeerChannel",
+                channel_point: None,
+                reason: Some(
+                    "lnd reported a channel with this wallet without a channel point.".to_string(),
+                ),
+            },
+            Err(SnapshotBaselineFailure::UnexpectedOpenChannel { channel_point }) => Self {
+                status: "unexpectedOpenChannel",
+                reason: Some(format!(
+                    "Open or pending-open channel {channel_point} is not in the attempt's open baseline or acknowledged channels."
+                )),
+                channel_point: Some(channel_point),
+            },
+            Err(SnapshotBaselineFailure::UnexpectedClosedChannel { channel_point }) => Self {
+                status: "unexpectedClosedChannel",
+                reason: Some(format!(
+                    "Closing or closed channel {channel_point} is not in the attempt's baselines or acknowledged channels."
+                )),
+                channel_point: Some(channel_point),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct OpenAttemptDetailResponse {
     status: &'static str,
     open_attempt: AdminOpenAttemptDto,
+    request_id: i64,
+    request_state: &'static str,
+    baselines_parse: bool,
+    acknowledged_channels: Vec<AcknowledgedChannelDto>,
+    lnd_available: bool,
+    error: Option<&'static str>,
+    verdict: Option<ChannelListVerdictDto>,
+    channels: Vec<ObservedChannelJudgementDto>,
 }
 
 struct OpenAttemptsQuery {
@@ -1459,8 +1637,8 @@ async fn handle_open_attempt_detail(state: &HttpState, id_str: &str) -> Response
         );
     }
 
-    let attempt = match state.db.get_channel_open_attempt(id_str.to_string()).await {
-        Ok(Some(a)) => a,
+    let ctx = match state.db.load_open_attempt_context(id_str.to_string()).await {
+        Ok(Some(c)) => c,
         Ok(None) => {
             return error_response(
                 StatusCode::NOT_FOUND,
@@ -1475,11 +1653,128 @@ async fn handle_open_attempt_detail(state: &HttpState, id_str: &str) -> Response
         }
     };
 
+    let parsed_baselines = parse_attempt_baselines(
+        &ctx.attempt.baseline_open_channel_points,
+        &ctx.attempt.baseline_closed_channel_points,
+    );
+    let baselines_parse = parsed_baselines.is_some();
+    let acknowledged_set: HashSet<String> = ctx
+        .acknowledged_channels
+        .iter()
+        .map(|a| a.channel_point.clone())
+        .collect();
+    let acknowledged_dtos: Vec<AcknowledgedChannelDto> = ctx
+        .acknowledged_channels
+        .into_iter()
+        .map(AcknowledgedChannelDto::from)
+        .collect();
+
+    let (lnd_available, error, verdict, channels) = match tokio::time::timeout(
+        ADMIN_LND_CHECK_TIMEOUT,
+        state.lnd.peer_channels_snapshot(&ctx.attempt.pubkey),
+    )
+    .await
+    {
+        Ok(Ok(snapshot)) => {
+            let check = check_snapshot_against_attempt_baselines(
+                &snapshot,
+                &ctx.attempt.id,
+                &ctx.attempt.baseline_open_channel_points,
+                &ctx.attempt.baseline_closed_channel_points,
+                &acknowledged_set,
+            );
+            let verdict = ChannelListVerdictDto::from_check_result(check);
+            let deduped = deduplicate_snapshot_channels(&snapshot);
+            let points: Vec<String> = deduped
+                .iter()
+                .filter_map(|ch| ch.channel_point.clone())
+                .collect();
+            let recorded_elsewhere = match state
+                .db
+                .find_channel_points_recorded_elsewhere(
+                    ctx.attempt.id.clone(),
+                    ctx.attempt.request_id,
+                    points,
+                )
+                .await
+            {
+                Ok(map) => map,
+                Err(err) => {
+                    log::error!(
+                        "failed to look up recorded channel points for attempt_id={id_str}: {err}"
+                    );
+                    return internal_error_response();
+                }
+            };
+            let channel_dtos = deduped
+                .into_iter()
+                .map(|ch| {
+                    let judgement = judge_observed_channel(
+                        &ch,
+                        &ctx.attempt.id,
+                        parsed_baselines.as_ref(),
+                        &acknowledged_set,
+                        &recorded_elsewhere,
+                    );
+                    let judgement_str = judgement.as_str();
+                    let (other_attempt_id, recorded_request_id) = match judgement {
+                        ChannelJudgement::OtherAttemptMemo { attempt_id } => {
+                            (Some(attempt_id), None)
+                        }
+                        ChannelJudgement::RecordedElsewhere { request_id } => {
+                            (None, Some(request_id))
+                        }
+                        _ => (None, None),
+                    };
+                    ObservedChannelJudgementDto {
+                        channel_point: ch.channel_point,
+                        list: ch.list.as_str(),
+                        capacity_sat: ch.capacity_sat,
+                        initiator: ch.initiator.as_str(),
+                        judgement: judgement_str,
+                        other_attempt_id,
+                        recorded_request_id,
+                    }
+                })
+                .collect();
+            (true, None, Some(verdict), channel_dtos)
+        }
+        Ok(Err(err)) => {
+            log::warn!(
+                "GET /admin/api/open-attempts/{id_str} peer_channels_snapshot failed: {err}"
+            );
+            (
+                false,
+                Some("Unable to query wallet channels from lnd."),
+                None,
+                Vec::new(),
+            )
+        }
+        Err(_) => {
+            log::warn!("GET /admin/api/open-attempts/{id_str} peer_channels_snapshot timed out");
+            (
+                false,
+                Some("Unable to query wallet channels from lnd."),
+                None,
+                Vec::new(),
+            )
+        }
+    };
+
+    let request_id = ctx.attempt.request_id;
     json_response(
         StatusCode::OK,
         &OpenAttemptDetailResponse {
             status: "OK",
-            open_attempt: AdminOpenAttemptDto::from(attempt),
+            open_attempt: AdminOpenAttemptDto::from(ctx.attempt),
+            request_id,
+            request_state: ctx.request_state.as_str(),
+            baselines_parse,
+            acknowledged_channels: acknowledged_dtos,
+            lnd_available,
+            error,
+            verdict,
+            channels,
         },
     )
 }
@@ -2346,7 +2641,7 @@ async fn handle_refund_request(
         .any(|attempt| attempt.failure_kind.is_some());
     if has_sent_attempt {
         let snapshot = match tokio::time::timeout(
-            ADMIN_REFUND_LND_CHECK_TIMEOUT,
+            ADMIN_LND_CHECK_TIMEOUT,
             state.lnd.peer_channels_snapshot(&precheck.pubkey),
         )
         .await
@@ -2363,8 +2658,11 @@ async fn handle_refund_request(
                 return lnd_unavailable_for_refund_response();
             }
         };
-        if let Err(failure) = check_refund_attempts_against_channels(&snapshot, &precheck.attempts)
-        {
+        if let Err(failure) = check_refund_attempts_against_channels(
+            &snapshot,
+            &precheck.attempts,
+            &precheck.acknowledged_by_attempt,
+        ) {
             return match failure {
                 RefundChannelCheckFailure::MatchingMemo {
                     attempt_id,
@@ -2649,6 +2947,858 @@ async fn handle_return_to_settled(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChannelPointActionBody {
+    channel_point: String,
+    note: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AcknowledgeChannelResponse {
+    status: &'static str,
+    attempt_id: String,
+    channel_point: String,
+    changed: bool,
+    action: Option<AdminActionDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MarkAttemptOpenedResponse {
+    status: &'static str,
+    open_attempt: AdminOpenAttemptDto,
+    request: AdminRequestDto,
+    action: AdminActionDto,
+}
+
+fn parse_open_attempt_channel_inputs(
+    id_str: &str,
+    body: &[u8],
+) -> Result<(String, String, String), Response<Full<Bytes>>> {
+    if !hex::is_lower_hex(id_str, 32) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Open attempt id must be 32 lowercase hexadecimal characters.",
+            None,
+        ));
+    }
+    let parsed: ChannelPointActionBody = parse_json_object(body).map_err(|()| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Request body must be a JSON object with required channelPoint and note fields.",
+            None,
+        )
+    })?;
+    if !is_valid_channel_point(&parsed.channel_point) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "channelPoint must be 64 lowercase hexadecimal characters, a colon, and a u32 output index.",
+            None,
+        ));
+    }
+    let note = parse_validated_action_note(&parsed.note)?;
+    Ok((id_str.to_string(), parsed.channel_point, note))
+}
+
+fn attempt_state_not_allowed_response(
+    state: OpenAttemptState,
+    was_sent: bool,
+) -> Response<Full<Bytes>> {
+    let reason = if state == OpenAttemptState::Cancelled && !was_sent {
+        "Attempt was cancelled before being sent to lnd and cannot be resolved with this action."
+            .to_string()
+    } else {
+        format!(
+            "Open attempt is in state {state}; only unknown attempts or sent cancelled attempts can use this action."
+        )
+    };
+    error_response(
+        StatusCode::CONFLICT,
+        "ATTEMPT_STATE_NOT_ALLOWED",
+        &reason,
+        None,
+    )
+}
+
+fn request_already_final_response(request_id: i64, state: RequestState) -> Response<Full<Bytes>> {
+    let reason = format!(
+        "Request {request_id} is already in final state {state}; channels cannot be acknowledged for it."
+    );
+    error_response(StatusCode::CONFLICT, "REQUEST_ALREADY_FINAL", &reason, None)
+}
+
+fn request_not_settled_response(request_id: i64, state: RequestState) -> Response<Full<Bytes>> {
+    let reason = if state == RequestState::Review {
+        format!(
+            "Request {request_id} is in review; return it to settled before marking an attempt opened."
+        )
+    } else {
+        format!(
+            "Request {request_id} is in state {state}; only settled requests can be marked opened."
+        )
+    };
+    error_response(StatusCode::CONFLICT, "REQUEST_NOT_SETTLED", &reason, None)
+}
+
+fn corrupt_baseline_response() -> Response<Full<Bytes>> {
+    error_response(
+        StatusCode::CONFLICT,
+        "CORRUPT_BASELINE",
+        "Stored channel baselines for this attempt could not be parsed. Nothing was written.",
+        None,
+    )
+}
+
+fn channel_in_baseline_response(channel_point: &str) -> Response<Full<Bytes>> {
+    let reason = format!("Channel {channel_point} is already in this attempt's baseline.");
+    error_response(StatusCode::CONFLICT, "CHANNEL_IN_BASELINE", &reason, None)
+}
+
+fn channel_already_recorded_response(
+    channel_point: &str,
+    request_id: i64,
+) -> Response<Full<Bytes>> {
+    let reason = format!(
+        "Channel {channel_point} is already stored as the opened channel of request {request_id}."
+    );
+    error_response(
+        StatusCode::CONFLICT,
+        "CHANNEL_POINT_ALREADY_RECORDED",
+        &reason,
+        None,
+    )
+}
+
+fn channel_matches_attempt_response(
+    channel_point: &str,
+    initiator: Option<ChannelInitiator>,
+    capacity_sat: Option<i64>,
+) -> Response<Full<Bytes>> {
+    let reason = match (initiator, capacity_sat) {
+        (Some(ChannelInitiator::Local), Some(cap)) => format!(
+            "Channel {channel_point} looks like this attempt's own channel: lnd reports Dunder opened it, its capacity ({cap} sat) matches the attempt, and it is not recorded on another attempt."
+        ),
+        (Some(ChannelInitiator::Unknown), Some(cap)) => format!(
+            "Channel {channel_point} looks like this attempt's own channel: lnd cannot confirm who opened it, its capacity ({cap} sat) matches the attempt, and it is not recorded on another attempt."
+        ),
+        _ => format!(
+            "Channel {channel_point} looks like this attempt's own channel and is not recorded on another attempt."
+        ),
+    };
+    error_response(
+        StatusCode::CONFLICT,
+        "CHANNEL_MATCHES_ATTEMPT",
+        &reason,
+        None,
+    )
+}
+
+fn lnd_unavailable_response(detail: &'static str) -> Response<Full<Bytes>> {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "LND_UNAVAILABLE",
+        detail,
+        None,
+    )
+}
+
+async fn handle_acknowledge_channel(
+    state: &HttpState,
+    auth: &AuthenticatedAdmin,
+    id_str: &str,
+    body: &[u8],
+) -> Response<Full<Bytes>> {
+    let (attempt_id, channel_point, note) = match parse_open_attempt_channel_inputs(id_str, body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let ctx = match state.db.load_open_attempt_context(attempt_id.clone()).await {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "Open attempt not found.",
+                None,
+            );
+        }
+        Err(err) => {
+            log::error!("failed to load open attempt {attempt_id} before acknowledge: {err}");
+            return internal_error_response();
+        }
+    };
+
+    let attempt_allowed = ctx.attempt.state == OpenAttemptState::Unknown
+        || (ctx.attempt.state == OpenAttemptState::Cancelled && ctx.attempt.failure_kind.is_some());
+    if !attempt_allowed {
+        return attempt_state_not_allowed_response(
+            ctx.attempt.state,
+            ctx.attempt.failure_kind.is_some(),
+        );
+    }
+    if !matches!(
+        ctx.request_state,
+        RequestState::Settled | RequestState::Review
+    ) {
+        return request_already_final_response(ctx.attempt.request_id, ctx.request_state);
+    }
+
+    let already_ack = ctx
+        .acknowledged_channels
+        .iter()
+        .any(|a| a.channel_point == channel_point);
+
+    let (observed_list, matches_lnd_attrs) = if already_ack {
+        (None, false)
+    } else {
+        if parse_attempt_baselines(
+            &ctx.attempt.baseline_open_channel_points,
+            &ctx.attempt.baseline_closed_channel_points,
+        )
+        .is_none()
+        {
+            return corrupt_baseline_response();
+        }
+
+        let snapshot = match tokio::time::timeout(
+            ADMIN_LND_CHECK_TIMEOUT,
+            state.lnd.peer_channels_snapshot(&ctx.attempt.pubkey),
+        )
+        .await
+        {
+            Ok(Ok(snap)) => snap,
+            Ok(Err(err)) => {
+                log::warn!(
+                    "acknowledge-channel for attempt_id={attempt_id} refused: lnd channel read failed: {err}"
+                );
+                return lnd_unavailable_response(
+                    "lnd could not be asked about this wallet's channels. Nothing was recorded; try again.",
+                );
+            }
+            Err(_) => {
+                log::warn!(
+                    "acknowledge-channel for attempt_id={attempt_id} refused: lnd channel read timed out"
+                );
+                return lnd_unavailable_response(
+                    "lnd could not be asked about this wallet's channels. Nothing was recorded; try again.",
+                );
+            }
+        };
+
+        let is_stored_on_other_attempt = match state
+            .db
+            .is_channel_point_stored_on_other_attempt(attempt_id.clone(), channel_point.clone())
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                log::error!(
+                    "failed to check other attempts for channel_point={channel_point}: {err}"
+                );
+                return internal_error_response();
+            }
+        };
+
+        match validate_acknowledge_channel_on_snapshot(
+            &ctx.attempt,
+            &snapshot,
+            &channel_point,
+            is_stored_on_other_attempt,
+        ) {
+            Ok(validated) => (Some(validated.observed_list), validated.matches_lnd_attrs),
+            Err(AcknowledgeChannelCheckError::CorruptBaseline) => {
+                return corrupt_baseline_response();
+            }
+            Err(AcknowledgeChannelCheckError::ChannelNotFoundOnLnd) => {
+                let reason = format!(
+                    "Channel {channel_point} was not found in lnd's channel lists for this wallet."
+                );
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "CHANNEL_NOT_FOUND_ON_LND",
+                    &reason,
+                    None,
+                );
+            }
+            Err(AcknowledgeChannelCheckError::ChannelInBaseline) => {
+                return channel_in_baseline_response(&channel_point);
+            }
+            Err(AcknowledgeChannelCheckError::ChannelCarriesAttemptMemo) => {
+                let reason = format!(
+                    "Channel {channel_point} carries this attempt's memo. Use mark-opened instead of acknowledging it."
+                );
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "CHANNEL_CARRIES_ATTEMPT_MEMO",
+                    &reason,
+                    None,
+                );
+            }
+            Err(AcknowledgeChannelCheckError::LooksLikeAttemptChannel {
+                initiator,
+                capacity_sat,
+            }) => {
+                return channel_matches_attempt_response(
+                    &channel_point,
+                    Some(initiator),
+                    Some(capacity_sat),
+                );
+            }
+        }
+    };
+
+    let admin_pubkey = auth.session.pubkey.clone();
+    let cp_for_tx = channel_point.clone();
+    let id_for_tx = attempt_id.clone();
+
+    match run_admin_action(
+        state,
+        auth,
+        move |tx, session, now| {
+            acknowledge_channel_in_tx(
+                tx,
+                session,
+                &id_for_tx,
+                &cp_for_tx,
+                &note,
+                observed_list,
+                matches_lnd_attrs,
+                now,
+            )
+        },
+        move |outcome| {
+            let AcknowledgeChannelOutcome::Acknowledged {
+                attempt_id,
+                request_id,
+                channel_point,
+                ..
+            } = outcome
+            else {
+                return None;
+            };
+            log::info!(
+                "admin acknowledged channel attempt_id={} request_id={} channel_point={} by={}",
+                attempt_id,
+                request_id,
+                channel_point,
+                admin_pubkey,
+            );
+            Some(AdminActionEffects {
+                set_opening_paused: None,
+                invalidate_service_status: false,
+                invalidate_admin_overview: true,
+                wake_channel_worker: true,
+                wake_payment_worker: false,
+            })
+        },
+    )
+    .await
+    {
+        Ok(AdminWriteOutcome::Unauthorized) => unauthorized_response(),
+        Ok(AdminWriteOutcome::Done(AcknowledgeChannelOutcome::Acknowledged {
+            attempt_id,
+            channel_point,
+            action,
+            ..
+        })) => json_response(
+            StatusCode::OK,
+            &AcknowledgeChannelResponse {
+                status: "OK",
+                attempt_id,
+                channel_point,
+                changed: true,
+                action: Some(AdminActionDto::from(*action)),
+            },
+        ),
+        Ok(AdminWriteOutcome::Done(AcknowledgeChannelOutcome::AlreadyAcknowledged {
+            attempt_id,
+            channel_point,
+        })) => json_response(
+            StatusCode::OK,
+            &AcknowledgeChannelResponse {
+                status: "OK",
+                attempt_id,
+                channel_point,
+                changed: false,
+                action: None,
+            },
+        ),
+        Ok(AdminWriteOutcome::Done(AcknowledgeChannelOutcome::NotFound)) => error_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "Open attempt not found.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(AcknowledgeChannelOutcome::InvalidAttemptState {
+            state,
+            was_sent,
+        })) => attempt_state_not_allowed_response(state, was_sent),
+        Ok(AdminWriteOutcome::Done(AcknowledgeChannelOutcome::RequestAlreadyFinal {
+            request_id,
+            state,
+        })) => request_already_final_response(request_id, state),
+        Ok(AdminWriteOutcome::Done(AcknowledgeChannelOutcome::CorruptBaseline)) => {
+            corrupt_baseline_response()
+        }
+        Ok(AdminWriteOutcome::Done(AcknowledgeChannelOutcome::ChannelInBaseline)) => {
+            channel_in_baseline_response(&channel_point)
+        }
+        Ok(AdminWriteOutcome::Done(AcknowledgeChannelOutcome::MatchesAttempt)) => {
+            channel_matches_attempt_response(&channel_point, None, None)
+        }
+        Err(err) => {
+            log::error!(
+                "failed to acknowledge channel {channel_point} for attempt_id={attempt_id}: {err}"
+            );
+            internal_error_response()
+        }
+    }
+}
+
+async fn handle_mark_attempt_opened(
+    state: &HttpState,
+    auth: &AuthenticatedAdmin,
+    id_str: &str,
+    body: &[u8],
+) -> Response<Full<Bytes>> {
+    let (attempt_id, channel_point, note) = match parse_open_attempt_channel_inputs(id_str, body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let ctx = match state.db.load_open_attempt_context(attempt_id.clone()).await {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "Open attempt not found.",
+                None,
+            );
+        }
+        Err(err) => {
+            log::error!("failed to load open attempt {attempt_id} before mark-opened: {err}");
+            return internal_error_response();
+        }
+    };
+
+    let attempt_allowed = ctx.attempt.state == OpenAttemptState::Unknown
+        || (ctx.attempt.state == OpenAttemptState::Cancelled && ctx.attempt.failure_kind.is_some());
+    if !attempt_allowed {
+        return attempt_state_not_allowed_response(
+            ctx.attempt.state,
+            ctx.attempt.failure_kind.is_some(),
+        );
+    }
+    if ctx.request_state != RequestState::Settled {
+        return request_not_settled_response(ctx.attempt.request_id, ctx.request_state);
+    }
+    if ctx.has_other_active_or_opened_attempt {
+        return error_response(
+            StatusCode::CONFLICT,
+            "ACTIVE_OPEN_ATTEMPT",
+            "Request already has another active or opened channel open attempt.",
+            None,
+        );
+    }
+    let Some((open_baseline, closed_baseline)) = parse_attempt_baselines(
+        &ctx.attempt.baseline_open_channel_points,
+        &ctx.attempt.baseline_closed_channel_points,
+    ) else {
+        return corrupt_baseline_response();
+    };
+    if open_baseline.contains(&channel_point) || closed_baseline.contains(&channel_point) {
+        return channel_in_baseline_response(&channel_point);
+    }
+    if ctx
+        .acknowledged_channels
+        .iter()
+        .any(|a| a.channel_point == channel_point)
+    {
+        let reason = format!(
+            "Channel {channel_point} was already acknowledged as not belonging to this attempt."
+        );
+        return error_response(
+            StatusCode::CONFLICT,
+            "CHANNEL_ALREADY_ACKNOWLEDGED",
+            &reason,
+            None,
+        );
+    }
+    match state
+        .db
+        .find_channel_point_recorded_elsewhere(
+            ctx.attempt.id.clone(),
+            ctx.attempt.request_id,
+            channel_point.clone(),
+        )
+        .await
+    {
+        Ok(Some(other_req_id)) => {
+            return channel_already_recorded_response(&channel_point, other_req_id);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            log::error!(
+                "failed to check stored channel points for channel_point={channel_point}: {err}"
+            );
+            return internal_error_response();
+        }
+    }
+
+    let snapshot = match tokio::time::timeout(
+        ADMIN_LND_CHECK_TIMEOUT,
+        state.lnd.peer_channels_snapshot(&ctx.attempt.pubkey),
+    )
+    .await
+    {
+        Ok(Ok(snap)) => snap,
+        Ok(Err(err)) => {
+            log::warn!(
+                "mark-opened for attempt_id={attempt_id} refused: lnd channel read failed: {err}"
+            );
+            return lnd_unavailable_response(
+                "lnd could not be asked about this wallet's channels. Nothing was recorded; try again.",
+            );
+        }
+        Err(_) => {
+            log::warn!(
+                "mark-opened for attempt_id={attempt_id} refused: lnd channel read timed out"
+            );
+            return lnd_unavailable_response(
+                "lnd could not be asked about this wallet's channels. Nothing was recorded; try again.",
+            );
+        }
+    };
+
+    if let Err(err) = validate_mark_opened_on_snapshot(&ctx.attempt, &snapshot, &channel_point) {
+        return match err {
+            MarkOpenedCheckError::CorruptBaseline => corrupt_baseline_response(),
+            MarkOpenedCheckError::ChannelInBaseline => channel_in_baseline_response(&channel_point),
+            MarkOpenedCheckError::ChannelNotFoundOnLnd => {
+                let reason = format!(
+                    "Channel {channel_point} was not found in lnd's channel lists for this wallet."
+                );
+                error_response(
+                    StatusCode::CONFLICT,
+                    "CHANNEL_NOT_FOUND_ON_LND",
+                    &reason,
+                    None,
+                )
+            }
+            MarkOpenedCheckError::CapacityMismatch {
+                channel_capacity_sat,
+                attempt_capacity_sat,
+            } => {
+                let reason = format!(
+                    "Channel {channel_point} has capacity {channel_capacity_sat} sat, which does not equal this attempt's capacity ({attempt_capacity_sat} sat)."
+                );
+                error_response(
+                    StatusCode::CONFLICT,
+                    "CHANNEL_CAPACITY_MISMATCH",
+                    &reason,
+                    None,
+                )
+            }
+            MarkOpenedCheckError::OpenedByWallet => {
+                let reason = format!(
+                    "lnd reports that the wallet, not Dunder, opened channel {channel_point}."
+                );
+                error_response(
+                    StatusCode::CONFLICT,
+                    "CHANNEL_OPENED_BY_WALLET",
+                    &reason,
+                    None,
+                )
+            }
+            MarkOpenedCheckError::AttemptMemoOnDifferentChannel {
+                other_channel_point,
+            } => {
+                let reason = match other_channel_point {
+                    Some(cp) => format!(
+                        "Channel {cp} carries this attempt's memo; only that channel may be marked opened for this attempt."
+                    ),
+                    None => "Another channel with this wallet carries this attempt's memo; cannot mark a different channel opened.".to_string(),
+                };
+                error_response(
+                    StatusCode::CONFLICT,
+                    "ATTEMPT_MEMO_ON_DIFFERENT_CHANNEL",
+                    &reason,
+                    None,
+                )
+            }
+            MarkOpenedCheckError::ChannelCarriesOtherAttemptMemo { other_attempt_id } => {
+                let reason = format!(
+                    "Channel {channel_point} carries the memo of a different open attempt ({other_attempt_id})."
+                );
+                error_response(
+                    StatusCode::CONFLICT,
+                    "CHANNEL_CARRIES_OTHER_ATTEMPT_MEMO",
+                    &reason,
+                    None,
+                )
+            }
+        };
+    }
+
+    let admin_pubkey = auth.session.pubkey.clone();
+    let id_for_tx = attempt_id.clone();
+    let cp_for_tx = channel_point.clone();
+
+    match run_admin_action(
+        state,
+        auth,
+        move |tx, session, now| {
+            mark_attempt_opened_in_tx(tx, session, &id_for_tx, &cp_for_tx, &note, now)
+        },
+        move |outcome| {
+            let MarkAttemptOpenedOutcome::Opened {
+                attempt, request, ..
+            } = outcome
+            else {
+                return None;
+            };
+            log::info!(
+                "admin marked open attempt opened attempt_id={} request_id={} pubkey={} channel_point={:?} by={}",
+                attempt.id,
+                request.id,
+                request.pubkey,
+                attempt.channel_point,
+                admin_pubkey,
+            );
+            Some(AdminActionEffects {
+                set_opening_paused: None,
+                invalidate_service_status: false,
+                invalidate_admin_overview: true,
+                wake_channel_worker: false,
+                wake_payment_worker: false,
+            })
+        },
+    )
+    .await
+    {
+        Ok(AdminWriteOutcome::Unauthorized) => unauthorized_response(),
+        Ok(AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::Opened {
+            attempt,
+            request,
+            action,
+        })) => json_response(
+            StatusCode::OK,
+            &MarkAttemptOpenedResponse {
+                status: "OK",
+                open_attempt: AdminOpenAttemptDto::from(*attempt),
+                request: AdminRequestDto::from(*request),
+                action: AdminActionDto::from(*action),
+            },
+        ),
+        Ok(AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::NotFound)) => error_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "Open attempt not found.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::InvalidAttemptState {
+            state,
+            was_sent,
+        })) => attempt_state_not_allowed_response(state, was_sent),
+        Ok(AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::RequestNotSettled {
+            request_id,
+            state,
+        })) => request_not_settled_response(request_id, state),
+        Ok(AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::OtherActiveOrOpenedAttempt)) => {
+            error_response(
+                StatusCode::CONFLICT,
+                "ACTIVE_OPEN_ATTEMPT",
+                "Request already has another active or opened channel open attempt.",
+                None,
+            )
+        }
+        Ok(AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::CorruptBaseline)) => {
+            corrupt_baseline_response()
+        }
+        Ok(AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::ChannelInBaseline)) => {
+            channel_in_baseline_response(&channel_point)
+        }
+        Ok(AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::AlreadyAcknowledged)) => {
+            let reason = format!(
+                "Channel {channel_point} was already acknowledged as not belonging to this attempt."
+            );
+            error_response(
+                StatusCode::CONFLICT,
+                "CHANNEL_ALREADY_ACKNOWLEDGED",
+                &reason,
+                None,
+            )
+        }
+        Ok(AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::ChannelPointAlreadyRecorded {
+            request_id,
+        })) => channel_already_recorded_response(&channel_point, request_id),
+        Err(err) => {
+            log::error!(
+                "failed to mark attempt_id={attempt_id} opened with {channel_point}: {err}"
+            );
+            internal_error_response()
+        }
+    }
+}
+
+fn lnd_invoice_state_label(state: LndInvoiceState) -> &'static str {
+    match state {
+        LndInvoiceState::Open => "open",
+        LndInvoiceState::Accepted => "accepted",
+        LndInvoiceState::Settled => "settled",
+        LndInvoiceState::Cancelled => "cancelled",
+    }
+}
+
+async fn handle_cancel_settling_request(
+    state: &HttpState,
+    auth: &AuthenticatedAdmin,
+    id_str: &str,
+    body: &[u8],
+) -> Response<Full<Bytes>> {
+    let (request_id, note) = match parse_request_action_inputs(id_str, body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let req = match state.db.get_admin_request(request_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "Request not found.",
+                None,
+            );
+        }
+        Err(err) => {
+            log::error!("failed to load request_id={request_id} before cancel-settling: {err}");
+            return internal_error_response();
+        }
+    };
+
+    if req.state != RequestState::Settling {
+        let reason = format!(
+            "Request is in state {}; only requests in settling can be cancelled with this action.",
+            req.state
+        );
+        return error_response(StatusCode::CONFLICT, "REQUEST_NOT_SETTLING", &reason, None);
+    }
+
+    let payment_hash: [u8; 32] = match hex::decode(&req.payment_hash)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+    {
+        Some(hash) => hash,
+        None => {
+            log::error!("corrupt payment_hash on request_id={request_id}");
+            return internal_error_response();
+        }
+    };
+
+    match tokio::time::timeout(
+        ADMIN_LND_CHECK_TIMEOUT,
+        state.lnd.lookup_invoice(&payment_hash),
+    )
+    .await
+    {
+        Ok(Ok(InvoiceLookup::NotFound)) => {}
+        Ok(Ok(InvoiceLookup::Found(inv))) => {
+            let lnd_state = lnd_invoice_state_label(inv.state);
+            let reason = format!(
+                "lnd still has this request's invoice (state: {lnd_state}); the payment worker handles it. Nothing was written."
+            );
+            return error_response(StatusCode::CONFLICT, "INVOICE_EXISTS_ON_LND", &reason, None);
+        }
+        Ok(Ok(InvoiceLookup::TooLarge)) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "INVOICE_TOO_LARGE",
+                "lnd has this request's invoice, but it is too large for Dunder to read. Cancelling could discard a settled payment; nothing was written.",
+                None,
+            );
+        }
+        Ok(Err(err)) => {
+            log::warn!(
+                "cancel-settling for request_id={request_id} refused: lnd LookupInvoice failed: {err}"
+            );
+            return lnd_unavailable_response(
+                "lnd could not be asked about this request's invoice. Nothing was recorded; try again.",
+            );
+        }
+        Err(_) => {
+            log::warn!(
+                "cancel-settling for request_id={request_id} refused: lnd LookupInvoice timed out"
+            );
+            return lnd_unavailable_response(
+                "lnd could not be asked about this request's invoice. Nothing was recorded; try again.",
+            );
+        }
+    }
+
+    let admin_pubkey = auth.session.pubkey.clone();
+    match run_admin_action(
+        state,
+        auth,
+        move |tx, session, now| cancel_settling_request_in_tx(tx, session, request_id, &note, now),
+        move |outcome| {
+            let CancelSettlingOutcome::Cancelled { request, .. } = outcome else {
+                return None;
+            };
+            log::info!(
+                "admin cancelled settling request whose invoice lnd no longer has request_id={} pubkey={} by={}",
+                request.id,
+                request.pubkey,
+                admin_pubkey,
+            );
+            Some(AdminActionEffects {
+                set_opening_paused: None,
+                invalidate_service_status: false,
+                invalidate_admin_overview: true,
+                wake_channel_worker: false,
+                wake_payment_worker: true,
+            })
+        },
+    )
+    .await
+    {
+        Ok(AdminWriteOutcome::Unauthorized) => unauthorized_response(),
+        Ok(AdminWriteOutcome::Done(CancelSettlingOutcome::Cancelled { request, action })) => {
+            json_response(
+                StatusCode::OK,
+                &RequestActionResponse {
+                    status: "OK",
+                    request: AdminRequestDto::from(*request),
+                    action: AdminActionDto::from(*action),
+                },
+            )
+        }
+        Ok(AdminWriteOutcome::Done(CancelSettlingOutcome::NotFound)) => error_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "Request not found.",
+            None,
+        ),
+        Ok(AdminWriteOutcome::Done(CancelSettlingOutcome::NotSettling { state })) => {
+            let reason = format!(
+                "Request is in state {state}; only requests in settling can be cancelled with this action."
+            );
+            error_response(StatusCode::CONFLICT, "REQUEST_NOT_SETTLING", &reason, None)
+        }
+        Err(err) => {
+            log::error!("failed to cancel settling request_id={request_id}: {err}");
+            internal_error_response()
+        }
+    }
+}
+
 fn parse_positive_i64(raw: &str) -> Option<i64> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -2761,6 +3911,8 @@ mod tests {
                     admin_name: "Alice".to_string(),
                     action: crate::db::AdminActionKind::ReturnToSettled,
                     request_id: Some(7),
+                    attempt_id: None,
+                    channel_point: None,
                     amount_msat: None,
                     note: Some("verified on-chain claim".to_string()),
                     created_at: 1_731_628_950,
@@ -2776,6 +3928,8 @@ mod tests {
                     admin_name: "Alice".to_string(),
                     action: crate::db::AdminActionKind::PauseChannelOpening,
                     request_id: None,
+                    attempt_id: None,
+                    channel_point: None,
                     amount_msat: None,
                     note: Some("incident".to_string()),
                     created_at: 1_731_628_950,
@@ -2802,6 +3956,8 @@ mod tests {
                     admin_name: "Alice".to_string(),
                     action: crate::db::AdminActionKind::RefundRequest,
                     request_id: Some(7),
+                    attempt_id: None,
+                    channel_point: None,
                     amount_msat: Some(100_000_000),
                     note: Some("refunded by hand".to_string()),
                     created_at: 1_731_628_960,
@@ -2810,13 +3966,15 @@ mod tests {
             .unwrap(),
             serde_json::to_value(&RequestActionResponse {
                 status: "OK",
-                request: AdminRequestDto::from(req),
+                request: AdminRequestDto::from(req.clone()),
                 action: AdminActionDto::from(AdminAction {
                     id: 3,
                     admin_pubkey: format!("02{}", "b".repeat(64)),
                     admin_name: "Alice".to_string(),
                     action: crate::db::AdminActionKind::ReturnToSettled,
                     request_id: Some(7),
+                    attempt_id: None,
+                    channel_point: None,
                     amount_msat: None,
                     note: Some("returned to settled".to_string()),
                     created_at: 1_731_628_970,
@@ -2831,7 +3989,70 @@ mod tests {
             .unwrap(),
             serde_json::to_value(&OpenAttemptDetailResponse {
                 status: "OK",
-                open_attempt: AdminOpenAttemptDto::from(attempt),
+                open_attempt: AdminOpenAttemptDto::from(attempt.clone()),
+                request_id: 7,
+                request_state: "settled",
+                baselines_parse: true,
+                acknowledged_channels: vec![AcknowledgedChannelDto {
+                    channel_point: format!("{}:0", "c".repeat(64)),
+                    admin_pubkey: format!("02{}", "b".repeat(64)),
+                    admin_name: "Alice".to_string(),
+                    note: "wallet opened".to_string(),
+                    created_at: 1_731_628_975,
+                }],
+                lnd_available: true,
+                error: None,
+                verdict: Some(ChannelListVerdictDto {
+                    status: "clean",
+                    channel_point: None,
+                    reason: None,
+                }),
+                channels: vec![ObservedChannelJudgementDto {
+                    channel_point: Some(format!("{}:0", "c".repeat(64))),
+                    list: "open",
+                    capacity_sat: 50_000,
+                    initiator: "wallet",
+                    judgement: "acknowledged",
+                    other_attempt_id: None,
+                    recorded_request_id: None,
+                }],
+            })
+            .unwrap(),
+            serde_json::to_value(&AcknowledgeChannelResponse {
+                status: "OK",
+                attempt_id: attempt.id.clone(),
+                channel_point: format!("{}:0", "c".repeat(64)),
+                changed: true,
+                action: Some(AdminActionDto::from(AdminAction {
+                    id: 4,
+                    admin_pubkey: format!("02{}", "b".repeat(64)),
+                    admin_name: "Alice".to_string(),
+                    action: crate::db::AdminActionKind::AcknowledgeChannel,
+                    request_id: Some(7),
+                    attempt_id: Some(attempt.id.clone()),
+                    channel_point: Some(format!("{}:0", "c".repeat(64))),
+                    amount_msat: None,
+                    note: Some("wallet opened".to_string()),
+                    created_at: 1_731_628_980,
+                })),
+            })
+            .unwrap(),
+            serde_json::to_value(&MarkAttemptOpenedResponse {
+                status: "OK",
+                open_attempt: AdminOpenAttemptDto::from(attempt.clone()),
+                request: AdminRequestDto::from(req),
+                action: AdminActionDto::from(AdminAction {
+                    id: 5,
+                    admin_pubkey: format!("02{}", "b".repeat(64)),
+                    admin_name: "Alice".to_string(),
+                    action: crate::db::AdminActionKind::MarkAttemptOpened,
+                    request_id: Some(7),
+                    attempt_id: Some(attempt.id),
+                    channel_point: Some(format!("{}:0", "d".repeat(64))),
+                    amount_msat: None,
+                    note: Some("marked opened".to_string()),
+                    created_at: 1_731_628_990,
+                }),
             })
             .unwrap(),
             serde_json::to_value(&OverviewResponse {
@@ -2923,9 +4144,35 @@ mod tests {
                 "42"
             )))
         );
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/requests/42/cancel-settling"),
+            Some(AdminRoute::Session(SessionRoute::RequestCancelSettling(
+                "42"
+            )))
+        );
+        assert_eq!(
+            AdminRoute::match_exact(
+                "/admin/api/open-attempts/00000000000000000000000000000000/acknowledge-channel"
+            ),
+            Some(AdminRoute::Session(
+                SessionRoute::OpenAttemptAcknowledgeChannel("00000000000000000000000000000000")
+            ))
+        );
+        assert_eq!(
+            AdminRoute::match_exact(
+                "/admin/api/open-attempts/00000000000000000000000000000000/mark-opened"
+            ),
+            Some(AdminRoute::Session(SessionRoute::OpenAttemptMarkOpened(
+                "00000000000000000000000000000000"
+            )))
+        );
         assert_eq!(AdminRoute::match_exact("/admin/api/requests/"), None);
         assert_eq!(
             AdminRoute::match_exact("/admin/api/requests/42/refund/"),
+            None
+        );
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/requests/42/cancel-settling/"),
             None
         );
         assert_eq!(
@@ -2942,6 +4189,18 @@ mod tests {
             AdminRoute::match_exact("/admin/api/open-attempts/00%30"),
             None
         );
+        assert_eq!(
+            AdminRoute::match_exact(
+                "/admin/api/open-attempts/00000000000000000000000000000000/acknowledge-channel/"
+            ),
+            None
+        );
+        assert_eq!(
+            AdminRoute::match_exact(
+                "/admin/api/open-attempts/00000000000000000000000000000000/cancel"
+            ),
+            None
+        );
         assert_eq!(AdminRoute::match_exact("/admin/api/admins/"), None);
         assert_eq!(AdminRoute::match_exact("/admin/api/admins/a/b"), None);
         assert_eq!(AdminRoute::match_exact("/admin/api/admins/02%61a"), None);
@@ -2954,8 +4213,11 @@ mod tests {
             "/admin/api/requests/42",
             "/admin/api/requests/42/refund",
             "/admin/api/requests/42/return-to-settled",
+            "/admin/api/requests/42/cancel-settling",
             "/admin/api/open-attempts",
             "/admin/api/open-attempts/00000000000000000000000000000000",
+            "/admin/api/open-attempts/00000000000000000000000000000000/acknowledge-channel",
+            "/admin/api/open-attempts/00000000000000000000000000000000/mark-opened",
             "/admin/api/pending-channels",
             "/admin/api/actions",
             "/admin/api/channel-opening",

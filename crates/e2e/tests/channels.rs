@@ -1,10 +1,16 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use dunder::admin::auth::hash_session_token;
 use dunder::channels::{ChannelTimings, attempt_memo};
 use dunder::config::Config;
-use dunder::db::{Db, FailureKind, HtlcResolution, OpenAttemptState};
+use dunder::db::{
+    Db, FailureKind, HtlcResolution, HtlcResolutionUpdate, InsertRequestOutcome,
+    NewChannelOpenAttempt, NewChannelRequest, NewRequestHtlc, OpenAttemptState, RequestKind,
+    RequestState, TransitionDetails,
+};
 use dunder::payments::PaymentWorkerTimings;
+use dunder::preimage::Preimage;
 use dunder::{App, AppHandle};
 use dunder_e2e::{
     AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, dunder_lnd_node,
@@ -1360,12 +1366,698 @@ async fn scenario_5_node_policy_forwards(
     Ok(app_off)
 }
 
+async fn count_admin_actions(app: &AppHandle) -> DynResult<i64> {
+    let count = app
+        .db()
+        .call(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM admin_action", [], |r| r.get(0))?))
+        .await?;
+    Ok(count)
+}
+
+/// Scenario 6 (M6c admin resolution):
+/// - Good case (acknowledge channel): wallet4's acceptor rejects Dunder's open so the
+///   attempt enters `unknown`, and wallet4 opens an unrelated channel to Dunder. The worker
+///   does not release the attempt; `GET /admin/api/open-attempts/<id>` shows the channel as
+///   `unexplained`; after the admin acknowledges it, the worker releases the attempt by its
+///   own rules and opens exactly one channel for the request on a new attempt.
+/// - Bad cases (each writes nothing): acknowledging without a session (401), marking opened
+///   with a baseline channel (409), acknowledging a Dunder-opened channel matching the
+///   attempt's capacity (409), and `cancel-settling` when lnd still has the invoice (409).
+/// - Good cases (mark opened & cancel-settling): marking a sent-then-cancelled attempt
+///   opened with a Dunder-opened channel of matching capacity and no memo moves attempt and
+///   request to `opened` and the worker opens nothing more; `cancel-settling` cancels a
+///   `settling` request whose payment hash lnd does not have.
+async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynResult<()> {
+    let started = Instant::now();
+    let base_url = format!("http://{}", app.listen_addr());
+    let origin = "https://dunder.test";
+
+    // Seed an admin and active session directly so we exercise the HTTP admin API cleanly.
+    let admin_pk = format!("02{}", "e".repeat(64));
+    let session_token = dunder::random::random_hex::<32>()?;
+    let token_hash = hash_session_token(&session_token);
+    let cookie = format!("__Host-dunder_session={session_token}");
+    {
+        let pk = admin_pk.clone();
+        let th = token_hash.clone();
+        let now = dunder::time::unix_now_secs();
+        app.db()
+            .call(move |conn| {
+                dunder::db::insert_admin(conn, &pk, "M6c Admin", now)?;
+                let sess = dunder::db::create_admin_session(conn, &th, &pk, &|| now)?;
+                assert!(sess.is_some());
+                Ok(())
+            })
+            .await?;
+    }
+
+    // --- Part A: unexplained wallet channel -> stuck unknown -> acknowledge -> worker releases ---
+    let w4_before = list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet4_pub).await?;
+    assert_eq!(w4_before.len(), 1);
+    let w4_baseline_cp = w4_before[0].channel_point.clone();
+
+    let w4_acceptor = AutoChannelAcceptor::start(
+        ctx.wallet4_lnd.clone(),
+        AcceptAction::Reject("wallet4 rejects first open for m6c".to_string()),
+    )
+    .await?;
+
+    let reg6 = register_receive(
+        &ctx.http,
+        &base_url,
+        &mut ctx.wallet4_lnd,
+        &ctx.wallet4_pub,
+        30_000,
+        "scenario 6 m6c ack",
+    )
+    .await?;
+    let reg6_payreq = json_str(&reg6, "paymentRequest")?;
+    let reg6_hash = json_str(&reg6, "paymentHash")?;
+
+    let pay6 = send_payment(ctx.payer_lnd.clone(), reg6_payreq, 1, 0).await?;
+    assert_eq!(pay6, Some(PaymentStatus::Succeeded as i32));
+
+    let req6_id: i64 = app
+        .db()
+        .call({
+            let h = reg6_hash.clone();
+            move |conn| {
+                Ok(conn.query_row(
+                    "SELECT id FROM channel_request WHERE payment_hash = ?1",
+                    [h],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .await?;
+
+    let stuck_attempt_id = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let found: Option<(String, String, Option<String>)> = app
+                .db()
+                .call(move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT id, state, failure_kind FROM channel_open_attempt WHERE request_id = ?1 LIMIT 1",
+                            [req6_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .ok())
+                })
+                .await?;
+            if let Some((id, state, fk)) = found
+                && state == "unknown"
+            {
+                assert_eq!(fk.as_deref(), Some("rejected"));
+                return Ok::<_, dunder::db::DbError>(id);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+
+    // Wallet4 opens a 50k sat channel to Dunder while the attempt is unresolved.
+    ctx.cluster
+        .open_channel_with_amount("wallet4", "dunder", 50_000)
+        .await?;
+    let w4_chans_after_self_open =
+        wait_for_channel_count(&mut ctx.dunder_lnd, &ctx.wallet4_pub, 2).await?;
+    let wallet4_opened_cp = w4_chans_after_self_open
+        .iter()
+        .find(|c| c.channel_point != w4_baseline_cp)
+        .ok_or("missing wallet4-opened channel")?
+        .channel_point
+        .clone();
+
+    // Wait past the 2s rejected release delay + 0.3s offline settle: worker MUST NOT release it.
+    tokio::time::sleep(Duration::from_millis(2_600)).await;
+    let stuck_state: String = app
+        .db()
+        .call({
+            let aid = stuck_attempt_id.clone();
+            move |conn| {
+                Ok(conn.query_row(
+                    "SELECT state FROM channel_open_attempt WHERE id = ?1",
+                    [aid],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .await?;
+    assert_eq!(
+        stuck_state, "unknown",
+        "worker must not release an attempt while an unexplained wallet channel exists"
+    );
+
+    // Inspect via GET /admin/api/open-attempts/<id>.
+    let detail_resp = ctx
+        .http
+        .get(format!(
+            "{base_url}/admin/api/open-attempts/{stuck_attempt_id}"
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie)
+        .send()
+        .await?;
+    assert_eq!(detail_resp.status(), 200);
+    let detail: Value = detail_resp.json().await?;
+    assert_eq!(detail["status"], "OK");
+    assert_eq!(detail["requestId"], req6_id);
+    assert_eq!(detail["requestState"], "settled");
+    assert_eq!(detail["baselinesParse"], true);
+    assert_eq!(detail["lndAvailable"], true);
+    assert_eq!(detail["verdict"]["status"], "unexpectedOpenChannel");
+    assert_eq!(detail["verdict"]["channelPoint"], wallet4_opened_cp);
+    let channels = detail["channels"]
+        .as_array()
+        .ok_or("missing channels array")?;
+    let unexplained_entry = channels
+        .iter()
+        .find(|c| c["channelPoint"].as_str() == Some(wallet4_opened_cp.as_str()))
+        .ok_or("missing unexplained channel in read endpoint")?;
+    assert_eq!(unexplained_entry["list"], "open");
+    assert_eq!(unexplained_entry["capacitySat"], 50_000);
+    assert_eq!(unexplained_entry["initiator"], "wallet");
+    assert_eq!(unexplained_entry["judgement"], "unexplained");
+
+    // Bad case 1: acknowledging without a session is refused (401) and writes nothing.
+    let actions_before = count_admin_actions(app).await?;
+    let unauth_ack = ctx
+        .http
+        .post(format!(
+            "{base_url}/admin/api/open-attempts/{stuck_attempt_id}/acknowledge-channel"
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .json(&json!({
+            "channelPoint": wallet4_opened_cp,
+            "note": "no session"
+        }))
+        .send()
+        .await?;
+    assert_eq!(unauth_ack.status(), 401);
+    assert_eq!(count_admin_actions(app).await?, actions_before);
+
+    // Bad case 2: marking an attempt opened with a baseline channel is refused (409) and writes nothing.
+    let bad_mark_base = ctx
+        .http
+        .post(format!(
+            "{base_url}/admin/api/open-attempts/{stuck_attempt_id}/mark-opened"
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({
+            "channelPoint": w4_baseline_cp,
+            "note": "baseline channel"
+        }))
+        .send()
+        .await?;
+    assert_eq!(bad_mark_base.status(), 409);
+    let bad_mark_base_json: Value = bad_mark_base.json().await?;
+    assert_eq!(bad_mark_base_json["code"], "CHANNEL_IN_BASELINE");
+    assert_eq!(count_admin_actions(app).await?, actions_before);
+
+    // Good case: admin acknowledges the wallet-opened channel.
+    let ack_resp = ctx
+        .http
+        .post(format!(
+            "{base_url}/admin/api/open-attempts/{stuck_attempt_id}/acknowledge-channel"
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({
+            "channelPoint": wallet4_opened_cp,
+            "note": "wallet4 opened this 50k channel itself"
+        }))
+        .send()
+        .await?;
+    assert_eq!(ack_resp.status(), 200);
+    let ack_json: Value = ack_resp.json().await?;
+    assert_eq!(ack_json["status"], "OK");
+    assert_eq!(ack_json["changed"], true);
+    assert_eq!(ack_json["action"]["action"], "acknowledge_channel");
+    assert_eq!(ack_json["action"]["attemptId"], stuck_attempt_id);
+    assert_eq!(ack_json["action"]["channelPoint"], wallet4_opened_cp);
+    assert_eq!(count_admin_actions(app).await?, actions_before + 1);
+
+    // Acknowledging the same channel a second time is 200 and writes nothing.
+    let ack_again = ctx
+        .http
+        .post(format!(
+            "{base_url}/admin/api/open-attempts/{stuck_attempt_id}/acknowledge-channel"
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({
+            "channelPoint": wallet4_opened_cp,
+            "note": "duplicate ack"
+        }))
+        .send()
+        .await?;
+    assert_eq!(ack_again.status(), 200);
+    let ack_again_json: Value = ack_again.json().await?;
+    assert_eq!(ack_again_json["changed"], false);
+    assert!(ack_again_json["action"].is_null());
+    assert_eq!(count_admin_actions(app).await?, actions_before + 1);
+
+    // Switch wallet4 acceptor to Accept; the worker now releases the stuck attempt by its
+    // own rules (disconnecting wallet4 first), then opens a new channel on a new attempt.
+    w4_acceptor.set_action(AcceptAction::Accept);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let aid = stuck_attempt_id.clone();
+            let st: String = app
+                .db()
+                .call(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT state FROM channel_open_attempt WHERE id = ?1",
+                        [aid],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await?;
+            if st == "cancelled" {
+                return Ok::<_, dunder::db::DbError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+
+    // Reconnect wallet4 (the worker disconnected it to confirm offline before releasing).
+    ctx.cluster.connect_peer("wallet4", "dunder").await?;
+    let (_, req6_cp, opened_attempt_id) =
+        wait_for_request_opened(app, &reg6_hash, Duration::from_secs(20)).await?;
+    assert_ne!(opened_attempt_id, stuck_attempt_id);
+
+    let w4_chans_final = wait_for_channel_count(&mut ctx.dunder_lnd, &ctx.wallet4_pub, 3).await?;
+    let opened_for_req6: Vec<&Channel> = w4_chans_final
+        .iter()
+        .filter(|c| c.channel_point != w4_baseline_cp && c.channel_point != wallet4_opened_cp)
+        .collect();
+    assert_eq!(opened_for_req6.len(), 1);
+    assert_eq!(opened_for_req6[0].channel_point, req6_cp);
+    assert_eq!(opened_for_req6[0].memo, attempt_memo(&opened_attempt_id));
+    w4_acceptor.stop().await;
+
+    // --- Part B: bad case (acknowledge Dunder-opened channel matching attempt capacity)
+    //             + good case (mark sent-then-cancelled attempt opened) ---
+    // Pause channel opening briefly so the worker does not start a new attempt for our
+    // synthetic settled request before we test mark-opened.
+    let pause_resp = ctx
+        .http
+        .post(format!("{base_url}/admin/api/channel-opening"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({ "paused": true, "note": "m6c mark-opened setup" }))
+        .send()
+        .await?;
+    assert_eq!(pause_resp.status(), 200);
+
+    let w1_before = list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet1_pub).await?;
+    let w1_baseline_cps: Vec<String> = w1_before.iter().map(|c| c.channel_point.clone()).collect();
+    let w1_baseline_json = serde_json::to_string(&w1_baseline_cps)?;
+
+    // Dunder opens a 100k sat channel directly to wallet1 with NO memo (not recorded on any attempt).
+    ctx.cluster
+        .open_channel_with_amount("dunder", "wallet1", 100_000)
+        .await?;
+    let w1_after =
+        wait_for_channel_count(&mut ctx.dunder_lnd, &ctx.wallet1_pub, w1_before.len() + 1).await?;
+    let dunder_nomemo_cp = w1_after
+        .iter()
+        .find(|c| !w1_baseline_cps.contains(&c.channel_point))
+        .ok_or("missing dunder-opened no-memo channel to wallet1")?;
+    assert!(dunder_nomemo_cp.initiator);
+    assert_eq!(dunder_nomemo_cp.capacity, 100_000);
+    assert!(dunder_nomemo_cp.memo.is_empty());
+    let dunder_nomemo_cp = dunder_nomemo_cp.channel_point.clone();
+
+    // Create a settled purchase request (capacity 100k) and a sent-then-cancelled attempt
+    // through the states the triggers allow (temporarily unpaused inside one blocking call
+    // only while inserting the attempt, or wait: reserve trigger checks paused=0, so create
+    // while unpaused? Even cleaner: resume, insert+cancel with updated_at=now so backoff
+    // holds off worker for 4s, or pause right after!).
+    let resume_for_seed = ctx
+        .http
+        .post(format!("{base_url}/admin/api/channel-opening"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({ "paused": false, "note": "seed synthetic attempt" }))
+        .send()
+        .await?;
+    assert_eq!(resume_for_seed.status(), 200);
+
+    let synth_attempt_id = "c0ffeec0ffeec0ffeec0ffeec0ffee01".to_string();
+    let synth_req_id: i64 = {
+        let pk = ctx.wallet1_pub.clone();
+        let baseline_open = w1_baseline_json.clone();
+        let aid = synth_attempt_id.clone();
+        let now = dunder::time::unix_now_secs();
+        app.db()
+            .call(move |conn| {
+                let preimage = Preimage::from_bytes([0x61u8; 32]);
+                let fee_msat: i64 = 5_000_000;
+                let inserted = dunder::db::insert_channel_request_with_cap(
+                    conn,
+                    &NewChannelRequest {
+                        kind: RequestKind::Purchase,
+                        pubkey: pk.clone(),
+                        payment_hash: preimage.payment_hash_hex(),
+                        preimage,
+                        invoice: Some("lnbc1m6cmark".to_string()),
+                        lnd_add_index: Some(888_881),
+                        invoice_amount_msat: fee_msat,
+                        fee_msat,
+                        capacity_sat: 100_000,
+                        push_sat: 0,
+                        created_at: now,
+                        expires_at: now + 600,
+                    },
+                    &|| now,
+                    600,
+                    100,
+                    0,
+                )?;
+                let req_id = match inserted {
+                    InsertRequestOutcome::Inserted { id, .. } => id,
+                    other => {
+                        return Err(dunder::db::DbError::CorruptData(format!(
+                            "unexpected synth insert: {other:?}"
+                        )));
+                    }
+                };
+                assert!(dunder::db::transition_request_state(
+                    conn,
+                    req_id,
+                    RequestState::Registered,
+                    RequestState::Settling,
+                    &TransitionDetails {
+                        now,
+                        ..Default::default()
+                    },
+                )?);
+                assert!(dunder::db::settle_request_with_htlcs(
+                    conn,
+                    req_id,
+                    &[NewRequestHtlc {
+                        chan_id: 8_888_881,
+                        htlc_index: 1,
+                        amount_msat: fee_msat,
+                        expiry_height: 850_000,
+                    }],
+                    now,
+                )?);
+                dunder::db::apply_htlc_resolutions(
+                    conn,
+                    req_id,
+                    &[HtlcResolutionUpdate {
+                        chan_id: 8_888_881,
+                        htlc_index: 1,
+                        resolution: HtlcResolution::Settled,
+                        offchain: true,
+                    }],
+                    now,
+                )?;
+                dunder::db::reserve_channel_open_attempt(
+                    conn,
+                    &NewChannelOpenAttempt {
+                        id: aid.clone(),
+                        request_id: req_id,
+                        pubkey: pk,
+                        capacity_sat: 100_000,
+                        push_sat: 0,
+                        zero_conf: true,
+                        taproot: true,
+                        baseline_open_channel_points: baseline_open,
+                        baseline_closed_channel_points: "[]".to_string(),
+                        created_at: now,
+                    },
+                )?;
+                assert!(dunder::db::mark_open_attempt_sent(conn, &aid, now)?);
+                assert!(dunder::db::mark_open_attempt_unknown(
+                    conn,
+                    &aid,
+                    FailureKind::Rejected,
+                    Some("synthetic rejected"),
+                    now,
+                )?);
+                // Cancelling with `updated_at = now` triggers 4s backoff on wallet1.
+                assert!(dunder::db::cancel_open_attempt(
+                    conn,
+                    &aid,
+                    OpenAttemptState::Unknown,
+                    None,
+                    now,
+                )?);
+                Ok(req_id)
+            })
+            .await?
+    };
+
+    // Bad case 3: acknowledging a channel Dunder opened with the attempt's capacity is refused (409)
+    // and writes nothing.
+    let actions_before_bad_ack = count_admin_actions(app).await?;
+    let bad_ack_dunder = ctx
+        .http
+        .post(format!(
+            "{base_url}/admin/api/open-attempts/{synth_attempt_id}/acknowledge-channel"
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({
+            "channelPoint": dunder_nomemo_cp,
+            "note": "trying to ack dunder's own matching channel"
+        }))
+        .send()
+        .await?;
+    assert_eq!(bad_ack_dunder.status(), 409);
+    let bad_ack_dunder_json: Value = bad_ack_dunder.json().await?;
+    assert_eq!(bad_ack_dunder_json["code"], "CHANNEL_MATCHES_ATTEMPT");
+    assert_eq!(count_admin_actions(app).await?, actions_before_bad_ack);
+
+    // Good case (mark opened): admin marks the sent-then-cancelled attempt opened with the
+    // Dunder-opened 100k no-memo channel; request moves to `opened` and worker opens nothing more.
+    let mark_resp = ctx
+        .http
+        .post(format!(
+            "{base_url}/admin/api/open-attempts/{synth_attempt_id}/mark-opened"
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({
+            "channelPoint": dunder_nomemo_cp,
+            "note": "matched dunder-opened 100k channel with no memo"
+        }))
+        .send()
+        .await?;
+    assert_eq!(mark_resp.status(), 200);
+    let mark_json: Value = mark_resp.json().await?;
+    assert_eq!(mark_json["status"], "OK");
+    assert_eq!(mark_json["openAttempt"]["state"], "opened");
+    assert_eq!(mark_json["openAttempt"]["channelPoint"], dunder_nomemo_cp);
+    assert_eq!(mark_json["request"]["id"], synth_req_id);
+    assert_eq!(mark_json["request"]["state"], "opened");
+    assert_eq!(mark_json["request"]["channelPoint"], dunder_nomemo_cp);
+    assert_eq!(mark_json["action"]["action"], "mark_attempt_opened");
+    assert_eq!(mark_json["action"]["attemptId"], synth_attempt_id);
+    assert_eq!(mark_json["action"]["channelPoint"], dunder_nomemo_cp);
+
+    // Wait several worker poll intervals to confirm the worker opens nothing more for it.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        app.db()
+            .list_request_open_attempt_ids(synth_req_id)
+            .await?
+            .len(),
+        1
+    );
+    assert_eq!(
+        list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet1_pub)
+            .await?
+            .len(),
+        w1_after.len()
+    );
+
+    // --- Part C: cancel-settling bad case (lnd still has invoice) and good case (not found) ---
+    // Create and pay a small regular invoice on dunder_lnd (1,000 sat) while storing a
+    // `settling` request with invoice_amount_msat = 5,000,000 so the payment worker can
+    // never advance it (settled HTLCs < invoice_amount_msat) and lnd permanently has it.
+    let live_inv = ctx
+        .dunder_lnd
+        .lightning()
+        .add_invoice(Invoice {
+            value: 1_000,
+            memo: "m6c live settling invoice".to_string(),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let live_pay = send_payment(ctx.payer_lnd.clone(), live_inv.payment_request, 1, 0).await?;
+    assert_eq!(live_pay, Some(PaymentStatus::Succeeded as i32));
+    let live_hash_hex = dunder::hex::encode(&live_inv.r_hash);
+
+    let (settling_live_id, settling_missing_id): (i64, i64) = {
+        let now = dunder::time::unix_now_secs();
+        let live_hash = live_hash_hex.clone();
+        app.db()
+            .call(move |conn| {
+                // Note: channel_request.preimage does not need to hash to payment_hash in SQLite
+                // (it's only a 64-hex UNIQUE column), and the worker never reads preimage for a
+                // SETTLED invoice.
+                let live_req_id = match dunder::db::insert_channel_request_with_cap(
+                    conn,
+                    &NewChannelRequest {
+                        kind: RequestKind::Purchase,
+                        pubkey: format!("02{}", "d".repeat(64)),
+                        payment_hash: live_hash,
+                        preimage: Preimage::from_bytes([0x62u8; 32]),
+                        invoice: Some("lnbc1m6clive".to_string()),
+                        lnd_add_index: Some(live_inv.add_index.max(1)),
+                        invoice_amount_msat: 5_000_000,
+                        fee_msat: 5_000_000,
+                        capacity_sat: 100_000,
+                        push_sat: 0,
+                        created_at: now,
+                        expires_at: now + 600,
+                    },
+                    &|| now,
+                    600,
+                    100,
+                    0,
+                )? {
+                    InsertRequestOutcome::Inserted { id, .. } => id,
+                    other => {
+                        return Err(dunder::db::DbError::CorruptData(format!(
+                            "unexpected live settling insert: {other:?}"
+                        )));
+                    }
+                };
+                assert!(dunder::db::transition_request_state(
+                    conn,
+                    live_req_id,
+                    RequestState::Registered,
+                    RequestState::Settling,
+                    &TransitionDetails {
+                        now,
+                        ..Default::default()
+                    },
+                )?);
+
+                let missing_preimage = Preimage::from_bytes([0x63u8; 32]);
+                let missing_req_id = match dunder::db::insert_channel_request_with_cap(
+                    conn,
+                    &NewChannelRequest {
+                        kind: RequestKind::Purchase,
+                        pubkey: format!("02{}", "f".repeat(64)),
+                        payment_hash: missing_preimage.payment_hash_hex(),
+                        preimage: missing_preimage,
+                        invoice: Some("lnbc1m6cmissing".to_string()),
+                        lnd_add_index: Some(999_888),
+                        invoice_amount_msat: 5_000_000,
+                        fee_msat: 5_000_000,
+                        capacity_sat: 100_000,
+                        push_sat: 0,
+                        created_at: now,
+                        expires_at: now + 600,
+                    },
+                    &|| now,
+                    600,
+                    100,
+                    0,
+                )? {
+                    InsertRequestOutcome::Inserted { id, .. } => id,
+                    other => {
+                        return Err(dunder::db::DbError::CorruptData(format!(
+                            "unexpected missing settling insert: {other:?}"
+                        )));
+                    }
+                };
+                assert!(dunder::db::transition_request_state(
+                    conn,
+                    missing_req_id,
+                    RequestState::Registered,
+                    RequestState::Settling,
+                    &TransitionDetails {
+                        now,
+                        ..Default::default()
+                    },
+                )?);
+                Ok((live_req_id, missing_req_id))
+            })
+            .await?
+    };
+
+    // Bad case 4: cancel-settling for a request whose invoice lnd still has is refused (409)
+    // and writes nothing.
+    let actions_before_cancel = count_admin_actions(app).await?;
+    let bad_cancel = ctx
+        .http
+        .post(format!(
+            "{base_url}/admin/api/requests/{settling_live_id}/cancel-settling"
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({ "note": "should be refused because lnd has invoice" }))
+        .send()
+        .await?;
+    assert_eq!(bad_cancel.status(), 409);
+    let bad_cancel_json: Value = bad_cancel.json().await?;
+    assert_eq!(bad_cancel_json["code"], "INVOICE_EXISTS_ON_LND");
+    assert_eq!(count_admin_actions(app).await?, actions_before_cancel);
+    assert_eq!(
+        app.db()
+            .get_channel_request(settling_live_id)
+            .await?
+            .ok_or("live settling request missing")?
+            .state,
+        RequestState::Settling
+    );
+
+    // Good case: cancel-settling for a request whose invoice lnd does not have succeeds (200).
+    let good_cancel = ctx
+        .http
+        .post(format!(
+            "{base_url}/admin/api/requests/{settling_missing_id}/cancel-settling"
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({ "note": "invoice absent from lnd" }))
+        .send()
+        .await?;
+    assert_eq!(good_cancel.status(), 200);
+    let good_cancel_json: Value = good_cancel.json().await?;
+    assert_eq!(good_cancel_json["status"], "OK");
+    assert_eq!(good_cancel_json["request"]["state"], "cancelled");
+    assert_eq!(
+        good_cancel_json["action"]["action"],
+        "cancel_settling_request"
+    );
+    assert_eq!(count_admin_actions(app).await?, actions_before_cancel + 1);
+
+    eprintln!(
+        "scenario 6 (M6c admin resolution) done in {:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
 async fn setup_test_ctx(cluster: SpawnedCluster, temp_dir: &TempDir) -> DynResult<(TestCtx, i64)> {
     cluster
         .fund_nodes_with_amount(
             [
                 "dunder", "dunder", "dunder", "dunder", "dunder", "dunder", "dunder", "dunder",
-                "payer", "payer",
+                "payer", "payer", "wallet4",
             ],
             0.05,
         )
@@ -1407,6 +2099,7 @@ async fn setup_test_ctx(cluster: SpawnedCluster, temp_dir: &TempDir) -> DynResul
     config.channel.opening_enabled = true;
     config.channel.zero_conf = true;
     config.channel.taproot = true;
+    config.limits.trusted_proxies = vec!["127.0.0.1".to_string()];
 
     let clients = cluster.connect_nodes().await?;
     let mut dunder_lnd = clients.get_cloned("dunder").ok_or("dunder client")?;
@@ -1504,10 +2197,13 @@ async fn channel_opening_lifecycle_reconciliation_and_safety_invariants() {
         let app = Box::pin(scenario_5_node_policy_forwards(&mut ctx, app))
             .await
             .expect("scenario 5 (node policy)");
+        Box::pin(scenario_6_admin_resolution(&mut ctx, &app))
+            .await
+            .expect("scenario 6 (M6c admin resolution)");
 
         app.shutdown().await.expect("final shutdown");
         eprintln!(
-            "all M4/M5 channel and node-policy e2e scenarios passed in {:?}",
+            "all M4/M5/M6c channel, node-policy, and admin-resolution e2e scenarios passed in {:?}",
             started.elapsed()
         );
         ctx.cluster
