@@ -987,9 +987,12 @@ impl Lnd {
                     let Some(resp) = handler.handle(req).await else {
                         continue;
                     };
-                    // If lnd stops taking answers, give up the stream: lnd releases every
-                    // forward it holds for an interceptor whose stream has ended, which is
-                    // better than holding them behind a queue that does not move.
+                    // If lnd stops taking answers, stop waiting: end our side of the stream
+                    // so the caller logs it and tries again. This cannot make lnd let go of
+                    // the forwards it holds: the HTTP/2 layer keeps the request open until
+                    // lnd reads what is queued, and lnd releases held forwards only once it
+                    // sees the stream end or the connection close. It can only happen when
+                    // lnd itself has stopped reading.
                     match tokio::time::timeout(HTLC_RESPONSE_SEND_TIMEOUT, resp_tx.send(resp)).await
                     {
                         Ok(Ok(())) => {}

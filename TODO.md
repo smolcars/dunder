@@ -92,6 +92,7 @@ This is where funds move. Port the original's logic with care.
 ## M8. Operations and cutover
 
 - [ ] Restricted lnd macaroon: list the RPCs Dunder calls
+- [ ] Update the protos in `lnd_grpc_rust` to lnd v0.21 (`outgoing_requested_node_id`), so the node policy can judge forwards addressed to a node
 - [ ] HTTP/2 keepalive on the stream connection to lnd (needs an option in `lnd_grpc_rust`), so a connection that goes quiet without closing is noticed by Dunder; see "Node policy" in docs/design.md
 - [ ] `lnd.conf` notes, reverse proxy notes, Dockerfile
 - [ ] Dependency audit in CI on a schedule, not on every push
