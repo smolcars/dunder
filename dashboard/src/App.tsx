@@ -353,7 +353,13 @@ export function App() {
                 )}
               </Match>
               <Match when={requestDetailRoute()}>
-                {(r) => <RequestDetailView id={r().id} onLoaded={refreshSessionDeadlines} />}
+                {(r) => (
+                  <RequestDetailView
+                    id={r().id}
+                    actingAdmin={session().admin}
+                    onLoaded={refreshSessionDeadlines}
+                  />
+                )}
               </Match>
               <Match when={openAttemptsRoute()}>
                 {(r) => (

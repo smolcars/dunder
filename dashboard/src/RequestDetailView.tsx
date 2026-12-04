@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onSettled } from "solid-js";
 
 import { formatInteger, formatMsatAsSat, formatSat } from "./amounts.ts";
-import { type RequestDetailResponse, getRequestDetail } from "./api.ts";
+import { type AdminIdentity, type RequestDetailResponse, getRequestDetail } from "./api.ts";
 import {
   actionKindLabel,
   htlcOffchainLabel,
@@ -13,13 +13,16 @@ import { CopyButton } from "./CopyButton.tsx";
 import { shortenChannelPoint, shortenMiddle } from "./ids.ts";
 import { describeLoadError } from "./loadError.ts";
 import { describeReceived } from "./received.ts";
+import { RequestActionsPanel } from "./RequestActionsPanel.tsx";
 import { openAttemptDetailHash, requestsHash } from "./router.ts";
 import { RequestGuard } from "./stale.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
+import { type PageWriteNotice, WriteOutcomeBanner } from "./WriteFeedback.tsx";
 
 export interface RequestDetailViewProps {
   /** Called after a load has succeeded: the server has counted it as activity. */
   readonly onLoaded: () => void;
+  readonly actingAdmin: AdminIdentity;
   readonly id: number;
 }
 
@@ -29,11 +32,24 @@ export function RequestDetailView(props: RequestDetailViewProps) {
   const [error, setError] = createSignal<string | null>(null);
   const [loadedAt, setLoadedAt] = createSignal<string | null>(null);
   const [reloadTick, setReloadTick] = createSignal(0);
+  const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(null);
 
   const guard = new RequestGuard();
   let lastLoadedKey: string | null = null;
+  let lastNoticeId: number | null = null;
 
   onSettled(() => () => guard.dispose());
+
+  // Never keep a notice from one request when moving to another request.
+  createEffect(
+    () => props.id,
+    (id) => {
+      if (lastNoticeId !== null && id !== lastNoticeId) {
+        setWriteNotice(null);
+      }
+      lastNoticeId = id;
+    },
+  );
 
   const runLoad = async (id: number): Promise<void> => {
     const key = `request:${id}`;
@@ -126,6 +142,13 @@ export function RequestDetailView(props: RequestDetailViewProps) {
           </button>
         </div>
       </div>
+
+      <Show when={writeNotice()}>
+        <WriteOutcomeBanner
+          notice={writeNotice()}
+          onDismiss={() => setWriteNotice(null)}
+        />
+      </Show>
 
       <Show when={error()}>
         {(msg) => (
@@ -220,8 +243,20 @@ export function RequestDetailView(props: RequestDetailViewProps) {
                 </Show>
               </section>
 
-              {/* Reserved structural slot for M7c operator actions (no writes in M7b). */}
-              <div class="detail-actions-slot" data-slot="request-actions" />
+              {/* Operator actions slot */}
+              <div class="detail-actions-slot" data-slot="request-actions">
+                <Show when={receivedSummary()}>
+                  {(summary) => (
+                    <RequestActionsPanel
+                      detail={detail()}
+                      receivedSummary={summary()}
+                      actingAdmin={props.actingAdmin}
+                      onOutcome={(notice) => setWriteNotice(notice)}
+                      onReload={() => setReloadTick((n) => n + 1)}
+                    />
+                  )}
+                </Show>
+              </div>
 
               {/* Request terms and identifiers */}
               <section class="panel" aria-labelledby="request-fields-heading">
