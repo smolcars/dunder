@@ -1,8 +1,14 @@
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+use crate::channels::{is_channel_in_attempt_baselines, parse_attempt_baselines};
+use crate::lnd::ObservedChannelList;
 
 use super::{
     AdminActionKind, ChannelOpenAttempt, DbError, HtlcResolution, OpenAttemptState, RequestKind,
-    RequestState, TransitionDetails, decode_open_attempt_row, transition_request_state,
+    RequestState, TransitionDetails, decode_open_attempt_row, get_channel_open_attempt,
+    transition_request_state,
 };
 
 /// Admin session idle timeout: 30 minutes without activity.
@@ -112,9 +118,31 @@ pub struct AdminAction {
     pub admin_name: String,
     pub action: AdminActionKind,
     pub request_id: Option<i64>,
+    pub attempt_id: Option<String>,
+    pub channel_point: Option<String>,
     pub amount_msat: Option<i64>,
     pub note: Option<String>,
     pub created_at: i64,
+}
+
+/// A channel point acknowledged by an admin as not belonging to an open attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcknowledgedChannel {
+    pub channel_point: String,
+    pub admin_pubkey: String,
+    pub admin_name: String,
+    pub note: String,
+    pub created_at: i64,
+}
+
+/// Stored context loaded for an open attempt (for `GET /admin/api/open-attempts/<id>` and
+/// prechecks before `acknowledge-channel` / `mark-opened`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminOpenAttemptContext {
+    pub attempt: ChannelOpenAttempt,
+    pub request_state: RequestState,
+    pub has_other_active_or_opened_attempt: bool,
+    pub acknowledged_channels: Vec<AcknowledgedChannel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +195,77 @@ pub struct RefundPrecheck {
     pub has_pending_part: bool,
     /// Every open attempt the request has ever had, in any state, ordered by `id ASC`.
     pub attempts: Vec<ChannelOpenAttempt>,
+    /// Channel points acknowledged by an admin for each attempt of this request.
+    pub acknowledged_by_attempt: HashMap<String, HashSet<String>>,
+}
+
+/// Outcome of acknowledging a channel on an open attempt inside an authenticated admin write
+/// transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcknowledgeChannelOutcome {
+    Acknowledged {
+        attempt_id: String,
+        request_id: i64,
+        channel_point: String,
+        action: Box<AdminAction>,
+    },
+    AlreadyAcknowledged {
+        attempt_id: String,
+        channel_point: String,
+    },
+    NotFound,
+    InvalidAttemptState {
+        state: OpenAttemptState,
+        was_sent: bool,
+    },
+    RequestAlreadyFinal {
+        request_id: i64,
+        state: RequestState,
+    },
+    CorruptBaseline,
+    ChannelInBaseline,
+    MatchesAttempt,
+}
+
+/// Outcome of marking an open attempt (and its `settled` request) `opened` inside an
+/// authenticated admin write transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkAttemptOpenedOutcome {
+    Opened {
+        attempt: Box<ChannelOpenAttempt>,
+        request: Box<AdminChannelRequest>,
+        action: Box<AdminAction>,
+    },
+    NotFound,
+    InvalidAttemptState {
+        state: OpenAttemptState,
+        was_sent: bool,
+    },
+    RequestNotSettled {
+        request_id: i64,
+        state: RequestState,
+    },
+    OtherActiveOrOpenedAttempt,
+    CorruptBaseline,
+    ChannelInBaseline,
+    AlreadyAcknowledged,
+    ChannelPointAlreadyRecorded {
+        request_id: i64,
+    },
+}
+
+/// Outcome of cancelling a `settling` request whose invoice lnd no longer has, inside an
+/// authenticated admin write transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelSettlingOutcome {
+    Cancelled {
+        request: Box<AdminChannelRequest>,
+        action: Box<AdminAction>,
+    },
+    NotFound,
+    NotSettling {
+        state: RequestState,
+    },
 }
 
 /// Outcome of returning a `review` request to `settled` inside an authenticated admin
@@ -1035,9 +1134,11 @@ fn decode_admin_action_row(
     let admin_name: String = row.get(2)?;
     let action_str: String = row.get(3)?;
     let request_id: Option<i64> = row.get(4)?;
-    let amount_msat: Option<i64> = row.get(5)?;
-    let note: Option<String> = row.get(6)?;
-    let created_at: i64 = row.get(7)?;
+    let attempt_id: Option<String> = row.get(5)?;
+    let channel_point: Option<String> = row.get(6)?;
+    let amount_msat: Option<i64> = row.get(7)?;
+    let note: Option<String> = row.get(8)?;
+    let created_at: i64 = row.get(9)?;
 
     let parsed = AdminActionKind::parse(&action_str)
         .ok_or_else(|| DbError::CorruptData(format!("unknown admin_action {action_str:?}")))
@@ -1047,6 +1148,8 @@ fn decode_admin_action_row(
             admin_name,
             action,
             request_id,
+            attempt_id,
+            channel_point,
             amount_msat,
             note,
             created_at,
@@ -1055,7 +1158,7 @@ fn decode_admin_action_row(
 }
 
 const ADMIN_ACTION_SELECT: &str =
-    "SELECT id, admin_pubkey, admin_name, action, request_id, amount_msat, note, created_at
+    "SELECT id, admin_pubkey, admin_name, action, request_id, attempt_id, channel_point, amount_msat, note, created_at
  FROM admin_action";
 
 /// Lists recorded admin actions newest first (`id DESC`), paged by `before_id`.
@@ -1117,24 +1220,29 @@ fn list_request_admin_actions(
     Ok((out, truncated))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_admin_action_in_tx(
     tx: &Transaction<'_>,
     session: &AdminSession,
     action: AdminActionKind,
     request_id: Option<i64>,
+    attempt_id: Option<&str>,
+    channel_point: Option<&str>,
     amount_msat: Option<i64>,
     note: Option<&str>,
     now: i64,
 ) -> Result<AdminAction, DbError> {
     tx.execute(
         "INSERT INTO admin_action (
-            admin_pubkey, admin_name, action, request_id, amount_msat, note, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            admin_pubkey, admin_name, action, request_id, attempt_id, channel_point, amount_msat, note, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             session.pubkey,
             session.name,
             action.as_str(),
             request_id,
+            attempt_id,
+            channel_point,
             amount_msat,
             note,
             now
@@ -1147,6 +1255,8 @@ fn insert_admin_action_in_tx(
         admin_name: session.name.clone(),
         action,
         request_id,
+        attempt_id: attempt_id.map(str::to_string),
+        channel_point: channel_point.map(str::to_string),
         amount_msat,
         note: note.map(str::to_string),
         created_at: now,
@@ -1261,7 +1371,7 @@ pub fn set_channel_opening_paused_in_tx(
     } else {
         AdminActionKind::ResumeChannelOpening
     };
-    let action = insert_admin_action_in_tx(tx, session, kind, None, None, note, now)?;
+    let action = insert_admin_action_in_tx(tx, session, kind, None, None, None, None, note, now)?;
 
     Ok(SetChannelOpeningOutcome {
         paused,
@@ -1296,9 +1406,262 @@ fn list_all_request_open_attempts_by_id(
     Ok(out)
 }
 
-/// Reads the wallet and every open attempt of `request_id` (ordered by `id ASC`), for the
-/// check against lnd that comes before a refund is recorded. `None` when the request does
-/// not exist.
+/// Lists all channel points acknowledged by an admin for `attempt_id`, oldest first.
+pub fn list_attempt_acknowledged_channels(
+    conn: &Connection,
+    attempt_id: &str,
+) -> Result<Vec<AcknowledgedChannel>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT channel_point, admin_pubkey, admin_name, note, created_at
+         FROM admin_action
+         WHERE action = 'acknowledge_channel' AND attempt_id = ?1
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![attempt_id], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (cp, admin_pubkey, admin_name, note, created_at) = row?;
+        let channel_point = cp.ok_or_else(|| {
+            DbError::CorruptData(format!(
+                "acknowledge_channel row for attempt {attempt_id} missing channel_point"
+            ))
+        })?;
+        let note = note.ok_or_else(|| {
+            DbError::CorruptData(format!(
+                "acknowledge_channel row for attempt {attempt_id} missing note"
+            ))
+        })?;
+        out.push(AcknowledgedChannel {
+            channel_point,
+            admin_pubkey,
+            admin_name,
+            note,
+            created_at,
+        });
+    }
+    Ok(out)
+}
+
+/// Returns the set of channel points acknowledged by an admin for `attempt_id`.
+pub fn list_attempt_acknowledged_channel_points(
+    conn: &Connection,
+    attempt_id: &str,
+) -> Result<HashSet<String>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT channel_point
+         FROM admin_action
+         WHERE action = 'acknowledge_channel' AND attempt_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![attempt_id], |row| row.get::<_, Option<String>>(0))?;
+    let mut out = HashSet::new();
+    for row in rows {
+        let cp = row?.ok_or_else(|| {
+            DbError::CorruptData(format!(
+                "acknowledge_channel row for attempt {attempt_id} missing channel_point"
+            ))
+        })?;
+        out.insert(cp);
+    }
+    Ok(out)
+}
+
+fn list_request_acknowledged_channels_by_attempt(
+    conn: &Connection,
+    request_id: i64,
+) -> Result<HashMap<String, HashSet<String>>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT attempt_id, channel_point
+         FROM admin_action
+         WHERE action = 'acknowledge_channel' AND request_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![request_id], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+        ))
+    })?;
+    let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+    for row in rows {
+        let (attempt_id, channel_point) = row?;
+        let attempt_id = attempt_id.ok_or_else(|| {
+            DbError::CorruptData(format!(
+                "acknowledge_channel row for request {request_id} missing attempt_id"
+            ))
+        })?;
+        let channel_point = channel_point.ok_or_else(|| {
+            DbError::CorruptData(format!(
+                "acknowledge_channel row for request {request_id} missing channel_point"
+            ))
+        })?;
+        out.entry(attempt_id).or_default().insert(channel_point);
+    }
+    Ok(out)
+}
+
+fn is_channel_acknowledged_for_attempt(
+    conn: &Connection,
+    attempt_id: &str,
+    channel_point: &str,
+) -> Result<bool, DbError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM admin_action
+             WHERE action = 'acknowledge_channel'
+               AND attempt_id = ?1
+               AND channel_point = ?2
+             LIMIT 1",
+            params![attempt_id, channel_point],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn has_other_active_or_opened_attempt(
+    conn: &Connection,
+    request_id: i64,
+    exclude_attempt_id: &str,
+) -> Result<bool, DbError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM channel_open_attempt
+             WHERE request_id = ?1
+               AND id != ?2
+               AND state IN ('reserved', 'sent', 'unknown', 'opened')
+             LIMIT 1",
+            params![request_id, exclude_attempt_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Returns true iff `channel_point` is stored on any `channel_open_attempt` other than
+/// `exclude_attempt_id`.
+pub fn is_channel_point_stored_on_other_attempt(
+    conn: &Connection,
+    exclude_attempt_id: &str,
+    channel_point: &str,
+) -> Result<bool, DbError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM channel_open_attempt
+             WHERE channel_point = ?1 AND id != ?2
+             LIMIT 1",
+            params![channel_point, exclude_attempt_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Returns `Some(request_id)` if `channel_point` is stored on any other open attempt
+/// (`id != exclude_attempt_id`) or any other request (`id != exclude_request_id`).
+pub fn find_channel_point_recorded_elsewhere(
+    conn: &Connection,
+    exclude_attempt_id: &str,
+    exclude_request_id: i64,
+    channel_point: &str,
+) -> Result<Option<i64>, DbError> {
+    if let Some(req_id) = conn
+        .query_row(
+            "SELECT request_id FROM channel_open_attempt
+             WHERE channel_point = ?1 AND id != ?2
+             LIMIT 1",
+            params![channel_point, exclude_attempt_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return Ok(Some(req_id));
+    }
+    conn.query_row(
+        "SELECT id FROM channel_request
+         WHERE channel_point = ?1 AND id != ?2
+         LIMIT 1",
+        params![channel_point, exclude_request_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+/// Looks up which of `channel_points` are stored on another open attempt or request,
+/// returning a map from `channel_point` to that row's `request_id`.
+pub fn find_channel_points_recorded_elsewhere(
+    conn: &Connection,
+    exclude_attempt_id: &str,
+    exclude_request_id: i64,
+    channel_points: &[String],
+) -> Result<HashMap<String, i64>, DbError> {
+    let mut out = HashMap::new();
+    for cp in channel_points {
+        if out.contains_key(cp) {
+            continue;
+        }
+        if let Some(req_id) =
+            find_channel_point_recorded_elsewhere(conn, exclude_attempt_id, exclude_request_id, cp)?
+        {
+            out.insert(cp.clone(), req_id);
+        }
+    }
+    Ok(out)
+}
+
+/// Loads one open attempt together with its request's state, whether another attempt of the
+/// request is active or opened, and all channels acknowledged by an admin for it.
+pub fn load_open_attempt_context(
+    conn: &Connection,
+    attempt_id: &str,
+) -> Result<Option<AdminOpenAttemptContext>, DbError> {
+    let Some(attempt) = get_channel_open_attempt(conn, attempt_id)? else {
+        return Ok(None);
+    };
+    let req_state_str: String = conn
+        .query_row(
+            "SELECT state FROM channel_request WHERE id = ?1",
+            params![attempt.request_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            DbError::CorruptData(format!(
+                "channel_request {} missing for open attempt {}",
+                attempt.request_id, attempt.id
+            ))
+        })?;
+    let request_state = RequestState::parse(&req_state_str)
+        .ok_or_else(|| DbError::CorruptData(format!("unknown request state {req_state_str:?}")))?;
+    let has_other_active_or_opened_attempt =
+        has_other_active_or_opened_attempt(conn, attempt.request_id, &attempt.id)?;
+    let acknowledged_channels = list_attempt_acknowledged_channels(conn, &attempt.id)?;
+    Ok(Some(AdminOpenAttemptContext {
+        attempt,
+        request_state,
+        has_other_active_or_opened_attempt,
+        acknowledged_channels,
+    }))
+}
+
+/// Loads one channel request by id (without `preimage`).
+pub fn get_admin_request(
+    conn: &Connection,
+    request_id: i64,
+) -> Result<Option<AdminChannelRequest>, DbError> {
+    load_admin_request(conn, request_id)
+}
+
+/// Reads the wallet and every open attempt of `request_id` (ordered by `id ASC`), together
+/// with any channels acknowledged for those attempts, for the check against lnd that comes
+/// before a refund is recorded. `None` when the request does not exist.
 pub fn load_refund_precheck(
     conn: &Connection,
     request_id: i64,
@@ -1312,6 +1675,7 @@ pub fn load_refund_precheck(
         kind: req.kind,
         has_pending_part: has_pending_htlc_part(conn, request_id)?,
         attempts: list_all_request_open_attempts_by_id(conn, request_id)?,
+        acknowledged_by_attempt: list_request_acknowledged_channels_by_attempt(conn, request_id)?,
     }))
 }
 
@@ -1389,6 +1753,8 @@ pub fn refund_request_in_tx(
         session,
         AdminActionKind::RefundRequest,
         Some(request_id),
+        None,
+        None,
         Some(amount_msat),
         Some(note),
         now,
@@ -1488,6 +1854,8 @@ pub fn return_request_to_settled_in_tx(
         AdminActionKind::ReturnToSettled,
         Some(request_id),
         None,
+        None,
+        None,
         Some(note),
         now,
     )?;
@@ -1498,6 +1866,300 @@ pub fn return_request_to_settled_in_tx(
     })?;
 
     Ok(ReturnToSettledOutcome::Returned {
+        request: Box::new(updated),
+        action: Box::new(action),
+    })
+}
+
+fn attempt_is_resolvable_by_admin(attempt: &ChannelOpenAttempt) -> bool {
+    attempt.state == OpenAttemptState::Unknown
+        || (attempt.state == OpenAttemptState::Cancelled && attempt.failure_kind.is_some())
+}
+
+/// Records an `acknowledge_channel` admin action for `attempt_id` and `channel_point` inside
+/// an authenticated [`with_authenticated_admin_tx`] transaction.
+///
+/// Re-checks every DB-verifiable condition under the write lock: the attempt is `unknown` or
+/// a sent `cancelled` attempt, its request is not in a final state (`settled` or `review`),
+/// acknowledging the same channel point a second time is an idempotent no-op, the baselines
+/// parse and do not already explain `channel_point`, and if lnd attributes match the attempt
+/// (`matches_lnd_attrs`), the channel point must be recorded on another attempt.
+#[allow(clippy::too_many_arguments)]
+pub fn acknowledge_channel_in_tx(
+    tx: &Transaction<'_>,
+    session: &AdminSession,
+    attempt_id: &str,
+    channel_point: &str,
+    note: &str,
+    observed_list: Option<ObservedChannelList>,
+    matches_lnd_attrs: bool,
+    now: i64,
+) -> Result<AcknowledgeChannelOutcome, DbError> {
+    let Some(attempt) = get_channel_open_attempt(tx, attempt_id)? else {
+        return Ok(AcknowledgeChannelOutcome::NotFound);
+    };
+
+    if !attempt_is_resolvable_by_admin(&attempt) {
+        return Ok(AcknowledgeChannelOutcome::InvalidAttemptState {
+            state: attempt.state,
+            was_sent: attempt.failure_kind.is_some(),
+        });
+    }
+
+    let req = load_admin_request(tx, attempt.request_id)?.ok_or_else(|| {
+        DbError::CorruptData(format!(
+            "request {} missing for open attempt {}",
+            attempt.request_id, attempt.id
+        ))
+    })?;
+    if !matches!(req.state, RequestState::Settled | RequestState::Review) {
+        return Ok(AcknowledgeChannelOutcome::RequestAlreadyFinal {
+            request_id: req.id,
+            state: req.state,
+        });
+    }
+
+    if is_channel_acknowledged_for_attempt(tx, attempt_id, channel_point)? {
+        return Ok(AcknowledgeChannelOutcome::AlreadyAcknowledged {
+            attempt_id: attempt.id,
+            channel_point: channel_point.to_string(),
+        });
+    }
+
+    let list = observed_list.ok_or_else(|| {
+        DbError::CorruptData(format!(
+            "acknowledge_channel_in_tx missing lnd observed_list for attempt {attempt_id}"
+        ))
+    })?;
+
+    let Some((open_baseline, closed_baseline)) = parse_attempt_baselines(
+        &attempt.baseline_open_channel_points,
+        &attempt.baseline_closed_channel_points,
+    ) else {
+        return Ok(AcknowledgeChannelOutcome::CorruptBaseline);
+    };
+
+    if is_channel_in_attempt_baselines(list, channel_point, &open_baseline, &closed_baseline) {
+        return Ok(AcknowledgeChannelOutcome::ChannelInBaseline);
+    }
+
+    if matches_lnd_attrs
+        && !is_channel_point_stored_on_other_attempt(tx, attempt_id, channel_point)?
+    {
+        return Ok(AcknowledgeChannelOutcome::MatchesAttempt);
+    }
+
+    let action = insert_admin_action_in_tx(
+        tx,
+        session,
+        AdminActionKind::AcknowledgeChannel,
+        Some(attempt.request_id),
+        Some(&attempt.id),
+        Some(channel_point),
+        None,
+        Some(note),
+        now,
+    )?;
+
+    Ok(AcknowledgeChannelOutcome::Acknowledged {
+        attempt_id: attempt.id,
+        request_id: attempt.request_id,
+        channel_point: channel_point.to_string(),
+        action: Box::new(action),
+    })
+}
+
+/// Marks `attempt_id` (`unknown` or sent `cancelled`) as `opened` with `channel_point` and
+/// moves its `settled` request to `opened`, together with a `mark_attempt_opened`
+/// `admin_action` row, in one authenticated [`with_authenticated_admin_tx`] transaction.
+pub fn mark_attempt_opened_in_tx(
+    tx: &Transaction<'_>,
+    session: &AdminSession,
+    attempt_id: &str,
+    channel_point: &str,
+    note: &str,
+    now: i64,
+) -> Result<MarkAttemptOpenedOutcome, DbError> {
+    let Some(attempt) = get_channel_open_attempt(tx, attempt_id)? else {
+        return Ok(MarkAttemptOpenedOutcome::NotFound);
+    };
+
+    if !attempt_is_resolvable_by_admin(&attempt) {
+        return Ok(MarkAttemptOpenedOutcome::InvalidAttemptState {
+            state: attempt.state,
+            was_sent: attempt.failure_kind.is_some(),
+        });
+    }
+
+    let req = load_admin_request(tx, attempt.request_id)?.ok_or_else(|| {
+        DbError::CorruptData(format!(
+            "request {} missing for open attempt {}",
+            attempt.request_id, attempt.id
+        ))
+    })?;
+    if req.state != RequestState::Settled {
+        return Ok(MarkAttemptOpenedOutcome::RequestNotSettled {
+            request_id: req.id,
+            state: req.state,
+        });
+    }
+
+    if has_other_active_or_opened_attempt(tx, attempt.request_id, &attempt.id)? {
+        return Ok(MarkAttemptOpenedOutcome::OtherActiveOrOpenedAttempt);
+    }
+
+    let Some((open_baseline, closed_baseline)) = parse_attempt_baselines(
+        &attempt.baseline_open_channel_points,
+        &attempt.baseline_closed_channel_points,
+    ) else {
+        return Ok(MarkAttemptOpenedOutcome::CorruptBaseline);
+    };
+
+    if open_baseline.contains(channel_point) || closed_baseline.contains(channel_point) {
+        return Ok(MarkAttemptOpenedOutcome::ChannelInBaseline);
+    }
+
+    if is_channel_acknowledged_for_attempt(tx, &attempt.id, channel_point)? {
+        return Ok(MarkAttemptOpenedOutcome::AlreadyAcknowledged);
+    }
+
+    if let Some(other_request_id) =
+        find_channel_point_recorded_elsewhere(tx, &attempt.id, attempt.request_id, channel_point)?
+    {
+        return Ok(MarkAttemptOpenedOutcome::ChannelPointAlreadyRecorded {
+            request_id: other_request_id,
+        });
+    }
+
+    // Insert the `mark_attempt_opened` action row BEFORE updating the attempt so
+    // `trg_channel_open_attempt_before_update` can authorize `cancelled -> opened` for a
+    // sent cancelled attempt.
+    let action = insert_admin_action_in_tx(
+        tx,
+        session,
+        AdminActionKind::MarkAttemptOpened,
+        Some(attempt.request_id),
+        Some(&attempt.id),
+        Some(channel_point),
+        None,
+        Some(note),
+        now,
+    )?;
+
+    let updated_attempt = tx.execute(
+        "UPDATE channel_open_attempt
+         SET state = 'opened', channel_point = ?1, updated_at = ?2
+         WHERE id = ?3 AND request_id = ?4 AND state = ?5",
+        params![
+            channel_point,
+            now,
+            attempt.id,
+            attempt.request_id,
+            attempt.state.as_str()
+        ],
+    )?;
+    if updated_attempt != 1 {
+        return Err(DbError::CorruptData(format!(
+            "mark_attempt_opened_in_tx attempt CAS failed unexpectedly for {}",
+            attempt.id
+        )));
+    }
+
+    let moved = transition_request_state(
+        tx,
+        attempt.request_id,
+        RequestState::Settled,
+        RequestState::Opened,
+        &TransitionDetails {
+            channel_point: Some(channel_point.to_string()),
+            note: Some(note.to_string()),
+            now,
+            ..Default::default()
+        },
+    )?;
+    if !moved {
+        return Err(DbError::CorruptData(format!(
+            "mark_attempt_opened_in_tx request CAS failed unexpectedly for request {}",
+            attempt.request_id
+        )));
+    }
+
+    let final_attempt = get_channel_open_attempt(tx, &attempt.id)?.ok_or_else(|| {
+        DbError::CorruptData(format!(
+            "attempt {} disappeared after mark-opened transition",
+            attempt.id
+        ))
+    })?;
+    let final_request = load_admin_request(tx, attempt.request_id)?.ok_or_else(|| {
+        DbError::CorruptData(format!(
+            "request {} disappeared after mark-opened transition",
+            attempt.request_id
+        ))
+    })?;
+
+    Ok(MarkAttemptOpenedOutcome::Opened {
+        attempt: Box::new(final_attempt),
+        request: Box::new(final_request),
+        action: Box::new(action),
+    })
+}
+
+/// Cancels a `settling` request whose invoice lnd no longer has, inserting a
+/// `cancel_settling_request` `admin_action` row and moving the request `settling -> cancelled`
+/// in one authenticated [`with_authenticated_admin_tx`] transaction.
+pub fn cancel_settling_request_in_tx(
+    tx: &Transaction<'_>,
+    session: &AdminSession,
+    request_id: i64,
+    note: &str,
+    now: i64,
+) -> Result<CancelSettlingOutcome, DbError> {
+    let Some(req) = load_admin_request(tx, request_id)? else {
+        return Ok(CancelSettlingOutcome::NotFound);
+    };
+
+    if req.state != RequestState::Settling {
+        return Ok(CancelSettlingOutcome::NotSettling { state: req.state });
+    }
+
+    // Insert the `cancel_settling_request` action row BEFORE moving the request to
+    // `cancelled` so `trg_admin_action_before_insert` verifies the request is `settling`.
+    let action = insert_admin_action_in_tx(
+        tx,
+        session,
+        AdminActionKind::CancelSettlingRequest,
+        Some(request_id),
+        None,
+        None,
+        None,
+        Some(note),
+        now,
+    )?;
+
+    let moved = transition_request_state(
+        tx,
+        request_id,
+        RequestState::Settling,
+        RequestState::Cancelled,
+        &TransitionDetails {
+            note: Some(note.to_string()),
+            now,
+            ..Default::default()
+        },
+    )?;
+    if !moved {
+        return Err(DbError::CorruptData(format!(
+            "cancel_settling_request_in_tx CAS failed unexpectedly for request {request_id}"
+        )));
+    }
+
+    let updated = load_admin_request(tx, request_id)?.ok_or_else(|| {
+        DbError::CorruptData(format!(
+            "request {request_id} disappeared after cancel-settling transition"
+        ))
+    })?;
+
+    Ok(CancelSettlingOutcome::Cancelled {
         request: Box::new(updated),
         action: Box::new(action),
     })
@@ -3284,6 +3946,493 @@ mod tests {
                 crate::db::get_channel_request(conn, reg_id)?.unwrap().state,
                 RequestState::Settling
             );
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn m6c_triggers_uniqueness_actions_and_ended_session_invariants() {
+        let db = Db::open_in_memory().unwrap();
+        let admin_pk = sample_pk('a');
+        let tok = sample_hash('9');
+        let t0: i64 = 1_731_628_800;
+
+        let cp1 = format!("{:064x}:0", 0x11u8);
+        let cp2 = format!("{:064x}:1", 0x22u8);
+        let cp_base = format!("{:064x}:0", 0x33u8);
+        let cp_ack = format!("{:064x}:2", 0x44u8);
+
+        db.with_conn(|conn| {
+            insert_admin(conn, &admin_pk, "Alice", t0)?;
+            assert!(create_admin_session(conn, &tok, &admin_pk, &|| t0)?.is_some());
+
+            let make_final_settled = |conn: &mut Connection, seq: u32| -> (i64, String) {
+                let req_id = make_settled_request(
+                    conn,
+                    RequestKind::Receive,
+                    seq,
+                    &[NewRequestHtlc {
+                        chan_id: u64::from(4000 + seq),
+                        htlc_index: 1,
+                        amount_msat: 100_000_000,
+                        expiry_height: 850_000,
+                    }],
+                    t0,
+                );
+                crate::db::apply_htlc_resolutions(
+                    conn,
+                    req_id,
+                    &[crate::db::HtlcResolutionUpdate {
+                        chan_id: u64::from(4000 + seq),
+                        htlc_index: 1,
+                        resolution: HtlcResolution::Settled,
+                        offchain: true,
+                    }],
+                    t0 + 1,
+                )
+                .unwrap();
+                let pk = format!("02{seq:064x}");
+                (req_id, pk)
+            };
+
+            let (req1_id, pk1) = make_final_settled(conn, 70);
+            let (req2_id, pk2) = make_final_settled(conn, 71);
+
+            // Attempt 1a: reserved -> cancelled (never sent; failure_kind IS NULL).
+            let unsent_id = format!("{:032x}", 701);
+            insert_channel_open_attempt(
+                conn,
+                &NewChannelOpenAttempt {
+                    id: unsent_id.clone(),
+                    request_id: req1_id,
+                    pubkey: pk1.clone(),
+                    capacity_sat: 200_000,
+                    push_sat: 95_000,
+                    zero_conf: true,
+                    taproot: true,
+                    baseline_open_channel_points: format!(r#"["{cp_base}"]"#),
+                    baseline_closed_channel_points: "[]".to_string(),
+                    created_at: t0 + 2,
+                },
+            )?;
+            assert!(crate::db::cancel_open_attempt(
+                conn,
+                &unsent_id,
+                OpenAttemptState::Reserved,
+                Some("never sent"),
+                t0 + 3,
+            )?);
+
+            // Attempt 1b: reserved -> sent -> unknown -> cancelled (sent; failure_kind = Rejected).
+            let sent_cancelled_id = format!("{:032x}", 702);
+            insert_channel_open_attempt(
+                conn,
+                &NewChannelOpenAttempt {
+                    id: sent_cancelled_id.clone(),
+                    request_id: req1_id,
+                    pubkey: pk1.clone(),
+                    capacity_sat: 200_000,
+                    push_sat: 95_000,
+                    zero_conf: true,
+                    taproot: true,
+                    baseline_open_channel_points: format!(r#"["{cp_base}"]"#),
+                    baseline_closed_channel_points: "[]".to_string(),
+                    created_at: t0 + 4,
+                },
+            )?;
+            assert!(crate::db::mark_open_attempt_sent(
+                conn,
+                &sent_cancelled_id,
+                t0 + 5
+            )?);
+            assert!(crate::db::mark_open_attempt_unknown(
+                conn,
+                &sent_cancelled_id,
+                crate::db::FailureKind::Rejected,
+                Some("peer rejected"),
+                t0 + 6,
+            )?);
+            assert!(crate::db::cancel_open_attempt(
+                conn,
+                &sent_cancelled_id,
+                OpenAttemptState::Unknown,
+                None,
+                t0 + 7,
+            )?);
+
+            // 1. Raw SQL trigger checks on `cancelled` attempts:
+            //    - `cancelled -> opened` WITHOUT a `mark_attempt_opened` action row is refused.
+            let err = conn
+                .execute(
+                    "UPDATE channel_open_attempt
+                     SET state = 'opened', channel_point = ?1, updated_at = ?2
+                     WHERE id = ?3",
+                    params![cp1, t0 + 8, sent_cancelled_id],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("final channel_open_attempt cannot be modified"));
+
+            //    - Every other change to a `cancelled` attempt is refused (error, updated_at, state='unknown').
+            for sql in [
+                "UPDATE channel_open_attempt SET error = 'tamper' WHERE id = ?1",
+                "UPDATE channel_open_attempt SET updated_at = 9999999999 WHERE id = ?1",
+                "UPDATE channel_open_attempt SET state = 'unknown' WHERE id = ?1",
+            ] {
+                assert!(conn.execute(sql, params![sent_cancelled_id]).is_err());
+            }
+
+            //    - Unsent cancelled attempt cannot get `acknowledge_channel` or `mark_attempt_opened`
+            //      (both in Rust helper and in SQLite trigger).
+            assert_eq!(
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 10, |tx, session, now| {
+                    mark_attempt_opened_in_tx(tx, session, &unsent_id, &cp1, "try unsent", now)
+                })?,
+                AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::InvalidAttemptState {
+                    state: OpenAttemptState::Cancelled,
+                    was_sent: false,
+                })
+            );
+            assert_eq!(action_count(conn), 0);
+            assert!(
+                conn.execute(
+                    "INSERT INTO admin_action (admin_pubkey, admin_name, action, request_id, attempt_id, channel_point, note, created_at)
+                     VALUES (?1, 'Alice', 'mark_attempt_opened', ?2, ?3, ?4, 'raw', ?5)",
+                    params![admin_pk, req1_id, unsent_id, cp1, t0 + 10],
+                )
+                .is_err()
+            );
+
+            //    - With a `mark_attempt_opened` row for cp1, changing channel_point to cp2,
+            //      changing `error`, or changing `failure_kind` is STILL refused by the trigger!
+            {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "INSERT INTO admin_action (admin_pubkey, admin_name, action, request_id, attempt_id, channel_point, note, created_at)
+                     VALUES (?1, 'Alice', 'mark_attempt_opened', ?2, ?3, ?4, 'raw test', ?5)",
+                    params![admin_pk, req1_id, sent_cancelled_id, cp1, t0 + 11],
+                )?;
+                // Different channel point -> refused.
+                assert!(
+                    tx.execute(
+                        "UPDATE channel_open_attempt SET state = 'opened', channel_point = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![cp2, t0 + 11, sent_cancelled_id],
+                    )
+                    .is_err()
+                );
+                // Changing `error` alongside valid `cancelled -> opened` -> refused.
+                assert!(
+                    tx.execute(
+                        "UPDATE channel_open_attempt SET state = 'opened', channel_point = ?1, error = 'changed', updated_at = ?2 WHERE id = ?3",
+                        params![cp1, t0 + 11, sent_cancelled_id],
+                    )
+                    .is_err()
+                );
+                // Changing `failure_kind` alongside valid `cancelled -> opened` -> refused.
+                assert!(
+                    tx.execute(
+                        "UPDATE channel_open_attempt SET state = 'opened', channel_point = ?1, failure_kind = 'ambiguous', updated_at = ?2 WHERE id = ?3",
+                        params![cp1, t0 + 11, sent_cancelled_id],
+                    )
+                    .is_err()
+                );
+                // Changing `capacity_sat` alongside valid `cancelled -> opened` -> refused.
+                assert!(
+                    tx.execute(
+                        "UPDATE channel_open_attempt SET state = 'opened', channel_point = ?1, capacity_sat = 200001, updated_at = ?2 WHERE id = ?3",
+                        params![cp1, t0 + 11, sent_cancelled_id],
+                    )
+                    .is_err()
+                );
+                // Roll back the raw test transaction so action_count stays 0.
+            }
+            assert_eq!(action_count(conn), 0);
+
+            // 2. Acknowledge channel: refused for baseline or matching-attempt without other attempt;
+            //    accepted once; second call is idempotent (writes nothing); raw duplicate refused by unique index.
+            assert_eq!(
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 12, |tx, session, now| {
+                    acknowledge_channel_in_tx(
+                        tx,
+                        session,
+                        &sent_cancelled_id,
+                        &cp_base,
+                        "in baseline",
+                        Some(ObservedChannelList::Open),
+                        false,
+                        now,
+                    )
+                })?,
+                AdminWriteOutcome::Done(AcknowledgeChannelOutcome::ChannelInBaseline)
+            );
+            assert_eq!(
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 12, |tx, session, now| {
+                    acknowledge_channel_in_tx(
+                        tx,
+                        session,
+                        &sent_cancelled_id,
+                        &cp_ack,
+                        "matches attempt",
+                        Some(ObservedChannelList::Open),
+                        true,
+                        now,
+                    )
+                })?,
+                AdminWriteOutcome::Done(AcknowledgeChannelOutcome::MatchesAttempt)
+            );
+            assert_eq!(action_count(conn), 0);
+
+            let ack1 = with_authenticated_admin_tx(conn, &tok, &|| t0 + 13, |tx, session, now| {
+                acknowledge_channel_in_tx(
+                    tx,
+                    session,
+                    &sent_cancelled_id,
+                    &cp_ack,
+                    "wallet opened itself",
+                    Some(ObservedChannelList::Open),
+                    false,
+                    now,
+                )
+            })?;
+            assert!(matches!(
+                ack1,
+                AdminWriteOutcome::Done(AcknowledgeChannelOutcome::Acknowledged { .. })
+            ));
+            assert_eq!(action_count(conn), 1);
+
+            // Second acknowledge is idempotent and writes nothing.
+            let ack2 = with_authenticated_admin_tx(conn, &tok, &|| t0 + 14, |tx, session, now| {
+                acknowledge_channel_in_tx(
+                    tx,
+                    session,
+                    &sent_cancelled_id,
+                    &cp_ack,
+                    "second ack",
+                    None,
+                    false,
+                    now,
+                )
+            })?;
+            assert_eq!(
+                ack2,
+                AdminWriteOutcome::Done(AcknowledgeChannelOutcome::AlreadyAcknowledged {
+                    attempt_id: sent_cancelled_id.clone(),
+                    channel_point: cp_ack.clone(),
+                })
+            );
+            assert_eq!(action_count(conn), 1);
+
+            // Raw duplicate `acknowledge_channel` row is refused by the unique index.
+            assert!(
+                conn.execute(
+                    "INSERT INTO admin_action (admin_pubkey, admin_name, action, request_id, attempt_id, channel_point, note, created_at)
+                     VALUES (?1, 'Alice', 'acknowledge_channel', ?2, ?3, ?4, 'dup', ?5)",
+                    params![admin_pk, req1_id, sent_cancelled_id, cp_ack, t0 + 14],
+                )
+                .is_err()
+            );
+
+            // 3. Mark opened: refused for baseline channel and for acknowledged channel;
+            //    accepted for cp1 on sent cancelled attempt -> both attempt and request move to `opened`.
+            assert_eq!(
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 15, |tx, session, now| {
+                    mark_attempt_opened_in_tx(tx, session, &sent_cancelled_id, &cp_base, "base", now)
+                })?,
+                AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::ChannelInBaseline)
+            );
+            assert_eq!(
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 15, |tx, session, now| {
+                    mark_attempt_opened_in_tx(tx, session, &sent_cancelled_id, &cp_ack, "acked", now)
+                })?,
+                AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::AlreadyAcknowledged)
+            );
+            assert_eq!(action_count(conn), 1);
+
+            let opened = with_authenticated_admin_tx(conn, &tok, &|| t0 + 16, |tx, session, now| {
+                mark_attempt_opened_in_tx(
+                    tx,
+                    session,
+                    &sent_cancelled_id,
+                    &cp1,
+                    "closed before reconcile",
+                    now,
+                )
+            })?;
+            match opened {
+                AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::Opened {
+                    attempt,
+                    request,
+                    action,
+                }) => {
+                    assert_eq!(attempt.state, OpenAttemptState::Opened);
+                    assert_eq!(attempt.channel_point.as_deref(), Some(cp1.as_str()));
+                    assert_eq!(request.state, RequestState::Opened);
+                    assert_eq!(request.channel_point.as_deref(), Some(cp1.as_str()));
+                    assert_eq!(action.action, AdminActionKind::MarkAttemptOpened);
+                    assert_eq!(action.attempt_id.as_deref(), Some(sent_cancelled_id.as_str()));
+                    assert_eq!(action.channel_point.as_deref(), Some(cp1.as_str()));
+                }
+                other => panic!("expected Opened, got {other:?}"),
+            }
+            assert_eq!(action_count(conn), 2);
+
+            // An `opened` attempt cannot be modified further in any way.
+            assert!(
+                conn.execute(
+                    "UPDATE channel_open_attempt SET updated_at = ?1 WHERE id = ?2",
+                    params![t0 + 17, sent_cancelled_id],
+                )
+                .is_err()
+            );
+
+            // 4. A channel point cannot be stored twice (both in Rust and by SQLite unique index).
+            let attempt2_id = format!("{:032x}", 711);
+            insert_channel_open_attempt(
+                conn,
+                &NewChannelOpenAttempt {
+                    id: attempt2_id.clone(),
+                    request_id: req2_id,
+                    pubkey: pk2.clone(),
+                    capacity_sat: 200_000,
+                    push_sat: 95_000,
+                    zero_conf: true,
+                    taproot: true,
+                    baseline_open_channel_points: "[]".to_string(),
+                    baseline_closed_channel_points: "[]".to_string(),
+                    created_at: t0 + 18,
+                },
+            )?;
+            assert!(crate::db::mark_open_attempt_sent(conn, &attempt2_id, t0 + 19)?);
+            assert!(crate::db::mark_open_attempt_unknown(
+                conn,
+                &attempt2_id,
+                crate::db::FailureKind::Ambiguous,
+                Some("timeout"),
+                t0 + 20,
+            )?);
+
+            assert_eq!(
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 21, |tx, session, now| {
+                    mark_attempt_opened_in_tx(tx, session, &attempt2_id, &cp1, "reuse cp", now)
+                })?,
+                AdminWriteOutcome::Done(MarkAttemptOpenedOutcome::ChannelPointAlreadyRecorded {
+                    request_id: req1_id,
+                })
+            );
+            assert_eq!(action_count(conn), 2);
+
+            // Unique index on `channel_open_attempt(channel_point)` blocks raw SQL reuse too.
+            assert!(
+                conn.execute(
+                    "UPDATE channel_open_attempt SET state = 'opened', channel_point = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![cp1, t0 + 21, attempt2_id],
+                )
+                .is_err()
+            );
+
+            // 5. `cancel_settling_request_in_tx`: refused for non-settling, succeeds for settling.
+            assert_eq!(
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 22, |tx, session, now| {
+                    cancel_settling_request_in_tx(tx, session, req2_id, "not settling", now)
+                })?,
+                AdminWriteOutcome::Done(CancelSettlingOutcome::NotSettling {
+                    state: RequestState::Settled,
+                })
+            );
+            assert_eq!(action_count(conn), 2);
+
+            let settling_preimage = Preimage::from_bytes([0x99u8; 32]);
+            let settling_id = insert_channel_request(
+                conn,
+                &NewChannelRequest {
+                    kind: RequestKind::Purchase,
+                    pubkey: sample_pk('c'),
+                    payment_hash: settling_preimage.payment_hash_hex(),
+                    preimage: settling_preimage,
+                    invoice: Some("lnbc1settling".to_string()),
+                    lnd_add_index: Some(777),
+                    invoice_amount_msat: 5_000_000,
+                    fee_msat: 5_000_000,
+                    capacity_sat: 200_000,
+                    push_sat: 0,
+                    created_at: t0 + 22,
+                    expires_at: t0 + 622,
+                },
+            )?;
+            assert!(transition_request_state(
+                conn,
+                settling_id,
+                RequestState::Registered,
+                RequestState::Settling,
+                &TransitionDetails {
+                    now: t0 + 23,
+                    ..Default::default()
+                },
+            )?);
+
+            // End session BEFORE attempting all three writes -> each returns Unauthorized and writes nothing!
+            assert!(delete_admin_session(conn, &tok, &|| t0 + 24)?);
+            assert_eq!(
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 25, |tx, session, now| {
+                    acknowledge_channel_in_tx(
+                        tx,
+                        session,
+                        &attempt2_id,
+                        &cp2,
+                        "unauth",
+                        Some(ObservedChannelList::Open),
+                        false,
+                        now,
+                    )
+                })?,
+                AdminWriteOutcome::Unauthorized
+            );
+            assert_eq!(
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 25, |tx, session, now| {
+                    mark_attempt_opened_in_tx(tx, session, &attempt2_id, &cp2, "unauth", now)
+                })?,
+                AdminWriteOutcome::Unauthorized
+            );
+            assert_eq!(
+                with_authenticated_admin_tx(conn, &tok, &|| t0 + 25, |tx, session, now| {
+                    cancel_settling_request_in_tx(tx, session, settling_id, "unauth", now)
+                })?,
+                AdminWriteOutcome::Unauthorized
+            );
+            assert_eq!(action_count(conn), 2);
+            assert_eq!(
+                crate::db::get_channel_request(conn, settling_id)?
+                    .unwrap()
+                    .state,
+                RequestState::Settling
+            );
+
+            // Re-login and complete `cancel_settling_request_in_tx` -> `settling -> cancelled`.
+            let tok2 = sample_hash('8');
+            assert!(create_admin_session(conn, &tok2, &admin_pk, &|| t0 + 26)?.is_some());
+            let cancelled =
+                with_authenticated_admin_tx(conn, &tok2, &|| t0 + 27, |tx, session, now| {
+                    cancel_settling_request_in_tx(
+                        tx,
+                        session,
+                        settling_id,
+                        "lnd deleted cancelled invoice",
+                        now,
+                    )
+                })?;
+            match cancelled {
+                AdminWriteOutcome::Done(CancelSettlingOutcome::Cancelled { request, action }) => {
+                    assert_eq!(request.state, RequestState::Cancelled);
+                    assert_eq!(action.action, AdminActionKind::CancelSettlingRequest);
+                    assert_eq!(action.request_id, Some(settling_id));
+                    assert_eq!(action.attempt_id, None);
+                    assert_eq!(action.channel_point, None);
+                }
+                other => panic!("expected Cancelled, got {other:?}"),
+            }
+            assert_eq!(action_count(conn), 3);
 
             Ok(())
         })

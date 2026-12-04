@@ -77,13 +77,13 @@ This is where funds move. Port the original's logic with care.
 - [x] Login with LNURL-auth; sessions with idle and absolute timeouts; same-origin checks; Secure cookie
 - [x] Command to create the first admin (`admin add`, `admin remove`, `admin list`)
 - [x] Read-only API: session, overview (request counts by state, owed payouts, requests in review, unknown open attempts, on/off switch state), paged requests with HTLC parts and open attempts, paged open attempts, pending channels from lnd, and admin management (`GET`/`POST`/`DELETE /admin/api/admins`)
-- [ ] Safe cancel for stuck open attempts
-- [ ] Resolve an `unknown` open attempt by hand, and a `settled` request held back because a channel carries the memo of one of its cancelled attempts
-- [ ] A refund refused with `UNEXPLAINED_WALLET_CHANNEL` (a channel with the wallet that a cancelled attempt's baselines do not explain, for example one the wallet opened itself) has no way forward yet: let an admin state that the channel is not the request's, recorded with the channel point, so the refund can go ahead
+- [x] Safe cancel for stuck open attempts (admins acknowledge unrelated channels via `acknowledge-channel`; the channel worker still releases under all its own rules)
+- [x] Resolve an `unknown` open attempt by hand, and a `settled` request held back because a channel carries the memo of one of its cancelled attempts (`mark-opened`)
+- [x] A refund refused with `UNEXPLAINED_WALLET_CHANNEL` (a channel with the wallet that a cancelled attempt's baselines do not explain, for example one the wallet opened itself) can move forward once an admin acknowledges that channel on the attempt (`acknowledge-channel`, recorded with the channel point)
 - [x] Switch channel opening on and off from the dashboard (API and persisted runtime switch done in M6b; dashboard UI in M7)
 - [x] B: an admin can mark an owed request as refunded (also supports refunding A or B from `review`, recorded before manual payout)
 - [x] Requests in review: show each part's outcome and whether it was resolved on-chain (read part done in M6a); returning a request to `settled` is an admin action only
-- [ ] A `settling` request whose invoice lnd no longer has (lnd deleted it after a cancel), or whose invoice is too large to read, stays `settling` and is logged; give the admin a way to resolve it
+- [x] A `settling` request whose invoice lnd no longer has (lnd deleted it after a cancel) can be cancelled via `cancel-settling`; an oversized `settling` invoice intentionally has no admin action (cancelling could discard a settled payment and recording it requires reading the invoice—see docs/design.md)
 
 ## M7. Admin dashboard
 
