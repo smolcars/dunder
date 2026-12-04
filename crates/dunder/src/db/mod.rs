@@ -25,8 +25,11 @@ pub enum DbError {
         to: RequestState,
         kind: Option<RequestKind>,
     },
+    MissingTransitionField {
+        to: RequestState,
+        field: &'static str,
+    },
     CorruptData(String),
-    LockPoisoned,
     TaskJoin(tokio::task::JoinError),
 }
 
@@ -51,8 +54,10 @@ impl fmt::Display for DbError {
                 to,
                 kind: None,
             } => write!(f, "disallowed request state transition: {from} -> {to}"),
+            Self::MissingTransitionField { to, field } => {
+                write!(f, "transition to {to} requires {field} to be set")
+            }
             Self::CorruptData(msg) => write!(f, "corrupt database value: {msg}"),
-            Self::LockPoisoned => write!(f, "database mutex was poisoned"),
             Self::TaskJoin(err) => write!(f, "database worker task failed: {err}"),
         }
     }
@@ -113,19 +118,26 @@ impl Db {
     {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let mut guard = conn.lock().map_err(|_| DbError::LockPoisoned)?;
+            let mut guard = conn.lock().unwrap_or_else(|poisoned| {
+                log::warn!("recovering from poisoned database mutex after a previous panic");
+                poisoned.into_inner()
+            });
             f(&mut guard)
         })
         .await
         .map_err(DbError::TaskJoin)?
     }
 
-    /// Runs a synchronous database closure directly on the calling thread.
-    pub fn with_conn<F, T>(&self, f: F) -> Result<T, DbError>
+    /// Runs a synchronous database closure directly on the calling thread (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_conn<F, T>(&self, f: F) -> Result<T, DbError>
     where
         F: FnOnce(&mut Connection) -> Result<T, DbError>,
     {
-        let mut guard = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut guard = self.conn.lock().unwrap_or_else(|poisoned| {
+            log::warn!("recovering from poisoned database mutex after a previous panic");
+            poisoned.into_inner()
+        });
         f(&mut guard)
     }
 }
@@ -255,6 +267,24 @@ pub fn transition_request_state(
         });
     }
 
+    if to == RequestState::Settled && details.amount_paid_msat.is_none() {
+        return Err(DbError::MissingTransitionField {
+            to,
+            field: "amount_paid_msat",
+        });
+    }
+    if to == RequestState::Opened
+        && details
+            .channel_point
+            .as_deref()
+            .is_none_or(|cp| cp.trim().is_empty())
+    {
+        return Err(DbError::MissingTransitionField {
+            to,
+            field: "channel_point",
+        });
+    }
+
     let settled_at = (to == RequestState::Settled).then_some(details.now);
     let opened_at = (to == RequestState::Opened).then_some(details.now);
 
@@ -289,19 +319,16 @@ pub struct NewChannelOpenAttempt {
     pub id: String,
     pub request_id: i64,
     pub pubkey: String,
-    pub state: OpenAttemptState,
     pub capacity_sat: i64,
     pub push_sat: i64,
     pub zero_conf: bool,
     pub taproot: bool,
     pub baseline_open_channel_points: String,
     pub baseline_closed_channel_points: String,
-    pub channel_point: Option<String>,
-    pub failure_kind: Option<FailureKind>,
-    pub error: Option<String>,
     pub created_at: i64,
 }
 
+/// Inserts a new open attempt in the `reserved` state.
 pub fn insert_channel_open_attempt(
     conn: &Connection,
     attempt: &NewChannelOpenAttempt,
@@ -311,22 +338,19 @@ pub fn insert_channel_open_attempt(
             id, request_id, pubkey, state, capacity_sat, push_sat,
             zero_conf, taproot,
             baseline_open_channel_points, baseline_closed_channel_points,
-            channel_point, failure_kind, error, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+            created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
         params![
             attempt.id,
             attempt.request_id,
             attempt.pubkey,
-            attempt.state.as_str(),
+            OpenAttemptState::Reserved.as_str(),
             attempt.capacity_sat,
             attempt.push_sat,
             i64::from(attempt.zero_conf),
             i64::from(attempt.taproot),
             attempt.baseline_open_channel_points,
             attempt.baseline_closed_channel_points,
-            attempt.channel_point,
-            attempt.failure_kind.map(FailureKind::as_str),
-            attempt.error,
             attempt.created_at,
         ],
     )?;
@@ -337,47 +361,221 @@ pub fn insert_channel_open_attempt(
 mod tests {
     use super::*;
 
+    /// Hard-coded table of every allowed (from, to, kind) transition.
+    const ALLOWED_TRANSITIONS: &[(RequestState, RequestState, RequestKind)] = &[
+        (
+            RequestState::Registered,
+            RequestState::Settling,
+            RequestKind::Receive,
+        ),
+        (
+            RequestState::Registered,
+            RequestState::Settling,
+            RequestKind::Purchase,
+        ),
+        (
+            RequestState::Registered,
+            RequestState::Cancelled,
+            RequestKind::Receive,
+        ),
+        (
+            RequestState::Registered,
+            RequestState::Cancelled,
+            RequestKind::Purchase,
+        ),
+        (
+            RequestState::Settling,
+            RequestState::Settled,
+            RequestKind::Receive,
+        ),
+        (
+            RequestState::Settling,
+            RequestState::Settled,
+            RequestKind::Purchase,
+        ),
+        (
+            RequestState::Settling,
+            RequestState::Cancelled,
+            RequestKind::Receive,
+        ),
+        (
+            RequestState::Settling,
+            RequestState::Cancelled,
+            RequestKind::Purchase,
+        ),
+        (
+            RequestState::Settled,
+            RequestState::Opened,
+            RequestKind::Receive,
+        ),
+        (
+            RequestState::Settled,
+            RequestState::Opened,
+            RequestKind::Purchase,
+        ),
+        (
+            RequestState::Settled,
+            RequestState::Review,
+            RequestKind::Receive,
+        ),
+        (
+            RequestState::Settled,
+            RequestState::Review,
+            RequestKind::Purchase,
+        ),
+        (
+            RequestState::Settled,
+            RequestState::Refunded,
+            RequestKind::Purchase,
+        ),
+        (
+            RequestState::Review,
+            RequestState::Settled,
+            RequestKind::Receive,
+        ),
+        (
+            RequestState::Review,
+            RequestState::Settled,
+            RequestKind::Purchase,
+        ),
+        (
+            RequestState::Review,
+            RequestState::Refunded,
+            RequestKind::Receive,
+        ),
+        (
+            RequestState::Review,
+            RequestState::Refunded,
+            RequestKind::Purchase,
+        ),
+    ];
+
     fn sample_pubkey(seed: char) -> String {
         format!("02{}", std::iter::repeat_n(seed, 64).collect::<String>())
     }
 
-    fn sample_hash(seed: char) -> String {
-        std::iter::repeat_n(seed, 64).collect()
-    }
-
-    fn sample_attempt_id(seed: char) -> String {
-        std::iter::repeat_n(seed, 32).collect()
-    }
-
-    fn sample_request(kind: RequestKind, seed: char) -> NewChannelRequest {
+    fn sample_request_seq(kind: RequestKind, seq: u32) -> NewChannelRequest {
+        let hex_chars = b"0123456789abcdef";
+        let seed = hex_chars[(seq as usize) % 16] as char;
+        let (invoice_amount_msat, fee_msat, push_sat) = match kind {
+            RequestKind::Receive => (100_000_000, 5_000_000, 95_000),
+            RequestKind::Purchase => (5_000_000, 5_000_000, 0),
+        };
         NewChannelRequest {
             kind,
             pubkey: sample_pubkey(seed),
-            payment_hash: sample_hash(seed),
-            preimage: format!(
-                "{}{}",
-                std::iter::repeat_n(seed, 63).collect::<String>(),
-                if seed == 'f' { '0' } else { 'f' }
-            ),
+            payment_hash: format!("{seq:064x}"),
+            preimage: format!("{:064x}", u64::from(seq) + 1_000_000),
             invoice: Some("lnbc1test".to_string()),
-            invoice_amount_msat: 100_000_000,
-            fee_msat: 5_000_000,
+            invoice_amount_msat,
+            fee_msat,
             capacity_sat: 200_000,
-            push_sat: match kind {
-                RequestKind::Receive => 95_000,
-                RequestKind::Purchase => 0,
-            },
+            push_sat,
             created_at: 1_700_000_000,
             expires_at: 1_700_000_600,
         }
     }
 
-    fn force_state_for_test(conn: &Connection, id: i64, state: RequestState) {
+    fn attempt_for(req: &NewChannelRequest, request_id: i64, seq: u32) -> NewChannelOpenAttempt {
+        NewChannelOpenAttempt {
+            id: format!("{seq:032x}"),
+            request_id,
+            pubkey: req.pubkey.clone(),
+            capacity_sat: req.capacity_sat,
+            push_sat: req.push_sat,
+            zero_conf: true,
+            taproot: true,
+            baseline_open_channel_points: "[]".to_string(),
+            baseline_closed_channel_points: "[]".to_string(),
+            created_at: 1_700_000_000,
+        }
+    }
+
+    fn attach_opened_attempt(
+        conn: &Connection,
+        req: &NewChannelRequest,
+        request_id: i64,
+        attempt_seq: u32,
+        channel_point: &str,
+    ) {
+        let attempt = attempt_for(req, request_id, attempt_seq);
+        insert_channel_open_attempt(conn, &attempt).unwrap();
         conn.execute(
-            "UPDATE channel_request SET state = ?1 WHERE id = ?2",
-            params![state.as_str(), id],
+            "UPDATE channel_open_attempt SET state = 'opened', channel_point = ?1 WHERE id = ?2",
+            params![channel_point, attempt.id],
         )
         .unwrap();
+    }
+
+    /// Inserts a request and advances it through valid transitions to `target`.
+    fn insert_request_in_state(
+        conn: &Connection,
+        kind: RequestKind,
+        target: RequestState,
+        seq: u32,
+    ) -> (i64, NewChannelRequest) {
+        let req = sample_request_seq(kind, seq);
+        let id = insert_channel_request(conn, &req).unwrap();
+        let now = 1_700_000_050;
+        let plain = TransitionDetails {
+            now,
+            ..Default::default()
+        };
+        let paid = TransitionDetails {
+            amount_paid_msat: Some(req.invoice_amount_msat),
+            now,
+            ..Default::default()
+        };
+
+        let advance = |from, to, details: &TransitionDetails| {
+            assert!(transition_request_state(conn, id, from, to, details).unwrap());
+        };
+
+        match target {
+            RequestState::Registered => {}
+            RequestState::Cancelled => {
+                advance(RequestState::Registered, RequestState::Cancelled, &plain);
+            }
+            RequestState::Settling => {
+                advance(RequestState::Registered, RequestState::Settling, &plain);
+            }
+            RequestState::Settled => {
+                advance(RequestState::Registered, RequestState::Settling, &plain);
+                advance(RequestState::Settling, RequestState::Settled, &paid);
+            }
+            RequestState::Review => {
+                advance(RequestState::Registered, RequestState::Settling, &plain);
+                advance(RequestState::Settling, RequestState::Settled, &paid);
+                advance(RequestState::Settled, RequestState::Review, &plain);
+            }
+            RequestState::Refunded => {
+                advance(RequestState::Registered, RequestState::Settling, &plain);
+                advance(RequestState::Settling, RequestState::Settled, &paid);
+                match kind {
+                    RequestKind::Purchase => {
+                        advance(RequestState::Settled, RequestState::Refunded, &plain);
+                    }
+                    RequestKind::Receive => {
+                        advance(RequestState::Settled, RequestState::Review, &plain);
+                        advance(RequestState::Review, RequestState::Refunded, &plain);
+                    }
+                }
+            }
+            RequestState::Opened => {
+                let cp = format!("{seq:064x}:0");
+                advance(RequestState::Registered, RequestState::Settling, &plain);
+                advance(RequestState::Settling, RequestState::Settled, &paid);
+                attach_opened_attempt(conn, &req, id, seq, &cp);
+                let opened = TransitionDetails {
+                    channel_point: Some(cp),
+                    now,
+                    ..Default::default()
+                };
+                advance(RequestState::Settled, RequestState::Opened, &opened);
+            }
+        }
+
+        (id, req)
     }
 
     fn read_state(conn: &Connection, id: i64) -> RequestState {
@@ -416,41 +614,129 @@ mod tests {
     fn enforces_every_allowed_and_disallowed_state_transition() {
         let db = Db::open_in_memory().unwrap();
         db.with_conn(|conn| {
-            let mut seed_idx = 0u8;
+            let mut seq = 1u32;
             for kind in [RequestKind::Receive, RequestKind::Purchase] {
                 for &from in &RequestState::ALL {
-                    // A Receive request can never be in Refunded state in the DB.
-                    if kind == RequestKind::Receive && from == RequestState::Refunded {
-                        continue;
-                    }
                     for &to in &RequestState::ALL {
-                        let hex_chars = b"0123456789abcdef";
-                        let c1 = hex_chars[(seed_idx as usize) % 16] as char;
-                        seed_idx = seed_idx.wrapping_add(1);
-                        let mut req = sample_request(kind, c1);
-                        req.payment_hash = format!("{seed_idx:064x}");
-                        req.preimage = format!("{:064x}", (seed_idx as u16) + 1000);
-                        let id = insert_channel_request(conn, &req).unwrap();
-                        force_state_for_test(conn, id, from);
+                        let expected = ALLOWED_TRANSITIONS.contains(&(from, to, kind));
+                        assert_eq!(
+                            from.can_transition_to(to, kind),
+                            expected,
+                            "can_transition_to mismatch for {kind} {from} -> {to}"
+                        );
 
+                        // 1. Check Rust transition function.
+                        let rust_seq = seq;
+                        seq += 1;
+                        let (id, req) = insert_request_in_state(conn, kind, from, rust_seq);
+                        let cp = format!("{rust_seq:064x}:1");
+                        if from == RequestState::Settled && to == RequestState::Opened {
+                            attach_opened_attempt(conn, &req, id, rust_seq + 10_000, &cp);
+                        }
                         let details = TransitionDetails {
+                            amount_paid_msat: (to == RequestState::Settled)
+                                .then_some(req.invoice_amount_msat),
+                            channel_point: (to == RequestState::Opened).then(|| cp.clone()),
                             now: 1_700_000_100,
                             ..Default::default()
                         };
                         let res = transition_request_state(conn, id, from, to, &details);
-                        if from.can_transition_to(to, kind) {
-                            assert!(res.unwrap(), "expected {kind} {from} -> {to} to succeed");
+                        if expected {
+                            assert!(
+                                res.unwrap(),
+                                "expected Rust {kind} {from} -> {to} to succeed"
+                            );
                             assert_eq!(read_state(conn, id), to);
                         } else {
                             assert!(
                                 matches!(res, Err(DbError::InvalidTransition { .. })),
-                                "expected {kind} {from} -> {to} to be refused, got {res:?}"
+                                "expected Rust {kind} {from} -> {to} to be refused, got {res:?}"
                             );
                             assert_eq!(read_state(conn, id), from);
+                        }
+
+                        // 2. Check raw SQL UPDATE (proves the SQLite trigger agrees).
+                        let sql_seq = seq;
+                        seq += 1;
+                        let (sql_id, sql_req) = insert_request_in_state(conn, kind, from, sql_seq);
+                        let sql_cp = format!("{sql_seq:064x}:2");
+                        if from == RequestState::Settled && to == RequestState::Opened {
+                            attach_opened_attempt(
+                                conn,
+                                &sql_req,
+                                sql_id,
+                                sql_seq + 20_000,
+                                &sql_cp,
+                            );
+                        }
+                        let sql_res = conn.execute(
+                            "UPDATE channel_request
+                             SET state = ?1,
+                                 amount_paid_msat = COALESCE(amount_paid_msat, ?2),
+                                 channel_point = COALESCE(channel_point, ?3)
+                             WHERE id = ?4",
+                            params![to.as_str(), sql_req.invoice_amount_msat, sql_cp, sql_id,],
+                        );
+                        if expected {
+                            assert!(
+                                sql_res.is_ok(),
+                                "expected SQL {kind} {from} -> {to} to succeed, got {sql_res:?}"
+                            );
+                            assert_eq!(read_state(conn, sql_id), to);
+                        } else {
+                            assert!(
+                                sql_res.is_err(),
+                                "expected SQL trigger to reject {kind} {from} -> {to}"
+                            );
+                            assert_eq!(read_state(conn, sql_id), from);
                         }
                     }
                 }
             }
+
+            // Rust transition requires amount_paid_msat for -> settled and channel_point for -> opened.
+            let (settling_id, _) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Settling, seq);
+            seq += 1;
+            let missing_amt = transition_request_state(
+                conn,
+                settling_id,
+                RequestState::Settling,
+                RequestState::Settled,
+                &TransitionDetails {
+                    now: 1_700_000_100,
+                    ..Default::default()
+                },
+            );
+            assert!(matches!(
+                missing_amt,
+                Err(DbError::MissingTransitionField {
+                    to: RequestState::Settled,
+                    field: "amount_paid_msat"
+                })
+            ));
+
+            let (settled_id, settled_req) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Settled, seq);
+            attach_opened_attempt(conn, &settled_req, settled_id, seq + 30_000, "aa:0");
+            let missing_cp = transition_request_state(
+                conn,
+                settled_id,
+                RequestState::Settled,
+                RequestState::Opened,
+                &TransitionDetails {
+                    now: 1_700_000_100,
+                    ..Default::default()
+                },
+            );
+            assert!(matches!(
+                missing_cp,
+                Err(DbError::MissingTransitionField {
+                    to: RequestState::Opened,
+                    field: "channel_point"
+                })
+            ));
+
             Ok(())
         })
         .unwrap();
@@ -460,7 +746,7 @@ mod tests {
     fn stale_compare_and_swap_returns_false_without_mutating() {
         let db = Db::open_in_memory().unwrap();
         db.with_conn(|conn| {
-            let id = insert_channel_request(conn, &sample_request(RequestKind::Receive, 'a'))?;
+            let id = insert_channel_request(conn, &sample_request_seq(RequestKind::Receive, 1))?;
             let details = TransitionDetails {
                 now: 1_700_000_010,
                 ..Default::default()
@@ -487,69 +773,230 @@ mod tests {
     }
 
     #[test]
-    fn schema_enforces_purchase_zero_push_and_open_attempt_uniqueness() {
+    fn enforces_money_safety_schema_and_trigger_invariants() {
         let db = Db::open_in_memory().unwrap();
         db.with_conn(|conn| {
-            // Purchase with non-zero push is refused by CHECK constraint.
-            let mut bad_purchase = sample_request(RequestKind::Purchase, '1');
-            bad_purchase.push_sat = 1;
-            assert!(insert_channel_request(conn, &bad_purchase).is_err());
+            // Purchase with non-zero push or mismatched fee is refused.
+            let mut bad_purchase_push = sample_request_seq(RequestKind::Purchase, 1);
+            bad_purchase_push.push_sat = 1;
+            assert!(insert_channel_request(conn, &bad_purchase_push).is_err());
 
-            // Valid requests for the same pubkey.
-            let mut req1 = sample_request(RequestKind::Receive, '2');
-            let req1_id = insert_channel_request(conn, &req1)?;
-            req1.payment_hash = sample_hash('3');
-            req1.preimage = sample_hash('4');
-            let req2_id = insert_channel_request(conn, &req1)?;
+            let mut bad_purchase_fee = sample_request_seq(RequestKind::Purchase, 2);
+            bad_purchase_fee.fee_msat = bad_purchase_fee.invoice_amount_msat - 1;
+            assert!(insert_channel_request(conn, &bad_purchase_fee).is_err());
 
-            let make_attempt =
-                |id: &str, request_id: i64, state: OpenAttemptState| NewChannelOpenAttempt {
-                    id: id.to_string(),
-                    request_id,
-                    pubkey: sample_pubkey('2'),
-                    state,
-                    capacity_sat: 200_000,
-                    push_sat: 95_000,
-                    zero_conf: true,
-                    taproot: true,
-                    baseline_open_channel_points: "[]".to_string(),
-                    baseline_closed_channel_points: "[]".to_string(),
-                    channel_point: None,
-                    failure_kind: None,
-                    error: None,
-                    created_at: 1_700_000_000,
+            // Receive pushing more than paid (push_sat * 1000 + fee_msat > invoice_amount_msat) is refused.
+            let mut overpush_receive = sample_request_seq(RequestKind::Receive, 3);
+            overpush_receive.push_sat = 95_001; // 95_001_000 + 5_000_000 > 100_000_000
+            assert!(insert_channel_request(conn, &overpush_receive).is_err());
+
+            // Attempt for any non-settled request is refused.
+            for (i, &state) in [
+                RequestState::Registered,
+                RequestState::Settling,
+                RequestState::Cancelled,
+                RequestState::Review,
+                RequestState::Refunded,
+                RequestState::Opened,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let seq = 10 + i as u32;
+                let (req_id, req) = insert_request_in_state(conn, RequestKind::Receive, state, seq);
+                assert!(
+                    insert_channel_open_attempt(conn, &attempt_for(&req, req_id, seq + 1000))
+                        .is_err(),
+                    "expected attempt insert to fail for request in state {state}"
+                );
+            }
+
+            // Raw SQL insert of an attempt starting in a non-reserved state is refused.
+            let (settled_id, settled_req) =
+                insert_request_in_state(conn, RequestKind::Purchase, RequestState::Settled, 20);
+            assert!(
+                conn.execute(
+                    "INSERT INTO channel_open_attempt (
+                        id, request_id, pubkey, state, capacity_sat, push_sat,
+                        zero_conf, taproot, baseline_open_channel_points,
+                        baseline_closed_channel_points, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, 'sent', ?4, ?5, 1, 1, '[]', '[]', 1, 1)",
+                    params![
+                        format!("{:032x}", 2001),
+                        settled_id,
+                        settled_req.pubkey,
+                        settled_req.capacity_sat,
+                        settled_req.push_sat,
+                    ],
+                )
+                .is_err()
+            );
+
+            // Attempt whose pubkey, capacity_sat, or push_sat differs from its request is refused.
+            let (mismatch_id, mismatch_req) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Settled, 21);
+            let mut wrong_pubkey = attempt_for(&mismatch_req, mismatch_id, 2010);
+            wrong_pubkey.pubkey = sample_pubkey('f');
+            assert!(insert_channel_open_attempt(conn, &wrong_pubkey).is_err());
+
+            let mut wrong_push = attempt_for(&mismatch_req, mismatch_id, 2011);
+            wrong_push.push_sat += 1;
+            assert!(insert_channel_open_attempt(conn, &wrong_push).is_err());
+
+            let mut wrong_cap = attempt_for(&mismatch_req, mismatch_id, 2012);
+            wrong_cap.capacity_sat += 1;
+            assert!(insert_channel_open_attempt(conn, &wrong_cap).is_err());
+
+            // A request cannot become opened without an opened attempt.
+            let open_details = TransitionDetails {
+                channel_point: Some("deadbeef:0".to_string()),
+                now: 1_700_000_200,
+                ..Default::default()
+            };
+            assert!(
+                transition_request_state(
+                    conn,
+                    settled_id,
+                    RequestState::Settled,
+                    RequestState::Opened,
+                    &open_details,
+                )
+                .is_err()
+            );
+
+            // Active attempts block refund/review, and per-pubkey uniqueness blocks a second active attempt.
+            let active_attempt = attempt_for(&settled_req, settled_id, 2020);
+            insert_channel_open_attempt(conn, &active_attempt)?;
+
+            // Another settled request with the SAME pubkey cannot start an active attempt simultaneously.
+            let mut same_pubkey_req = sample_request_seq(RequestKind::Receive, 22);
+            same_pubkey_req.pubkey = settled_req.pubkey.clone();
+            let same_pubkey_id = insert_channel_request(conn, &same_pubkey_req)?;
+            transition_request_state(
+                conn,
+                same_pubkey_id,
+                RequestState::Registered,
+                RequestState::Settling,
+                &TransitionDetails {
+                    now: 1_700_000_050,
+                    ..Default::default()
+                },
+            )?;
+            transition_request_state(
+                conn,
+                same_pubkey_id,
+                RequestState::Settling,
+                RequestState::Settled,
+                &TransitionDetails {
+                    amount_paid_msat: Some(same_pubkey_req.invoice_amount_msat),
+                    now: 1_700_000_050,
+                    ..Default::default()
+                },
+            )?;
+            assert!(
+                insert_channel_open_attempt(
+                    conn,
+                    &attempt_for(&same_pubkey_req, same_pubkey_id, 2021),
+                )
+                .is_err()
+            );
+
+            // While the attempt is reserved, sent, or unknown, request cannot move to refunded or review.
+            for active_state in ["reserved", "sent", "unknown"] {
+                conn.execute(
+                    "UPDATE channel_open_attempt SET state = ?1 WHERE id = ?2",
+                    params![active_state, active_attempt.id],
+                )?;
+                let plain = TransitionDetails {
+                    now: 1_700_000_200,
+                    ..Default::default()
                 };
+                assert!(
+                    transition_request_state(
+                        conn,
+                        settled_id,
+                        RequestState::Settled,
+                        RequestState::Refunded,
+                        &plain,
+                    )
+                    .is_err(),
+                    "expected settled -> refunded to be blocked while attempt is {active_state}"
+                );
+                assert!(
+                    transition_request_state(
+                        conn,
+                        settled_id,
+                        RequestState::Settled,
+                        RequestState::Review,
+                        &plain,
+                    )
+                    .is_err(),
+                    "expected settled -> review to be blocked while attempt is {active_state}"
+                );
+            }
 
-            // First active attempt succeeds.
-            insert_channel_open_attempt(
-                conn,
-                &make_attempt(&sample_attempt_id('a'), req1_id, OpenAttemptState::Reserved),
-            )?;
-
-            // Second active attempt for the same pubkey (even for a different request) is refused.
+            // Marking an attempt opened without channel_point is refused by CHECK.
             assert!(
-                insert_channel_open_attempt(
-                    conn,
-                    &make_attempt(&sample_attempt_id('b'), req2_id, OpenAttemptState::Unknown),
+                conn.execute(
+                    "UPDATE channel_open_attempt SET state = 'opened', channel_point = NULL WHERE id = ?1",
+                    params![active_attempt.id],
                 )
                 .is_err()
             );
 
-            // A request can have at most one 'opened' attempt.
-            insert_channel_open_attempt(
-                conn,
-                &make_attempt(&sample_attempt_id('c'), req2_id, OpenAttemptState::Opened),
+            // Mark attempt opened with a channel_point, then verify:
+            // 1. A new reserved attempt for the same request is refused (one payout per request).
+            // 2. Request cannot become opened with a mismatched channel_point, but succeeds with matching one.
+            conn.execute(
+                "UPDATE channel_open_attempt SET state = 'opened', channel_point = 'abcd:0' WHERE id = ?1",
+                params![active_attempt.id],
             )?;
             assert!(
-                insert_channel_open_attempt(
+                insert_channel_open_attempt(conn, &attempt_for(&settled_req, settled_id, 2022))
+                    .is_err()
+            );
+            assert!(
+                transition_request_state(
                     conn,
-                    &make_attempt(&sample_attempt_id('d'), req2_id, OpenAttemptState::Opened),
+                    settled_id,
+                    RequestState::Settled,
+                    RequestState::Opened,
+                    &TransitionDetails {
+                        channel_point: Some("wrong:0".to_string()),
+                        now: 1_700_000_200,
+                        ..Default::default()
+                    },
                 )
                 .is_err()
             );
+            assert!(transition_request_state(
+                conn,
+                settled_id,
+                RequestState::Settled,
+                RequestState::Opened,
+                &TransitionDetails {
+                    channel_point: Some("abcd:0".to_string()),
+                    now: 1_700_000_200,
+                    ..Default::default()
+                },
+            )?);
 
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn recovers_from_poisoned_mutex() {
+        let db = Db::open_in_memory().unwrap();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = db.with_conn(|_conn| -> Result<(), DbError> {
+                panic!("simulated panic holding db lock");
+            });
+        }));
+        assert!(panic_res.is_err());
+
+        let version = db.with_conn(|conn| schema_version(conn)).unwrap();
+        assert_eq!(version, LATEST_SCHEMA_VERSION);
     }
 }

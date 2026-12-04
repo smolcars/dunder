@@ -35,9 +35,12 @@ CREATE TABLE channel_request (
     settled_at INTEGER NULL,
     opened_at INTEGER NULL,
 
+    UNIQUE (id, pubkey, capacity_sat, push_sat),
     CHECK (push_sat < capacity_sat),
-    CHECK (kind != 'purchase' OR push_sat = 0),
-    CHECK (state != 'refunded' OR kind = 'purchase')
+    CHECK (kind != 'purchase' OR (push_sat = 0 AND fee_msat = invoice_amount_msat)),
+    CHECK (kind != 'receive' OR (push_sat <= invoice_amount_msat / 1000 AND fee_msat <= invoice_amount_msat - push_sat * 1000)),
+    CHECK (state != 'opened' OR (channel_point IS NOT NULL AND length(trim(channel_point)) > 0)),
+    CHECK (state NOT IN ('settled', 'opened', 'review', 'refunded') OR (amount_paid_msat IS NOT NULL AND amount_paid_msat >= invoice_amount_msat))
 ) STRICT;
 
 CREATE INDEX idx_channel_request_pubkey ON channel_request(pubkey);
@@ -67,8 +70,7 @@ CREATE INDEX idx_request_htlc_request_id ON request_htlc(request_id);
 CREATE TABLE channel_open_attempt (
     id TEXT PRIMARY KEY
         CHECK (length(id) = 32 AND id = lower(id) AND id NOT GLOB '*[^0-9a-f]*'),
-    request_id INTEGER NOT NULL
-        REFERENCES channel_request(id),
+    request_id INTEGER NOT NULL,
     pubkey TEXT NOT NULL
         CHECK (length(pubkey) = 66 AND pubkey = lower(pubkey) AND pubkey NOT GLOB '*[^0-9a-f]*'),
     state TEXT NOT NULL
@@ -88,7 +90,11 @@ CREATE TABLE channel_open_attempt (
         CHECK (failure_kind IS NULL OR failure_kind IN ('rejected', 'ambiguous')),
     error TEXT NULL,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+
+    CHECK (state != 'opened' OR (channel_point IS NOT NULL AND length(trim(channel_point)) > 0)),
+    FOREIGN KEY (request_id, pubkey, capacity_sat, push_sat)
+        REFERENCES channel_request (id, pubkey, capacity_sat, push_sat)
 ) STRICT;
 
 -- At most one active open attempt per wallet pubkey.
@@ -96,15 +102,53 @@ CREATE UNIQUE INDEX idx_channel_open_attempt_active_pubkey
     ON channel_open_attempt(pubkey)
     WHERE state IN ('reserved', 'sent', 'unknown');
 
--- At most one active open attempt per request.
-CREATE UNIQUE INDEX idx_channel_open_attempt_active_request
+-- At most one active or opened attempt per request (a request is paid out at most once).
+CREATE UNIQUE INDEX idx_channel_open_attempt_active_or_opened_request
     ON channel_open_attempt(request_id)
-    WHERE state IN ('reserved', 'sent', 'unknown');
+    WHERE state IN ('reserved', 'sent', 'unknown', 'opened');
 
--- A request is paid out at most once.
-CREATE UNIQUE INDEX idx_channel_open_attempt_opened_request
-    ON channel_open_attempt(request_id)
-    WHERE state = 'opened';
+CREATE TRIGGER trg_channel_open_attempt_before_insert
+BEFORE INSERT ON channel_open_attempt
+BEGIN
+    SELECT RAISE(ABORT, 'channel_open_attempt must start in reserved state')
+    WHERE NEW.state != 'reserved';
+
+    SELECT RAISE(ABORT, 'channel_open_attempt requires request in settled state')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM channel_request
+        WHERE id = NEW.request_id AND state = 'settled'
+    );
+END;
+
+CREATE TRIGGER trg_channel_request_state_transition
+BEFORE UPDATE OF state ON channel_request
+BEGIN
+    SELECT RAISE(ABORT, 'disallowed channel_request state transition')
+    WHERE NOT (
+        (OLD.state = 'registered' AND NEW.state IN ('settling', 'cancelled'))
+        OR (OLD.state = 'settling' AND NEW.state IN ('settled', 'cancelled'))
+        OR (OLD.state = 'settled' AND NEW.state IN ('opened', 'review'))
+        OR (OLD.state = 'settled' AND NEW.state = 'refunded' AND OLD.kind = 'purchase' AND NEW.kind = 'purchase')
+        OR (OLD.state = 'review' AND NEW.state IN ('settled', 'refunded'))
+    );
+
+    SELECT RAISE(ABORT, 'channel_request state may only change to opened while an open attempt is active or opened')
+    WHERE NEW.state != 'opened'
+      AND EXISTS (
+          SELECT 1 FROM channel_open_attempt
+          WHERE request_id = OLD.id
+            AND state IN ('reserved', 'sent', 'unknown', 'opened')
+      );
+
+    SELECT RAISE(ABORT, 'channel_request cannot become opened without a matching opened attempt')
+    WHERE NEW.state = 'opened'
+      AND NOT EXISTS (
+          SELECT 1 FROM channel_open_attempt
+          WHERE request_id = OLD.id
+            AND state = 'opened'
+            AND channel_point = NEW.channel_point
+      );
+END;
 
 CREATE TABLE admin (
     pubkey TEXT PRIMARY KEY

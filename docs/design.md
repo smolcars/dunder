@@ -57,7 +57,15 @@ Every request has one state.
 | `opened` | The channel exists and its channel point is stored. | No |
 | `cancelled` | lnd reports the invoice cancelled: a check failed, it expired, or it was never paid. | No |
 | `review` | The payment was settled but did not arrive in full. An admin decides. | Held |
-| `refunded` | B only. An admin recorded that the fee was returned by hand. | No |
+| `refunded` | An admin recorded that the money was returned by hand (B from `settled`; either product from `review`). | No |
+
+Allowed moves between states:
+
+- `registered` → `settling`, `cancelled`
+- `settling` → `settled`, `cancelled`
+- `settled` → `opened`, `review`, and `refunded` (B only)
+- `review` → `settled`, `refunded` (both products)
+- `opened`, `cancelled`, `refunded`: final
 
 Rules that every change to this code must keep:
 
@@ -67,6 +75,8 @@ Rules that every change to this code must keep:
 4. **The terms are fixed at registration.** Fee, channel size and pushed amount are stored with the request and never recomputed. Paying more than the invoice amount does not raise the pushed amount.
 5. **A channel is opened only for a `settled` request whose payment is final,** and at most once per request.
 6. **One open at a time per wallet.**
+7. **While an open is in flight for a request, its state can only change to `opened`.**
+8. **A refund is recorded first and paid second, so a late channel open cannot follow a refund.**
 
 ### Checks while the payment is held
 
@@ -120,7 +130,7 @@ Dunder's lnd macaroon also gets smaller: `CloseChannel` and `BumpForceCloseFee` 
 | When to open | Only after lnd reports every part of the payment as finally settled. |
 | Overpayment | The pushed amount is fixed at registration. Anything paid above the invoice amount is not pushed. |
 | Pricing for B | On-chain fee + a flat base + a rate per sat of channel size. All three are configurable. |
-| Refunds for B | Dunder keeps retrying the open. An admin can mark a request as refunded after paying the buyer back by hand. |
+| Refunds | Dunder keeps retrying the open. An admin can record a refund first (B from `settled`; either product from `review`) and return the money by hand second. |
 | Wallet API paths | Under `/api/v1/`. Documented in docs/api.md. |
 | Config format | One JSON file, checked at startup. Unknown keys are an error. |
 | Products | Both A and B. |

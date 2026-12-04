@@ -87,8 +87,7 @@ impl RequestState {
             (Self::Settling, Self::Settled | Self::Cancelled) => true,
             (Self::Settled, Self::Opened | Self::Review) => true,
             (Self::Settled, Self::Refunded) => matches!(kind, RequestKind::Purchase),
-            (Self::Review, Self::Settled) => true,
-            (Self::Review, Self::Refunded) => matches!(kind, RequestKind::Purchase),
+            (Self::Review, Self::Settled | Self::Refunded) => true,
             _ => false,
         }
     }

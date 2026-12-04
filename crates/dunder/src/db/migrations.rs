@@ -14,7 +14,10 @@ const MIGRATIONS: &[Migration] = &[Migration {
     sql: include_str!("../../migrations/001_initial.sql"),
 }];
 
-pub const LATEST_SCHEMA_VERSION: i64 = 1;
+pub const LATEST_SCHEMA_VERSION: i64 = match MIGRATIONS.last() {
+    Some(last) => last.version,
+    None => 0,
+};
 
 pub fn current_version(conn: &Connection) -> Result<i64, DbError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -22,7 +25,8 @@ pub fn current_version(conn: &Connection) -> Result<i64, DbError> {
 }
 
 pub fn apply_all(conn: &mut Connection) -> Result<(), DbError> {
-    let current = current_version(conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = current_version(&tx)?;
     if !(0..=LATEST_SCHEMA_VERSION).contains(&current) {
         return Err(DbError::UnsupportedSchemaVersion {
             found: current,
@@ -39,11 +43,10 @@ pub fn apply_all(conn: &mut Connection) -> Result<(), DbError> {
             migration.name,
             migration.version
         );
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(migration.sql)?;
         tx.pragma_update(None, "user_version", migration.version)?;
-        tx.commit()?;
     }
 
+    tx.commit()?;
     Ok(())
 }
