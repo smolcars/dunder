@@ -22,7 +22,11 @@ import { requestStateTone } from "./badges.ts";
 import type { ReceivedStatement } from "./received.ts";
 import { SubmissionTracker } from "./submissionToken.ts";
 import { validateRequiredNote } from "./validation.ts";
-import { formatUnknownOutcomeMessage } from "./writeErrors.ts";
+import {
+  POSSIBLE_DUPLICATE_SEND_NOTE,
+  formatUnknownOutcomeMessage,
+  refusalMayFollowRecordedCopy,
+} from "./writeErrors.ts";
 import {
   ActingAdminLine,
   NoteField,
@@ -152,6 +156,11 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
               ? avail.returnToSettled?.offered === true
               : avail.cancelSettling?.offered === true;
         if (detail.request.state !== openedRequestState || !stillOffered) {
+          const duplicateDetail =
+            currentForm.phase === "refused" &&
+            refusalMayFollowRecordedCopy(currentForm.refusal)
+              ? `Previous send was refused (${currentForm.refusal.code}). ${POSSIBLE_DUPLICATE_SEND_NOTE}`
+              : null;
           submissions.invalidate();
           confirmDelay.clear();
           setAmountError(null);
@@ -163,6 +172,7 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
             subject: `Request #${id}`,
             summary:
               "The request changed while the form was open. The form was closed and nothing more was sent.",
+            detail: duplicateDetail,
           });
         } else if (currentForm.phase === "reviewing") {
           // A reload finished while the review step remained open: restart the 600 ms delay.
@@ -420,6 +430,9 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
           reason: outcome.reason,
         }),
       );
+      if (refusalMayFollowRecordedCopy(outcome)) {
+        props.onReload();
+      }
       return;
     }
     // Unknown outcome: close the form, show page-specific notice and lock forms until Load again.

@@ -28,7 +28,10 @@ import { SubmissionTracker } from "./submissionToken.ts";
 import { formatClockTime } from "./time.ts";
 import type { PendingUnknownOutcome, UnknownOutcomeStore } from "./unknownOutcomes.ts";
 import { validateOptionalNote } from "./validation.ts";
-import { formatUnknownOutcomeMessage } from "./writeErrors.ts";
+import {
+  formatUnknownOutcomeMessage,
+  refusalMayFollowRecordedCopy,
+} from "./writeErrors.ts";
 import {
   ActingAdminLine,
   NoteField,
@@ -395,6 +398,9 @@ export function OverviewView(props: OverviewViewProps) {
           reason: outcome.reason,
         }),
       );
+      if (refusalMayFollowRecordedCopy(outcome)) {
+        void loadAll(true);
+      }
       return;
     }
     // Unknown outcome: close the form, lock forms until explicit Load again succeeds, and reload.

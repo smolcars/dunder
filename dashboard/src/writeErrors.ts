@@ -28,7 +28,8 @@ export const WRITE_ERROR_SENTENCES: Readonly<Record<string, string>> = {
   INVALID_REQUEST: "Dunder refused the request because one or more fields were invalid.",
   ACTING_ADMIN_REQUIRED:
     "The acting admin header was missing or malformed. Nothing was recorded.",
-  ACTING_ADMIN_MISMATCH: "This browser is now signed in as another admin. Nothing was recorded.",
+  ACTING_ADMIN_MISMATCH:
+    "This browser is now signed in as another admin. The action you confirmed was refused and not recorded.",
   UNAUTHORIZED: "Your session has expired or was revoked. Log in again.",
   INVALID_LOGIN_TOKEN: "This login challenge expired or Dunder restarted.",
   ADMIN_API_DISABLED: "The admin API is disabled because publicDomain does not use https://.",
@@ -97,6 +98,27 @@ export const WRITE_ERROR_SENTENCES: Readonly<Record<string, string>> = {
   INTERNAL_ERROR: "Dunder encountered an internal error.",
   REQUEST_TIMEOUT: "The request timed out on Dunder.",
 };
+
+export const POSSIBLE_DUPLICATE_SEND_NOTE =
+  "If the page now shows the action as done, an earlier copy of this request was recorded.";
+
+/**
+ * True for refusals (`409`, `404`, or `ADMIN_ALREADY_EXISTS`) that can happen if a browser
+ * transparently resent a write whose earlier copy already committed before the connection
+ * dropped. False for refusals where that cannot be the cause (`400`, `403`, `413`, `415`,
+ * `429`, `503 LND_UNAVAILABLE`, or `ACTING_ADMIN_MISMATCH`).
+ */
+export function refusalMayFollowRecordedCopy(refusal: {
+  readonly httpStatus: number;
+  readonly code: string;
+}): boolean {
+  return (
+    refusal.code !== "ACTING_ADMIN_MISMATCH" &&
+    (refusal.httpStatus === 409 ||
+      refusal.httpStatus === 404 ||
+      refusal.code === "ADMIN_ALREADY_EXISTS")
+  );
+}
 
 export function describeWriteErrorCode(code: string): string | null {
   return Object.prototype.hasOwnProperty.call(WRITE_ERROR_SENTENCES, code)

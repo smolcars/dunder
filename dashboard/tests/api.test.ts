@@ -24,7 +24,11 @@ import {
   setUnauthorizedHandler,
   subscribeInFlightWrites,
 } from "../src/api.ts";
-import { formatUnknownOutcomeMessage } from "../src/writeErrors.ts";
+import {
+  POSSIBLE_DUPLICATE_SEND_NOTE,
+  formatUnknownOutcomeMessage,
+  refusalMayFollowRecordedCopy,
+} from "../src/writeErrors.ts";
 
 const PUBKEY = "02" + "a".repeat(64);
 const ADMIN_PUBKEY = "03" + "b".repeat(64);
@@ -1259,5 +1263,20 @@ describe("apiWrite outcome classification", () => {
         assert.equal(captured[1]?.actingAdmin, ADMIN_PUBKEY);
       },
     );
+  });
+
+  it("flags 409/404/ADMIN_ALREADY_EXISTS refusals as possibly following a recorded copy, and never 400/403/413/415/429/503/ACTING_ADMIN_MISMATCH", () => {
+    assert.match(POSSIBLE_DUPLICATE_SEND_NOTE, /earlier copy of this request was recorded/i);
+    assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 409, code: "REQUEST_NOT_REFUNDABLE" }), true);
+    assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 409, code: "ADMIN_ALREADY_EXISTS" }), true);
+    assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 404, code: "NOT_FOUND" }), true);
+    assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 409, code: "ACTING_ADMIN_MISMATCH" }), false);
+    assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 400, code: "INVALID_REQUEST" }), false);
+    assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 400, code: "ACTING_ADMIN_REQUIRED" }), false);
+    assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 403, code: "FORBIDDEN" }), false);
+    assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 413, code: "PAYLOAD_TOO_LARGE" }), false);
+    assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 415, code: "UNSUPPORTED_MEDIA_TYPE" }), false);
+    assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 429, code: "RATE_LIMITED" }), false);
+    assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 503, code: "LND_UNAVAILABLE" }), false);
   });
 });

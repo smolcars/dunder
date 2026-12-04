@@ -4,6 +4,7 @@ import type { AdminIdentity } from "./api.ts";
 import { CONFIRM_DELAY_MS, ConfirmStepGate } from "./confirmGuard.ts";
 import { shortenMiddle } from "./ids.ts";
 import { MAX_ACTION_NOTE_BYTES, trimLikeRust, utf8ByteLength } from "./validation.ts";
+import { POSSIBLE_DUPLICATE_SEND_NOTE, refusalMayFollowRecordedCopy } from "./writeErrors.ts";
 import type { WriteRefusal } from "./writeState.ts";
 
 export interface ConfirmDelayController {
@@ -161,6 +162,7 @@ export function WriteOutcomeBanner(props: {
 }
 
 export function RefusalAlert(props: { readonly refusal: WriteRefusal }) {
+  const mayBeDuplicate = () => refusalMayFollowRecordedCopy(props.refusal);
   return (
     <div
       ref={focusOnMount}
@@ -169,7 +171,9 @@ export function RefusalAlert(props: { readonly refusal: WriteRefusal }) {
       class="alert alert-danger focus-panel"
       data-outcome="refused"
     >
-      <span class="badge">Refused — nothing was recorded</span>
+      <span class="badge">
+        {mayBeDuplicate() ? "Refused" : "Refused — nothing was recorded"}
+      </span>
       <div class="alert-body">
         <div>
           <span class="alert-title mono">{props.refusal.code}</span>{" "}
@@ -177,6 +181,9 @@ export function RefusalAlert(props: { readonly refusal: WriteRefusal }) {
         </div>
         <Show when={props.refusal.explanation}>
           {(sentence) => <div>{sentence()}</div>}
+        </Show>
+        <Show when={mayBeDuplicate()}>
+          <div>{POSSIBLE_DUPLICATE_SEND_NOTE}</div>
         </Show>
         <div class="refusal-reason">
           <strong>Server message:</strong> {props.refusal.reason}

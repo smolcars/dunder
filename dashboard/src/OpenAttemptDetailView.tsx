@@ -38,7 +38,11 @@ import { SubmissionTracker } from "./submissionToken.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
 import type { PendingUnknownOutcome, UnknownOutcomeStore } from "./unknownOutcomes.ts";
 import { validateRequiredNote } from "./validation.ts";
-import { formatUnknownOutcomeMessage } from "./writeErrors.ts";
+import {
+  POSSIBLE_DUPLICATE_SEND_NOTE,
+  formatUnknownOutcomeMessage,
+  refusalMayFollowRecordedCopy,
+} from "./writeErrors.ts";
 import {
   ActingAdminLine,
   NoteField,
@@ -229,6 +233,12 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
       return;
     }
 
+    const effectiveRefusalDetail =
+      refusalDetail ??
+      (currentForm.phase === "refused" && refusalMayFollowRecordedCopy(currentForm.refusal)
+        ? `Previous send was refused (${currentForm.refusal.code}). ${POSSIBLE_DUPLICATE_SEND_NOTE}`
+        : undefined);
+
     if (!resp.lndAvailable) {
       submissions.invalidate();
       confirmDelay.clear();
@@ -239,7 +249,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
         badge: "Form closed",
         subject: `Open attempt ${shortenMiddle(id)}`,
         summary: `lnd could not be reached, so channel ${target.channelPoint} could not be checked again. The form for it was closed and nothing more was sent.`,
-        detail: refusalDetail ?? null,
+        detail: effectiveRefusalDetail ?? null,
       });
       return;
     }
@@ -264,7 +274,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
           fresh === undefined
             ? `lnd no longer lists channel ${target.channelPoint} for this wallet. The form for it was closed and nothing more was sent.`
             : `What Dunder and lnd report changed, and "${target.kind === "acknowledge" ? "Acknowledge channel" : "Mark opened"}" no longer applies to channel ${target.channelPoint}. The form for it was closed and nothing more was sent. See the current rows below.`,
-        detail: refusalDetail ?? null,
+        detail: effectiveRefusalDetail ?? null,
       });
       return;
     }
@@ -507,13 +517,19 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
           reason: outcome.reason,
         }),
       );
+      const mayBeDuplicate = refusalMayFollowRecordedCopy(outcome);
       const latest = data();
       if (latest !== null) {
         reconcileFormWithDetail(
           latest,
           submittedAttemptId,
-          `Previous send was refused (${outcome.code}): ${outcome.reason}`,
+          mayBeDuplicate
+            ? `Previous send was refused (${outcome.code}): ${outcome.reason} ${POSSIBLE_DUPLICATE_SEND_NOTE}`
+            : `Previous send was refused (${outcome.code}): ${outcome.reason}`,
         );
+      }
+      if (mayBeDuplicate) {
+        setReloadTick((n) => n + 1);
       }
       return;
     }

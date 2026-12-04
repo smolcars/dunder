@@ -26,7 +26,10 @@ import {
   validateAdminName,
   validateAdminPubkey,
 } from "./validation.ts";
-import { formatUnknownOutcomeMessage } from "./writeErrors.ts";
+import {
+  formatUnknownOutcomeMessage,
+  refusalMayFollowRecordedCopy,
+} from "./writeErrors.ts";
 import {
   ActingAdminLogLine,
   type PageWriteNotice,
@@ -293,7 +296,7 @@ export function AdminsView(props: AdminsViewProps) {
   };
 
   const handleConfirmAdd = async (event: MouseEvent): Promise<void> => {
-    if (currentAddForm === null) {
+    if (currentAddForm === null || loading()) {
       return;
     }
     if (!addConfirmDelay.allowClick(event.detail)) {
@@ -344,6 +347,9 @@ export function AdminsView(props: AdminsViewProps) {
           reason: outcome.reason,
         }),
       );
+      if (refusalMayFollowRecordedCopy(outcome)) {
+        setReloadTick((n) => n + 1);
+      }
       return;
     }
     finishSendUnknown(currentAddForm!, outcome.message);
@@ -450,6 +456,9 @@ export function AdminsView(props: AdminsViewProps) {
           reason: outcome.reason,
         }),
       );
+      if (refusalMayFollowRecordedCopy(outcome)) {
+        setReloadTick((n) => n + 1);
+      }
       return;
     }
     finishSendUnknown(currentRemoveForm!, outcome.message);
@@ -669,7 +678,7 @@ export function AdminsView(props: AdminsViewProps) {
                       <button
                         type="button"
                         class="btn btn-sm btn-danger"
-                        disabled={isSending() || addConfirmDelay.coolingDown()}
+                        disabled={isSending() || loading() || addConfirmDelay.coolingDown()}
                         data-confirm="add-admin"
                         onClick={(e) => void handleConfirmAdd(e)}
                       >
@@ -800,6 +809,7 @@ export function AdminsView(props: AdminsViewProps) {
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
+                disabled={loading() || isAnySending()}
                 onClick={() => setReloadTick((n) => n + 1)}
               >
                 Try again
