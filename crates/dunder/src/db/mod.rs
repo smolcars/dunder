@@ -193,8 +193,8 @@ impl Db {
     /// Unpaid `registered` rows count toward the cap until `expires_at + expiry_grace_secs`
     /// because `expires_at` is computed before lnd creates the invoice.
     ///
-    /// Sets the request's `created_at` and `expires_at` (now + `expiry_secs`) itself and
-    /// returns the `expires_at` it stored.
+    /// Sets the request's `created_at` and `expires_at` (now + `expiry_secs`) itself. The
+    /// `expires_at` it stored comes back in [`InsertRequestOutcome::Inserted`].
     pub async fn insert_channel_request_with_cap(
         &self,
         req: NewChannelRequest,
@@ -410,8 +410,16 @@ pub struct WalletRequestSummary {
     pub payment_request: Option<String>,
 }
 
-/// Inserts a new request in the `registered` state and returns its row id.
-pub fn insert_channel_request(conn: &Connection, req: &NewChannelRequest) -> Result<i64, DbError> {
+/// Inserts a new request in the `registered` state, with the request's own `created_at`
+/// and `expires_at`, and returns its row id.
+///
+/// For tests only. Requests from the wallet API go through
+/// [`insert_channel_request_with_cap`], which stamps both times itself.
+#[cfg(test)]
+pub(crate) fn insert_channel_request(
+    conn: &Connection,
+    req: &NewChannelRequest,
+) -> Result<i64, DbError> {
     insert_channel_request_at(conn, req, req.created_at, req.expires_at)
 }
 

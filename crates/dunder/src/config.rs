@@ -621,9 +621,13 @@ fn parse_http_origin(value: &str) -> Result<String, HttpOriginError> {
 
     // A URL parser reads a host whose last label is a number as an IPv4 address and
     // rewrites it (`127.1` becomes `127.0.0.1`), so only the full dotted form is accepted.
-    let last_label = host.rsplit('.').next().unwrap_or(host);
+    // "A number" is what the URL standard's ends-in-a-number check calls one: all decimal
+    // digits, or `0x` followed only by hex digits. `0xdunder` is an ordinary name.
+    let last_label = host.rsplit('.').next().unwrap_or(host).to_ascii_lowercase();
     let looks_numeric = last_label.bytes().all(|b| b.is_ascii_digit())
-        || last_label.to_ascii_lowercase().starts_with("0x");
+        || last_label
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
     if looks_numeric && host.parse::<std::net::Ipv4Addr>().is_err() {
         return Err(HttpOriginError::Invalid);
     }
@@ -867,14 +871,24 @@ mod tests {
             "https://[::ffff:1.2.3.4]:8443",
             "https://127.1:8443",
             "https://0x7f.0.0.1:8443",
+            "https://dunder.0x7f:8443",
+            "https://0x:8443",
         ] {
             let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
             cfg.public_domain = bad.to_string();
             assert!(cfg.validate().is_err(), "{bad:?} must be refused");
         }
-        let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
-        cfg.public_domain = "http://127.0.0.1:8080".to_string();
-        assert!(cfg.validate().is_ok());
+        // Not numbers to a URL parser, so they are left alone.
+        for good in [
+            "http://127.0.0.1:8080",
+            "https://0xdunder:8443",
+            "https://0x7f.example.com",
+            "https://127.0.0.1.nip.io",
+        ] {
+            let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+            cfg.public_domain = good.to_string();
+            assert!(cfg.validate().is_ok(), "{good:?} must be accepted");
+        }
     }
 
     #[test]
