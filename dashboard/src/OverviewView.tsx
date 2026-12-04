@@ -12,9 +12,17 @@ import {
   getOverview,
   getSession,
 } from "./api.ts";
-import { REFRESH_INTERVAL_MS, decideAutoRefresh } from "./refresh.ts";
+import {
+  type ClockReading,
+  REFRESH_INTERVAL_MS,
+  decideAutoRefresh,
+  readClocks,
+} from "./refresh.ts";
 
-/** Why the node panel has no data: lnd itself could not be asked, or the load failed. */
+/**
+ * Why the node panel has no data: Dunder asked lnd and got no usable answer (`lnd` is true:
+ * lnd was unreachable, too slow, or refused the call), or the load itself failed.
+ */
 interface NodeLoadError {
   readonly lnd: boolean;
   readonly message: string;
@@ -73,8 +81,10 @@ export function OverviewView(props: OverviewViewProps) {
   const [nodeUpdated, setNodeUpdated] = createSignal<string | null>(null);
   const [copiedPubkey, setCopiedPubkey] = createSignal(false);
 
-  // Readings of `performance.now()`, which only moves forward (see refresh.ts).
-  let lastActivityMs: number | null = null;
+  // When the last real input happened, on both clocks (see refresh.ts). It is written in
+  // one place only, `noteInput`.
+  let lastActivity: ClockReading | null = null;
+  // A reading of `performance.now()`, compared only with other readings of it.
   let lastLoadStartMs = 0;
   let inFlight = false;
   let disposed = false;
@@ -148,10 +158,9 @@ export function OverviewView(props: OverviewViewProps) {
         rateLimitedMsg = action.message;
       } else if (action.kind !== "unauthorized") {
         setNode(null);
-        // Only Dunder's own "lnd could not be asked" answer (its `LND_UNAVAILABLE` code,
-        // not a bare 503) is reported as lnd being unreachable. Anything else (Dunder
-        // unreachable, a proxy error, a timeout) is a failure to load, which says nothing
-        // about lnd.
+        // Only Dunder's own `LND_UNAVAILABLE` answer (not a bare 503) is reported as a
+        // failed query to lnd. Anything else (Dunder unreachable, a proxy error, a
+        // timeout) is a failure to load, which says nothing about lnd.
         setNodeError({ lnd: action.kind === "lnd_unavailable", message: action.message });
       }
     } else if (
@@ -164,20 +173,22 @@ export function OverviewView(props: OverviewViewProps) {
     setRateLimitMessage(rateLimitedMsg);
   };
 
+  /** Records real input and ends the idle pause. Returns whether the page was paused. */
+  const noteInput = (): boolean => {
+    const wasPaused = pausedByIdle();
+    lastActivity = readClocks();
+    setPausedByIdle(false);
+    return wasPaused;
+  };
+
   onSettled(() => {
     // The first load shows the page. It does not count as input: see refresh.ts.
     void loadAll();
 
     const handleUserInput = (): void => {
-      const wasPaused = pausedByIdle();
-      const now = performance.now();
-      lastActivityMs = now;
-      if (wasPaused) {
-        setPausedByIdle(false);
-        // Catch up at once, unless the data was loaded a moment ago.
-        if (now - lastLoadStartMs >= REFRESH_INTERVAL_MS) {
-          void loadAll();
-        }
+      // Catch up at once after a pause, unless the data was loaded a moment ago.
+      if (noteInput() && performance.now() - lastLoadStartMs >= REFRESH_INTERVAL_MS) {
+        void loadAll();
       }
     };
 
@@ -185,8 +196,8 @@ export function OverviewView(props: OverviewViewProps) {
       if (document.visibilityState === "visible") {
         const decision = decideAutoRefresh({
           visible: true,
-          nowMs: performance.now(),
-          lastActivityMs,
+          now: readClocks(),
+          lastActivity,
         });
         if (decision.reason === "idle") {
           setPausedByIdle(true);
@@ -197,8 +208,8 @@ export function OverviewView(props: OverviewViewProps) {
     const intervalId = setInterval(() => {
       const decision = decideAutoRefresh({
         visible: document.visibilityState === "visible",
-        nowMs: performance.now(),
-        lastActivityMs,
+        now: readClocks(),
+        lastActivity,
       });
       if (decision.shouldRefresh) {
         setPausedByIdle(false);
@@ -309,8 +320,7 @@ export function OverviewView(props: OverviewViewProps) {
             class="btn btn-sm"
             disabled={refreshing()}
             onClick={() => {
-              lastActivityMs = Date.now();
-              setPausedByIdle(false);
+              noteInput();
               void loadAll();
             }}
           >
@@ -427,10 +437,10 @@ export function OverviewView(props: OverviewViewProps) {
           <Show when={nodeError()}>
             {(err) => (
               <div class="alert alert-danger" role="alert">
-                <span class="badge">{err().lnd ? "lnd unreachable" : "Node status"}</span>
+                <span class="badge">{err().lnd ? "lnd query failed" : "Node status"}</span>
                 <span class="alert-body">
                   <span class="alert-title">
-                    {err().lnd ? "Dunder could not reach lnd" : "Could not load node status"}
+                    {err().lnd ? "Dunder could not query lnd" : "Could not load node status"}
                   </span>{" "}
                   — {err().message}
                 </span>
@@ -533,7 +543,7 @@ export function OverviewView(props: OverviewViewProps) {
               when={nodeError() === null}
               fallback={
                 <span class="status-pill status-danger">
-                  {nodeError()?.lnd ? "Unreachable" : "Unavailable"}
+                  {nodeError()?.lnd ? "Query failed" : "Unavailable"}
                 </span>
               }
             >

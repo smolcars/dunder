@@ -8,13 +8,27 @@
  * 5 minutes. Opening the page is not an interaction: a browser that restores a tab with a
  * valid cookie loads the data once and then waits for real input.
  *
- * Times here are readings of a clock that only moves forward (`performance.now()`), not of
- * the wall clock: a wall clock set back an hour would make old input look recent for an
- * hour. As a second guard, input that appears to lie in the future counts as idle.
+ * Neither browser clock measures "time since the last input" by itself. The wall clock
+ * (`Date.now()`) can be set back, which makes old input look recent. The forward-only
+ * clock (`performance.now()`) can stand still while the computer sleeps, which does the
+ * same. So both are read, and the page counts as idle as soon as either shows the window
+ * has passed, or shows input that appears to lie in the future.
  */
 
 export const REFRESH_INTERVAL_MS = 15_000;
 export const ACTIVITY_WINDOW_MS = 5 * 60_000;
+
+/** One reading of both clocks, taken together. */
+export interface ClockReading {
+  /** `performance.now()`: only moves forward, may stand still during sleep. */
+  readonly monoMs: number;
+  /** `Date.now()`: keeps counting during sleep, may be set back or forward. */
+  readonly wallMs: number;
+}
+
+export function readClocks(): ClockReading {
+  return { monoMs: performance.now(), wallMs: Date.now() };
+}
 
 export type RefreshDecision =
   | { readonly shouldRefresh: true; readonly reason: "active" }
@@ -22,10 +36,9 @@ export type RefreshDecision =
 
 export interface RefreshCheckInput {
   readonly visible: boolean;
-  /** Now, on the same forward-only clock as `lastActivityMs`. */
-  readonly nowMs: number;
-  /** Time of the last pointer, key or touch input on the page; `null` before any. */
-  readonly lastActivityMs: number | null;
+  readonly now: ClockReading;
+  /** When the last pointer, key or touch input on the page happened; `null` before any. */
+  readonly lastActivity: ClockReading | null;
   readonly activityWindowMs?: number;
 }
 
@@ -36,12 +49,15 @@ export function decideAutoRefresh(input: RefreshCheckInput): RefreshDecision {
   if (!input.visible) {
     return { shouldRefresh: false, reason: "hidden" };
   }
-  if (input.lastActivityMs === null) {
+  if (input.lastActivity === null) {
     return { shouldRefresh: false, reason: "idle" };
   }
   const windowMs = input.activityWindowMs ?? ACTIVITY_WINDOW_MS;
-  const elapsed = input.nowMs - input.lastActivityMs;
-  if (elapsed < 0 || elapsed >= windowMs) {
+  const elapsed = [
+    input.now.monoMs - input.lastActivity.monoMs,
+    input.now.wallMs - input.lastActivity.wallMs,
+  ];
+  if (elapsed.some((ms) => ms < 0 || ms >= windowMs)) {
     return { shouldRefresh: false, reason: "idle" };
   }
   return { shouldRefresh: true, reason: "active" };

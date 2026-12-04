@@ -95,18 +95,20 @@ export function LoginView(props: LoginViewProps) {
       }
       if (err instanceof ApiError) {
         const action = classifyApiError(err);
-        // Any 401 ends this challenge: it expired, Dunder restarted, or the admin was
-        // removed after the wallet approved (the challenge is used up then). Polling on
-        // would only repeat the refusal.
-        if (action.kind === "invalid_login_token" || action.kind === "unauthorized") {
+        // Any 401 ends this challenge: it expired, Dunder restarted, the admin was removed
+        // after the wallet approved (the challenge is used up then), or something in front
+        // of Dunder refuses the request. Polling on would only repeat the refusal.
+        if (err.httpStatus === 401) {
           stopChallenge();
           setExpired(true);
           setErrorTitle(null);
-          setErrorMessage(
-            action.kind === "unauthorized"
-              ? "Dunder refused this login. Start a new login."
-              : action.message,
-          );
+          if (action.kind === "invalid_login_token") {
+            setErrorMessage(action.message);
+          } else if (action.kind === "unauthorized") {
+            setErrorMessage("Dunder refused this login. Start a new login.");
+          } else {
+            setErrorMessage(`${action.message} Start a new login.`);
+          }
           return;
         }
         if (action.kind === "config_error") {

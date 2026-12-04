@@ -39,6 +39,9 @@ describe("API error mapping", () => {
     assert.equal(proxy401.kind, "other");
     const proxy503 = classifyApiError(new ApiError(503, "HTTP_503", "Unexpected answer."));
     assert.equal(proxy503.kind, "other");
+    // Dunder sends UNAUTHORIZED with 401 only: the same code under another status is not it.
+    const wrongStatus = classifyApiError(new ApiError(403, "UNAUTHORIZED", "Forbidden."));
+    assert.equal(wrongStatus.kind, "other");
   });
 
   it("maps 503 LND_UNAVAILABLE cleanly", () => {

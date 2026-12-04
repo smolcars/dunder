@@ -7,8 +7,10 @@
  *
  * An error answer need not come from Dunder: a reverse proxy in front of it can answer `401`,
  * `502` or `503` by itself. What such an answer says about the session or about lnd is
- * nothing, so conclusions ("the session is gone", "lnd is unreachable") are drawn only from
- * the `code` in Dunder's own JSON error body, never from the HTTP status alone.
+ * nothing, so conclusions ("the session is gone", "lnd could not be queried") are drawn only
+ * from an answer that has the whole shape of Dunder's error body (`status: "ERROR"`, `code`,
+ * `reason`) together with the HTTP status Dunder sends that code with. Any other error
+ * answer is reported as not having come from Dunder.
  */
 
 export interface AdminIdentity {
@@ -152,14 +154,14 @@ export type ApiErrorAction =
  * should present.
  */
 export function classifyApiError(error: ApiError): ApiErrorAction {
-  if (error.code === "INVALID_LOGIN_TOKEN") {
+  if (error.httpStatus === 401 && error.code === "INVALID_LOGIN_TOKEN") {
     return {
       kind: "invalid_login_token",
       message: "This login challenge expired or Dunder restarted. Start a new login.",
     };
   }
 
-  if (error.code === "UNAUTHORIZED") {
+  if (error.httpStatus === 401 && error.code === "UNAUTHORIZED") {
     return {
       kind: "unauthorized",
       message: "Your session has expired or was revoked. Log in again.",
@@ -199,10 +201,10 @@ export function classifyApiError(error: ApiError): ApiErrorAction {
     };
   }
 
-  if (error.code === "LND_UNAVAILABLE") {
+  if (error.httpStatus === 503 && error.code === "LND_UNAVAILABLE") {
     return {
       kind: "lnd_unavailable",
-      message: error.reason || "Dunder could not reach lnd.",
+      message: error.reason || "Dunder could not query lnd.",
     };
   }
 
@@ -210,6 +212,14 @@ export function classifyApiError(error: ApiError): ApiErrorAction {
     kind: "other",
     message: error.reason || `Request failed (HTTP ${error.httpStatus}).`,
   };
+}
+
+/** Text for an answer that does not have the shape of any answer Dunder sends. */
+function notFromDunder(response: Response): string {
+  const statusLine = response.statusText
+    ? `HTTP ${response.status} ${response.statusText}`
+    : `HTTP ${response.status}`;
+  return `Unexpected answer (${statusLine}); it did not come from Dunder.`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -280,17 +290,18 @@ export async function apiRequest<T>(
   }
 
   if (!response.ok || (isRecord(parsed) && parsed["status"] === "ERROR")) {
-    const code =
-      isRecord(parsed) && typeof parsed["code"] === "string"
-        ? parsed["code"]
-        : `HTTP_${response.status}`;
-    const statusLine = response.statusText
-      ? `HTTP ${response.status} ${response.statusText}`
-      : `HTTP ${response.status}`;
+    // Dunder's error body always has all three fields. A body with only some of them
+    // (a proxy's own JSON error, say) is not taken for one.
+    const dunderError =
+      isRecord(parsed) &&
+      parsed["status"] === "ERROR" &&
+      typeof parsed["code"] === "string" &&
+      typeof parsed["reason"] === "string"
+        ? { code: parsed["code"], reason: parsed["reason"] }
+        : null;
+    const code = dunderError !== null ? dunderError.code : `HTTP_${response.status}`;
     const reason =
-      isRecord(parsed) && typeof parsed["reason"] === "string"
-        ? parsed["reason"]
-        : `Unexpected answer (${statusLine}); it did not come from Dunder.`;
+      dunderError !== null ? dunderError.reason : notFromDunder(response);
     const error = new ApiError(response.status, code, reason, retryAfterSecs);
     if (
       response.status === 401 &&
@@ -307,7 +318,7 @@ export async function apiRequest<T>(
     throw new ApiError(
       response.status,
       "INVALID_RESPONSE",
-      "Dunder returned an unexpected response.",
+      notFromDunder(response),
     );
   }
 

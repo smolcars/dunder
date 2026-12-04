@@ -237,7 +237,7 @@ Response (`200 OK`):
 - `anchorReserveSat` is the amount lnd requires the wallet to keep for its anchor channels. It is not a balance of its own: Dunder subtracts it from `confirmedSat` when it checks whether a channel can be funded. lnd works it out from the number of anchor channels, not from what the wallet holds, so it can be larger than `confirmedSat`.
 - `unconfirmedSat` is for display only. lnd works it out from two separate wallet reads, and a block arriving between them can make it negative for a moment; Dunder reports `0` then.
 
-If lnd is unreachable or does not answer within 20 seconds, returns `503` (`LND_UNAVAILABLE`).
+If lnd is unreachable, does not answer within 20 seconds, or refuses or fails either call (`GetInfo`, `WalletBalance`; for example a macaroon without the permission), returns `503` (`LND_UNAVAILABLE`). The code means "Dunder got no usable answer from lnd", not only "lnd is down".
 
 ### `GET /admin/api/requests`
 
