@@ -103,7 +103,16 @@ pub struct PassSummary {
 /// Chooses the fast interval whenever anything in the pass will not announce itself through
 /// a live invoice stream, and the slow fallback interval only when every active request is
 /// `registered` with a live stream (including when there are no active requests).
-pub const fn next_poll_interval(summary: PassSummary, timings: PaymentWorkerTimings) -> Duration {
+///
+/// The slow interval counts from the start of the pass, so `pass_elapsed` is taken off it:
+/// it bounds how long a payment that a stream did not report can go unseen, and what the
+/// pass saw, it saw near its start. The fast interval counts from the end of the pass, so
+/// that a slow lnd is not asked again the moment it has answered.
+pub const fn next_poll_interval(
+    summary: PassSummary,
+    timings: PaymentWorkerTimings,
+    pass_elapsed: Duration,
+) -> Duration {
     if summary.step_taken
         || summary.has_settling
         || summary.has_finality_wait
@@ -113,7 +122,7 @@ pub const fn next_poll_interval(summary: PassSummary, timings: PaymentWorkerTimi
     {
         timings.fast_poll_interval
     } else {
-        timings.slow_poll_interval
+        timings.slow_poll_interval.saturating_sub(pass_elapsed)
     }
 }
 
@@ -788,6 +797,7 @@ pub async fn run_worker(
     let timings = timings.bounded_by_hold_limit(config.invoice.max_hold_secs);
 
     loop {
+        let pass_started = Instant::now();
         let pass = tokio::select! {
             biased;
             _ = &mut shutdown_rx => break,
@@ -806,7 +816,7 @@ pub async fn run_worker(
             PassOutcome::DbClosed => break,
         };
 
-        let wait = next_poll_interval(summary, timings);
+        let wait = next_poll_interval(summary, timings, pass_started.elapsed());
 
         // Always leave at least MIN_PASS_GAP between the end of one pass and the start of
         // the next, whatever wakes arrive, so rapid invoice events cannot spin back-to-back
@@ -2000,8 +2010,17 @@ mod tests {
         // Only case for slow: no step taken, no settling, no finality wait, no indeterminate
         // held check, no error, and every registered request has a live stream.
         assert_eq!(
-            next_poll_interval(PassSummary::default(), timings),
+            next_poll_interval(PassSummary::default(), timings, Duration::ZERO),
             timings.slow_poll_interval
+        );
+        // The slow interval counts from the start of the pass; the fast one does not.
+        assert_eq!(
+            next_poll_interval(PassSummary::default(), timings, Duration::from_secs(12)),
+            Duration::from_secs(18)
+        );
+        assert_eq!(
+            next_poll_interval(PassSummary::default(), timings, Duration::from_secs(40)),
+            Duration::ZERO
         );
 
         // Each reason for fast on its own must pick the fast interval.
@@ -2066,7 +2085,7 @@ mod tests {
 
         for (label, summary) in fast_cases {
             assert_eq!(
-                next_poll_interval(summary, timings),
+                next_poll_interval(summary, timings, Duration::from_secs(12)),
                 timings.fast_poll_interval,
                 "expected fast poll interval when {label} is true"
             );

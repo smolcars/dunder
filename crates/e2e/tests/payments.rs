@@ -71,14 +71,6 @@ impl TcpProxy {
         &self.listen_addr
     }
 
-    fn active_connections(&self) -> usize {
-        let guard = self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.iter().filter(|h| !h.is_finished()).count()
-    }
-
     /// Aborts every forwarded TCP connection and waits for all tasks to exit so the
     /// sockets are closed before returning. Returns how many live connections were dropped.
     async fn drop_connections(&self) -> usize {
@@ -842,19 +834,25 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         // lnd so the stream fails, wait for the stream to reconnect and return to live,
         // then pay the invoice and confirm it still completes promptly.
         tokio::time::sleep(Duration::from_millis(200)).await;
+        let messages_before_drop = app.lnd().invoice_stream_messages();
         let dropped = lnd_proxy.drop_connections().await;
         assert!(
             dropped >= 1,
             "expected at least one active lnd gRPC connection to drop"
         );
 
-        // Allow the 1 s reconnect backoff + re-subscription + initial OPEN message to
-        // return the stream to live (and the worker back to the 1-hour slow timer).
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert!(
-            lnd_proxy.active_connections() >= 1,
-            "expected Dunder to reconnect to lnd after stream drop"
-        );
+        // The old stream is gone, so the next message can only come from a stream opened
+        // after the drop: lnd sends the invoice's current state first.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while app.lnd().invoice_stream_messages() == messages_before_drop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no invoice stream message after the connection was dropped");
+        // Let the pass that message woke finish, so the worker is waiting again.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let messages_before_payment = app.lnd().invoice_stream_messages();
 
         let amount5_sat = 40_000u64;
         let amount5_msat = (amount5_sat * 1000) as i64;
@@ -894,6 +892,10 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         })
         .await
         .expect("scenario 5 request never settled");
+        assert!(
+            app.lnd().invoice_stream_messages() > messages_before_payment,
+            "scenario 5: the re-opened stream reported nothing about the payment"
+        );
         assert!(
             settled_after < SLOWED_FAST_POLL_INTERVAL / 2,
             "scenario 5: {settled_after:?} from registered to settled; the invoice stream did not wake the worker"

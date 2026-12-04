@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use lnd_grpc_rust::invoicesrpc::{
@@ -365,6 +366,10 @@ pub struct Lnd {
     /// slots, whatever limit the endpoint in front of lnd advertises. Behind a pointer: an
     /// `LndClient` is large, and `Lnd` is carried by value in every call's future.
     stream_client: Arc<LndClient>,
+    /// Messages received on invoice streams since this client was made. Nothing in Dunder
+    /// acts on it; it lets an end-to-end test wait for a stream to deliver instead of
+    /// guessing from elapsed time.
+    invoice_stream_messages: Arc<AtomicU64>,
     call_timeout: Duration,
     fee_estimate_address: Arc<OnceCell<String>>,
 }
@@ -427,6 +432,7 @@ impl Lnd {
         Ok(Self {
             client,
             stream_client,
+            invoice_stream_messages: Arc::new(AtomicU64::new(0)),
             call_timeout,
             fee_estimate_address: Arc::new(OnceCell::new()),
         })
@@ -818,6 +824,11 @@ impl Lnd {
         Ok(out)
     }
 
+    /// Number of messages received on invoice streams so far.
+    pub fn invoice_stream_messages(&self) -> u64 {
+        self.invoice_stream_messages.load(Ordering::Relaxed)
+    }
+
     /// Subscribes to `invoicesrpc.SubscribeSingleInvoice` for `payment_hash` and runs until
     /// lnd closes the stream (`Ok(())`) or an RPC/transport error occurs (`Err`).
     ///
@@ -845,7 +856,10 @@ impl Lnd {
 
         loop {
             match stream.message().await {
-                Ok(Some(_invoice)) => on_message(),
+                Ok(Some(_invoice)) => {
+                    self.invoice_stream_messages.fetch_add(1, Ordering::Relaxed);
+                    on_message();
+                }
                 Ok(None) => return Ok(()),
                 Err(status) => {
                     return Err(LndError::Rpc {
