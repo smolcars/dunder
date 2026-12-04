@@ -91,8 +91,12 @@ const DOCKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Upper bound for removing a cluster's containers and network.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
-/// After a start-up or scenario that did not end normally: how long to wait before trying the
-/// removal again (a Docker create still under way, or a removal or listing that failed).
+/// Upper bound for the cleanup after a start-up or scenario that did not end normally. It is
+/// longer than the 120 s the Docker client allows one request, so a create request that was
+/// under way has been answered, one way or the other, before this limit passes.
+const FAILURE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(150);
+/// During that cleanup: how long to wait before removing and looking again (a Docker create
+/// still under way, or a removal or listing that failed).
 const CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Upper bound for one scenario. The slowest file takes about a minute; a scenario that goes
 /// on this long is stuck (an lnd call that never answers, say), and is stopped so that its
@@ -851,7 +855,9 @@ impl Drop for CreateSlot {
 }
 
 /// Runs one Docker create request to its end, whatever happens to the caller (see
-/// [`CreateGate`]). The outer error means the request was never sent.
+/// [`CreateGate`]). An outer error means the create did not run to an answer: the gate was
+/// closed and nothing was sent, or the create's task failed part-way, in which case whatever
+/// it made is found by the cluster's label at cleanup.
 async fn gated_create<Fut>(gate: &Arc<CreateGate>, create: Fut) -> Result<Fut::Output, BoxError>
 where
     Fut: Future + Send + 'static,
@@ -1221,10 +1227,12 @@ async fn cleanup_cluster_fast(docker: &DockerClient, cluster_id: &str) -> Result
 
 /// Cleanup after a start-up or scenario that did not end normally.
 ///
-/// Closes the create gate and waits until every Docker create request that was under way has
-/// been answered: only then is everything that belongs to the cluster visible to a removal.
-/// Then removes the cluster and checks that nothing with its label is left. A removal or a
-/// listing that fails is tried again until [`CLEANUP_TIMEOUT`] has passed.
+/// Closes the create gate, then removes whatever belongs to the cluster, again and again,
+/// until two things hold: every Docker create request that was under way has been answered
+/// (only then is everything the cluster made visible), and a removal begun after that has
+/// left nothing with the cluster's label. What is already there is removed at once and does
+/// not wait for a slow create. A removal or a listing that fails is tried again. All of this
+/// ends at [`FAILURE_CLEANUP_TIMEOUT`] with an error that says what is left to remove by hand.
 async fn cleanup_after_failure(
     docker: &DockerClient,
     gate: &CreateGate,
@@ -1234,23 +1242,26 @@ async fn cleanup_after_failure(
     let mut last_problem = String::new();
     let cleanup = async {
         loop {
+            // Read before the removal: only a removal begun with no create under way has
+            // seen everything.
             let in_flight = gate.in_flight();
-            if in_flight > 0 {
-                last_problem = format!("{in_flight} Docker create request(s) still under way");
-            } else {
-                match remove_cluster_and_verify(docker, cluster_id).await {
-                    Ok(()) => return,
-                    Err(err) => last_problem = err.to_string(),
-                }
+            let removal = remove_cluster_and_verify(docker, cluster_id).await;
+            match (in_flight, removal) {
+                (0, Ok(())) => return,
+                (0, Err(err)) => last_problem = err.to_string(),
+                (n, _) => last_problem = format!("{n} Docker create request(s) still under way"),
             }
             tokio::time::sleep(CLEANUP_RETRY_INTERVAL).await;
         }
     };
-    let outcome = tokio::time::timeout(CLEANUP_TIMEOUT, Box::pin(cleanup)).await;
+    let outcome = tokio::time::timeout(FAILURE_CLEANUP_TIMEOUT, Box::pin(cleanup)).await;
     match outcome {
         Ok(()) => Ok(()),
         Err(_) => Err(format!(
-            "cleanup of cluster {cluster_id} did not finish within {CLEANUP_TIMEOUT:?}: {last_problem}"
+            "cleanup of cluster {cluster_id} did not finish within {FAILURE_CLEANUP_TIMEOUT:?}: \
+             {last_problem}; remove what is left with `docker rm -f` and `docker network rm` \
+             on the output of `docker ps -aq` / `docker network ls -q` with \
+             `--filter label=spawn-lnd=true`"
         )
         .into()),
     }

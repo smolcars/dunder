@@ -47,10 +47,11 @@ fn test_channel_timings() -> ChannelTimings {
     ChannelTimings {
         rejected_release_delay_secs: 2,
         ambiguous_release_delay_secs: 2,
-        // As on `master`: scenario 3 reads `retryAtUnix` from `/claim` and needs it to be in
-        // the future still, with whole-second timestamps.
-        backoff_base_secs: 4,
-        backoff_cap_secs: 16,
+        // Scenario 3 must have the wallet back online at least a whole second before
+        // `retryAtUnix`, with whole-second timestamps, to show that it is the backoff that
+        // holds the retry off. Five seconds leave it three for that, as `master` had.
+        backoff_base_secs: 5,
+        backoff_cap_secs: 20,
         backoff_lookback_secs: 3_600,
         open_call_deadline: Duration::from_secs(30),
         poll_interval: Duration::from_millis(50),
@@ -720,6 +721,32 @@ async fn scenario_3_wallet_rejects_backoff_then_accepts(
     // before `retryAtUnix`. This is judged from the stored creation time, so a slow step in
     // this test can neither make a correct retry look early nor let an early one pass.
     ctx.cluster.connect_peer("wallet4", "dunder").await?;
+
+    // The check below proves the backoff only if nothing else held the worker off: Dunder's
+    // node must list the wallet as a peer (guard 2) while more than a second of the backoff
+    // is left, which is twenty worker passes. A test run too slow for that fails here; it
+    // does not pass without having tested the backoff.
+    let online_at = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let peers = ctx
+                .dunder_lnd
+                .lightning()
+                .list_peers(ListPeersRequest::default())
+                .await?
+                .into_inner()
+                .peers;
+            if peers.iter().any(|peer| peer.pub_key == ctx.wallet4_pub) {
+                return DynResult::Ok(dunder::time::unix_now_secs());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert!(
+        retry_at >= online_at + 2,
+        "the wallet was back online too late to test the backoff \
+         (online at {online_at}, retryAtUnix {retry_at})"
+    );
     let (_, cp3, attempt3_id) =
         wait_for_request_opened(app, &reg3_hash, Duration::from_secs(15)).await?;
     assert_ne!(attempt3_id, first_attempt_id);
