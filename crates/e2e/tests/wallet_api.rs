@@ -6,11 +6,10 @@ use dunder::config::Config;
 use dunder::db::{
     FailureKind, HtlcResolution, OpenAttemptState, RequestKind, RequestState, TransitionDetails,
 };
-use dunder::payments::PaymentWorkerTimings;
 use dunder::{App, AppHandle};
 use dunder_e2e::{
-    AcceptAction, AutoChannelAcceptor, TempDir, dunder_lnd_node, sign_wallet_request,
-    wallet_lnd_node, with_cluster, write_dunder_config,
+    AcceptAction, AutoChannelAcceptor, TempDir, TestCluster, dunder_lnd_node, fast_payment_timings,
+    sign_wallet_request, wallet_lnd_node, with_cluster, write_dunder_config,
 };
 use lnd_grpc_rust::LndClient;
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
@@ -27,7 +26,7 @@ use openssl::ecdsa::EcdsaSig;
 use openssl::nid::Nid;
 use reqwest::Client;
 use serde_json::{Value, json};
-use spawn_lnd::{NodeConfig, SpawnedCluster};
+use spawn_lnd::NodeConfig;
 
 async fn db_request_count(app: &AppHandle) -> Result<i64, dunder::db::DbError> {
     app.db()
@@ -105,16 +104,13 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
         // Trust loopback so the admin login scenario can exercise X-Forwarded-Proto: https.
         config.limits.trusted_proxies = vec!["127.0.0.1".to_string()];
         let channel_timings = ChannelTimings {
-            poll_interval: Duration::from_millis(200),
+            poll_interval: Duration::from_millis(50),
             ..ChannelTimings::default()
         };
-        let app = App::start_with_timings(
-            config.clone(),
-            channel_timings,
-            PaymentWorkerTimings::default(),
-        )
-        .await
-        .expect("start dunder");
+        let app =
+            App::start_with_timings(config.clone(), channel_timings, fast_payment_timings())
+                .await
+                .expect("start dunder");
         let base_url = format!("http://{}", app.listen_addr());
 
         let clients = cluster.connect_nodes().await.expect("connect lnd clients");
@@ -1352,7 +1348,7 @@ async fn peer_open_and_pending_channel_counts(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_admin_actions_scenario(
-    cluster: &SpawnedCluster,
+    cluster: &TestCluster,
     config: &Config,
     channel_timings: ChannelTimings,
     app: AppHandle,
@@ -1473,12 +1469,8 @@ async fn run_admin_actions_scenario(
         db.close().await;
     }
 
-    let app = App::start_with_timings(
-        config.clone(),
-        channel_timings,
-        PaymentWorkerTimings::default(),
-    )
-    .await?;
+    let app =
+        App::start_with_timings(config.clone(), channel_timings, fast_payment_timings()).await?;
     let base_url = format!("http://{}", app.listen_addr());
 
     let pay1_status = tokio::time::timeout(Duration::from_secs(20), pay1_handle).await???;
@@ -1580,12 +1572,8 @@ async fn run_admin_actions_scenario(
     // Restart Dunder to verify the runtime pause flag survives restart (and the admin
     // session cookie stored in SQLite still works).
     app.shutdown().await?;
-    let app = App::start_with_timings(
-        config.clone(),
-        channel_timings,
-        PaymentWorkerTimings::default(),
-    )
-    .await?;
+    let app =
+        App::start_with_timings(config.clone(), channel_timings, fast_payment_timings()).await?;
     let base_url = format!("http://{}", app.listen_addr());
 
     let overview_after_restart: Value = http
@@ -1658,7 +1646,8 @@ async fn run_admin_actions_scenario(
     let reg_while_paused_json: Value = reg_while_paused.json().await?;
     assert_eq!(reg_while_paused_json["code"], "PRODUCT_DISABLED");
 
-    // Wait across several channel-worker poll intervals (200 ms each) while wallet is online.
+    // Watch for a fixed time (many channel-worker passes) while the wallet is online. What a
+    // wrong open needs before it shows does not shrink with the poll interval.
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert!(
         app.db()
@@ -1841,7 +1830,7 @@ async fn run_admin_actions_scenario(
     assert_eq!(overview_resumed["requestsByState"]["refunded"], 1);
     assert_eq!(overview_resumed["owed"]["count"], 0);
 
-    // Wait 2.0 s (10 channel-worker poll intervals) and call `/claim`.
+    // Wait 2.0 s (many channel-worker passes) and call `/claim`.
     tokio::time::sleep(Duration::from_millis(2_000)).await;
     let claim_after_refund_body =
         sign_wallet_request(wallet_lnd, wallet_pubkey, "/api/v1/claim", json!({})).await?;

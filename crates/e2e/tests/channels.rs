@@ -9,12 +9,12 @@ use dunder::db::{
     NewChannelOpenAttempt, NewChannelRequest, NewRequestHtlc, OpenAttemptState, RequestKind,
     RequestState, TransitionDetails,
 };
-use dunder::payments::PaymentWorkerTimings;
 use dunder::preimage::Preimage;
 use dunder::{App, AppHandle};
 use dunder_e2e::{
-    AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, dunder_lnd_node,
-    sign_wallet_request, wallet_lnd_node, with_cluster, write_dunder_config,
+    AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, TestCluster,
+    dunder_lnd_node, fast_payment_timings, sign_wallet_request, wallet_lnd_node, with_cluster,
+    write_dunder_config,
 };
 use lnd_grpc_rust::LndClient;
 use lnd_grpc_rust::lnrpc::failure::FailureCode;
@@ -28,28 +28,42 @@ use lnd_grpc_rust::lnrpc::{
 use lnd_grpc_rust::routerrpc::{SendPaymentRequest, SendToRouteRequest};
 use reqwest::Client;
 use serde_json::{Value, json};
-use spawn_lnd::{NodeConfig, SpawnedCluster};
+use spawn_lnd::NodeConfig;
+
+/// How long a check that the worker does NOT open a channel watches for one. A wrong open
+/// needs several lnd calls and a funding flow before it shows, and that time does not shrink
+/// with the worker's poll interval. So this is a fixed time, not a number of poll intervals.
+const NO_OPEN_WATCH: Duration = Duration::from_millis(800);
+
+/// Rejected release delay for scenario 6, which opens a channel from the wallet while an
+/// attempt is unresolved: that channel must show on Dunder's node before the worker may
+/// release the attempt. On `master` the worker looked every 200 ms after a two-second delay;
+/// it now looks every 50 ms, so this scenario gets a longer delay of its own.
+const SCENARIO_6_REJECTED_RELEASE_DELAY_SECS: u64 = 3;
 
 type DynResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn test_channel_timings() -> ChannelTimings {
     ChannelTimings {
         rejected_release_delay_secs: 2,
-        ambiguous_release_delay_secs: 3,
-        backoff_base_secs: 4,
-        backoff_cap_secs: 16,
+        ambiguous_release_delay_secs: 2,
+        // Scenario 3 must have the wallet back online at least a whole second before
+        // `retryAtUnix`, with whole-second timestamps, to show that it is the backoff that
+        // holds the retry off. Five seconds leave it three for that, as `master` had.
+        backoff_base_secs: 5,
+        backoff_cap_secs: 20,
         backoff_lookback_secs: 3_600,
         open_call_deadline: Duration::from_secs(30),
-        poll_interval: Duration::from_millis(200),
-        unknown_recheck_interval: Duration::from_millis(200),
-        guard_recheck_interval: Duration::from_millis(200),
+        poll_interval: Duration::from_millis(50),
+        unknown_recheck_interval: Duration::from_millis(50),
+        guard_recheck_interval: Duration::from_millis(50),
         stuck_recheck_interval: Duration::from_secs(2),
-        offline_settle: Duration::from_millis(300),
+        offline_settle: Duration::from_millis(100),
     }
 }
 
 struct TestCtx {
-    cluster: SpawnedCluster,
+    cluster: TestCluster,
     config: Config,
     timings: ChannelTimings,
     http: Client,
@@ -129,7 +143,7 @@ async fn wait_for_channel_count(
             if chans.len() == expected {
                 return Ok::<_, lnd_grpc_rust::LndClientError>(chans);
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await?
@@ -207,7 +221,7 @@ async fn wait_for_request_opened(
             {
                 return Ok((row.0, cp, attempt_id));
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await?
@@ -346,7 +360,7 @@ async fn scenario_1_max_amount_and_idempotency(
             {
                 return Ok::<_, lnd_grpc_rust::LndClientError>(());
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await??;
@@ -370,7 +384,7 @@ async fn scenario_1_max_amount_and_idempotency(
             {
                 return Ok::<_, lnd_grpc_rust::LndClientError>(());
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await??;
@@ -382,14 +396,9 @@ async fn scenario_1_max_amount_and_idempotency(
 
     let onchain_before_restart = total_onchain_balance_sat(&mut ctx.dunder_lnd).await?;
     app.shutdown().await?;
-    app = App::start_with_timings(
-        ctx.config.clone(),
-        ctx.timings,
-        PaymentWorkerTimings::default(),
-    )
-    .await?;
+    app = App::start_with_timings(ctx.config.clone(), ctx.timings, fast_payment_timings()).await?;
     let restarted_url = format!("http://{}", app.listen_addr());
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(NO_OPEN_WATCH).await;
 
     let claim1_after = post_claim(
         &ctx.http,
@@ -675,7 +684,7 @@ async fn scenario_3_wallet_rejects_backoff_then_accepts(
 
     // Dunder released the attempt only after making its node drop the wallet's connection
     // (lnd cancels a peer's funding flows when the connection ends): the wallet is gone
-    // from the peer list. A real wallet reconnects by itself; here the test does it.
+    // from the peer list.
     let peers_after_release = ctx
         .dunder_lnd
         .lightning()
@@ -689,7 +698,12 @@ async fn scenario_3_wallet_rejects_backoff_then_accepts(
             .all(|peer| peer.pub_key != ctx.wallet4_pub),
         "an attempt must not be released while its wallet is still connected"
     );
-    ctx.cluster.connect_peer("wallet4", "dunder").await?;
+
+    // From here on the wallet accepts. The switch and `/claim` come before the wallet
+    // reconnects: the worker opens nothing for a wallet that is not connected, so no retry
+    // can meet the rejecting acceptor, and `/claim` is asked while the backoff has its whole
+    // length left.
+    w4_acceptor.set_action(AcceptAction::Accept);
 
     // `/claim` reports `retryAfter` with a future `retryAtUnix`.
     let claim_backoff =
@@ -702,28 +716,69 @@ async fn scenario_3_wallet_rejects_backoff_then_accepts(
         .ok_or("missing retryAtUnix")?;
     assert!(retry_at > dunder::time::unix_now_secs());
 
-    // Switch acceptor to Accept and confirm backoff holds off a retry.
-    w4_acceptor.set_action(AcceptAction::Accept);
-    tokio::time::sleep(Duration::from_millis(1_000)).await;
-    let attempt_count_during_backoff: i64 = app
-        .db()
-        .call(move |conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM channel_open_attempt WHERE request_id = ?1",
-                [req3_id],
-                |row| row.get(0),
-            )?)
-        })
-        .await?;
-    assert_eq!(
-        attempt_count_during_backoff, 1,
-        "backoff must prevent creating a second attempt before retryAtUnix"
-    );
+    // A real wallet reconnects by itself; here the test does it. The backoff must hold off
+    // the retry: the request gets exactly one more attempt, and that attempt is not created
+    // before `retryAtUnix`. This is judged from the stored creation time, so a slow step in
+    // this test can neither make a correct retry look early nor let an early one pass.
+    ctx.cluster.connect_peer("wallet4", "dunder").await?;
+    let connected_at = dunder::time::unix_now_secs();
 
-    // After backoff expires, second attempt opens exactly one channel.
+    // The check below proves the backoff only if nothing else held the worker off: the
+    // wallet must be Dunder's peer again (guard 2) while more than a second of the backoff
+    // is left, which is twenty worker passes. A test run too slow for that fails here; it
+    // does not pass without having tested the backoff. The time counted is the moment the
+    // wallet's lnd reported the connection as made (both sides have the peer then); that
+    // Dunder's node lists it is confirmed below, however long that answer takes.
+    assert!(
+        retry_at >= connected_at + 2,
+        "the wallet was back online too late to test the backoff \
+         (connected at {connected_at}, retryAtUnix {retry_at})"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let peers = ctx
+                .dunder_lnd
+                .lightning()
+                .list_peers(ListPeersRequest::default())
+                .await?
+                .into_inner()
+                .peers;
+            if peers.iter().any(|peer| peer.pub_key == ctx.wallet4_pub) {
+                return DynResult::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
     let (_, cp3, attempt3_id) =
         wait_for_request_opened(app, &reg3_hash, Duration::from_secs(15)).await?;
     assert_ne!(attempt3_id, first_attempt_id);
+    let attempts_created_at: Vec<(String, i64)> = app
+        .db()
+        .call(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT id, created_at FROM channel_open_attempt WHERE request_id = ?1")?;
+            let rows = stmt
+                .query_map([req3_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    assert_eq!(
+        attempts_created_at.len(),
+        2,
+        "the request must get exactly one retry: {attempts_created_at:?}"
+    );
+    let retry_created_at = attempts_created_at
+        .iter()
+        .find(|(id, _)| *id == attempt3_id)
+        .map(|(_, created_at)| *created_at)
+        .ok_or("missing the retry's attempt row")?;
+    assert!(
+        retry_created_at >= retry_at,
+        "backoff must prevent creating a second attempt before retryAtUnix \
+         (created at {retry_created_at}, retryAtUnix {retry_at})"
+    );
 
     let w4_chans = wait_for_channel_count(&mut ctx.dunder_lnd, &ctx.wallet4_pub, 1).await?;
     assert_eq!(w4_chans.len(), 1);
@@ -830,12 +885,7 @@ async fn scenario_4a_stop_mid_open_then_accept(
 
     // Restart Dunder: startup reconcile moves `sent -> unknown (ambiguous)`, immediately
     // matches the channel by memo, and finalizes WITHOUT opening a second channel.
-    app = App::start_with_timings(
-        ctx.config.clone(),
-        ctx.timings,
-        PaymentWorkerTimings::default(),
-    )
-    .await?;
+    app = App::start_with_timings(ctx.config.clone(), ctx.timings, fast_payment_timings()).await?;
     let (_, cp4a, attempt4a_id) =
         wait_for_request_opened(&app, &reg4a_hash, Duration::from_secs(15)).await?;
     assert_eq!(attempt4a_id, sent_4a_id);
@@ -924,15 +974,10 @@ async fn scenario_4b_stop_mid_open_then_reject(
     w2_manual.stop().await;
     let w2_auto = AutoChannelAcceptor::start(ctx.wallet2_lnd.clone(), AcceptAction::Accept).await?;
 
-    // Restart Dunder: `sent -> unknown (ambiguous)` -> after the shortened 3s ambiguous
+    // Restart Dunder: `sent -> unknown (ambiguous)` -> after the shortened 2s ambiguous
     // delay Dunder has its node disconnect the wallet, sees it gone, and releases the
     // attempt (clean non-empty baseline) -> backoff -> retry opens 1 channel.
-    app = App::start_with_timings(
-        ctx.config.clone(),
-        ctx.timings,
-        PaymentWorkerTimings::default(),
-    )
-    .await?;
+    app = App::start_with_timings(ctx.config.clone(), ctx.timings, fast_payment_timings()).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let aid = sent_4b_id.clone();
@@ -1337,7 +1382,7 @@ async fn scenario_5_node_policy_forwards(
     let app_off = Box::pin(App::start_with_timings(
         off_config,
         ctx.timings,
-        PaymentWorkerTimings::default(),
+        fast_payment_timings(),
     ))
     .await?;
 
@@ -1597,7 +1642,10 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
     })
     .await??;
 
-    // Wallet4 opens a 50k sat channel to Dunder while the attempt is unresolved.
+    // Wallet4 opens a 50k sat channel to Dunder while the attempt is unresolved. The worker
+    // cannot release the attempt before the rejected release delay has passed (see
+    // `SCENARIO_6_REJECTED_RELEASE_DELAY_SECS`), which leaves this open time to show on
+    // Dunder's node.
     ctx.cluster
         .open_channel_with_amount("wallet4", "dunder", 50_000)
         .await?;
@@ -1610,8 +1658,14 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         .channel_point
         .clone();
 
-    // Wait past the 2s rejected release delay + 0.3s offline settle: worker MUST NOT release it.
-    tokio::time::sleep(Duration::from_millis(2_600)).await;
+    // Wait past the rejected release delay and the offline settle, with a second to spare:
+    // the worker MUST NOT release it.
+    tokio::time::sleep(
+        Duration::from_secs(ctx.timings.rejected_release_delay_secs)
+            + ctx.timings.offline_settle
+            + Duration::from_secs(1),
+    )
+    .await;
     let stuck_state: String = app
         .db()
         .call({
@@ -1879,10 +1933,10 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
     assert_eq!(mark_json["action"]["attemptId"], synth_attempt_id);
     assert_eq!(mark_json["action"]["channelPoint"], late_cp);
 
-    // Wait several worker poll intervals to confirm the worker opens nothing more for it.
+    // Watch for a while to confirm the worker opens nothing more for it.
     // The attempt is `opened` now, so it no longer counts towards wallet1's backoff: only
     // the request's `opened` state holds the worker back.
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    tokio::time::sleep(NO_OPEN_WATCH).await;
     assert_eq!(
         app.db()
             .list_request_open_attempt_ids(synth_req_id)
@@ -1944,8 +1998,8 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
     .await?;
     let held_payment_hash = Preimage::from_bytes([0x64u8; 32]).payment_hash_hex();
 
-    // Bad case: several worker poll intervals pass and nothing is opened.
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    // Bad case: the worker passes many times and nothing is opened.
+    tokio::time::sleep(NO_OPEN_WATCH).await;
     assert_eq!(
         app.db()
             .list_request_open_attempt_ids(held_req_id)
@@ -2150,7 +2204,7 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
     Ok(())
 }
 
-async fn setup_test_ctx(cluster: SpawnedCluster, temp_dir: &TempDir) -> DynResult<(TestCtx, i64)> {
+async fn setup_test_ctx(cluster: TestCluster, temp_dir: &TempDir) -> DynResult<(TestCtx, i64)> {
     cluster
         .fund_nodes_with_amount(
             [
@@ -2168,9 +2222,15 @@ async fn setup_test_ctx(cluster: SpawnedCluster, temp_dir: &TempDir) -> DynResul
         .open_channel_with_amount("payer", "dunder", 400_000)
         .await?;
 
-    for alias in ["wallet1", "wallet2", "wallet3", "wallet4", "router"] {
-        cluster.connect_peer(alias, "dunder").await?;
-    }
+    cluster
+        .connect_peers(&[
+            ("wallet1", "dunder"),
+            ("wallet2", "dunder"),
+            ("wallet3", "dunder"),
+            ("wallet4", "dunder"),
+            ("router", "dunder"),
+        ])
+        .await?;
 
     let pubkey_of = |alias: &str| -> DynResult<String> {
         Ok(cluster
@@ -2262,7 +2322,7 @@ async fn channel_opening_lifecycle_reconciliation_and_safety_invariants() {
         let app = Box::pin(App::start_with_timings(
             ctx.config.clone(),
             ctx.timings,
-            PaymentWorkerTimings::default(),
+            fast_payment_timings(),
         ))
         .await
         .expect("start dunder");
@@ -2295,6 +2355,17 @@ async fn channel_opening_lifecycle_reconciliation_and_safety_invariants() {
         let app = Box::pin(scenario_5_node_policy_forwards(&mut ctx, app))
             .await
             .expect("scenario 5 (node policy)");
+
+        // Scenario 6 runs on an app with its own, longer rejected release delay.
+        app.shutdown().await.expect("shutdown before scenario 6");
+        ctx.timings.rejected_release_delay_secs = SCENARIO_6_REJECTED_RELEASE_DELAY_SECS;
+        let app = Box::pin(App::start_with_timings(
+            ctx.config.clone(),
+            ctx.timings,
+            fast_payment_timings(),
+        ))
+        .await
+        .expect("start dunder for scenario 6");
         Box::pin(scenario_6_admin_resolution(&mut ctx, &app))
             .await
             .expect("scenario 6 (M6c admin resolution)");

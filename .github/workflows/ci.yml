@@ -49,37 +49,183 @@ jobs:
         run: cargo test
 
   e2e:
-    name: End-to-end tests
+    name: End-to-end tests (${{ matrix.suite }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The test step ends by itself after at most 11.5 minutes (see its deadline) and then
+    # prints every log. The rest is room for a build without a cache before it, so that the
+    # job's own limit, which prints nothing, is not what stops a hanging test.
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [channels, core]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust toolchain
+      # Pull images directly in parallel with rustup installation instead of caching via
+      # actions/cache: the two images are ~161 MB compressed (~98 MB bitcoin-core:30 +
+      # ~62.5 MB lnd:v0.21.8-beta) vs ~409 MB uncompressed via `docker save`/`docker load`,
+      # and overlapping both pulls with toolchain setup hides the pull latency completely.
+      - name: Install Rust toolchain and pull regtest images
         run: |
+          docker pull lightninglabs/bitcoin-core:30 &
+          p_btc=$!
+          docker pull lightninglabs/lnd:v0.21.8-beta &
+          p_lnd=$!
           rustup toolchain install
           rustc --version
+          wait "$p_btc"
+          wait "$p_lnd"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: e2e
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Clippy (dunder-e2e)
-        run: cargo clippy -p dunder-e2e --all-targets -- -D warnings
-      # Pull images directly in parallel instead of caching via actions/cache:
-      # the two images are ~161 MB compressed (~98 MB bitcoin-core:30 + ~62.5 MB lnd:v0.21.8-beta)
-      # vs ~409 MB uncompressed via `docker save`/`docker load`. Direct parallel pulls over
-      # GitHub's runner network are faster than serial tar save/upload/download/load and avoid
-      # consuming the repository's cache quota.
-      - name: Pull regtest Docker images
+          save-if: ${{ github.ref == 'refs/heads/master' && matrix.suite == 'core' }}
+      - name: Compile e2e tests
         run: |
-          docker pull lightninglabs/bitcoin-core:30 &
-          p1=$!
-          docker pull lightninglabs/lnd:v0.21.8-beta &
-          p2=$!
-          wait "$p1" && wait "$p2"
+          set -euo pipefail
+          export LC_ALL=C
+          # Cargo's own list of the package's targets that carry tests, one "kind<TAB>name"
+          # per line. The two jobs split it: the channels job takes the test target
+          # `channels`, the core job takes every other target. A target added later (a new
+          # file in tests/, a directory with a main.rs, a binary) is on the core job's list
+          # without a change to this file, and only the targets a job runs are compiled.
+          cargo metadata --no-deps --format-version 1 --locked > /tmp/e2e-metadata.json
+          # The package's directory: Cargo runs a package's tests from there.
+          dirname "$(jq -er '.packages[] | select(.name == "dunder-e2e") | .manifest_path' /tmp/e2e-metadata.json)" \
+            > /tmp/e2e-package-dir
+          test -d "$(cat /tmp/e2e-package-dir)"
+          jq -r '.packages[] | select(.name == "dunder-e2e") | .targets[] | select(.test) | "\(.kind[0])\t\(.name)"' \
+            /tmp/e2e-metadata.json | sort > /tmp/e2e-targets-all.tsv
+          cat /tmp/e2e-targets-all.tsv
+          # Both jobs fail if the channels target is gone, so the split always covers the list.
+          grep -qxF $'test\tchannels' /tmp/e2e-targets-all.tsv
+          if [[ "${{ matrix.suite }}" == "channels" ]]; then
+            grep -xF $'test\tchannels' /tmp/e2e-targets-all.tsv > /tmp/e2e-targets.tsv
+          else
+            grep -vxF $'test\tchannels' /tmp/e2e-targets-all.tsv > /tmp/e2e-targets.tsv || true
+          fi
+          test -s /tmp/e2e-targets.tsv
+
+          build_args=()
+          while IFS=$'\t' read -r kind name; do
+            case "$kind" in
+              lib) build_args+=(--lib) ;;
+              bin) build_args+=(--bin "$name") ;;
+              test) build_args+=(--test "$name") ;;
+              *)
+                echo "::error::ci.yml does not know how to build the $kind target $name"
+                exit 1
+                ;;
+            esac
+          done < /tmp/e2e-targets.tsv
+
+          # One line per test executable: "kind<TAB>name<TAB>path". A library and a test
+          # target may share a name, so an executable is known by kind and name together.
+          cargo test -p dunder-e2e "${build_args[@]}" --no-run --locked --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.kind[0])\t\(.target.name)\t\(.executable)"' \
+            | sort > /tmp/e2e-bins.tsv
+          cat /tmp/e2e-bins.tsv
+          # Each target on the list has exactly one executable, and there is no other.
+          diff <(cut -f1,2 /tmp/e2e-bins.tsv) /tmp/e2e-targets.tsv
       - name: End-to-end tests
-        run: cargo test -p dunder-e2e
-      - name: Check for leftover containers
+        run: |
+          set -euo pipefail
+          logdir="$(mktemp -d)"
+          trap 'rm -rf "$logdir"' EXIT
+
+          # All commands of this step share one deadline, well inside the job's time limit:
+          # a command that hangs is stopped (non-zero exit), the ones after it get what is
+          # left or, once the deadline has passed, are not started and count as failed. Every
+          # log is still printed below.
+          # usage: run_logged <label> <directory to run in> <command...>
+          deadline=$(( $(date +%s) + 660 ))
+          run_logged() {
+            local label="$1" dir="$2"
+            shift 2
+            local t0 t1 rc left
+            t0="$(date +%s)"
+            left=$(( deadline - t0 ))
+            if (( left < 1 )); then
+              echo "not started: the step's deadline had passed" >"$logdir/$label.log"
+              echo "124 0" >"$logdir/$label.status"
+              return 124
+            fi
+            set +e
+            ( cd "$dir" && exec timeout --kill-after=30 "$left" "$@" ) >"$logdir/$label.log" 2>&1
+            rc=$?
+            set -e
+            t1="$(date +%s)"
+            echo "$rc $((t1 - t0))" >"$logdir/$label.status"
+            return "$rc"
+          }
+
+          # Two parallel lanes keep the number of containers at one time low on a 4-vCPU
+          # runner. Lane 2 takes wallet_api and, in the core job, the lint and the doc tests
+          # (`cargo test --no-run` builds no executable for those). Lane 1 takes every
+          # other executable: in the channels job that is channels alone, in the core job
+          # today payments, startup and the library's unit tests.
+          # Test executables run as Cargo runs them: from the package's directory, with
+          # CARGO_MANIFEST_DIR set to it.
+          pkg_dir="$(cat /tmp/e2e-package-dir)"
+          run_bin() {
+            run_logged "$1" "$pkg_dir" env "CARGO_MANIFEST_DIR=$pkg_dir" "$2"
+          }
+
+          lane1_labels=()
+          lane1_bins=()
+          lane2_labels=()
+          lane2_bins=()
+          while IFS=$'\t' read -r kind name bin; do
+            if [[ "$kind-$name" == "test-wallet_api" ]]; then
+              lane2_labels+=("$kind-$name")
+              lane2_bins+=("$bin")
+            else
+              lane1_labels+=("$kind-$name")
+              lane1_bins+=("$bin")
+            fi
+          done < /tmp/e2e-bins.tsv
+
+          lane1() {
+            local fail=0 i
+            for i in "${!lane1_bins[@]}"; do
+              run_bin "${lane1_labels[$i]}" "${lane1_bins[$i]}" || fail=1
+            done
+            return "$fail"
+          }
+          lane2() {
+            local fail=0 i
+            for i in "${!lane2_bins[@]}"; do
+              run_bin "${lane2_labels[$i]}" "${lane2_bins[$i]}" || fail=1
+            done
+            if [[ "${{ matrix.suite }}" == "core" ]]; then
+              run_logged clippy . cargo clippy -p dunder-e2e --all-targets --locked -- -D warnings || fail=1
+              run_logged doctests . cargo test -p dunder-e2e --doc --locked || fail=1
+            fi
+            return "$fail"
+          }
+
+          overall=0
+          lane1 &
+          pid1=$!
+          lane2 &
+          pid2=$!
+          wait "$pid1" || overall=1
+          wait "$pid2" || overall=1
+
+          for status_file in "$logdir"/*.status; do
+            label="$(basename "$status_file" .status)"
+            read -r rc secs < "$status_file"
+            echo "=== $label (exit=$rc, ${secs}s) ==="
+            cat "$logdir/$label.log"
+            if [[ "$rc" -ne 0 ]]; then
+              overall=1
+            fi
+          done
+
+          exit "$overall"
+      - name: Check for leftover containers and networks
         if: always()
         run: |
           docker ps -a --filter label=spawn-lnd=true
+          docker network ls --filter label=spawn-lnd=true
           test -z "$(docker ps -aq --filter label=spawn-lnd=true)"
+          test -z "$(docker network ls -q --filter label=spawn-lnd=true)"
