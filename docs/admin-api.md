@@ -29,11 +29,11 @@ Dunder serves plain HTTP and must run behind a TLS-terminating reverse proxy lis
 - Cookie name: `__Host-dunder_session`
 - Attributes: `Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=43200` (no `Domain` attribute; `Secure` is always on and cannot be disabled).
 - Only the SHA-256 hash of the 32-byte random token is stored in SQLite (`admin_session.token_hash`).
-- Idle timeout: **30 minutes** since `last_seen_at`. `last_seen_at` is refreshed only by requests known to come from Dunder's own origin: a non-`GET` request (which passed the `Origin` check) or a `GET` request with `Sec-Fetch-Site: same-origin` (written at most once per minute so ordinary reads do not write to SQLite on every request). Authenticated `GET` requests with `Sec-Fetch-Site: none` or without `Sec-Fetch-Site` are served while the session is valid, but do not count as activity — a non-browser client must send `Sec-Fetch-Site: same-origin` on `GET` requests or it will be logged out after the 30-minute idle timeout.
+- Idle timeout: **30 minutes** since `last_seen_at`. `last_seen_at` is refreshed only by requests known to come from Dunder's own origin: an authenticated non-`GET` request whose `Origin` and `Dunder-Acting-Admin` headers passed, or a `GET` request with `Sec-Fetch-Site: same-origin` (written at most once per minute so ordinary reads do not write to SQLite on every request). A write refused with `ACTING_ADMIN_REQUIRED` or `ACTING_ADMIN_MISMATCH` does not refresh `last_seen_at`. Authenticated `GET` requests with `Sec-Fetch-Site: none` or without `Sec-Fetch-Site` are served while the session is valid, but do not count as activity — a non-browser client must send `Sec-Fetch-Site: same-origin` on `GET` requests or it will be logged out after the 30-minute idle timeout.
 - Absolute timeout: **12 hours** since `created_at` (`expires_at`).
 - Both timeouts are judged at the moment Dunder handles the request in the database, not at the moment it arrived.
 - Every authenticated request verifies that the session's admin still exists in the `admin` table, and every admin write re-verifies the session inside the same `BEGIN IMMEDIATE` write transaction, with the time read after the write lock is held, so a session that was revoked or timed out while the request was in flight commits nothing. Removing an admin deletes their sessions immediately (`ON DELETE CASCADE`).
-- Because the session cookie belongs to the browser rather than to a single tab, every authenticated admin write also requires a `Dunder-Acting-Admin` header naming the 66-character lower-case hex public key of the admin the client believes it is acting as; if another tab signed in as a different admin, Dunder refuses the write with `409` (`ACTING_ADMIN_MISMATCH`) before acting on the body.
+- Because the session cookie belongs to the browser rather than to a single tab, every authenticated admin write also requires a `Dunder-Acting-Admin` header naming the 66-character lower-case hex public key of the admin the client believes it is acting as; if another tab signed in as a different admin, Dunder refuses the write with `409` (`ACTING_ADMIN_MISMATCH`) without refreshing `last_seen_at` or acting on the body.
 - Expired session rows are swept whenever sessions are created, touched, expired, or logged out.
 
 ## Login endpoints
@@ -847,7 +847,7 @@ Response (`200 OK`):
 
 ### `DELETE /admin/api/admins/<pubkey>`
 
-Removes an admin by 66-character lower-case hex `<pubkey>`, immediately deleting all of their active sessions. Refuses with `409` (`LAST_ADMIN`) if removing `<pubkey>` would leave zero admins.
+Removes an admin by 66-character lower-case hex `<pubkey>`, immediately deleting all of their active sessions. Refuses with `409` (`LAST_ADMIN`) if removing `<pubkey>` would leave zero admins. Removing your own key does not send a clearing `Set-Cookie` header (so a late response cannot sign out a newer login in another tab); deleting the admin row ends the session immediately via `ON DELETE CASCADE`.
 
 Request body: `{}` (or empty body).
 
