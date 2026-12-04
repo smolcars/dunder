@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use dunder::AppHandle;
-use dunder_e2e::{TempDir, dunder_lnd_node, start_dunder_for_node, with_cluster};
+use dunder::{App, AppHandle};
+use dunder_e2e::{TempDir, dunder_lnd_node, with_cluster, write_dunder_config};
 use lnd_grpc_rust::LndClient;
 use lnd_grpc_rust::invoicesrpc::CancelInvoiceMsg;
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
@@ -124,9 +124,9 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
             .public_key
             .clone();
 
-        let app = start_dunder_for_node(&cluster, "dunder", temp_dir.path())
-            .await
-            .expect("start dunder");
+        let (config, _config_path) =
+            write_dunder_config(&cluster, "dunder", temp_dir.path()).expect("write dunder config");
+        let app = App::start(config.clone()).await.expect("start dunder");
         let base_url = format!("http://{}", app.listen_addr());
 
         let clients = cluster.connect_nodes().await.expect("connect lnd clients");
@@ -482,7 +482,23 @@ async fn wallet_api_register_purchase_hold_and_reject_bad_requests() {
         let pur_hash = pur_json["paymentHash"]
             .as_str()
             .expect("purchase paymentHash");
-        assert!(pur_fee_sat > 0);
+        assert!(config.purchase.base_fee_sat > 0);
+        assert!(config.purchase.fee_rate_ppm > 0);
+        let expected_ppm_fee_sat = u64::try_from(
+            (u128::from(purchase_capacity_sat) * u128::from(config.purchase.fee_rate_ppm))
+                .div_ceil(1_000_000),
+        )
+        .expect("ppm fee fits in u64");
+        let charged_on_chain_fee_sat = pur_fee_sat
+            .checked_sub(config.purchase.base_fee_sat)
+            .and_then(|v| v.checked_sub(expected_ppm_fee_sat))
+            .expect("purchase feeSat must include baseFeeSat and feeRatePpm");
+        assert!(
+            charged_on_chain_fee_sat > 0
+                && charged_on_chain_fee_sat <= config.on_chain_fee.max_fee_sat,
+            "expected charged on-chain fee in 1..={}, got {charged_on_chain_fee_sat} (feeSat={pur_fee_sat})",
+            config.on_chain_fee.max_fee_sat
+        );
         assert_eq!(pur_invoice_msat, (pur_fee_sat * 1000) as i64);
         assert_eq!(pur_json["capacitySat"], purchase_capacity_sat as i64);
         assert_eq!(pur_json["pushSat"], 0);
