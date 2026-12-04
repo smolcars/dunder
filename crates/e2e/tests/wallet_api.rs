@@ -424,7 +424,13 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
             .await
             .expect("EstimateFee")
             .into_inner();
-        let lnd_fee_sat = u64::try_from(lnd_estimate.fee_sat).expect("fee_sat");
+        // Dunder prices the open at one sat/vbyte above lnd's estimate, the rate it opens at.
+        let lnd_fee_sat = dunder::fees::open_fee_from_estimate(dunder::fees::FeeEstimate {
+            fee_sat: u64::try_from(lnd_estimate.fee_sat).expect("fee_sat"),
+            fee_rate_sat_per_vbyte: lnd_estimate.sat_per_vbyte,
+        })
+        .expect("usable estimate")
+        .fee_sat;
         assert!(lnd_fee_sat > 0 && lnd_fee_sat <= config.on_chain_fee.max_fee_sat);
         assert_eq!(config.on_chain_fee.user_fee_percent, 100);
         assert_eq!(

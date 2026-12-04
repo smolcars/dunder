@@ -357,8 +357,9 @@ impl Config {
         } else if sat_to_msat_i64(self.on_chain_fee.max_fee_sat).is_none() {
             errors.push("onChainFee.maxFeeSat overflows millisatoshi representation".to_string());
         }
-        if self.on_chain_fee.max_fee_rate_sat_per_vbyte == 0 {
-            errors.push("onChainFee.maxFeeRateSatPerVbyte must be greater than zero".to_string());
+        // An open uses one sat/vbyte more than lnd's estimate, which is at least 1.
+        if self.on_chain_fee.max_fee_rate_sat_per_vbyte < 2 {
+            errors.push("onChainFee.maxFeeRateSatPerVbyte must be at least 2".to_string());
         }
         if self.on_chain_fee.user_fee_percent > 100 {
             errors.push(format!(

@@ -11,7 +11,7 @@ use crate::db::{
     ChannelOpenAttempt, ChannelRequest, CommittedRequests, Db, DbError, FailureKind,
     NewChannelOpenAttempt, OpenAttemptState, RecentFailedAttempts,
 };
-use crate::fees::{self, BalanceCheck, FeeEstimate};
+use crate::fees::{self, BalanceCheck};
 use crate::hex;
 use crate::lnd::{
     Lnd, LndError, ObservedChannel, OpenChannelParams, PeerChannelsSnapshot, WalletBalance,
@@ -27,9 +27,6 @@ pub const CHANNEL_OPEN_MEMO_PREFIX: &str = "dunder-payout:";
 
 /// Maximum UTF-8 byte length stored in `channel_open_attempt.error`.
 const MAX_ATTEMPT_ERROR_BYTES: usize = 512;
-
-/// Confirmation target passed to `EstimateFee` before opening (matches M2).
-const OPEN_FEE_TARGET_CONF: u32 = 1;
 
 /// Wait before releasing an attempt lnd explicitly rejected (re-check for a channel).
 pub const DEFAULT_REJECTED_RELEASE_DELAY_SECS: u64 = 60;
@@ -570,29 +567,6 @@ pub fn decide_reconcile(
     }
 }
 
-/// The fee rate to open with, and the fee it implies, from lnd's estimate.
-///
-/// lnd reports the estimate's rate in whole sat/vbyte, rounded down from sat/kw, and takes
-/// the open's rate in whole sat/vbyte too. A rate rounded down can fall below lnd's relay
-/// floor (625 sat/kw is reported as 2 sat/vbyte, sent back as 500 sat/kw and refused), so
-/// the open uses one sat/vbyte more than the estimate reports. The returned fee is the
-/// estimate's fee scaled up to that rate, rounded up; it is what the ceilings are checked
-/// against. `None` for a zero rate or on overflow.
-pub fn open_fee_from_estimate(estimate: FeeEstimate) -> Option<FeeEstimate> {
-    if estimate.fee_rate_sat_per_vbyte == 0 {
-        return None;
-    }
-    let rate = estimate.fee_rate_sat_per_vbyte.checked_add(1)?;
-    let fee_sat = estimate
-        .fee_sat
-        .checked_mul(rate)?
-        .div_ceil(estimate.fee_rate_sat_per_vbyte);
-    Some(FeeEstimate {
-        fee_sat,
-        fee_rate_sat_per_vbyte: rate,
-    })
-}
-
 /// Returns the channel point of a channel with the peer that carries the memo of one of
 /// `request_attempt_ids`, the request's earlier attempts.
 ///
@@ -644,7 +618,7 @@ enum GuardSkipReason {
     ActiveAttemptExists,
     PendingChannelExists,
     FeeTooHigh,
-    ZeroFeeRate,
+    FeeEstimateRefused,
     InsufficientBalance,
     UnidentifiedBaselineChannel,
     EarlierAttemptChannel,
@@ -1275,11 +1249,21 @@ async fn guard_and_open(
         return GuardOutcome::Held;
     };
 
-    // Guard 5: fresh on-chain fee estimate. The open uses one sat/vbyte more than the
-    // estimate reports (see `open_fee_from_estimate`); that rate and the fee it implies
-    // must be within the ceilings, and that exact rate is passed to OpenChannelSync.
-    let estimate = match lnd.estimate_fee(capacity_sat, OPEN_FEE_TARGET_CONF).await {
+    // Guard 5: fresh on-chain fee estimate. The open uses one sat/vbyte more than lnd
+    // reports (see `fees::open_fee_from_estimate`); that rate and the fee it implies must
+    // be within the ceilings, and that exact rate is passed to OpenChannelSync.
+    let open_fee = match lnd.estimate_open_fee(capacity_sat).await {
         Ok(est) => est,
+        // lnd answered, and the answer is about this request alone (for example its
+        // coins do not cover this channel's size). Other requests are still tried.
+        Err(err) if err.is_refusal() => {
+            state.log_guard_once(
+                req,
+                GuardSkipReason::FeeEstimateRefused,
+                &format!("lnd gave no usable on-chain fee estimate: {err}"),
+            );
+            return GuardOutcome::Held;
+        }
         Err(err) => {
             log::warn!(
                 "channel pass EstimateFee failed for request_id={}: {err}",
@@ -1287,14 +1271,6 @@ async fn guard_and_open(
             );
             return GuardOutcome::LndFailed;
         }
-    };
-    let Some(open_fee) = open_fee_from_estimate(estimate) else {
-        state.log_guard_once(
-            req,
-            GuardSkipReason::ZeroFeeRate,
-            "on-chain fee estimate returned an unusable rate",
-        );
-        return GuardOutcome::Held;
     };
     if fees::is_fee_too_high(open_fee, &config.on_chain_fee) {
         state.log_guard_once(
@@ -1419,7 +1395,11 @@ async fn reconcile_attempt(
                     state.check_again_in(&attempt.id, timings.unknown_recheck_interval);
                     return true;
                 }
-                Ok(true) => {}
+                // A full check follows. It puts the attempt back on this list if the
+                // wallet being connected is still the only thing in the way.
+                Ok(true) => {
+                    state.awaiting_offline.remove(&attempt.id);
+                }
                 Err(err) => {
                     log::warn!(
                         "ListPeers failed while reconciling attempt_id={}: {err}",
@@ -1685,6 +1665,9 @@ async fn confirm_peer_offline(
                 attempt.id,
                 attempt.pubkey
             );
+            if !err.is_refusal() {
+                ctx.lnd_failed = true;
+            }
         }
     }
 
@@ -2191,48 +2174,6 @@ mod tests {
             decide_reconcile(&bad_baseline, false, Some(&snap), NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::CorruptBaseline)
         );
-    }
-
-    #[test]
-    fn open_fee_rounds_the_rate_up_and_scales_the_fee() {
-        // 625 sat/kw is reported as 2 sat/vbyte; 2 would be refused, 3 is sent.
-        assert_eq!(
-            open_fee_from_estimate(FeeEstimate {
-                fee_sat: 400,
-                fee_rate_sat_per_vbyte: 2,
-            }),
-            Some(FeeEstimate {
-                fee_sat: 600,
-                fee_rate_sat_per_vbyte: 3,
-            })
-        );
-        // The scaled fee is rounded up.
-        assert_eq!(
-            open_fee_from_estimate(FeeEstimate {
-                fee_sat: 1_001,
-                fee_rate_sat_per_vbyte: 7,
-            }),
-            Some(FeeEstimate {
-                fee_sat: 1_144,
-                fee_rate_sat_per_vbyte: 8,
-            })
-        );
-        for unusable in [
-            FeeEstimate {
-                fee_sat: 100,
-                fee_rate_sat_per_vbyte: 0,
-            },
-            FeeEstimate {
-                fee_sat: 100,
-                fee_rate_sat_per_vbyte: u64::MAX,
-            },
-            FeeEstimate {
-                fee_sat: u64::MAX,
-                fee_rate_sat_per_vbyte: 5,
-            },
-        ] {
-            assert_eq!(open_fee_from_estimate(unusable), None);
-        }
     }
 
     #[test]

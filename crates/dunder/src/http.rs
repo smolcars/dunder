@@ -849,7 +849,7 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
             let estimate = |what: &'static str, capacity_sat: Option<u64>| async move {
                 let capacity_sat = capacity_sat?;
                 Some(
-                    load_from_lnd(what, state.lnd.estimate_fee(capacity_sat, 1))
+                    load_from_lnd(what, state.lnd.estimate_open_fee(capacity_sat))
                         .await
                         .ok(),
                 )

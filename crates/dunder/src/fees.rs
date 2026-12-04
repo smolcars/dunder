@@ -72,6 +72,36 @@ impl fmt::Display for FeeError {
 
 impl std::error::Error for FeeError {}
 
+/// Confirmation target of the fee estimate for a channel open: the next block.
+pub const OPEN_FEE_TARGET_CONF: u32 = 1;
+
+/// The fee rate a channel open would use, and the fee it implies, from lnd's estimate.
+///
+/// Every place that prices or checks a channel open uses this (through
+/// `Lnd::estimate_open_fee`), so that a fee accepted when a payment is settled is not
+/// refused when the channel is opened.
+///
+/// lnd reports the estimate's rate in whole sat/vbyte, rounded down from sat/kw, and takes
+/// the open's rate in whole sat/vbyte too. A rate rounded down can fall below lnd's relay
+/// floor (625 sat/kw is reported as 2 sat/vbyte, sent back as 500 sat/kw and refused), so
+/// the open uses one sat/vbyte more than the estimate reports. The returned fee is the
+/// estimate's fee scaled up to that rate, rounded up; it is what the ceilings are checked
+/// against. `None` for a zero rate or on overflow.
+pub fn open_fee_from_estimate(estimate: FeeEstimate) -> Option<FeeEstimate> {
+    if estimate.fee_rate_sat_per_vbyte == 0 {
+        return None;
+    }
+    let rate = estimate.fee_rate_sat_per_vbyte.checked_add(1)?;
+    let fee_sat = estimate
+        .fee_sat
+        .checked_mul(rate)?
+        .div_ceil(estimate.fee_rate_sat_per_vbyte);
+    Some(FeeEstimate {
+        fee_sat,
+        fee_rate_sat_per_vbyte: rate,
+    })
+}
+
 /// Returns true when the on-chain fee estimate exceeds either configured ceiling.
 pub const fn is_fee_too_high(estimate: FeeEstimate, cfg: &OnChainFeeConfig) -> bool {
     estimate.fee_sat > cfg.max_fee_sat
@@ -633,5 +663,47 @@ mod tests {
             required_capacity_sat: u64::MAX - 5_000,
             estimated_fee_sat: 0,
         }));
+    }
+
+    #[test]
+    fn open_fee_rounds_the_rate_up_and_scales_the_fee() {
+        // 625 sat/kw is reported as 2 sat/vbyte; 2 would be refused, 3 is sent.
+        assert_eq!(
+            open_fee_from_estimate(FeeEstimate {
+                fee_sat: 400,
+                fee_rate_sat_per_vbyte: 2,
+            }),
+            Some(FeeEstimate {
+                fee_sat: 600,
+                fee_rate_sat_per_vbyte: 3,
+            })
+        );
+        // The scaled fee is rounded up.
+        assert_eq!(
+            open_fee_from_estimate(FeeEstimate {
+                fee_sat: 1_001,
+                fee_rate_sat_per_vbyte: 7,
+            }),
+            Some(FeeEstimate {
+                fee_sat: 1_144,
+                fee_rate_sat_per_vbyte: 8,
+            })
+        );
+        for unusable in [
+            FeeEstimate {
+                fee_sat: 100,
+                fee_rate_sat_per_vbyte: 0,
+            },
+            FeeEstimate {
+                fee_sat: 100,
+                fee_rate_sat_per_vbyte: u64::MAX,
+            },
+            FeeEstimate {
+                fee_sat: u64::MAX,
+                fee_rate_sat_per_vbyte: 5,
+            },
+        ] {
+            assert_eq!(open_fee_from_estimate(unusable), None);
+        }
     }
 }

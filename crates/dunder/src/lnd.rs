@@ -18,7 +18,7 @@ use lnd_grpc_rust::{LndClient, LndClientError};
 use tokio::sync::OnceCell;
 
 use crate::config::{ChannelConfig, LndConfig};
-use crate::fees::FeeEstimate;
+use crate::fees::{self, FeeEstimate};
 use crate::hex;
 use crate::preimage::Preimage;
 
@@ -109,6 +109,22 @@ pub enum LndError {
         feature: &'static str,
         lnd_flags: &'static str,
     },
+}
+
+impl LndError {
+    /// True when lnd answered the call and said no, or answered with something unusable:
+    /// the failure is about this one call, and lnd itself is reachable. False for a
+    /// timeout, a broken connection, and a status that says lnd is not ready.
+    pub const fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Rpc {
+                from_lnd: true,
+                code: 2,
+                ..
+            } | Self::InvalidResponse { .. }
+        )
+    }
 }
 
 impl fmt::Display for LndError {
@@ -547,6 +563,21 @@ impl Lnd {
         Ok(FeeEstimate {
             fee_sat,
             fee_rate_sat_per_vbyte,
+        })
+    }
+
+    /// Estimates what opening a channel of `capacity_sat` would cost now: lnd's estimate
+    /// for the next block, at the rate an open really uses (`fees::open_fee_from_estimate`).
+    pub async fn estimate_open_fee(&self, capacity_sat: u64) -> Result<FeeEstimate, LndError> {
+        let estimate = self
+            .estimate_fee(capacity_sat, fees::OPEN_FEE_TARGET_CONF)
+            .await?;
+        fees::open_fee_from_estimate(estimate).ok_or_else(|| LndError::InvalidResponse {
+            method: "EstimateFee",
+            details: format!(
+                "unusable fee estimate: {} sat at {} sat/vbyte",
+                estimate.fee_sat, estimate.fee_rate_sat_per_vbyte
+            ),
         })
     }
 

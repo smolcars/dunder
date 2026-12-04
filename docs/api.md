@@ -338,7 +338,7 @@ All errors have the shape:
 | `429` | `TOO_MANY_UNPAID_REQUESTS` | Wallet already has `limits.maxUnpaidRequestsPerPubkey` unexpired `registered` requests. |
 | `500` | `INTERNAL_ERROR` | Unexpected internal error (details are logged on the server, never returned). |
 | `503` | `PRODUCT_DISABLED` | Requested product (`receive` or `purchase`) or `channel.openingEnabled` is switched off in config. |
-| `503` | `FEE_TOO_HIGH` | Current on-chain fee estimate exceeds `onChainFee.maxFeeSat` or `onChainFee.maxFeeRateSatPerVbyte`. |
+| `503` | `FEE_TOO_HIGH` | Current on-chain fee estimate, at the rate a channel open would use (one sat/vB above lnd's estimate), exceeds `onChainFee.maxFeeSat` or `onChainFee.maxFeeRateSatPerVbyte`. |
 | `503` | `INSUFFICIENT_BALANCE` | Dunder's confirmed on-chain balance (minus anchor reserve and committed capacity) does not cover the channel and its fee. |
 | `503` | `SERVICE_UNAVAILABLE` | lnd call failed or timed out, product cannot quote a non-zero invoice, or the replay table is full (includes `Retry-After` when busy). |
 | `504` | `REQUEST_TIMEOUT` | Overall request timeout exceeded. |

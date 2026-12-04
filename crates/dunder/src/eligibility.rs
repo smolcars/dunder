@@ -112,7 +112,7 @@ pub async fn check_request_eligibility(
     }
 
     let estimate = lnd
-        .estimate_fee(capacity_sat, 1)
+        .estimate_open_fee(capacity_sat)
         .await
         .map_err(EligibilityError::FeeEstimateUnavailable)?;
 
