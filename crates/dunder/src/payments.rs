@@ -376,29 +376,12 @@ impl From<LndError> for AdvanceError {
     }
 }
 
-/// Advances a single request by at most one step, looking up its invoice on lnd when needed.
-///
-/// Safe to call at any time and any number of times.
-pub async fn advance(
-    config: &Config,
-    db: &Db,
-    lnd: &Lnd,
-    request_id: i64,
-) -> Result<(), AdvanceError> {
-    advance_with_prefetched(config, db, lnd, request_id, None).await
-}
-
 /// Runs one sequential payment-handling pass over all active requests.
 ///
 /// Uses `ListInvoices(pending_only = true)` from the smallest active `lnd_add_index` to
 /// fetch open/accepted invoices in bulk, and falls back to `LookupInvoice` for rows absent
 /// from that list (settled, cancelled, never created, or missing `lnd_add_index`).
-pub async fn run_pass(
-    config: &Config,
-    db: &Db,
-    lnd: &Lnd,
-    shutdown_rx: &mut oneshot::Receiver<()>,
-) {
+pub async fn run_pass(config: &Config, db: &Db, lnd: &Lnd) {
     let active = match db.list_active_payment_requests().await {
         Ok(rows) => rows,
         Err(DbError::Closed) => return,
@@ -440,11 +423,8 @@ pub async fn run_pass(
     // Process requests strictly one at a time so per-wallet and committed-balance checks
     // never interleave across concurrent payments.
     for row in active {
-        if shutdown_rx.try_recv().is_ok() {
-            return;
-        }
         let prefetched = pending_invoices.get(&row.payment_hash);
-        if let Err(err) = advance_with_prefetched(config, db, lnd, row.id, prefetched).await {
+        if let Err(err) = advance(config, db, lnd, row.id, prefetched).await {
             if matches!(err, AdvanceError::Db(DbError::Closed)) {
                 return;
             }
@@ -459,20 +439,33 @@ pub async fn run_pass(
 
 /// Background worker loop: runs a pass immediately at startup, then every second until
 /// `shutdown_rx` fires.
+///
+/// Stopping drops a running pass at whatever lnd or database call it is waiting on. That is
+/// the same as a crash at that point, which every step is built to recover from: a database
+/// write already submitted still completes before [`Db::close`] returns, and an lnd call
+/// that may or may not have gone through is found out about on the next start.
 pub async fn run_worker(config: Config, db: Db, lnd: Lnd, mut shutdown_rx: oneshot::Receiver<()>) {
     loop {
-        run_pass(&config, &db, &lnd, &mut shutdown_rx).await;
-
         tokio::select! {
             biased;
             _ = &mut shutdown_rx => break,
-            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+            () = run_pass(&config, &db, &lnd) => {}
+        }
+        tokio::select! {
+            biased;
+            _ = &mut shutdown_rx => break,
+            () = tokio::time::sleep(POLL_INTERVAL) => {}
         }
     }
     log::info!("payment worker stopped cleanly");
 }
 
-async fn advance_with_prefetched(
+/// Advances a single request by at most one step. `prefetched` is the invoice as the
+/// pass's `ListInvoices` call returned it; without it the invoice is looked up on lnd.
+///
+/// Safe to call any number of times, but only from the one payment worker: the checks
+/// rely on requests being handled one at a time.
+async fn advance(
     config: &Config,
     db: &Db,
     lnd: &Lnd,
