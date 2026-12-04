@@ -1078,6 +1078,18 @@ mod tests {
                 },
             )?);
 
+            // The terms of a request cannot be rewritten, and money records cannot be deleted.
+            for sql in [
+                "UPDATE channel_request SET push_sat = push_sat + 1",
+                "UPDATE channel_request SET capacity_sat = capacity_sat + 1",
+                "UPDATE channel_request SET fee_msat = 0",
+                "UPDATE channel_request SET kind = 'purchase'",
+                "DELETE FROM channel_request",
+                "DELETE FROM channel_open_attempt",
+            ] {
+                assert!(conn.execute(sql, []).is_err(), "must be refused: {sql}");
+            }
+
             Ok(())
         })
         .unwrap();

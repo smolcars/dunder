@@ -150,6 +150,33 @@ BEGIN
       );
 END;
 
+-- The terms of a request are fixed at registration.
+CREATE TRIGGER trg_channel_request_terms_are_fixed
+BEFORE UPDATE OF kind, pubkey, payment_hash, preimage, invoice_amount_msat, fee_msat, capacity_sat, push_sat
+ON channel_request
+BEGIN
+    SELECT RAISE(ABORT, 'channel_request terms cannot change after registration');
+END;
+
+-- Requests, payment parts and open attempts are the record of what Dunder owes and has paid.
+CREATE TRIGGER trg_channel_request_no_delete
+BEFORE DELETE ON channel_request
+BEGIN
+    SELECT RAISE(ABORT, 'channel_request rows cannot be deleted');
+END;
+
+CREATE TRIGGER trg_request_htlc_no_delete
+BEFORE DELETE ON request_htlc
+BEGIN
+    SELECT RAISE(ABORT, 'request_htlc rows cannot be deleted');
+END;
+
+CREATE TRIGGER trg_channel_open_attempt_no_delete
+BEFORE DELETE ON channel_open_attempt
+BEGIN
+    SELECT RAISE(ABORT, 'channel_open_attempt rows cannot be deleted');
+END;
+
 CREATE TABLE admin (
     pubkey TEXT PRIMARY KEY
         CHECK (length(pubkey) = 66 AND pubkey = lower(pubkey) AND pubkey NOT GLOB '*[^0-9a-f]*'),

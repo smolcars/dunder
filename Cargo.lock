@@ -1207,8 +1207,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "lnd_grpc_rust"
 version = "2.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ab830aa9c82cdd6b4d32d9d6b95ed70bf02695a1b22d47cd30a2f2c81056f53"
+source = "git+https://github.com/niteshbalusu11/lnd-grpc-rust?rev=62fbfbd6071338a77bf8058187e63735ca6d8c06#62fbfbd6071338a77bf8058187e63735ca6d8c06"
 dependencies = [
  "bytes",
  "hex",
