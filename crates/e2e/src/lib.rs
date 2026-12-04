@@ -17,10 +17,10 @@ use dunder::{App, AppError, AppHandle};
 use futures_core::Stream;
 use lnd_grpc_rust::lnrpc::channel_point::FundingTxid;
 use lnd_grpc_rust::lnrpc::{
-    AddressType, ChannelAcceptRequest, ChannelAcceptResponse, ConnectPeerRequest, GetInfoRequest,
-    Hop, HtlcAttempt, Invoice, LightningAddress, ListChannelsRequest, ListUnspentRequest,
-    MppRecord, NewAddressRequest, OpenChannelRequest, PendingChannelsRequest, Route,
-    SignMessageRequest, WalletBalanceRequest,
+    AddressType, BakeMacaroonRequest, ChannelAcceptRequest, ChannelAcceptResponse,
+    ConnectPeerRequest, GetInfoRequest, Hop, HtlcAttempt, Invoice, LightningAddress,
+    ListChannelsRequest, ListUnspentRequest, MacaroonPermission, MppRecord, NewAddressRequest,
+    OpenChannelRequest, PendingChannelsRequest, Route, SignMessageRequest, WalletBalanceRequest,
 };
 use lnd_grpc_rust::routerrpc::SendToRouteRequest;
 use lnd_grpc_rust::{LndClient, LndClientError, LndNodeClients, LndNodeConfig};
@@ -35,6 +35,61 @@ use spawn_lnd::{
 };
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
+
+/// Single source of truth for Dunder's restricted lnd macaroon URI permissions.
+const LND_MACAROON_PERMISSIONS_FILE: &str =
+    include_str!("../../../deploy/lnd-macaroon-permissions.txt");
+
+/// Parses `deploy/lnd-macaroon-permissions.txt` into `MacaroonPermission` entries.
+///
+/// Every non-blank, non-comment line must be a URI permission (`uri:/<package>.<Service>/<Method>`).
+/// Entity/action pairs are intentionally rejected so permissions never silently widen.
+fn parse_dunder_macaroon_permissions(raw: &str) -> Result<Vec<MacaroonPermission>, BoxError> {
+    let mut permissions = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for (index, raw_line) in raw.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((entity, action)) = line.split_once(':') else {
+            return Err(format!(
+                "deploy/lnd-macaroon-permissions.txt:{}: expected `uri:/...`, got {line:?}",
+                index + 1
+            )
+            .into());
+        };
+        if entity != "uri"
+            || !action.starts_with('/')
+            || action.chars().any(char::is_whitespace)
+            || action.len() < 4
+        {
+            return Err(format!(
+                "deploy/lnd-macaroon-permissions.txt:{}: expected `uri:/<service>/<method>`, got {line:?}",
+                index + 1
+            )
+            .into());
+        }
+        if !seen.insert(action.to_string()) {
+            return Err(format!(
+                "deploy/lnd-macaroon-permissions.txt:{}: duplicate permission {line:?}",
+                index + 1
+            )
+            .into());
+        }
+        permissions.push(MacaroonPermission {
+            entity: entity.to_string(),
+            action: action.to_string(),
+        });
+    }
+
+    if permissions.is_empty() {
+        return Err("deploy/lnd-macaroon-permissions.txt contains no permissions".into());
+    }
+
+    Ok(permissions)
+}
 
 /// Public domain configured by [`write_dunder_config`] for e2e tests.
 pub const TEST_DOMAIN: &str = "dunder.test";
@@ -506,6 +561,50 @@ impl TestCluster {
         }
 
         Ok(())
+    }
+
+    /// Bakes Dunder's restricted macaroon on `alias` from `deploy/lnd-macaroon-permissions.txt`,
+    /// using the node's admin macaroon only for this `BakeMacaroon` call.
+    ///
+    /// Returns the hex-encoded binary macaroon returned by lnd. Because
+    /// `allow_external_permissions` is `false`, lnd rejects any unknown URI in the file.
+    pub async fn bake_dunder_macaroon_hex(&self, alias: &str) -> Result<String, BoxError> {
+        let permissions = parse_dunder_macaroon_permissions(LND_MACAROON_PERMISSIONS_FILE)?;
+        let mut client = self.client(alias)?;
+        let resp = bounded(&format!("bake_dunder_macaroon {alias}"), async move {
+            let resp = client
+                .lightning()
+                .bake_macaroon(BakeMacaroonRequest {
+                    permissions,
+                    root_key_id: 0,
+                    allow_external_permissions: false,
+                })
+                .await?;
+            Ok(resp.into_inner())
+        })
+        .await?;
+        if resp.macaroon.is_empty() {
+            return Err(format!("BakeMacaroon({alias}) returned an empty macaroon").into());
+        }
+        Ok(resp.macaroon)
+    }
+
+    /// Connects an `LndClient` to `alias` authenticated with a freshly baked restricted
+    /// Dunder macaroon (from `deploy/lnd-macaroon-permissions.txt`).
+    pub async fn connect_with_dunder_macaroon(&self, alias: &str) -> Result<LndClient, BoxError> {
+        let node = self.require_node(alias)?;
+        let macaroon_hex = self.bake_dunder_macaroon_hex(alias).await?;
+        let cert_hex = node.lnd().cert_hex.clone();
+        let rpc_socket = node.lnd().rpc_socket.clone();
+        bounded(
+            &format!("connect_with_dunder_macaroon {alias}"),
+            async move {
+                lnd_grpc_rust::connect(cert_hex, macaroon_hex, rpc_socket)
+                    .await
+                    .map_err(|err| format!("connect restricted client for {alias}: {err}").into())
+            },
+        )
+        .await
     }
 
     /// Stops and removes all containers in parallel and deletes the cluster network.
@@ -1558,8 +1657,9 @@ where
     }
 }
 
-/// Writes TLS cert, admin macaroon, and a valid `Config` for `alias` into `dir`.
-pub fn write_dunder_config(
+/// Bakes a restricted macaroon from `deploy/lnd-macaroon-permissions.txt` on `alias` and
+/// writes the TLS cert, baked macaroon, and a valid `Config` for `alias` into `dir`.
+pub async fn write_dunder_config(
     cluster: &TestCluster,
     alias: &str,
     dir: &Path,
@@ -1568,17 +1668,18 @@ pub fn write_dunder_config(
         .node(alias)
         .ok_or_else(|| format!("unknown node alias {alias:?}"))?;
     let lnd = node.lnd();
+    let macaroon_hex = cluster.bake_dunder_macaroon_hex(alias).await?;
 
     let node_dir = dir.join(alias);
     fs::create_dir_all(&node_dir)?;
 
     let cert_path = node_dir.join("tls.cert");
-    let macaroon_path = node_dir.join("admin.macaroon");
+    let macaroon_path = node_dir.join("dunder.macaroon");
     let db_path = node_dir.join("dunder.db");
     let config_path = node_dir.join("config.json");
 
     fs::write(&cert_path, dunder::hex::decode(&lnd.cert_hex)?)?;
-    fs::write(&macaroon_path, dunder::hex::decode(&lnd.macaroon_hex)?)?;
+    fs::write(&macaroon_path, dunder::hex::decode(&macaroon_hex)?)?;
 
     let config = Config {
         listen_addr: "127.0.0.1:0".to_string(),
@@ -1636,11 +1737,13 @@ pub async fn start_dunder_for_node(
     alias: &str,
     dir: &Path,
 ) -> Result<AppHandle, AppError> {
-    let (config, _path) = write_dunder_config(cluster, alias, dir).map_err(|err| {
-        AppError::Config(dunder::config::ConfigError::Validation(vec![
-            err.to_string(),
-        ]))
-    })?;
+    let (config, _path) = write_dunder_config(cluster, alias, dir)
+        .await
+        .map_err(|err| {
+            AppError::Config(dunder::config::ConfigError::Validation(vec![
+                err.to_string(),
+            ]))
+        })?;
     App::start(config).await
 }
 

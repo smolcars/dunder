@@ -412,8 +412,9 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             .public_key
             .clone();
 
-        let (mut config, _config_path) =
-            write_dunder_config(&cluster, "dunder", temp_dir.path()).expect("write dunder config");
+        let (mut config, _config_path) = write_dunder_config(&cluster, "dunder", temp_dir.path())
+            .await
+            .expect("write dunder config");
         let lnd_proxy = TcpProxy::start(config.lnd.grpc_address.clone())
             .await
             .expect("start lnd TCP proxy");
