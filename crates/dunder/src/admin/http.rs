@@ -2421,11 +2421,13 @@ async fn handle_daily_stats(state: &HttpState, query: Option<&str>) -> Response<
         return internal_error_response();
     };
     // An answer cached before the UTC day changed has no entry for the new day, and its last
-    // entry is no longer the day in progress. Read again.
-    if stats.generated_at.div_euclid(crate::db::SECS_PER_DAY)
-        != crate::time::unix_now_secs().div_euclid(crate::db::SECS_PER_DAY)
-    {
-        state.admin_daily_stats_cache.invalidate();
+    // entry is no longer the day in progress. Drop that entry (and only it: another caller
+    // may already be reading the new day) and read again.
+    let today = crate::time::unix_now_secs().div_euclid(crate::db::SECS_PER_DAY);
+    let is_stale =
+        |s: &AdminDailyStats| s.generated_at.div_euclid(crate::db::SECS_PER_DAY) != today;
+    if is_stale(&stats) {
+        state.admin_daily_stats_cache.evict_if(&days, is_stale);
         let Ok(fresh) = load_daily_stats(state, days).await else {
             return internal_error_response();
         };

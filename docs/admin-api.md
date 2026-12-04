@@ -517,7 +517,7 @@ A day is a UTC day computed in integer arithmetic (`unix_seconds / 86400`, no da
 
 Counts only: no fee or amount totals are returned, because summing fees would read as profit while Dunder does not record actual on-chain channel-opening costs.
 
-Results are cached in memory via `SingleFlightCache`, keyed by `days`, for **60 seconds** on success and **3 seconds** on error. Admin actions do not invalidate this cache; `generatedAt` reports the Unix time (UTC) when the cached counts were read from SQLite. An answer cached before the UTC day changed is not served after it: Dunder reads the counts again, so the last element is always the current UTC day.
+Results are cached in memory via `SingleFlightCache`, keyed by `days`, for **60 seconds** on success and **3 seconds** on error. Admin actions do not invalidate this cache; `generatedAt` reports the Unix time (UTC) when the cached counts were read from SQLite. An answer cached before the UTC day changed is not served after it: Dunder reads the counts again, so the last element is the current UTC day.
 
 Response (`200 OK`):
 
