@@ -34,10 +34,13 @@ jobs:
       # rustup reads rust-toolchain.toml (channel 1.99.0 + rustfmt + clippy).
       # lnd_grpc_rust bundles protoc via protoc-bin-vendored, so no system protoc is needed.
       - name: Install Rust toolchain
-        run: rustup show active-toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: check
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy
@@ -52,10 +55,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust toolchain
-        run: rustup show active-toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: e2e
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Clippy (dunder-e2e)
         run: cargo clippy -p dunder-e2e --all-targets -- -D warnings
       # Pull images directly in parallel instead of caching via actions/cache:
@@ -69,9 +75,11 @@ jobs:
           p1=$!
           docker pull lightninglabs/lnd:v0.21.8-beta &
           p2=$!
-          wait "$p1" "$p2"
+          wait "$p1" && wait "$p2"
       - name: End-to-end tests
         run: cargo test -p dunder-e2e
       - name: Check for leftover containers
         if: always()
-        run: docker ps -a --filter label=spawn-lnd=true
+        run: |
+          docker ps -a --filter label=spawn-lnd=true
+          test -z "$(docker ps -aq --filter label=spawn-lnd=true)"

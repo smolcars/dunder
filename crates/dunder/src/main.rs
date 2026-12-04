@@ -100,17 +100,21 @@ fn main() -> ExitCode {
             }
         };
 
+        let mut exit_code = ExitCode::SUCCESS;
         if let Err(err) = wait_for_shutdown_signal().await {
             log::error!("signal handler failed: {err}");
+            eprintln!("error: signal handler failed: {err}");
+            exit_code = ExitCode::FAILURE;
+        } else {
+            log::info!("shutdown signal received, stopping");
         }
-        log::info!("shutdown signal received, stopping");
 
         if let Err(err) = app.shutdown().await {
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
         }
 
-        ExitCode::SUCCESS
+        exit_code
     })
 }
 

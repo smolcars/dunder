@@ -38,7 +38,7 @@ Dunder is a Lightning Service Provider for Blixt Wallet, built on lnd. This repo
 - SQLite for storage, with a new schema.
 - Admin dashboard in SolidJS, built to static files.
 
-Storage uses `rusqlite` with bundled SQLite (`STRICT` tables, embedded migrations tracked with `PRAGMA user_version`). Config is one JSON file parsed with `serde`/`serde_json` (`deny_unknown_fields`, camelCase). Logging uses `log` with a hand-written stderr logger; hex, RFC 3339/Unix time, OS random bytes (`/dev/urandom`), CLI parsing, and error enums are written by hand. `lnd_grpc_rust` bundles `protoc` via `protoc-bin-vendored`. For anything else, first check whether a crate already in the dependency tree does the job.
+Storage uses `rusqlite` with bundled SQLite (`STRICT` tables, embedded migrations tracked with `PRAGMA user_version`). Config is one JSON file parsed with `serde`/`serde_json` (`deny_unknown_fields`, camelCase). Logging uses `log` with a hand-written stderr logger; OS randomness uses `getrandom` (already in the dependency tree); hex, RFC 3339/Unix time, CLI parsing, and error enums are written by hand. `lnd_grpc_rust` bundles `protoc` via `protoc-bin-vendored`. For anything else, first check whether a crate already in the dependency tree does the job.
 
 ## Testing
 
