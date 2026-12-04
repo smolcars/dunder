@@ -3,14 +3,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use lnd_grpc_rust::lnrpc::{GetInfoRequest, LookupHtlcResolutionRequest};
+use lnd_grpc_rust::lnrpc::GetInfoRequest;
 use lnd_grpc_rust::{LndClient, LndClientError};
 
 use crate::config::LndConfig;
 use crate::hex;
-
-/// Standard gRPC status code for NOT_FOUND.
-const GRPC_CODE_NOT_FOUND: i32 = 5;
 
 #[derive(Debug)]
 pub enum LndError {
@@ -78,6 +75,7 @@ pub struct NodeInfo {
     pub synced_to_chain: bool,
     pub synced_to_graph: bool,
     pub block_height: u32,
+    pub store_final_htlc_resolutions: bool,
 }
 
 /// Thin wrapper over `lnd_grpc_rust::LndClient` enforcing a timeout on every RPC.
@@ -153,33 +151,8 @@ impl Lnd {
             synced_to_chain: resp.synced_to_chain,
             synced_to_graph: resp.synced_to_graph,
             block_height: resp.block_height,
+            store_final_htlc_resolutions: resp.store_final_htlc_resolutions,
         })
-    }
-
-    /// Verifies that the connected lnd node was started with `store-final-htlc-resolutions=true`.
-    ///
-    /// Probes `LookupHtlcResolution` with a non-existent `(chan_id, htlc_index)` pair.
-    pub async fn check_store_final_htlc_resolutions(&self) -> Result<(), LndError> {
-        let mut client = self.client.clone();
-        let result = tokio::time::timeout(
-            self.call_timeout,
-            client
-                .lightning()
-                .lookup_htlc_resolution(LookupHtlcResolutionRequest {
-                    chan_id: 0,
-                    htlc_index: 0,
-                }),
-        )
-        .await
-        .map_err(|_| LndError::Timeout {
-            method: "LookupHtlcResolution",
-            timeout: self.call_timeout,
-        })?;
-
-        match result {
-            Ok(_) => Ok(()),
-            Err(status) => classify_lookup_htlc_resolution_error(&status),
-        }
     }
 
     async fn with_timeout<F, T>(&self, method: &'static str, fut: F) -> Result<T, LndError>
@@ -199,35 +172,4 @@ impl Lnd {
             message: status.message().to_string(),
         })
     }
-}
-
-// Verified against lightninglabs/lnd:v0.21.8-beta:
-// - With `--store-final-htlc-resolutions=false` (the default), LookupHtlcResolution returns:
-//   "cannot lookup with flag --store-final-htlc-resolutions=false"
-// - With `--store-final-htlc-resolutions`, probing (chan_id=0, htlc_index=0) returns gRPC NOT_FOUND (5).
-fn classify_lookup_htlc_resolution_error(status: &LndClientError) -> Result<(), LndError> {
-    let code = status.code() as i32;
-    let message = status.message();
-    let lower = message.to_ascii_lowercase();
-
-    // When `store-final-htlc-resolutions` is disabled, lnd returns an error naming the flag
-    // (or reporting that final HTLC resolutions are not stored).
-    if lower.contains("store-final-htlc-resolutions")
-        || lower.contains("htlc resolution") && lower.contains("disabled")
-    {
-        return Err(LndError::StoreFinalHtlcResolutionsDisabled {
-            details: message.to_string(),
-        });
-    }
-
-    // With the flag enabled, probing an unknown (chan_id=0, htlc_index=0) returns NOT_FOUND.
-    if code == GRPC_CODE_NOT_FOUND {
-        return Ok(());
-    }
-
-    Err(LndError::Rpc {
-        method: "LookupHtlcResolution",
-        code,
-        message: message.to_string(),
-    })
 }

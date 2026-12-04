@@ -105,7 +105,12 @@ impl App {
             node_info.block_height
         );
 
-        lnd.check_store_final_htlc_resolutions().await?;
+        if !node_info.store_final_htlc_resolutions {
+            return Err(LndError::StoreFinalHtlcResolutionsDisabled {
+                details: "GetInfo reported store_final_htlc_resolutions=false".to_string(),
+            }
+            .into());
+        }
         log::info!("verified lnd store-final-htlc-resolutions=true");
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
