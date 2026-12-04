@@ -55,7 +55,7 @@ Dunder is in development and has not been released.
 - **lnd** v0.21 or later, set up as described in [Setting up lnd](#setting-up-lnd). Dunder is tested against v0.21.8.
 - **A reverse proxy** that terminates TLS. Dunder itself serves plain HTTP.
 - **Docker**, only if you want to run the end-to-end tests.
-- **Bun** (the version in [dashboard/.bun-version](dashboard/.bun-version)), only if you want to build the admin dashboard. Node.js and npm are not needed.
+- **Bun** 1.4.4 or later (CI uses the version in [dashboard/.bun-version](dashboard/.bun-version)), only if you want to build the admin dashboard. Node.js and npm are not needed.
 
 SQLite is built in; there is no database server to install.
 
