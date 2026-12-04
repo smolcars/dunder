@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::preimage::Preimage;
 
 pub use migrations::LATEST_SCHEMA_VERSION;
-pub use state::{FailureKind, OpenAttemptState, RequestKind, RequestState};
+pub use state::{FailureKind, HtlcResolution, OpenAttemptState, RequestKind, RequestState};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -215,14 +215,87 @@ impl Db {
         .await
     }
 
-    /// Stores the BOLT11 payment request on a `channel_request` row whose `invoice` is still NULL.
+    /// Stores the BOLT11 payment request and lnd add index on a `channel_request` row
+    /// whose `invoice` and `lnd_add_index` are still NULL.
     pub async fn set_request_invoice(
         &self,
         request_id: i64,
         invoice: String,
+        lnd_add_index: u64,
         now: i64,
     ) -> Result<bool, DbError> {
-        self.call(move |conn| set_request_invoice(conn, request_id, &invoice, now))
+        self.call(move |conn| set_request_invoice(conn, request_id, &invoice, lnd_add_index, now))
+            .await
+    }
+
+    /// Reads a single channel request by id (without its preimage).
+    pub async fn get_channel_request(
+        &self,
+        request_id: i64,
+    ) -> Result<Option<ChannelRequest>, DbError> {
+        self.call(move |conn| get_channel_request(conn, request_id))
+            .await
+    }
+
+    /// Lists all requests that need attention during a payment-handling pass:
+    /// `registered`, `settling`, or `settled` with at least one `pending` (or `failed`) part.
+    pub async fn list_active_payment_requests(&self) -> Result<Vec<ChannelRequest>, DbError> {
+        self.call(|conn| list_active_payment_requests(conn)).await
+    }
+
+    /// Lists all recorded HTLC parts for a request.
+    pub async fn list_request_htlcs(&self, request_id: i64) -> Result<Vec<RequestHtlc>, DbError> {
+        self.call(move |conn| list_request_htlcs(conn, request_id))
+            .await
+    }
+
+    /// Reads the payment preimage for `request_id` only if the row is currently in `settling`.
+    ///
+    /// Keeps preimage reads structurally gated on the persisted settle decision.
+    pub async fn get_settling_preimage(
+        &self,
+        request_id: i64,
+    ) -> Result<Option<Preimage>, DbError> {
+        self.call(move |conn| get_settling_preimage(conn, request_id))
+            .await
+    }
+
+    /// Atomically transitions a request from `from` to `to` via compare-and-swap.
+    pub async fn transition_request_state(
+        &self,
+        request_id: i64,
+        from: RequestState,
+        to: RequestState,
+        details: TransitionDetails,
+    ) -> Result<bool, DbError> {
+        self.call(move |conn| transition_request_state(conn, request_id, from, to, &details))
+            .await
+    }
+
+    /// Atomically moves a request from `settling` to `settled`, records `amount_paid_msat`,
+    /// and inserts all settled HTLC parts in `pending` resolution inside one transaction.
+    pub async fn settle_request_with_htlcs(
+        &self,
+        request_id: i64,
+        amount_paid_msat: i64,
+        htlcs: Vec<NewRequestHtlc>,
+        now: i64,
+    ) -> Result<bool, DbError> {
+        self.call(move |conn| {
+            settle_request_with_htlcs(conn, request_id, amount_paid_msat, &htlcs, now)
+        })
+        .await
+    }
+
+    /// Atomically records final HTLC resolutions for a `settled` request and moves the
+    /// request to `review` if any of its parts is `failed`.
+    pub async fn apply_htlc_resolutions(
+        &self,
+        request_id: i64,
+        updates: Vec<HtlcResolutionUpdate>,
+        now: i64,
+    ) -> Result<ApplyResolutionsOutcome, DbError> {
+        self.call(move |conn| apply_htlc_resolutions(conn, request_id, &updates, now))
             .await
     }
 
@@ -361,6 +434,7 @@ pub struct NewChannelRequest {
     pub payment_hash: String,
     pub preimage: Preimage,
     pub invoice: Option<String>,
+    pub lnd_add_index: Option<u64>,
     pub invoice_amount_msat: i64,
     pub fee_msat: i64,
     pub capacity_sat: i64,
@@ -377,6 +451,7 @@ impl fmt::Debug for NewChannelRequest {
             .field("payment_hash", &self.payment_hash)
             .field("preimage", &self.preimage)
             .field("invoice_present", &self.invoice.is_some())
+            .field("lnd_add_index", &self.lnd_add_index)
             .field("invoice_amount_msat", &self.invoice_amount_msat)
             .field("fee_msat", &self.fee_msat)
             .field("capacity_sat", &self.capacity_sat)
@@ -385,6 +460,61 @@ impl fmt::Debug for NewChannelRequest {
             .field("expires_at", &self.expires_at)
             .finish()
     }
+}
+
+/// Stored `channel_request` row without its secret preimage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelRequest {
+    pub id: i64,
+    pub kind: RequestKind,
+    pub pubkey: String,
+    pub payment_hash: String,
+    pub invoice: Option<String>,
+    pub lnd_add_index: Option<u64>,
+    pub invoice_amount_msat: i64,
+    pub fee_msat: i64,
+    pub capacity_sat: i64,
+    pub push_sat: i64,
+    pub state: RequestState,
+    pub amount_paid_msat: Option<i64>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// HTLC part to insert when a request moves from `settling` to `settled`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewRequestHtlc {
+    pub chan_id: u64,
+    pub htlc_index: u64,
+    pub amount_msat: i64,
+    pub expiry_height: u32,
+}
+
+/// Stored `request_htlc` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestHtlc {
+    pub request_id: i64,
+    pub chan_id: u64,
+    pub htlc_index: u64,
+    pub amount_msat: i64,
+    pub expiry_height: u32,
+    pub resolution: HtlcResolution,
+}
+
+/// Final resolution to record on a `pending` `request_htlc` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtlcResolutionUpdate {
+    pub chan_id: u64,
+    pub htlc_index: u64,
+    pub resolution: HtlcResolution,
+}
+
+/// Result of applying final HTLC resolutions to a `settled` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyResolutionsOutcome {
+    pub updated_parts: usize,
+    pub moved_to_review: bool,
+    pub all_parts_settled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,18 +561,26 @@ fn insert_channel_request_at(
     expires_at: i64,
 ) -> Result<i64, DbError> {
     let preimage_hex = req.preimage.to_hex();
+    let lnd_add_index = req
+        .lnd_add_index
+        .map(|idx| {
+            i64::try_from(idx)
+                .map_err(|_| DbError::CorruptData(format!("lnd_add_index {idx} exceeds i64::MAX")))
+        })
+        .transpose()?;
     conn.execute(
         "INSERT INTO channel_request (
-            kind, pubkey, payment_hash, preimage, invoice,
+            kind, pubkey, payment_hash, preimage, invoice, lnd_add_index,
             invoice_amount_msat, fee_msat, capacity_sat, push_sat,
             state, created_at, expires_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?11)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?12)",
         params![
             req.kind.as_str(),
             req.pubkey,
             req.payment_hash,
             preimage_hex,
             req.invoice,
+            lnd_add_index,
             req.invoice_amount_msat,
             req.fee_msat,
             req.capacity_sat,
@@ -502,21 +640,335 @@ pub fn insert_channel_request_with_cap(
     Ok(InsertRequestOutcome::Inserted { id, expires_at })
 }
 
-/// Records the BOLT11 invoice on a request row once (returns `false` if the row does not exist
-/// or already has an invoice).
+/// Records the BOLT11 invoice and lnd add index on a request row once (returns `false`
+/// if the row does not exist or already has an invoice).
 pub fn set_request_invoice(
     conn: &Connection,
     request_id: i64,
     invoice: &str,
+    lnd_add_index: u64,
     now: i64,
 ) -> Result<bool, DbError> {
+    if lnd_add_index == 0 {
+        return Err(DbError::CorruptData(
+            "lnd_add_index must be greater than zero".to_string(),
+        ));
+    }
+    let add_index_i64 = i64::try_from(lnd_add_index).map_err(|_| {
+        DbError::CorruptData(format!("lnd_add_index {lnd_add_index} exceeds i64::MAX"))
+    })?;
     let updated = conn.execute(
         "UPDATE channel_request
-         SET invoice = ?1, updated_at = ?2
-         WHERE id = ?3 AND invoice IS NULL",
-        params![invoice, now, request_id],
+         SET invoice = ?1, lnd_add_index = ?2, updated_at = ?3
+         WHERE id = ?4 AND invoice IS NULL AND lnd_add_index IS NULL",
+        params![invoice, add_index_i64, now, request_id],
     )?;
     Ok(updated == 1)
+}
+
+fn decode_channel_request_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<ChannelRequest, DbError>> {
+    let id: i64 = row.get(0)?;
+    let kind_str: String = row.get(1)?;
+    let pubkey: String = row.get(2)?;
+    let payment_hash: String = row.get(3)?;
+    let invoice: Option<String> = row.get(4)?;
+    let lnd_add_index_raw: Option<i64> = row.get(5)?;
+    let invoice_amount_msat: i64 = row.get(6)?;
+    let fee_msat: i64 = row.get(7)?;
+    let capacity_sat: i64 = row.get(8)?;
+    let push_sat: i64 = row.get(9)?;
+    let state_str: String = row.get(10)?;
+    let amount_paid_msat: Option<i64> = row.get(11)?;
+    let created_at: i64 = row.get(12)?;
+    let expires_at: i64 = row.get(13)?;
+
+    let parsed = (|| -> Result<ChannelRequest, DbError> {
+        let kind = RequestKind::parse(&kind_str)
+            .ok_or_else(|| DbError::CorruptData(format!("unknown request kind {kind_str:?}")))?;
+        let state = RequestState::parse(&state_str)
+            .ok_or_else(|| DbError::CorruptData(format!("unknown request state {state_str:?}")))?;
+        let lnd_add_index = lnd_add_index_raw
+            .map(|v| {
+                u64::try_from(v).map_err(|_| {
+                    DbError::CorruptData(format!("negative lnd_add_index {v} on request {id}"))
+                })
+            })
+            .transpose()?;
+        Ok(ChannelRequest {
+            id,
+            kind,
+            pubkey,
+            payment_hash,
+            invoice,
+            lnd_add_index,
+            invoice_amount_msat,
+            fee_msat,
+            capacity_sat,
+            push_sat,
+            state,
+            amount_paid_msat,
+            created_at,
+            expires_at,
+        })
+    })();
+
+    Ok(parsed)
+}
+
+/// Reads a single `channel_request` row by id without its payment preimage.
+pub fn get_channel_request(
+    conn: &Connection,
+    request_id: i64,
+) -> Result<Option<ChannelRequest>, DbError> {
+    let row = conn
+        .query_row(
+            "SELECT id, kind, pubkey, payment_hash, invoice, lnd_add_index,
+                    invoice_amount_msat, fee_msat, capacity_sat, push_sat,
+                    state, amount_paid_msat, created_at, expires_at
+             FROM channel_request
+             WHERE id = ?1",
+            params![request_id],
+            decode_channel_request_row,
+        )
+        .optional()?;
+    row.transpose()
+}
+
+/// Lists all requests that need attention during a payment-handling pass:
+/// `registered`, `settling`, or `settled` rows that still have a `pending` (or `failed`)
+/// HTLC part. Ordered by `id ASC` so older requests advance first.
+pub fn list_active_payment_requests(conn: &Connection) -> Result<Vec<ChannelRequest>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, pubkey, payment_hash, invoice, lnd_add_index,
+                invoice_amount_msat, fee_msat, capacity_sat, push_sat,
+                state, amount_paid_msat, created_at, expires_at
+         FROM channel_request
+         WHERE state IN ('registered', 'settling')
+            OR (
+                state = 'settled'
+                AND EXISTS (
+                    SELECT 1 FROM request_htlc h
+                    WHERE h.request_id = channel_request.id
+                      AND h.resolution IN ('pending', 'failed')
+                )
+            )
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], decode_channel_request_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row??);
+    }
+    Ok(out)
+}
+
+/// Lists all recorded HTLC parts for `request_id`.
+pub fn list_request_htlcs(conn: &Connection, request_id: i64) -> Result<Vec<RequestHtlc>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT request_id, chan_id, htlc_index, amount_msat, expiry_height, resolution
+         FROM request_htlc
+         WHERE request_id = ?1
+         ORDER BY chan_id ASC, htlc_index ASC",
+    )?;
+    let rows = stmt.query_map(params![request_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (req_id, chan_id_str, htlc_index_str, amount_msat, expiry_height_i64, res_str) = row?;
+        let chan_id = chan_id_str.parse::<u64>().map_err(|_| {
+            DbError::CorruptData(format!(
+                "invalid chan_id {chan_id_str:?} on request {req_id}"
+            ))
+        })?;
+        let htlc_index = htlc_index_str.parse::<u64>().map_err(|_| {
+            DbError::CorruptData(format!(
+                "invalid htlc_index {htlc_index_str:?} on request {req_id}"
+            ))
+        })?;
+        let expiry_height = u32::try_from(expiry_height_i64).map_err(|_| {
+            DbError::CorruptData(format!(
+                "invalid expiry_height {expiry_height_i64} on request {req_id}"
+            ))
+        })?;
+        let resolution = HtlcResolution::parse(&res_str).ok_or_else(|| {
+            DbError::CorruptData(format!(
+                "unknown request_htlc resolution {res_str:?} on request {req_id}"
+            ))
+        })?;
+        out.push(RequestHtlc {
+            request_id: req_id,
+            chan_id,
+            htlc_index,
+            amount_msat,
+            expiry_height,
+            resolution,
+        });
+    }
+    Ok(out)
+}
+
+/// Reads the payment preimage for `request_id`, returning `None` unless the row is in `settling`.
+pub fn get_settling_preimage(
+    conn: &Connection,
+    request_id: i64,
+) -> Result<Option<Preimage>, DbError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT preimage FROM channel_request WHERE id = ?1 AND state = 'settling'",
+            params![request_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.map(|hex_str| {
+        Preimage::from_hex(&hex_str).ok_or_else(|| {
+            DbError::CorruptData(format!("corrupt preimage hex on request {request_id}"))
+        })
+    })
+    .transpose()
+}
+
+/// Atomically moves `request_id` from `settling` to `settled`, records `amount_paid_msat`,
+/// and inserts every settled HTLC part with resolution `pending` inside one `BEGIN IMMEDIATE`
+/// transaction.
+///
+/// Returns `Ok(false)` if the row is no longer in `settling` (stale CAS). Returns an error
+/// without committing if `htlcs` is empty or any constraint/insert fails.
+pub fn settle_request_with_htlcs(
+    conn: &mut Connection,
+    request_id: i64,
+    amount_paid_msat: i64,
+    htlcs: &[NewRequestHtlc],
+    now: i64,
+) -> Result<bool, DbError> {
+    if htlcs.is_empty() {
+        return Err(DbError::MissingTransitionField {
+            to: RequestState::Settled,
+            field: "htlcs",
+        });
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let details = TransitionDetails {
+        amount_paid_msat: Some(amount_paid_msat),
+        now,
+        ..Default::default()
+    };
+    let moved = transition_request_state(
+        &tx,
+        request_id,
+        RequestState::Settling,
+        RequestState::Settled,
+        &details,
+    )?;
+    if !moved {
+        return Ok(false);
+    }
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO request_htlc (
+                request_id, chan_id, htlc_index, amount_msat, expiry_height, resolution
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
+        )?;
+        for htlc in htlcs {
+            stmt.execute(params![
+                request_id,
+                htlc.chan_id.to_string(),
+                htlc.htlc_index.to_string(),
+                htlc.amount_msat,
+                i64::from(htlc.expiry_height),
+            ])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Atomically applies final HTLC resolution updates (`pending -> settled` or `pending -> failed`)
+/// for a `settled` request, and moves the request from `settled` to `review` if any of its
+/// recorded HTLC parts is `failed`.
+pub fn apply_htlc_resolutions(
+    conn: &mut Connection,
+    request_id: i64,
+    updates: &[HtlcResolutionUpdate],
+    now: i64,
+) -> Result<ApplyResolutionsOutcome, DbError> {
+    for upd in updates {
+        if !HtlcResolution::Pending.can_transition_to(upd.resolution) {
+            return Err(DbError::CorruptData(format!(
+                "disallowed request_htlc resolution target: {}",
+                upd.resolution
+            )));
+        }
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut updated_parts = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE request_htlc
+             SET resolution = ?1
+             WHERE request_id = ?2
+               AND chan_id = ?3
+               AND htlc_index = ?4
+               AND resolution = 'pending'",
+        )?;
+        for upd in updates {
+            let n = stmt.execute(params![
+                upd.resolution.as_str(),
+                request_id,
+                upd.chan_id.to_string(),
+                upd.htlc_index.to_string(),
+            ])?;
+            updated_parts += n;
+        }
+    }
+
+    let (total_parts, settled_parts, failed_parts): (i64, i64, i64) = tx.query_row(
+        "SELECT
+             COUNT(*),
+             COALESCE(SUM(CASE WHEN resolution = 'settled' THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN resolution = 'failed' THEN 1 ELSE 0 END), 0)
+         FROM request_htlc
+         WHERE request_id = ?1",
+        params![request_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+
+    let moved_to_review = if failed_parts > 0 {
+        transition_request_state(
+            &tx,
+            request_id,
+            RequestState::Settled,
+            RequestState::Review,
+            &TransitionDetails {
+                note: Some("one or more settled HTLC parts resolved as failed".to_string()),
+                now,
+                ..Default::default()
+            },
+        )?
+    } else {
+        false
+    };
+
+    tx.commit()?;
+    Ok(ApplyResolutionsOutcome {
+        updated_parts,
+        moved_to_review,
+        all_parts_settled: total_parts > 0 && settled_parts == total_parts,
+    })
 }
 
 /// Returns a wallet's own channel requests, newest first, up to `limit` rows.
@@ -922,6 +1374,7 @@ mod tests {
             payment_hash: format!("{seq:064x}"),
             preimage: sample_preimage(seq),
             invoice: Some("lnbc1test".to_string()),
+            lnd_add_index: Some(u64::from(seq.max(1))),
             invoice_amount_msat,
             fee_msat,
             capacity_sat: 200_000,
@@ -1596,50 +2049,91 @@ mod tests {
         db.with_conn(|conn| {
             let mut req = sample_request_seq(RequestKind::Receive, 1);
             req.invoice = None;
+            req.lnd_add_index = None;
             let id = insert_channel_request(conn, &req)?;
 
             // Empty/whitespace invoice is rejected by CHECK constraint.
-            assert!(
-                conn.execute(
-                    "UPDATE channel_request SET invoice = '   ' WHERE id = ?1",
+            let empty_inv_err = conn
+                .execute(
+                    "UPDATE channel_request SET invoice = '   ', lnd_add_index = 1 WHERE id = ?1",
                     params![id],
                 )
-                .is_err()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                empty_inv_err.contains("length(trim(invoice)) > 0"),
+                "expected non-empty invoice CHECK failure, got: {empty_inv_err}"
             );
 
-            // Setting invoice from NULL succeeds once.
-            assert!(set_request_invoice(conn, id, "lnbc1first", 1_700_000_010)?);
+            // Setting invoice without lnd_add_index (or vice versa) is rejected by CHECK.
+            let half_set_err = conn
+                .execute(
+                    "UPDATE channel_request SET invoice = 'lnbc1only' WHERE id = ?1",
+                    params![id],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                half_set_err.contains("(invoice IS NULL) = (lnd_add_index IS NULL)"),
+                "expected paired invoice/lnd_add_index CHECK failure, got: {half_set_err}"
+            );
+
+            let zero_idx_err = conn
+                .execute(
+                    "UPDATE channel_request SET invoice = 'lnbc1zero', lnd_add_index = 0 WHERE id = ?1",
+                    params![id],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                zero_idx_err.contains("lnd_add_index > 0"),
+                "expected positive lnd_add_index CHECK failure, got: {zero_idx_err}"
+            );
+
+            // Helper rejects add_index == 0.
+            assert!(matches!(
+                set_request_invoice(conn, id, "lnbc1first", 0, 1_700_000_010),
+                Err(DbError::CorruptData(_))
+            ));
+
+            // Setting invoice + add index from NULL succeeds once.
+            assert!(set_request_invoice(
+                conn,
+                id,
+                "lnbc1first",
+                42,
+                1_700_000_010
+            )?);
 
             // Helper returns false once already set.
             assert!(!set_request_invoice(
                 conn,
                 id,
                 "lnbc1second",
+                43,
                 1_700_000_020
             )?);
 
-            // Raw SQL attempts to overwrite or clear invoice are blocked by trigger.
-            assert!(
-                conn.execute(
-                    "UPDATE channel_request SET invoice = 'lnbc1rewritten' WHERE id = ?1",
-                    params![id],
-                )
-                .is_err()
-            );
-            assert!(
-                conn.execute(
-                    "UPDATE channel_request SET invoice = NULL WHERE id = ?1",
-                    params![id],
-                )
-                .is_err()
-            );
+            // Raw SQL attempts to overwrite or clear invoice or lnd_add_index are blocked by trigger.
+            for sql in [
+                "UPDATE channel_request SET invoice = 'lnbc1rewritten' WHERE id = ?1",
+                "UPDATE channel_request SET lnd_add_index = 99 WHERE id = ?1",
+                "UPDATE channel_request SET invoice = NULL, lnd_add_index = NULL WHERE id = ?1",
+            ] {
+                let err = conn.execute(sql, params![id]).unwrap_err().to_string();
+                assert!(
+                    err.contains("cannot change once set"),
+                    "expected outcome-fixed trigger failure for `{sql}`, got: {err}"
+                );
+            }
 
-            let stored: Option<String> = conn.query_row(
-                "SELECT invoice FROM channel_request WHERE id = ?1",
+            let stored: (Option<String>, Option<i64>) = conn.query_row(
+                "SELECT invoice, lnd_add_index FROM channel_request WHERE id = ?1",
                 params![id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            assert_eq!(stored.as_deref(), Some("lnbc1first"));
+            assert_eq!(stored.0.as_deref(), Some("lnbc1first"));
+            assert_eq!(stored.1, Some(42));
             Ok(())
         })
         .unwrap();
@@ -1681,6 +2175,7 @@ mod tests {
                 let mut req = sample_request_seq(RequestKind::Receive, seq);
                 req.pubkey = pubkey;
                 req.invoice = None;
+                req.lnd_add_index = None;
                 req.created_at = now;
                 req.expires_at = now + 600;
 
@@ -1716,6 +2211,7 @@ mod tests {
             let mut inside_grace = sample_request_seq(RequestKind::Receive, 98);
             inside_grace.pubkey = pubkey.clone();
             inside_grace.invoice = None;
+            inside_grace.lnd_add_index = None;
             inside_grace.created_at = now + 601;
             inside_grace.expires_at = now + 1201;
             assert_eq!(
@@ -1744,6 +2240,7 @@ mod tests {
             let mut after_grace = sample_request_seq(RequestKind::Receive, 99);
             after_grace.pubkey = pubkey.clone();
             after_grace.invoice = None;
+            after_grace.lnd_add_index = None;
             after_grace.created_at = now + 600 + expiry_grace_secs as i64;
             after_grace.expires_at = after_grace.created_at + 600;
             let outcome = insert_channel_request_with_cap(
@@ -1812,6 +2309,7 @@ mod tests {
             let mut blocked = sample_request_seq(RequestKind::Receive, 50);
             blocked.pubkey = settled_req.pubkey.clone();
             blocked.invoice = None;
+            blocked.lnd_add_index = None;
             assert_eq!(
                 insert_channel_request_with_cap(conn, &blocked, &|| 1_700_000_010, 600, 5, 35)?,
                 InsertRequestOutcome::IncompletePaidRequest
@@ -1895,5 +2393,354 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1, "the write finished before close returned");
         assert!(matches!(db.call(|_| Ok(())).await, Err(DbError::Closed)));
+    }
+
+    #[test]
+    fn settle_with_htlcs_is_atomic_and_rejects_empty_or_partial_failure() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            let (id, req) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Settling, 1);
+
+            // Empty HTLC list is refused without mutating state.
+            let empty_err =
+                settle_request_with_htlcs(conn, id, req.invoice_amount_msat, &[], 1_700_000_100);
+            assert!(matches!(
+                empty_err,
+                Err(DbError::MissingTransitionField {
+                    to: RequestState::Settled,
+                    field: "htlcs"
+                })
+            ));
+            assert_eq!(read_state(conn, id), RequestState::Settling);
+            assert!(list_request_htlcs(conn, id)?.is_empty());
+
+            // A failure on the second HTLC (duplicate PRIMARY KEY (chan_id, htlc_index))
+            // rolls back the whole transaction: state stays settling and zero parts exist.
+            let duplicate_htlcs = vec![
+                NewRequestHtlc {
+                    chan_id: u64::MAX - 5, // exceeds i64::MAX (alias SCID)
+                    htlc_index: 7,
+                    amount_msat: 60_000_000,
+                    expiry_height: 850_100,
+                },
+                NewRequestHtlc {
+                    chan_id: u64::MAX - 5,
+                    htlc_index: 7,
+                    amount_msat: 40_000_000,
+                    expiry_height: 850_100,
+                },
+            ];
+            assert!(
+                settle_request_with_htlcs(
+                    conn,
+                    id,
+                    req.invoice_amount_msat,
+                    &duplicate_htlcs,
+                    1_700_000_100
+                )
+                .is_err()
+            );
+            assert_eq!(read_state(conn, id), RequestState::Settling);
+            assert!(list_request_htlcs(conn, id)?.is_empty());
+
+            // Valid multi-part settle commits state, amount_paid_msat, and all pending parts.
+            let valid_htlcs = vec![
+                NewRequestHtlc {
+                    chan_id: u64::MAX - 5,
+                    htlc_index: 7,
+                    amount_msat: 60_000_000,
+                    expiry_height: 850_100,
+                },
+                NewRequestHtlc {
+                    chan_id: 123_456_789,
+                    htlc_index: 0,
+                    amount_msat: 40_000_000,
+                    expiry_height: 850_120,
+                },
+            ];
+            assert!(settle_request_with_htlcs(
+                conn,
+                id,
+                req.invoice_amount_msat,
+                &valid_htlcs,
+                1_700_000_100
+            )?);
+            assert_eq!(read_state(conn, id), RequestState::Settled);
+            let stored_req = get_channel_request(conn, id)?.unwrap();
+            assert_eq!(stored_req.amount_paid_msat, Some(req.invoice_amount_msat));
+            let parts = list_request_htlcs(conn, id)?;
+            assert_eq!(parts.len(), 2);
+            assert!(
+                parts
+                    .iter()
+                    .all(|p| p.resolution == HtlcResolution::Pending)
+            );
+            assert!(
+                parts
+                    .iter()
+                    .any(|p| p.chan_id == u64::MAX - 5 && p.htlc_index == 7)
+            );
+            assert!(
+                parts
+                    .iter()
+                    .any(|p| p.chan_id == 123_456_789 && p.htlc_index == 0)
+            );
+
+            // Stale CAS: calling settle_request_with_htlcs on an already-settled row returns false.
+            assert!(!settle_request_with_htlcs(
+                conn,
+                id,
+                req.invoice_amount_msat,
+                &[NewRequestHtlc {
+                    chan_id: 999,
+                    htlc_index: 1,
+                    amount_msat: req.invoice_amount_msat,
+                    expiry_height: 850_100,
+                }],
+                1_700_000_200
+            )?);
+            assert_eq!(list_request_htlcs(conn, id)?.len(), 2);
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn request_htlc_resolution_trigger_and_rules_are_enforced_in_sql() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            // 1. Inserting an HTLC for a non-settled request fails the settled-state trigger rule.
+            let (reg_id, _) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Registered, 1);
+            let non_settled_err = conn
+                .execute(
+                    "INSERT INTO request_htlc (request_id, chan_id, htlc_index, amount_msat, expiry_height, resolution)
+                     VALUES (?1, '100', '1', 50000, 800000, 'pending')",
+                    params![reg_id],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                non_settled_err.contains("request_htlc requires request in settled state"),
+                "expected settled-state trigger failure, got: {non_settled_err}"
+            );
+
+            // 2. Inserting an HTLC not starting in 'pending' fails the initial-resolution trigger rule.
+            let (settled_id, _) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Settled, 2);
+            for bad_initial in ["settled", "failed"] {
+                let err = conn
+                    .execute(
+                        "INSERT INTO request_htlc (request_id, chan_id, htlc_index, amount_msat, expiry_height, resolution)
+                         VALUES (?1, '100', '1', 50000, 800000, ?2)",
+                        params![settled_id, bad_initial],
+                    )
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("request_htlc must start in pending resolution"),
+                    "expected pending-start trigger failure for {bad_initial}, got: {err}"
+                );
+            }
+
+            // 3. Test every (from, to) resolution move directly via raw SQL.
+            let mut htlc_seq = 10u64;
+            for &from in &HtlcResolution::ALL {
+                for &to in &HtlcResolution::ALL {
+                    htlc_seq += 1;
+                    let idx_str = htlc_seq.to_string();
+                    conn.execute(
+                        "INSERT INTO request_htlc (request_id, chan_id, htlc_index, amount_msat, expiry_height, resolution)
+                         VALUES (?1, '200', ?2, 50000, 800000, 'pending')",
+                        params![settled_id, idx_str],
+                    )?;
+                    if from != HtlcResolution::Pending {
+                        conn.execute(
+                            "UPDATE request_htlc SET resolution = ?1 WHERE chan_id = '200' AND htlc_index = ?2",
+                            params![from.as_str(), idx_str],
+                        )?;
+                    }
+
+                    let expected = from.can_transition_to(to);
+                    let res = conn.execute(
+                        "UPDATE request_htlc SET resolution = ?1 WHERE chan_id = '200' AND htlc_index = ?2",
+                        params![to.as_str(), idx_str],
+                    );
+                    if expected {
+                        assert!(res.is_ok(), "expected SQL {from} -> {to} to succeed");
+                    } else {
+                        let err = res.unwrap_err().to_string();
+                        assert!(
+                            err.contains("disallowed request_htlc resolution transition"),
+                            "expected resolution trigger failure for {from} -> {to}, got: {err}"
+                        );
+                    }
+                }
+            }
+
+            // 4. Mutating identity/terms on a pending HTLC (even while setting resolution='settled')
+            // fails the identity-immutability trigger rule.
+            conn.execute(
+                "INSERT INTO request_htlc (request_id, chan_id, htlc_index, amount_msat, expiry_height, resolution)
+                 VALUES (?1, '300', '1', 50000, 800000, 'pending')",
+                params![settled_id],
+            )?;
+            for sql in [
+                "UPDATE request_htlc SET amount_msat = 1, resolution = 'settled' WHERE chan_id = '300' AND htlc_index = '1'",
+                "UPDATE request_htlc SET expiry_height = 1, resolution = 'settled' WHERE chan_id = '300' AND htlc_index = '1'",
+                "UPDATE request_htlc SET chan_id = '301', resolution = 'settled' WHERE chan_id = '300' AND htlc_index = '1'",
+                "UPDATE request_htlc SET htlc_index = '2', resolution = 'settled' WHERE chan_id = '300' AND htlc_index = '1'",
+            ] {
+                let err = conn.execute(sql, []).unwrap_err().to_string();
+                assert!(
+                    err.contains("request_htlc identity and terms cannot change"),
+                    "expected identity trigger failure for `{sql}`, got: {err}"
+                );
+            }
+
+            // 5. Deleting a request_htlc row fails the no-delete trigger.
+            let del_err = conn
+                .execute(
+                    "DELETE FROM request_htlc WHERE chan_id = '300' AND htlc_index = '1'",
+                    [],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                del_err.contains("request_htlc rows cannot be deleted"),
+                "expected no-delete trigger failure, got: {del_err}"
+            );
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn active_payment_queries_preimage_gating_and_review_transition() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            let (reg_id, _) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Registered, 1);
+            let (settling_id, settling_req) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Settling, 2);
+            let (settled_pending_id, sp_req) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Settling, 3);
+            let (settled_final_id, sf_req) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Settling, 4);
+            let _ = insert_request_in_state(conn, RequestKind::Receive, RequestState::Cancelled, 5);
+            let _ = insert_request_in_state(conn, RequestKind::Receive, RequestState::Opened, 6);
+            let _ = insert_request_in_state(conn, RequestKind::Receive, RequestState::Review, 7);
+
+            // Settle two requests with HTLC parts.
+            assert!(settle_request_with_htlcs(
+                conn,
+                settled_pending_id,
+                sp_req.invoice_amount_msat,
+                &[
+                    NewRequestHtlc {
+                        chan_id: 10,
+                        htlc_index: 1,
+                        amount_msat: 50_000_000,
+                        expiry_height: 900_000,
+                    },
+                    NewRequestHtlc {
+                        chan_id: 10,
+                        htlc_index: 2,
+                        amount_msat: 50_000_000,
+                        expiry_height: 900_000,
+                    },
+                ],
+                1_700_000_100
+            )?);
+            assert!(settle_request_with_htlcs(
+                conn,
+                settled_final_id,
+                sf_req.invoice_amount_msat,
+                &[NewRequestHtlc {
+                    chan_id: 11,
+                    htlc_index: 1,
+                    amount_msat: sf_req.invoice_amount_msat,
+                    expiry_height: 900_000,
+                }],
+                1_700_000_100
+            )?);
+
+            // Mark settled_final_id's only part as settled.
+            let final_out = apply_htlc_resolutions(
+                conn,
+                settled_final_id,
+                &[HtlcResolutionUpdate {
+                    chan_id: 11,
+                    htlc_index: 1,
+                    resolution: HtlcResolution::Settled,
+                }],
+                1_700_000_110,
+            )?;
+            assert_eq!(
+                final_out,
+                ApplyResolutionsOutcome {
+                    updated_parts: 1,
+                    moved_to_review: false,
+                    all_parts_settled: true,
+                }
+            );
+
+            // Active list has registered, settling, and settled-with-pending (not settled-final or final states).
+            let active_ids: Vec<i64> = list_active_payment_requests(conn)?
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            assert_eq!(active_ids, vec![reg_id, settling_id, settled_pending_id]);
+
+            // Preimage is readable ONLY for rows in `settling`.
+            assert!(get_settling_preimage(conn, reg_id)?.is_none());
+            assert_eq!(
+                get_settling_preimage(conn, settling_id)?,
+                Some(settling_req.preimage)
+            );
+            assert!(get_settling_preimage(conn, settled_pending_id)?.is_none());
+            assert!(get_settling_preimage(conn, settled_final_id)?.is_none());
+
+            // Failing one part of settled_pending_id moves the request to review atomically.
+            let rev_out = apply_htlc_resolutions(
+                conn,
+                settled_pending_id,
+                &[
+                    HtlcResolutionUpdate {
+                        chan_id: 10,
+                        htlc_index: 1,
+                        resolution: HtlcResolution::Settled,
+                    },
+                    HtlcResolutionUpdate {
+                        chan_id: 10,
+                        htlc_index: 2,
+                        resolution: HtlcResolution::Failed,
+                    },
+                ],
+                1_700_000_120,
+            )?;
+            assert_eq!(
+                rev_out,
+                ApplyResolutionsOutcome {
+                    updated_parts: 2,
+                    moved_to_review: true,
+                    all_parts_settled: false,
+                }
+            );
+            assert_eq!(read_state(conn, settled_pending_id), RequestState::Review);
+
+            // Once in review, it leaves the active payment-handling set.
+            let active_ids: Vec<i64> = list_active_payment_requests(conn)?
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            assert_eq!(active_ids, vec![reg_id, settling_id]);
+
+            Ok(())
+        })
+        .unwrap();
     }
 }

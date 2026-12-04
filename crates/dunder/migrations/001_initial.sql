@@ -16,6 +16,8 @@ CREATE TABLE channel_request (
         CHECK (length(preimage) = 64 AND preimage = lower(preimage) AND preimage NOT GLOB '*[^0-9a-f]*'),
     invoice TEXT NULL
         CHECK (invoice IS NULL OR length(trim(invoice)) > 0),
+    lnd_add_index INTEGER NULL
+        CHECK (lnd_add_index IS NULL OR lnd_add_index > 0),
     invoice_amount_msat INTEGER NOT NULL
         CHECK (invoice_amount_msat > 0),
     fee_msat INTEGER NOT NULL
@@ -48,7 +50,8 @@ CREATE TABLE channel_request (
     CHECK (state != 'opened' OR (channel_point IS NOT NULL AND length(trim(channel_point)) > 0)),
     CHECK (state = 'opened' OR channel_point IS NULL),
     CHECK (state NOT IN ('settled', 'opened', 'review', 'refunded') OR (amount_paid_msat IS NOT NULL AND amount_paid_msat >= invoice_amount_msat)),
-    CHECK (state IN ('settled', 'opened', 'review', 'refunded') OR amount_paid_msat IS NULL)
+    CHECK (state IN ('settled', 'opened', 'review', 'refunded') OR amount_paid_msat IS NULL),
+    CHECK ((invoice IS NULL) = (lnd_add_index IS NULL))
 ) STRICT;
 
 CREATE INDEX idx_channel_request_pubkey_state ON channel_request(pubkey, state);
@@ -74,7 +77,7 @@ CREATE TABLE request_htlc (
     PRIMARY KEY (chan_id, htlc_index)
 ) STRICT;
 
-CREATE INDEX idx_request_htlc_request_id ON request_htlc(request_id);
+CREATE INDEX idx_request_htlc_request_id_resolution ON request_htlc(request_id, resolution);
 
 CREATE TABLE channel_open_attempt (
     id TEXT PRIMARY KEY
@@ -178,14 +181,49 @@ BEGIN
        OR NEW.push_sat IS NOT OLD.push_sat;
 END;
 
--- The created invoice, what was paid, and which channel was opened cannot be rewritten once recorded.
+-- The created invoice, its lnd add index, what was paid, and which channel was opened
+-- cannot be rewritten once recorded.
 CREATE TRIGGER trg_channel_request_outcome_is_fixed
-BEFORE UPDATE OF invoice, amount_paid_msat, channel_point ON channel_request
+BEFORE UPDATE OF invoice, lnd_add_index, amount_paid_msat, channel_point ON channel_request
 BEGIN
-    SELECT RAISE(ABORT, 'channel_request invoice, amount_paid_msat and channel_point cannot change once set')
+    SELECT RAISE(ABORT, 'channel_request invoice, lnd_add_index, amount_paid_msat and channel_point cannot change once set')
     WHERE (OLD.invoice IS NOT NULL AND NEW.invoice IS NOT OLD.invoice)
+       OR (OLD.lnd_add_index IS NOT NULL AND NEW.lnd_add_index IS NOT OLD.lnd_add_index)
        OR (OLD.amount_paid_msat IS NOT NULL AND NEW.amount_paid_msat IS NOT OLD.amount_paid_msat)
        OR (OLD.channel_point IS NOT NULL AND NEW.channel_point IS NOT OLD.channel_point);
+END;
+
+-- A payment part is only recorded for a settled request and always starts as pending.
+CREATE TRIGGER trg_request_htlc_before_insert
+BEFORE INSERT ON request_htlc
+BEGIN
+    SELECT RAISE(ABORT, 'request_htlc must start in pending resolution')
+    WHERE NEW.resolution != 'pending';
+
+    SELECT RAISE(ABORT, 'request_htlc requires request in settled state')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM channel_request
+        WHERE id = NEW.request_id AND state = 'settled'
+    );
+END;
+
+-- A payment part keeps its request, channel, HTLC index, amount and expiry, and its
+-- resolution only moves from pending to settled or failed.
+CREATE TRIGGER trg_request_htlc_before_update
+BEFORE UPDATE ON request_htlc
+BEGIN
+    SELECT RAISE(ABORT, 'request_htlc identity and terms cannot change')
+    WHERE NEW.request_id IS NOT OLD.request_id
+       OR NEW.chan_id IS NOT OLD.chan_id
+       OR NEW.htlc_index IS NOT OLD.htlc_index
+       OR NEW.amount_msat IS NOT OLD.amount_msat
+       OR NEW.expiry_height IS NOT OLD.expiry_height;
+
+    SELECT RAISE(ABORT, 'disallowed request_htlc resolution transition')
+    WHERE NOT (
+        OLD.resolution = 'pending'
+        AND NEW.resolution IN ('settled', 'failed')
+    );
 END;
 
 -- An open attempt keeps its request and terms, only moves forward, and never changes once

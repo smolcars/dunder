@@ -1175,13 +1175,14 @@ async fn handle_channel_request(
         return internal_error_response();
     };
 
-    // Store first (invoice NULL) inside a single BEGIN IMMEDIATE transaction enforcing caps.
+    // Store first (invoice and lnd_add_index NULL) inside a single BEGIN IMMEDIATE transaction enforcing caps.
     let new_req = NewChannelRequest {
         kind,
         pubkey,
         payment_hash: payment_hash_hex.clone(),
         preimage,
         invoice: None,
+        lnd_add_index: None,
         invoice_amount_msat: terms.invoice_amount_msat,
         fee_msat: terms.fee_msat,
         capacity_sat: terms.capacity_sat,
@@ -1261,6 +1262,7 @@ async fn handle_channel_request(
         .set_request_invoice(
             request_id,
             hold_invoice.payment_request.clone(),
+            hold_invoice.add_index,
             time::unix_now_secs(),
         )
         .await

@@ -152,3 +152,42 @@ impl fmt::Display for FailureKind {
         f.write_str(self.as_str())
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HtlcResolution {
+    Pending,
+    Settled,
+    Failed,
+}
+
+impl HtlcResolution {
+    pub const ALL: [Self; 3] = [Self::Pending, Self::Settled, Self::Failed];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Settled => "settled",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "settled" => Some(Self::Settled),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    /// Allowed resolution transitions: `pending -> settled` or `pending -> failed`.
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        matches!((self, next), (Self::Pending, Self::Settled | Self::Failed))
+    }
+}
+
+impl fmt::Display for HtlcResolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}

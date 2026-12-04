@@ -31,6 +31,20 @@ impl Preimage {
         hex::encode(&self.payment_hash())
     }
 
+    /// Returns the raw 32-byte preimage.
+    ///
+    /// Restricted to crate-internal callers so preimage bytes only flow to lnd's `SettleInvoice`.
+    pub(crate) const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Parses a 64-character lowercase hex preimage read from the database.
+    pub(crate) fn from_hex(raw: &str) -> Option<Self> {
+        let bytes = hex::decode(raw).ok()?;
+        let arr: [u8; 32] = bytes.try_into().ok()?;
+        Some(Self(arr))
+    }
+
     /// Encodes the preimage as 64 lowercase hex characters for database storage.
     pub(crate) fn to_hex(&self) -> String {
         hex::encode(&self.0)

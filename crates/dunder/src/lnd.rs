@@ -1,13 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lnd_grpc_rust::invoicesrpc::AddHoldInvoiceRequest;
+use lnd_grpc_rust::invoicesrpc::{AddHoldInvoiceRequest, CancelInvoiceMsg, SettleInvoiceMsg};
+use lnd_grpc_rust::lnrpc::invoice::InvoiceState as ProtoInvoiceState;
 use lnd_grpc_rust::lnrpc::{
-    AddressType, EstimateFeeRequest, GetInfoRequest, ListPeersRequest, NewAddressRequest,
+    AddressType, EstimateFeeRequest, GetInfoRequest, Invoice as ProtoInvoice,
+    InvoiceHtlcState as ProtoInvoiceHtlcState, ListInvoiceRequest, ListPeersRequest,
+    LookupHtlcResolutionRequest, NewAddressRequest, PaymentHash, PendingChannelsRequest,
     VerifyMessageRequest, WalletBalanceRequest,
 };
 use lnd_grpc_rust::{LndClient, LndClientError};
@@ -16,6 +19,13 @@ use tokio::sync::OnceCell;
 use crate::config::LndConfig;
 use crate::fees::FeeEstimate;
 use crate::hex;
+use crate::preimage::Preimage;
+
+// gRPC status code for `NotFound` (`tonic::Code::NotFound`).
+const GRPC_CODE_NOT_FOUND: i32 = 5;
+
+/// Page size used when paginating `ListInvoices`.
+const LIST_INVOICES_PAGE_SIZE: u64 = 100;
 
 #[derive(Debug)]
 pub enum LndError {
@@ -118,6 +128,48 @@ pub struct HoldInvoiceParams {
 pub struct HoldInvoice {
     pub payment_request: String,
     pub add_index: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LndInvoiceState {
+    Open,
+    Accepted,
+    Settled,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LndHtlcState {
+    Accepted,
+    Settled,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LndInvoiceHtlc {
+    pub chan_id: u64,
+    pub htlc_index: u64,
+    pub amount_msat: i64,
+    pub expiry_height: u32,
+    pub accept_time_secs: i64,
+    pub state: LndHtlcState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LndInvoice {
+    pub payment_hash: String,
+    pub state: LndInvoiceState,
+    pub value_msat: i64,
+    pub amount_paid_msat: i64,
+    pub add_index: u64,
+    pub payment_request: String,
+    pub htlcs: Vec<LndInvoiceHtlc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtlcFinalResolution {
+    pub settled: bool,
+    pub offchain: bool,
 }
 
 /// Thin wrapper over `lnd_grpc_rust::LndClient` enforcing a timeout on every RPC.
@@ -412,11 +464,195 @@ impl Lnd {
                 details: "lnd returned an empty payment_request".to_string(),
             });
         }
+        if resp.add_index == 0 {
+            return Err(LndError::InvalidResponse {
+                method: "AddHoldInvoice",
+                details: "lnd returned add_index=0".to_string(),
+            });
+        }
 
         Ok(HoldInvoice {
             payment_request: resp.payment_request,
             add_index: resp.add_index,
         })
+    }
+
+    /// Returns the node's current block height via `GetInfo`.
+    pub async fn block_height(&self) -> Result<u32, LndError> {
+        Ok(self.get_info().await?.block_height)
+    }
+
+    /// Returns true if lnd currently has any pending-open channel whose remote peer is `pubkey`.
+    pub async fn has_pending_open_channel(&self, pubkey: &str) -> Result<bool, LndError> {
+        let mut client = self.client.clone();
+        let req = PendingChannelsRequest {
+            include_raw_tx: false,
+        };
+        let resp = self
+            .with_timeout("PendingChannels", async move {
+                client.lightning().pending_channels(req).await
+            })
+            .await?
+            .into_inner();
+
+        Ok(resp.pending_open_channels.iter().any(|pending| {
+            pending
+                .channel
+                .as_ref()
+                .is_some_and(|ch| ch.remote_node_pub == pubkey)
+        }))
+    }
+
+    /// Looks up a single invoice by 32-byte payment hash.
+    ///
+    /// Returns `Ok(None)` when lnd reports gRPC `NotFound` (`ErrInvoiceNotFound` /
+    /// `ErrNoInvoicesCreated`). Any other RPC or timeout error is returned as `Err`.
+    pub async fn lookup_invoice(
+        &self,
+        payment_hash: &[u8; 32],
+    ) -> Result<Option<LndInvoice>, LndError> {
+        let mut client = self.client.clone();
+        let req = PaymentHash {
+            r_hash: payment_hash.to_vec(),
+            ..Default::default()
+        };
+        match self
+            .with_timeout("LookupInvoice", async move {
+                client.lightning().lookup_invoice(req).await
+            })
+            .await
+        {
+            Ok(resp) => Ok(Some(parse_invoice("LookupInvoice", resp.into_inner())?)),
+            Err(LndError::Rpc {
+                code: GRPC_CODE_NOT_FOUND,
+                ..
+            }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Paginates `ListInvoices` with `pending_only = true` starting from `min_add_index`
+    /// (inclusive: `index_offset = min_add_index.saturating_sub(1)`) and returns every
+    /// matching invoice whose payment hash is in `wanted_hashes`, indexed by payment hash.
+    ///
+    /// Invoices of the node whose payment hash is not in `wanted_hashes` are ignored.
+    pub async fn list_pending_invoices(
+        &self,
+        min_add_index: u64,
+        wanted_hashes: &HashSet<String>,
+    ) -> Result<HashMap<String, LndInvoice>, LndError> {
+        if wanted_hashes.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut out = HashMap::with_capacity(wanted_hashes.len());
+        let mut index_offset = min_add_index.saturating_sub(1);
+
+        loop {
+            let mut client = self.client.clone();
+            let req = ListInvoiceRequest {
+                pending_only: true,
+                index_offset,
+                num_max_invoices: LIST_INVOICES_PAGE_SIZE,
+                reversed: false,
+                creation_date_start: 0,
+                creation_date_end: 0,
+            };
+            let resp = self
+                .with_timeout("ListInvoices", async move {
+                    client.lightning().list_invoices(req).await
+                })
+                .await?
+                .into_inner();
+
+            let count = resp.invoices.len();
+            for inv in resp.invoices {
+                if inv.r_hash.len() != 32 {
+                    continue;
+                }
+                let hash_hex = hex::encode(&inv.r_hash);
+                if !wanted_hashes.contains(&hash_hex) {
+                    continue;
+                }
+                let parsed = parse_invoice("ListInvoices", inv)?;
+                out.insert(hash_hex, parsed);
+            }
+
+            if (count as u64) < LIST_INVOICES_PAGE_SIZE || resp.last_index_offset <= index_offset {
+                break;
+            }
+            index_offset = resp.last_index_offset;
+        }
+
+        Ok(out)
+    }
+
+    /// Settles an accepted hold invoice with its preimage.
+    ///
+    /// Callers must never infer settlement from the return value; they must look up
+    /// the invoice again on the next pass.
+    pub async fn settle_invoice(&self, preimage: &Preimage) -> Result<(), LndError> {
+        let mut client = self.client.clone();
+        let req = SettleInvoiceMsg {
+            preimage: preimage.as_bytes().to_vec(),
+        };
+        self.with_timeout("SettleInvoice", async move {
+            client.invoices().settle_invoice(req).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Cancels an open or accepted hold invoice by its 32-byte payment hash.
+    ///
+    /// Callers must never infer cancellation from the return value; they must look up
+    /// the invoice again on the next pass.
+    pub async fn cancel_invoice(&self, payment_hash: &[u8; 32]) -> Result<(), LndError> {
+        let mut client = self.client.clone();
+        let req = CancelInvoiceMsg {
+            payment_hash: payment_hash.to_vec(),
+        };
+        self.with_timeout("CancelInvoice", async move {
+            client.invoices().cancel_invoice(req).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Looks up the final resolution of an incoming HTLC.
+    ///
+    /// Returns `Ok(None)` when lnd reports gRPC `NotFound` (the HTLC has no final
+    /// resolution yet). Any other error is returned as `Err` and must never be treated
+    /// as settled.
+    pub async fn lookup_htlc_resolution(
+        &self,
+        chan_id: u64,
+        htlc_index: u64,
+    ) -> Result<Option<HtlcFinalResolution>, LndError> {
+        let mut client = self.client.clone();
+        let req = LookupHtlcResolutionRequest {
+            chan_id,
+            htlc_index,
+        };
+        match self
+            .with_timeout("LookupHtlcResolution", async move {
+                client.lightning().lookup_htlc_resolution(req).await
+            })
+            .await
+        {
+            Ok(resp) => {
+                let inner = resp.into_inner();
+                Ok(Some(HtlcFinalResolution {
+                    settled: inner.settled,
+                    offchain: inner.offchain,
+                }))
+            }
+            Err(LndError::Rpc {
+                code: GRPC_CODE_NOT_FOUND,
+                ..
+            }) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     async fn with_timeout<F, T>(&self, method: &'static str, fut: F) -> Result<T, LndError>
@@ -439,4 +675,79 @@ impl Lnd {
             message: status.message().to_string(),
         })
     }
+}
+
+fn parse_invoice(method: &'static str, inv: ProtoInvoice) -> Result<LndInvoice, LndError> {
+    if inv.r_hash.len() != 32 {
+        return Err(LndError::InvalidResponse {
+            method,
+            details: format!("expected 32-byte r_hash, got {} bytes", inv.r_hash.len()),
+        });
+    }
+    let state = match ProtoInvoiceState::try_from(inv.state) {
+        Ok(ProtoInvoiceState::Open) => LndInvoiceState::Open,
+        Ok(ProtoInvoiceState::Accepted) => LndInvoiceState::Accepted,
+        Ok(ProtoInvoiceState::Settled) => LndInvoiceState::Settled,
+        Ok(ProtoInvoiceState::Canceled) => LndInvoiceState::Cancelled,
+        Err(_) => {
+            return Err(LndError::InvalidResponse {
+                method,
+                details: format!("unknown invoice state {}", inv.state),
+            });
+        }
+    };
+    if inv.value_msat < 0 {
+        return Err(LndError::InvalidResponse {
+            method,
+            details: format!("negative value_msat {}", inv.value_msat),
+        });
+    }
+    if inv.amt_paid_msat < 0 {
+        return Err(LndError::InvalidResponse {
+            method,
+            details: format!("negative amt_paid_msat {}", inv.amt_paid_msat),
+        });
+    }
+
+    let mut htlcs = Vec::with_capacity(inv.htlcs.len());
+    for htlc in inv.htlcs {
+        let amount_msat = i64::try_from(htlc.amt_msat).map_err(|_| LndError::InvalidResponse {
+            method,
+            details: format!("htlc amt_msat {} exceeds i64::MAX", htlc.amt_msat),
+        })?;
+        let expiry_height =
+            u32::try_from(htlc.expiry_height).map_err(|_| LndError::InvalidResponse {
+                method,
+                details: format!("negative htlc expiry_height {}", htlc.expiry_height),
+            })?;
+        let htlc_state = match ProtoInvoiceHtlcState::try_from(htlc.state) {
+            Ok(ProtoInvoiceHtlcState::Accepted) => LndHtlcState::Accepted,
+            Ok(ProtoInvoiceHtlcState::Settled) => LndHtlcState::Settled,
+            Ok(ProtoInvoiceHtlcState::Canceled) => LndHtlcState::Cancelled,
+            Err(_) => {
+                return Err(LndError::InvalidResponse {
+                    method,
+                    details: format!("unknown invoice HTLC state {}", htlc.state),
+                });
+            }
+        };
+        htlcs.push(LndInvoiceHtlc {
+            chan_id: htlc.chan_id,
+            htlc_index: htlc.htlc_index,
+            amount_msat,
+            expiry_height,
+            accept_time_secs: htlc.accept_time,
+            state: htlc_state,
+        });
+    }
+
+    Ok(LndInvoice {
+        payment_hash: hex::encode(&inv.r_hash),
+        state,
+        value_msat: inv.value_msat,
+        amount_paid_msat: inv.amt_paid_msat,
+        add_index: inv.add_index,
+        payment_request: inv.payment_request,
+        htlcs,
+    })
 }
