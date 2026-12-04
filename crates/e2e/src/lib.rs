@@ -343,6 +343,7 @@ impl TestCluster {
             prepared.push(item);
         }
 
+        let started = Instant::now();
         let funder = &self.bitcoinds[0];
         funder.wallet_rpc.send_many(&amounts).await?;
         funder
@@ -384,6 +385,11 @@ impl TestCluster {
             }
         }
 
+        eprintln!(
+            "[e2e-timing] cluster {} fund_nodes_with_amount done in {:?}",
+            self.cluster_id,
+            started.elapsed()
+        );
         Ok(())
     }
 
@@ -408,6 +414,7 @@ impl TestCluster {
             return Ok(());
         }
 
+        let started = Instant::now();
         let mut opened = Vec::with_capacity(specs.len());
         for &(from_alias, to_alias, amount_sat) in specs {
             self.connect_peer(from_alias, to_alias).await?;
@@ -479,6 +486,12 @@ impl TestCluster {
             }
         }
 
+        eprintln!(
+            "[e2e-timing] cluster {} open_channels ({}) done in {:?}",
+            self.cluster_id,
+            specs.len(),
+            started.elapsed()
+        );
         Ok(())
     }
 
@@ -829,11 +842,13 @@ async fn spawn_cluster_inner(
         guard.0 = phase.to_string();
     };
 
+    let t_total = Instant::now();
     set_phase("creating Docker network");
     let network = create_cluster_network(&docker, &cluster_id).await?;
     let network_base = parse_subnet_network(&network.subnet)?;
 
     set_phase("spawning bitcoind");
+    let t_btc = Instant::now();
     let bitcoind_ip = static_ip(network_base, FIRST_STATIC_IP_OFFSET);
     let bitcoind = BitcoinCore::spawn(
         &docker,
@@ -855,6 +870,7 @@ async fn spawn_cluster_inner(
         .rpc
         .generate_to_address(INITIAL_MINING_BLOCKS, &mining_addr)
         .await?;
+    let btc_elapsed = t_btc.elapsed();
 
     let node_order: Vec<String> = nodes.iter().map(|n| n.alias.clone()).collect();
     {
@@ -866,6 +882,7 @@ async fn spawn_cluster_inner(
     }
 
     // Spawn all LND nodes concurrently.
+    let t_lnds = Instant::now();
     let mut spawn_set = JoinSet::new();
     for (node_index, node_cfg) in nodes.into_iter().enumerate() {
         let node_cfg = with_fast_regtest_args(node_cfg);
@@ -882,9 +899,14 @@ async fn spawn_cluster_inner(
         let status_clone = Arc::clone(&status);
 
         spawn_set.spawn(async move {
+            let t_node = Instant::now();
             let daemon = LndDaemon::spawn(&docker_clone, &bitcoind_clone, lnd_cfg)
                 .await
                 .map_err(|err| format!("failed to spawn LND node {alias}: {err}"))?;
+            eprintln!(
+                "[e2e-timing] lnd node {alias} spawned in {:?}",
+                t_node.elapsed()
+            );
             let mut guard = status_clone
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -911,8 +933,10 @@ async fn spawn_cluster_inner(
             }
         }
     }
+    let lnds_elapsed = t_lnds.elapsed();
 
     set_phase("connecting LND clients and syncing to tip");
+    let t_sync = Instant::now();
     let configs: Vec<LndNodeConfig> = node_order
         .iter()
         .filter_map(|alias| spawned_nodes.get(alias).map(TestNode::node_config))
@@ -942,6 +966,11 @@ async fn spawn_cluster_inner(
             Err(err) => return Err(format!("LND tip-sync task failed: {err}").into()),
         }
     }
+    eprintln!(
+        "[e2e-timing] cluster {cluster_id} spawn total={:?} (bitcoind={btc_elapsed:?}, lnds={lnds_elapsed:?}, sync={:?})",
+        t_total.elapsed(),
+        t_sync.elapsed()
+    );
 
     Ok(TestCluster {
         docker,
