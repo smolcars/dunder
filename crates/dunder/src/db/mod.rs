@@ -242,9 +242,12 @@ fn tighten_file_permissions(
 fn configure_and_migrate(conn: &mut Connection) -> Result<(), DbError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.execute_batch(
+        // recursive_triggers: without it, the row deletions done by `INSERT OR REPLACE`
+        // would bypass the triggers that forbid deleting money records.
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
-         PRAGMA foreign_keys = ON;",
+         PRAGMA foreign_keys = ON;
+         PRAGMA recursive_triggers = ON;",
     )?;
     migrations::apply_all(conn)?;
     Ok(())
@@ -598,6 +601,11 @@ mod tests {
         let attempt = attempt_for(req, request_id, attempt_seq);
         insert_channel_open_attempt(conn, &attempt).unwrap();
         conn.execute(
+            "UPDATE channel_open_attempt SET state = 'sent' WHERE id = ?1",
+            params![attempt.id],
+        )
+        .unwrap();
+        conn.execute(
             "UPDATE channel_open_attempt SET state = 'opened', channel_point = ?1 WHERE id = ?2",
             params![channel_point, attempt.id],
         )
@@ -770,7 +778,7 @@ mod tests {
                             "UPDATE channel_request
                              SET state = ?1,
                                  amount_paid_msat = COALESCE(amount_paid_msat, ?2),
-                                 channel_point = COALESCE(channel_point, ?3)
+                                 channel_point = CASE WHEN ?1 = 'opened' THEN ?3 ELSE channel_point END
                              WHERE id = ?4",
                             params![to.as_str(), sql_req.invoice_amount_msat, sql_cp, sql_id,],
                         );
@@ -1077,6 +1085,29 @@ mod tests {
                     ..Default::default()
                 },
             )?);
+
+            // An opened attempt is final: it cannot be cancelled, moved to another request or
+            // given another channel, so its request can never be reserved or refunded again.
+            for sql in [
+                "UPDATE channel_open_attempt SET state = 'cancelled' WHERE state = 'opened'",
+                "UPDATE channel_open_attempt SET state = 'sent' WHERE state = 'opened'",
+                "UPDATE channel_open_attempt SET channel_point = 'other:1' WHERE state = 'opened'",
+                "UPDATE channel_open_attempt SET request_id = request_id + 1 WHERE state = 'opened'",
+                "UPDATE channel_open_attempt SET push_sat = 0 WHERE state = 'opened'",
+                "UPDATE channel_request SET channel_point = 'other:1' WHERE state = 'opened'",
+                "UPDATE channel_request SET channel_point = NULL WHERE state = 'opened'",
+                "UPDATE channel_request SET amount_paid_msat = 1 WHERE state = 'opened'",
+                "UPDATE channel_request SET channel_point = 'early:0' WHERE state = 'settled'",
+                "INSERT OR REPLACE INTO channel_request SELECT * FROM channel_request",
+                "INSERT OR REPLACE INTO channel_open_attempt SELECT * FROM channel_open_attempt",
+            ] {
+                assert!(conn.execute(sql, []).is_err(), "must be refused: {sql}");
+            }
+            assert!(
+                insert_channel_open_attempt(conn, &attempt_for(&settled_req, settled_id, 2023))
+                    .is_err(),
+                "an opened request must not accept another attempt"
+            );
 
             // The terms of a request cannot be rewritten, and money records cannot be deleted.
             for sql in [

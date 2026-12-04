@@ -78,6 +78,40 @@ Rules that every change to this code must keep:
 7. **While an open is in flight for a request, its state can only change to `opened`.**
 8. **A refund is recorded first and paid second, so a late channel open cannot follow a refund.**
 
+### Open attempts
+
+Each try at opening a channel is stored as an open attempt, tied to its request's wallet, channel size and pushed amount.
+
+| State | Meaning |
+| --- | --- |
+| `reserved` | Stored. The open call has not been sent to lnd. |
+| `sent` | Marked as sent just before the open call. lnd may or may not have received it. |
+| `unknown` | The call failed or timed out, and lnd has not yet shown what happened. |
+| `opened` | The channel exists and its channel point is stored. |
+| `cancelled` | Dunder has confirmed with lnd that no channel was or will be opened. |
+
+Allowed moves:
+
+- `reserved` → `sent`, `cancelled`
+- `sent` → `opened`, `unknown`, `cancelled`
+- `unknown` → `opened`, `cancelled`
+- `opened`, `cancelled`: final
+
+An attempt can only be created for a `settled` request. A request has at most one attempt that is not `cancelled`, so a new attempt is possible only after the previous one is confirmed dead.
+
+### What the database enforces
+
+The rules above are checked in Rust and again by the database, so a bug in one place cannot write a wrong record:
+
+- The allowed moves for requests and for open attempts.
+- One attempt per request that is not `cancelled`, and one active attempt per wallet.
+- A request's terms, and an attempt's request and terms, cannot change after they are stored.
+- The paid amount and the channel point cannot change once recorded. A channel point is stored only on an `opened` row.
+- A request becomes `opened` only if it has an `opened` attempt with the same channel point.
+- Request, payment-part and open-attempt rows cannot be deleted.
+
+The paid amount stored on a request is what lnd reported when the invoice settled. If a part later fails to arrive, the shortfall is read from the stored parts, not from that amount.
+
 ### Checks while the payment is held
 
 All must pass, or the invoice is cancelled and the payer refunded:

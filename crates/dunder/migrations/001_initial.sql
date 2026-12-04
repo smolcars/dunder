@@ -25,6 +25,8 @@ CREATE TABLE channel_request (
         CHECK (push_sat >= 0),
     state TEXT NOT NULL
         CHECK (state IN ('registered', 'settling', 'settled', 'opened', 'cancelled', 'review', 'refunded')),
+    -- What lnd reported as paid when the invoice settled (its amt_paid_msat). It does not
+    -- shrink if a part later fails: a shortfall is read from request_htlc.resolution.
     amount_paid_msat INTEGER NULL
         CHECK (amount_paid_msat IS NULL OR amount_paid_msat >= 0),
     channel_point TEXT NULL,
@@ -40,6 +42,7 @@ CREATE TABLE channel_request (
     CHECK (kind != 'purchase' OR (push_sat = 0 AND fee_msat = invoice_amount_msat)),
     CHECK (kind != 'receive' OR (push_sat <= invoice_amount_msat / 1000 AND fee_msat <= invoice_amount_msat - push_sat * 1000)),
     CHECK (state != 'opened' OR (channel_point IS NOT NULL AND length(trim(channel_point)) > 0)),
+    CHECK (state = 'opened' OR channel_point IS NULL),
     CHECK (state NOT IN ('settled', 'opened', 'review', 'refunded') OR (amount_paid_msat IS NOT NULL AND amount_paid_msat >= invoice_amount_msat))
 ) STRICT;
 
@@ -93,6 +96,7 @@ CREATE TABLE channel_open_attempt (
     updated_at INTEGER NOT NULL,
 
     CHECK (state != 'opened' OR (channel_point IS NOT NULL AND length(trim(channel_point)) > 0)),
+    CHECK (state != 'cancelled' OR channel_point IS NULL),
     FOREIGN KEY (request_id, pubkey, capacity_sat, push_sat)
         REFERENCES channel_request (id, pubkey, capacity_sat, push_sat)
 ) STRICT;
@@ -152,10 +156,44 @@ END;
 
 -- The terms of a request are fixed at registration.
 CREATE TRIGGER trg_channel_request_terms_are_fixed
-BEFORE UPDATE OF kind, pubkey, payment_hash, preimage, invoice_amount_msat, fee_msat, capacity_sat, push_sat
+BEFORE UPDATE OF id, kind, pubkey, payment_hash, preimage, invoice_amount_msat, fee_msat, capacity_sat, push_sat
 ON channel_request
 BEGIN
     SELECT RAISE(ABORT, 'channel_request terms cannot change after registration');
+END;
+
+-- What was paid and which channel was opened cannot be rewritten once recorded.
+CREATE TRIGGER trg_channel_request_outcome_is_fixed
+BEFORE UPDATE OF amount_paid_msat, channel_point ON channel_request
+BEGIN
+    SELECT RAISE(ABORT, 'channel_request amount_paid_msat and channel_point cannot change once set')
+    WHERE (OLD.amount_paid_msat IS NOT NULL AND NEW.amount_paid_msat IS NOT OLD.amount_paid_msat)
+       OR (OLD.channel_point IS NOT NULL AND NEW.channel_point IS NOT OLD.channel_point);
+END;
+
+-- An open attempt keeps its request and terms, only moves forward, and never changes once
+-- it is opened or cancelled. Without this, cancelling an opened attempt would free its
+-- request for a second payout.
+CREATE TRIGGER trg_channel_open_attempt_before_update
+BEFORE UPDATE ON channel_open_attempt
+BEGIN
+    SELECT RAISE(ABORT, 'channel_open_attempt identity and terms cannot change')
+    WHERE NEW.id IS NOT OLD.id
+       OR NEW.request_id IS NOT OLD.request_id
+       OR NEW.pubkey IS NOT OLD.pubkey
+       OR NEW.capacity_sat IS NOT OLD.capacity_sat
+       OR NEW.push_sat IS NOT OLD.push_sat;
+
+    SELECT RAISE(ABORT, 'disallowed channel_open_attempt state transition')
+    WHERE NEW.state IS NOT OLD.state
+      AND NOT (
+          (OLD.state = 'reserved' AND NEW.state IN ('sent', 'cancelled'))
+          OR (OLD.state = 'sent' AND NEW.state IN ('opened', 'unknown', 'cancelled'))
+          OR (OLD.state = 'unknown' AND NEW.state IN ('opened', 'cancelled'))
+      );
+
+    SELECT RAISE(ABORT, 'channel_open_attempt channel_point cannot change once set')
+    WHERE OLD.channel_point IS NOT NULL AND NEW.channel_point IS NOT OLD.channel_point;
 END;
 
 -- Requests, payment parts and open attempts are the record of what Dunder owes and has paid.
