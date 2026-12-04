@@ -200,7 +200,3 @@ Changes land through pull requests against `master`. [AGENTS.md](AGENTS.md) has 
 - [docs/api.md](docs/api.md): the API wallets use.
 - [docs/admin-api.md](docs/admin-api.md): the API admins use.
 - [TODO.md](TODO.md): what is done and what is left.
-
-## Credits
-
-Dunder began as [hsjoberg/dunder-lsp](https://github.com/hsjoberg/dunder-lsp), written in TypeScript. This repository is a new implementation in Rust.
