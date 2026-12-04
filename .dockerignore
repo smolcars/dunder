@@ -1,0 +1,32 @@
+# Deny by default so local configs, databases, macaroons, certificates,
+# target/, node_modules/, and .git/ never enter the Docker build context.
+*
+
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/dunder/Cargo.toml
+!crates/dunder/migrations/**
+!crates/dunder/src/**
+!crates/e2e/Cargo.toml
+# The dashboard's build inputs, one by one: anything else under dashboard/ (a local
+# config, an editor file, a `public/` directory Vite would copy into the result) stays out.
+!dashboard/.bun-version
+!dashboard/package.json
+!dashboard/bun.lock
+!dashboard/bunfig.toml
+!dashboard/index.html
+!dashboard/tsconfig.json
+!dashboard/vite.config.ts
+!dashboard/src/**
+!dashboard/types/**
+
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db.lock
+**/*.macaroon
+**/*.cert
+**/*.key
+**/.env
+**/.env.*
