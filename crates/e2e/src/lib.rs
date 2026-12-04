@@ -27,9 +27,9 @@ use spawn_lnd::{
     BITCOIND_P2P_PORT, BITCOIND_RPC_PORT, BitcoinCore, BitcoinRpcAuth, BitcoinRpcClient,
     ContainerRole, ContainerSpec, DEFAULT_BITCOIN_WALLET_NAME, DEFAULT_BITCOIND_IMAGE,
     DEFAULT_CHANNEL_CONFIRMATION_BLOCKS, DEFAULT_FUNDING_CONFIRMATION_BLOCKS,
-    DEFAULT_GENERATE_ADDRESS, DockerClient, LND_ADMIN_MACAROON_PATH, LND_GRPC_PORT, LND_P2P_PORT,
-    LND_TLS_CERT_PATH, LndDaemon, ManagedNetwork, NetworkSpec, NodeConfig, SpawnError,
-    managed_container_labels,
+    DEFAULT_GENERATE_ADDRESS, DockerClient, LABEL_CLUSTER, LND_ADMIN_MACAROON_PATH, LND_GRPC_PORT,
+    LND_P2P_PORT, LND_TLS_CERT_PATH, LndDaemon, ManagedNetwork, NetworkSpec, NodeConfig,
+    SpawnError, managed_container_labels,
 };
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -92,8 +92,11 @@ const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Upper bound for removing a cluster's containers and network.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Upper bound for the cleanup after a start-up or scenario that did not end normally. It is
-/// longer than the 120 s the Docker client allows one request, so a create request that was
-/// under way has been answered, one way or the other, before this limit passes.
+/// longer than the 120 s the Docker client allows one request, so the request that creates a
+/// container or network has been answered, or given up on by the client, before this limit
+/// passes. (One create slot covers several requests in a row, so a slot can outlast it; and
+/// a daemon that stalls for minutes can finish a create after the client gave up. Neither
+/// can be ruled out from here: the leftover check that follows the tests is what catches it.)
 const FAILURE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(150);
 /// During that cleanup: how long to wait before removing and looking again (a Docker create
 /// still under way, or a removal or listing that failed).
@@ -808,8 +811,8 @@ fn static_ip(network_base: u32, offset: u32) -> String {
 /// task) can still complete in Docker afterwards and leave a container or network behind
 /// that a removal done in the meantime did not see. So each create runs in a task of its
 /// own, which is not cancelled with its caller, and holds a slot here until Docker has
-/// answered. Cleanup closes the gate, after which no create can start, and waits until every
-/// slot is free before it removes the cluster.
+/// answered. Cleanup closes the gate, after which no create can start, and goes on removing
+/// what belongs to the cluster until every slot is free and nothing is left.
 #[derive(Default)]
 struct CreateGate {
     state: Mutex<CreateGateState>,
@@ -1261,7 +1264,7 @@ async fn cleanup_after_failure(
             "cleanup of cluster {cluster_id} did not finish within {FAILURE_CLEANUP_TIMEOUT:?}: \
              {last_problem}; remove what is left with `docker rm -f` and `docker network rm` \
              on the output of `docker ps -aq` / `docker network ls -q` with \
-             `--filter label=spawn-lnd=true`"
+             `--filter label={LABEL_CLUSTER}={cluster_id}`"
         )
         .into()),
     }
