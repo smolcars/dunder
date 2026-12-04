@@ -1,3 +1,4 @@
+mod admin;
 mod migrations;
 mod state;
 
@@ -12,6 +13,15 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::preimage::Preimage;
 
+pub use admin::{
+    Admin, AdminChannelRequest, AdminOpenAttemptsPage, AdminOverview, AdminRequestDetail,
+    AdminRequestHtlc, AdminRequestsPage, AdminSession, AdminWriteOutcome, InsertAdminOutcome,
+    OpenAttemptCursor, RemoveAdminOutcome, SESSION_ABSOLUTE_TIMEOUT_SECS,
+    SESSION_IDLE_TIMEOUT_SECS, SESSION_TOUCH_INTERVAL_SECS, authenticate_admin_session,
+    create_admin_session, delete_admin_session, get_admin_overview, get_admin_request_detail,
+    insert_admin, insert_admin_in_tx, is_admin, list_admin_open_attempts, list_admin_requests,
+    list_admins, remove_admin, remove_admin_in_tx, with_authenticated_admin_tx,
+};
 pub use migrations::LATEST_SCHEMA_VERSION;
 pub use state::{FailureKind, HtlcResolution, OpenAttemptState, RequestKind, RequestState};
 
@@ -157,6 +167,34 @@ impl Db {
             gate: Arc::new(tokio::sync::RwLock::new(false)),
             lock: Arc::new(Mutex::new(Some(lock))),
         })
+    }
+
+    /// Opens the existing database for a short-lived `dunder admin` command, without taking
+    /// the daemon's `.lock` file.
+    ///
+    /// These commands only touch the `admin` table (and, through the foreign key, a removed
+    /// admin's sessions), so SQLite's own locking and the busy timeout are enough beside a
+    /// running Dunder. Only the daemon, holding the lock, creates or migrates the database:
+    /// this refuses a database that does not exist or is not at the current schema.
+    pub fn open_for_admin_cli(path: &Path) -> Result<Connection, DbError> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA recursive_triggers = ON;",
+        )?;
+        let found = migrations::current_version(&conn)?;
+        if found != migrations::LATEST_SCHEMA_VERSION {
+            return Err(DbError::UnsupportedSchemaVersion {
+                found,
+                supported: migrations::LATEST_SCHEMA_VERSION,
+            });
+        }
+        migrations::verify_schema(&conn)?;
+        Ok(conn)
     }
 
     /// Opens an in-memory SQLite database, applies pragmas, and runs migrations.
@@ -481,6 +519,125 @@ impl Db {
     ) -> Result<Option<WalletOwedState>, DbError> {
         self.call(move |conn| get_wallet_owed_state(conn, &pubkey, failed_since_secs))
             .await
+    }
+
+    /// Returns true iff `pubkey` is a configured admin.
+    pub async fn is_admin(&self, pubkey: String) -> Result<bool, DbError> {
+        self.call(move |conn| is_admin(conn, &pubkey)).await
+    }
+
+    /// Lists configured admins ordered by creation time, bounded by `limit`.
+    pub async fn list_admins(&self, limit: usize) -> Result<Vec<Admin>, DbError> {
+        self.call(move |conn| list_admins(conn, limit)).await
+    }
+
+    /// Executes an admin write inside a single `BEGIN IMMEDIATE` transaction after
+    /// re-verifying that `token_hash` still names an active session belonging to an
+    /// existing admin within both timeouts. The time is read once the write transaction is
+    /// held and is passed to `write`.
+    pub async fn with_authenticated_admin_tx<T, F>(
+        &self,
+        token_hash: String,
+        write: F,
+    ) -> Result<AdminWriteOutcome<T>, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Transaction<'_>, &AdminSession, i64) -> Result<T, DbError>
+            + Send
+            + 'static,
+    {
+        self.call(move |conn| {
+            with_authenticated_admin_tx(conn, &token_hash, &crate::time::unix_now_secs, write)
+        })
+        .await
+    }
+
+    /// Creates a new admin session for `pubkey` (if still an admin) and sweeps expired sessions.
+    pub async fn create_admin_session(
+        &self,
+        token_hash: String,
+        pubkey: String,
+    ) -> Result<Option<AdminSession>, DbError> {
+        self.call(move |conn| {
+            create_admin_session(conn, &token_hash, &pubkey, &crate::time::unix_now_secs)
+        })
+        .await
+    }
+
+    /// Authenticates an admin session by SHA-256 `token_hash`. The time is read when the
+    /// job runs, not when the request arrived, so waiting for the database counts against
+    /// the session.
+    ///
+    /// Updates `last_seen_at` only when `refresh_last_seen` is true (and at most once per
+    /// minute).
+    pub async fn authenticate_admin_session(
+        &self,
+        token_hash: String,
+        refresh_last_seen: bool,
+    ) -> Result<Option<AdminSession>, DbError> {
+        self.call(move |conn| {
+            authenticate_admin_session(
+                conn,
+                &token_hash,
+                &crate::time::unix_now_secs,
+                refresh_last_seen,
+            )
+        })
+        .await
+    }
+
+    /// Deletes an admin session by SHA-256 `token_hash` and sweeps expired sessions.
+    pub async fn delete_admin_session(&self, token_hash: String) -> Result<bool, DbError> {
+        self.call(move |conn| delete_admin_session(conn, &token_hash, &crate::time::unix_now_secs))
+            .await
+    }
+
+    /// Lists channel requests newest first for the admin API (without preimages).
+    pub async fn list_admin_requests(
+        &self,
+        state: Option<RequestState>,
+        pubkey: Option<String>,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<AdminRequestsPage, DbError> {
+        self.call(move |conn| list_admin_requests(conn, state, pubkey.as_deref(), before_id, limit))
+            .await
+    }
+
+    /// Loads one request by id with its HTLC parts and open attempts (without preimage).
+    pub async fn get_admin_request_detail(
+        &self,
+        request_id: i64,
+        max_htlcs: usize,
+        max_attempts: usize,
+    ) -> Result<Option<AdminRequestDetail>, DbError> {
+        self.call(move |conn| get_admin_request_detail(conn, request_id, max_htlcs, max_attempts))
+            .await
+    }
+
+    /// Lists channel open attempts newest first for the admin API.
+    pub async fn list_admin_open_attempts(
+        &self,
+        state: Option<OpenAttemptState>,
+        cursor: Option<OpenAttemptCursor>,
+        limit: usize,
+    ) -> Result<AdminOpenAttemptsPage, DbError> {
+        self.call(move |conn| list_admin_open_attempts(conn, state, cursor.as_ref(), limit))
+            .await
+    }
+
+    /// Loads one open attempt by id.
+    pub async fn get_channel_open_attempt(
+        &self,
+        attempt_id: String,
+    ) -> Result<Option<ChannelOpenAttempt>, DbError> {
+        self.call(move |conn| get_channel_open_attempt(conn, &attempt_id))
+            .await
+    }
+
+    /// Computes overview counts and owed receive-push totals for the admin dashboard.
+    pub async fn get_admin_overview(&self) -> Result<AdminOverview, DbError> {
+        self.call(|conn| get_admin_overview(conn)).await
     }
 }
 

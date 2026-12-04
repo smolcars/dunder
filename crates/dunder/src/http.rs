@@ -21,13 +21,14 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
+use crate::admin::{self, LOGIN_TTL_SECS, LoginApprovalStore, MAX_LOGIN_APPROVALS};
 use crate::cache::SingleFlightCache;
 use crate::channels::{self, ChannelTimings};
 use crate::client_ip::{self, ClientKey, TrustedProxies};
 use crate::config::Config;
 use crate::db::{
-    Db, InsertRequestOutcome, NewChannelRequest, OpenAttemptState, RequestKind, RequestState,
-    WalletRequestSummary,
+    AdminOverview, Db, InsertRequestOutcome, NewChannelRequest, OpenAttemptState, RequestKind,
+    RequestState, WalletRequestSummary,
 };
 use crate::eligibility::{self, EligibilityError};
 use crate::fees::{self, ChannelTerms, FeeError, FeeEstimate};
@@ -79,6 +80,10 @@ pub const PUBLIC_CACHE_TTL: Duration = Duration::from_secs(30);
 /// failure recovers quickly while still preventing public traffic from calling a
 /// failing lnd more than once every 3 seconds per endpoint.
 pub const PUBLIC_ERROR_CACHE_TTL: Duration = Duration::from_secs(3);
+
+/// Cache TTL for `GET /admin/api/overview` counts so repeated dashboard loads do not
+/// repeatedly scan `channel_request` on the SQLite connection shared with the payment worker.
+pub const ADMIN_OVERVIEW_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// Maximum UTF-8 byte length of the optional `description` field on `/api/v1/register`.
 pub const MAX_DESCRIPTION_BYTES: usize = 200;
@@ -141,18 +146,21 @@ async fn load_from_lnd<T>(
     }
 }
 
-struct HttpState {
-    config: Config,
-    expected_domain: String,
+pub(crate) struct HttpState {
+    pub(crate) config: Config,
+    pub(crate) expected_domain: String,
+    pub(crate) expected_origin: String,
+    pub(crate) admin_api_enabled: bool,
     /// When this process started serving, on the monotonic clock.
     started: Instant,
     node_info: NodeInfo,
-    db: Db,
-    lnd: Lnd,
+    pub(crate) db: Db,
+    pub(crate) lnd: Lnd,
     channel_timings: ChannelTimings,
     channel_wake: Arc<Notify>,
     payment_wake: Arc<Notify>,
-    trusted_proxies: TrustedProxies,
+    pub(crate) trusted_proxies: TrustedProxies,
+    pub(crate) login_approvals: LoginApprovalStore,
     ip_limiter: FixedWindowLimiter<ClientKey>,
     pubkey_limiter: FixedWindowLimiter<String>,
     replay_cache: ReplayCache,
@@ -160,6 +168,7 @@ struct HttpState {
     // `Ok` = all lnd calls succeeded (30 s TTL); `Err` = degraded by an lnd error (3 s TTL).
     service_status_cache: SingleFlightCache<(), ServiceStatusResponse, ServiceStatusResponse>,
     estimate_fee_cache: SingleFlightCache<u32, FeeEstimate, CachedError>,
+    pub(crate) admin_overview_cache: SingleFlightCache<(), AdminOverview, ()>,
 }
 
 type PeerCounts = Arc<Mutex<HashMap<ClientKey, usize>>>;
@@ -256,6 +265,7 @@ pub struct ServeConfig {
     pub channel_wake: Arc<Notify>,
     pub payment_wake: Arc<Notify>,
     pub started: Instant,
+    pub login_secret: [u8; 32],
 }
 
 /// Starts the HTTP server on `listener` and runs until `shutdown_rx` fires,
@@ -274,8 +284,17 @@ pub async fn serve(
         channel_wake,
         payment_wake,
         started,
+        login_secret,
     } = serve_cfg;
     let expected_domain = config.public_domain_host().unwrap_or_default();
+    let expected_origin = config.public_origin().unwrap_or_default();
+    let admin_api_enabled = config.is_https_public_origin();
+    if !admin_api_enabled {
+        log::warn!(
+            "admin API is disabled because publicDomain ({}) does not use https",
+            config.public_domain
+        );
+    }
     let trusted_proxies = TrustedProxies::from_config(&config.limits.trusted_proxies)
         .unwrap_or_else(|err| {
             log::error!("failed to parse validated trustedProxies ({err}); trusting no proxies");
@@ -297,8 +316,12 @@ pub async fn serve(
         info_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
         service_status_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
         estimate_fee_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
+        admin_overview_cache: SingleFlightCache::new(ADMIN_OVERVIEW_CACHE_TTL, Duration::ZERO),
+        login_approvals: LoginApprovalStore::new(login_secret, MAX_LOGIN_APPROVALS, LOGIN_TTL_SECS),
         config,
         expected_domain,
+        expected_origin,
+        admin_api_enabled,
         started,
         node_info,
         db,
@@ -455,10 +478,18 @@ async fn handle_request(
 ) -> Response<Full<Bytes>> {
     let raw_path = req.uri().path().to_string();
     let cors = is_wallet_api_path(&raw_path);
+    let is_admin_api = admin::http::is_admin_api_path(&raw_path);
 
     // Boxed, so the handler's state lives on the heap and not in the frames of the
     // connection task that polls it.
-    let dispatch = Box::pin(dispatch_request(state, peer_addr, req, &raw_path, cors));
+    let dispatch = Box::pin(dispatch_request(
+        state,
+        peer_addr,
+        req,
+        &raw_path,
+        cors,
+        is_admin_api,
+    ));
     let response = match tokio::time::timeout(REQUEST_TIMEOUT, dispatch).await {
         Ok(resp) => resp,
         Err(_) => {
@@ -474,6 +505,8 @@ async fn handle_request(
 
     if cors {
         with_wallet_cors(response)
+    } else if is_admin_api {
+        admin::http::with_no_store(response)
     } else {
         response
     }
@@ -485,9 +518,11 @@ async fn dispatch_request(
     req: Request<Incoming>,
     raw_path: &str,
     is_wallet_api: bool,
+    is_admin_api: bool,
 ) -> Response<Full<Bytes>> {
-    // Per-IP rate limit applies to every `/api/v1/` request before reading the body or calling lnd.
-    if is_wallet_api {
+    // Per-IP rate limit applies to every `/api/v1/` and `/admin/api/` request before
+    // reading the body, verifying any signature, or calling lnd.
+    if is_wallet_api || is_admin_api {
         let xff_values: Vec<&[u8]> = req
             .headers()
             .get_all("x-forwarded-for")
@@ -496,8 +531,8 @@ async fn dispatch_request(
             .collect();
         let client_ip =
             client_ip::resolve_client_ip(peer_addr.ip(), xff_values, &state.trusted_proxies);
-        let client_key = ClientKey::from_ip(client_ip);
-        if let Err(exceeded) = state.ip_limiter.check(client_key) {
+        let key = ClientKey::from_ip(client_ip);
+        if let Err(exceeded) = state.ip_limiter.check(key) {
             return error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 "RATE_LIMITED",
@@ -505,6 +540,13 @@ async fn dispatch_request(
                 Some(exceeded.retry_after_secs),
             );
         }
+    }
+
+    if is_admin_api {
+        return Box::pin(admin::http::dispatch_admin_request(
+            &state, peer_addr, req, raw_path,
+        ))
+        .await;
     }
 
     let Some(route) = Route::match_exact(raw_path) else {
@@ -589,7 +631,9 @@ enum BodyReadError {
     Hyper(hyper::Error),
 }
 
-async fn read_request_body(req: Request<Incoming>) -> Result<Vec<u8>, Response<Full<Bytes>>> {
+pub(crate) async fn read_request_body(
+    req: Request<Incoming>,
+) -> Result<Vec<u8>, Response<Full<Bytes>>> {
     if let Some(cl) = req.headers().get(CONTENT_LENGTH)
         && let Ok(cl_str) = cl.to_str()
         && let Ok(cl_len) = cl_str.trim().parse::<usize>()
@@ -1695,7 +1739,7 @@ fn eligibility_error_response(err: EligibilityError) -> Response<Full<Bytes>> {
     }
 }
 
-fn internal_error_response() -> Response<Full<Bytes>> {
+pub(crate) fn internal_error_response() -> Response<Full<Bytes>> {
     error_response(
         StatusCode::INTERNAL_SERVER_ERROR,
         "INTERNAL_ERROR",
@@ -1704,7 +1748,7 @@ fn internal_error_response() -> Response<Full<Bytes>> {
     )
 }
 
-fn error_response(
+pub(crate) fn error_response(
     status: StatusCode,
     code: &str,
     reason: &str,
@@ -1726,7 +1770,7 @@ fn error_response(
     resp
 }
 
-fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
+pub(crate) fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
     let (status, bytes) = match serde_json::to_vec(body) {
         Ok(b) => (status, Bytes::from(b)),
         Err(err) => {

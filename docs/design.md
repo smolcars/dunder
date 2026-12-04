@@ -226,6 +226,70 @@ Known limits. None touches funds. Most only let a forward through that the rule 
 - **Can refuse a payment that should pass.** The map can be up to 30 seconds old, and a forward whose two ids are both in it as public causes no reload. Two things can make that stale answer wrong. (1) A peer that had only public channels with Dunder gets its first private channel (it buys one, or opens one): for up to 30 seconds a forward naming its public channel is still refused, as it was before, although lnd could now carry it over the private channel. A payment that names the new private channel, as a wallet's invoice does, is not affected: that id is new to the map, and a forward naming an id the map does not have is let through, after a reload when the once-per-second limit allows one. (2) An operator moves an alias from a public channel to a private one with lnd's alias RPCs: until the next load a forward naming that alias is judged by the old channel; restart Dunder or wait 30 seconds. Closing this window needs lnd's channel event stream; it was left out because a peer that is both a public routing peer and a wallet is not a case Dunder is built for.
 - **Can delay a payment that should pass.** If the connection to lnd goes quiet without closing (a network fault between Dunder and lnd, not something a peer can cause), lnd keeps offering forwards to an interceptor that no longer answers until its own keepalive notices, about 80 seconds with lnd's defaults; Dunder does not notice at all until the connection is closed. Run Dunder and lnd on the same host. A keepalive on Dunder's side needs a change in `lnd_grpc_rust` (see TODO.md).
 
+## Admin API and authentication
+
+The admin API lives under `/admin/api/` and is documented in [docs/admin-api.md](admin-api.md). Because admin sessions will eventually authorize money-adjacent actions (resolving stuck opens, recording refunds, switching channel opening on/off), authentication and cross-site isolation fail closed by default.
+
+### Login flow (LNURL-auth without a WebSocket)
+
+Login uses LUD-04 over three HTTP endpoints without a WebSocket. Dunder keeps **no state for a login until an admin's wallet has approved it**, so a caller who is not an admin cannot fill a shared table and lock the admins out.
+
+1. At startup Dunder makes a random 32-byte secret. It is held in memory only and is gone when the process ends.
+2. `POST /admin/api/login/start` builds the challenge `k1` (32 bytes) from three parts: the expiry (8 bytes), a random nonce (8 bytes), and the first 16 bytes of `HMAC-SHA256(secret, "dunder-admin-login-k1" ‖ expiry ‖ nonce)`. The expiry is 300 seconds ahead. So `k1` carries its own expiry and a tag that only this process can compute. The browser token is `HMAC-SHA256(secret, "dunder-admin-login-token" ‖ k1)`. The response holds the Bech32 LNURL (`https://<publicDomain host>/admin/api/login?tag=login&k1=<k1>&action=login`), `k1`, `token` and `expiresInSecs`. Nothing is stored.
+3. `GET /admin/api/login?tag=login&k1=…&sig=…&key=…` is called by the admin's Lightning wallet through the same reverse proxy (no cookie, no `Origin`). After the per-IP rate limit, the HTTPS check and strict shape checks, Dunder checks, in this order: `k1` has a valid tag and has not expired; the DER-encoded secp256k1 ECDSA signature over the 32 bytes of `k1` is valid for `key` (OpenSSL); `key` is in the `admin` table. Only then does it record the approval in an in-memory map keyed by `k1`, capped at 1,000 entries. Every refusal gives the same generic LUD-04 reason, with one exception: a valid signature from a key that is not an admin. Dunder logs that key at `info` level and names it in `reason`, so an operator can see which key to add as the first admin.
+4. `POST /admin/api/login/complete` is polled by the browser with `{"token":"…","k1":"…"}`. It refuses (`401`) a `k1` whose tag is wrong or whose expiry has passed, and a `token` that is not the one derived from `k1`. Otherwise: no approval for `k1` gives `"state": "pending"`; an approval is replaced by a `used` mark, Dunder checks again that the key is still an admin, makes a fresh 32-byte random session token (it never promotes a cookie the browser already sent), stores only its SHA-256 hash in `admin_session` and sets the session cookie; a `used` mark gives `401`.
+
+An approval and a `used` mark are both kept until their `k1` expires. After that nothing needs to be remembered, because the callback and `login/complete` both refuse an expired `k1` by the expiry it carries.
+
+Time in the login code is seconds since Dunder started, read from a monotonic clock, not the system clock. The secret does not outlive the process, so no login has to be understood by another process, and setting the system clock back cannot bring an expired or completed login to life again. The expiry inside `k1` is on this clock and means nothing to a client; the browser shows a countdown from `expiresInSecs`. On Linux this clock stands still while the host is suspended, so a challenge shown just before a suspend (or a paused virtual machine) is still live for the rest of its five minutes after the host resumes. It still needs an admin's approval and its token.
+
+The callback and `login/complete` read this clock after they hold the lock on the approval map. The times that changes to the map act on are therefore in the same order as the changes themselves, and an entry can be dropped at its expiry: no call that comes later can still be working with an earlier time.
+
+Why two values instead of a cookie or `k1` alone:
+
+- A page on a sibling subdomain (or a plain-HTTP response on the same registrable domain) can plant a non-`__Host-` cookie in the victim's browser; if a cookie linked the login start and completion, an attacker could pre-plant a cookie and hijack the approved login. Returning the browser `token` only in the same-origin JSON response (with no CORS on `/admin/api/`) prevents any other origin from reading it.
+- `k1` is public: it is in the QR code, and in the proxy's access log once the wallet calls back. Someone who knows `k1` cannot compute its `token` without the secret, so they cannot call `login/complete` and take the session after the admin approves.
+
+Why each of these cannot produce a session:
+
+- **A token or `k1` that was never issued.** A `k1` without a valid tag is refused by the callback and by `login/complete`; making a valid tag needs the secret. A token that does not belong to the `k1` is refused, and computing the right one needs the secret too.
+- **Completing twice.** The check of the approval and its replacement by the `used` mark happen under one lock, so of two simultaneous calls exactly one gets the approval. The mark stays until `k1` expires, and from then on the expiry refuses. Because the clock is read under the same lock, a call that was delayed across the expiry sees the later time and is refused too.
+- **Replaying an old callback URL** (its signature stays valid for its `k1` for ever). Before the expiry: the entry for `k1` (approved or used) is still there, so the callback is refused. After the expiry: the callback refuses the `k1` itself, records nothing and does not tell the wallet that a login worked.
+- **A valid admin signature over a `k1` that Dunder did not issue.** Refused by the tag check. So the only things that can take a slot in the approval map are live challenges that an admin signed, and filling the map takes 1,000 fresh approvals by admins within five minutes.
+- **After a restart.** The new process has a new secret, so every earlier `k1` and token fails the tag check. A browser that was polling gets `401` at once and starts again.
+
+The two HMAC uses share the secret. Their inputs cannot be confused: the labels differ before either ends, and what follows a label has a fixed length.
+
+What the flow does not protect against: an admin who approves a login they did not start. Someone can start a login in their own browser, show its QR code to an admin (on a look-alike page, or in a message) and, if the admin scans and approves it, complete the login themselves. This is a property of LNURL-auth with a QR code, and the original had it too. The wallet shows the domain it is logging in to, which here is the real one, so that does not help. What limits it: a login challenge lives 5 minutes, and an admin should only scan a code on a page they opened themselves.
+
+### Sessions
+
+- The session cookie is `__Host-dunder_session` with `Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=43200` and no `Domain` attribute. `Secure` is always on with no switch to disable it.
+- SQLite stores only `SHA-256(token)` (`admin_session.token_hash`), so a stolen copy of the database does not contain usable session cookies.
+- Two timeouts are enforced on every authenticated request: **30 minutes** idle (`last_seen_at`) and **12 hours** absolute (`expires_at`). The time is read when the database job runs, not when the request arrived, and the write that refreshes `last_seen_at` reads it again once it holds the write lock, so a request that waited for the database past a timeout is refused and cannot renew the session. `last_seen_at` is written only for requests proven to come from Dunder's own origin (non-`GET` requests that passed the `Origin` check, or `GET` requests with `Sec-Fetch-Site: same-origin`), and at most once every 60 seconds so reads within that window perform no database writes. Expired rows are swept whenever sessions are created, touched, expired, or deleted on `POST /admin/api/logout`.
+- Every authenticated request joins `admin_session` with `admin`, and `PRAGMA foreign_keys = ON` cascades admin removal (`ON DELETE CASCADE`) to `admin_session`, so removing an admin revokes their sessions immediately.
+- Every admin write re-verifies the acting session (row exists, admin exists, within both timeouts) **inside the same `BEGIN IMMEDIATE` transaction as the write** through a single database helper (`with_authenticated_admin_tx`), in addition to the early check before reading the request body. The helper reads the clock after it holds the write lock, so time spent waiting for the database counts against the session. A slow write request held open while the acting admin is removed or logged out, or until the session times out, therefore commits nothing and returns `401`.
+
+### Transport and cross-site rules
+
+- Every `/admin/api/` request (including `GET /admin/api/login`) must arrive from a peer in `limits.trustedProxies` with a single `X-Forwarded-Proto: https` header; otherwise it is refused (`403 HTTPS_REQUIRED`). The reverse proxy must set `X-Forwarded-Proto` itself on every request and never pass a client's value through.
+- If `publicDomain` does not use `https://`, Dunder logs a warning once at startup and refuses every `/admin/api/` request (`403 ADMIN_API_DISABLED`). The wallet API under `/api/v1/` keeps working with an `http://` origin.
+- CORS is never enabled on `/admin/api/`, and every `/admin/api/` response carries `Cache-Control: no-store`.
+- Every non-`GET` admin endpoint (`POST`, `DELETE`) requires an exact `Origin` header matching the configured `publicDomain` origin and `Content-Type: application/json`, checked before reading the body or looking up any session. `SameSite=Strict` alone does not block requests from sibling subdomains of the same registrable site; the exact `Origin` check does.
+- Every authenticated endpoint inspects `Sec-Fetch-Site` before looking up the session: if present and neither `same-origin` nor `none` (such as `same-site` from a sibling subdomain, or `cross-site`), the request is refused (`403`). Authenticated `GET` requests without `Sec-Fetch-Site: same-origin` (header absent, or `none`) are served if the session is valid, but do not refresh `last_seen_at`, so a sibling origin or passive client cannot keep an unattended session alive.
+- `GET` admin endpoints never mutate application state, with the single unauthenticated exception of `GET /admin/api/login` (which is authenticated by the wallet's secp256k1 signature rather than a cookie).
+- All `/admin/api/` endpoints share the per-IP rate limiter, enforced before reading the body or verifying signatures.
+
+### Bootstrapping the first admin
+
+The first admin can only be created from the command line on the host running Dunder: `dunder --config <path> admin add <pubkey> <name>` (alongside `admin remove <pubkey>` and `admin list`). These commands operate only on the `admin` table (and cascade to `admin_session`) and do **not** take Dunder's `.lock` file; SQLite WAL mode and `busy_timeout` serialize them safely alongside a running Dunder process so an operator can inspect the logged pubkey from a first login attempt and add or revoke admins without stopping live payment handling. They never create or migrate the database: only the daemon, holding the lock, does that, so the commands refuse a database that does not exist yet or is not at the current schema (start Dunder once first).
+
+Via the HTTP API (`POST /admin/api/admins`, `DELETE /admin/api/admins/<pubkey>`), every change is logged at `info` level with the acting admin's key, and removing the last remaining admin is refused (`409 LAST_ADMIN`).
+
+### What the admin API cannot do yet (M6a)
+
+In M6a the admin API is strictly authentication, admin management, and read-only inspection (session info, dashboard overview, paged requests with HTLC parts and open attempts, paged open attempts with baselines and error details, and lnd `PendingChannels`). No endpoint in M6a mutates a `channel_request`, a `channel_open_attempt`, `channel.openingEnabled`, or anything in lnd, and no endpoint ever returns a payment preimage. Operator actions (resolving `unknown` open attempts or stuck `settling`/`settled` requests, recording refunds, returning `review` requests to `settled`, and toggling channel opening) belong to M6b.
+
 ## Consequences for the wallet
 
 - The invoice names Dunder's node as the payee, not the wallet's node.

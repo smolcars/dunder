@@ -2,7 +2,7 @@
 
 Dunder is a Lightning Service Provider (LSP) for [Blixt Wallet](https://blixtwallet.github.io), built on lnd. This repository is a rewrite in Rust of the original TypeScript version, [hsjoberg/dunder-lsp](https://github.com/hsjoberg/dunder-lsp).
 
-**Status: in development (M1 foundations, M2 wallet API, M3 payment handling, M4 channel opening, and M5 node policy complete).** See [TODO.md](TODO.md) for the work list, [docs/design.md](docs/design.md) for the design, and [docs/api.md](docs/api.md) for the wallet API.
+**Status: in development (M1 foundations, M2 wallet API, M3 payment handling, M4 channel opening, M5 node policy, and M6a admin auth & read-only API complete).** See [TODO.md](TODO.md) for the work list, [docs/design.md](docs/design.md) for the design, [docs/api.md](docs/api.md) for the wallet API, and [docs/admin-api.md](docs/admin-api.md) for the admin API.
 
 ## What it does
 
@@ -44,10 +44,22 @@ What Dunder needs around it:
 - One Dunder process per database. A running Dunder holds a lock on a `.lock` file beside the database (named after the database file's real path, if `databasePath` is a symlink), and a second one refuses to start.
 - lnd's `max-commit-fee-rate-anchors` left at its default of 10 sat/vB. If you raise it, raise `receive.extraChannelCapacitySat` as well: allow 281 sat for each sat/vB, plus 2,000 sat.
 - Do **not** run lnd with `--requireinterceptor`. When `nodePolicy.rejectPublicToPublicForwards` is `true`, Dunder registers a small HTLC interceptor solely to reject public-to-public forwards; with `--requireinterceptor`, every forward (including payments to wallet users' private channels) would stall or fail whenever Dunder is down or disconnected. Without it, lnd forwards normally while Dunder is away. Set `nodePolicy.rejectPublicToPublicForwards` to `false` to disable the interceptor altogether.
-- A TLS-terminating reverse proxy in front, listed in `limits.trustedProxies`. Dunder serves plain HTTP.
+- A TLS-terminating reverse proxy in front, listed in `limits.trustedProxies`. Dunder serves plain HTTP. The proxy must set `X-Forwarded-Proto` itself on every request and must not pass a client's value through; every `/admin/api/` request (including the wallet callback) is refused without `X-Forwarded-Proto: https` from a trusted proxy. If `publicDomain` uses `http://`, the admin API is disabled (the wallet API keeps working).
 - `publicDomain` written the way a URL parser prints it: no default port, no leading zeros in the port, an IP address in its usual full form.
 
 ```sh
 cargo build --release
 ./target/release/dunder --config config.json
 ```
+
+### Managing admins
+
+The first admin can only be added from the command line. These commands work on the `databasePath` configured in `config.json` and can run safely beside a running Dunder process (they do not acquire Dunder's `.lock` file and rely on SQLite WAL locking). The database must already exist: start Dunder once first.
+
+```sh
+./target/release/dunder --config config.json admin add <66-hex-pubkey> "<name>"
+./target/release/dunder --config config.json admin list
+./target/release/dunder --config config.json admin remove <66-hex-pubkey>
+```
+
+To discover your wallet's LNURL-auth linking key for the first `admin add`, start a login and scan the QR code: Dunder rejects the unknown key, logs the verified public key at `info` level, and returns it to the wallet. Removing an admin deletes their active sessions immediately.

@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod cache;
 pub mod channels;
 pub mod client_ip;
@@ -8,6 +9,7 @@ pub mod fees;
 pub mod hex;
 pub mod http;
 pub mod lnd;
+pub mod lnurl;
 pub mod logging;
 pub mod node_policy;
 pub mod payments;
@@ -41,6 +43,7 @@ pub enum AppError {
         listen_addr: String,
         source: std::io::Error,
     },
+    Random(std::io::Error),
     Shutdown(tokio::task::JoinError),
 }
 
@@ -54,6 +57,7 @@ impl fmt::Display for AppError {
                 listen_addr,
                 source,
             } => write!(f, "failed to bind HTTP server on {listen_addr}: {source}"),
+            Self::Random(err) => write!(f, "failed to read OS randomness: {err}"),
             Self::Shutdown(err) => write!(f, "shutdown task failed: {err}"),
         }
     }
@@ -66,6 +70,7 @@ impl std::error::Error for AppError {
             Self::Db(err) => Some(err),
             Self::Lnd(err) => Some(err),
             Self::Http { source, .. } => Some(source),
+            Self::Random(err) => Some(err),
             Self::Shutdown(err) => Some(err),
         }
     }
@@ -184,6 +189,7 @@ impl App {
         })?;
         log::info!("HTTP server listening on {listen_addr}");
 
+        let login_secret = random::random_bytes::<32>().map_err(AppError::Random)?;
         let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel();
         let (payment_shutdown_tx, payment_shutdown_rx) = oneshot::channel();
         let (channel_shutdown_tx, channel_shutdown_rx) = oneshot::channel();
@@ -255,6 +261,7 @@ impl App {
                     channel_wake: channel_worker_wake,
                     payment_wake: payment_worker_wake,
                     started,
+                    login_secret,
                 },
                 http_shutdown_rx,
             )

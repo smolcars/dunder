@@ -289,6 +289,19 @@ impl Config {
         extract_http_origin_host(&self.public_domain)
     }
 
+    /// Returns the canonical `<scheme>://<host>[:<port>]` origin of `publicDomain`
+    /// (lower-case scheme and host, no trailing slash or path).
+    pub fn public_origin(&self) -> Option<String> {
+        parse_http_origin(&self.public_domain)
+            .ok()
+            .map(|(scheme, authority)| format!("{scheme}://{authority}"))
+    }
+
+    /// Returns true iff `publicDomain` uses the `https` scheme.
+    pub fn is_https_public_origin(&self) -> bool {
+        matches!(parse_http_origin(&self.public_domain), Ok(("https", _)))
+    }
+
     /// Validates all fields and returns every detected error together.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let mut errors = Vec::new();
@@ -572,10 +585,12 @@ enum HttpOriginError {
 /// Extracts the lower-case authority (`host` or `host:port`) from a validated
 /// `http://` or `https://` origin URL.
 pub(crate) fn extract_http_origin_host(value: &str) -> Option<String> {
-    parse_http_origin(value).ok()
+    parse_http_origin(value)
+        .ok()
+        .map(|(_, authority)| authority)
 }
 
-fn parse_http_origin(value: &str) -> Result<String, HttpOriginError> {
+fn parse_http_origin(value: &str) -> Result<(&'static str, String), HttpOriginError> {
     let (scheme, default_port, rest) = if let Some(rest) = value.strip_prefix("https://") {
         ("https", 443u16, rest)
     } else if let Some(rest) = value.strip_prefix("http://") {
@@ -606,7 +621,7 @@ fn parse_http_origin(value: &str) -> Result<String, HttpOriginError> {
             _ => return Err(HttpOriginError::Invalid),
         }
         if after_close.is_empty() {
-            return Ok(authority.to_ascii_lowercase());
+            return Ok((scheme, authority.to_ascii_lowercase()));
         }
         let port_str = after_close
             .strip_prefix(':')
@@ -615,7 +630,7 @@ fn parse_http_origin(value: &str) -> Result<String, HttpOriginError> {
         if port == default_port {
             return Err(HttpOriginError::ExplicitDefaultPort { scheme, port });
         }
-        return Ok(authority.to_ascii_lowercase());
+        return Ok((scheme, authority.to_ascii_lowercase()));
     }
 
     let (host, port_opt) = match authority.split_once(':') {
@@ -647,13 +662,13 @@ fn parse_http_origin(value: &str) -> Result<String, HttpOriginError> {
     }
 
     match port_opt {
-        None => Ok(authority.to_ascii_lowercase()),
+        None => Ok((scheme, authority.to_ascii_lowercase())),
         Some(p) => {
             let port = parse_nonzero_port(p)?;
             if port == default_port {
                 return Err(HttpOriginError::ExplicitDefaultPort { scheme, port });
             }
-            Ok(authority.to_ascii_lowercase())
+            Ok((scheme, authority.to_ascii_lowercase()))
         }
     }
 }

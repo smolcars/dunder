@@ -436,6 +436,7 @@ dependencies = [
  "dunder",
  "futures-core",
  "lnd_grpc_rust",
+ "openssl",
  "reqwest",
  "serde_json",
  "spawn-lnd",

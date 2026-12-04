@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Duration;
 
 use dunder::{App, AppHandle};
@@ -12,6 +13,10 @@ use lnd_grpc_rust::lnrpc::{
     AddressType, EstimateFeeRequest, ListInvoiceRequest, NewAddressRequest, PaymentHash,
 };
 use lnd_grpc_rust::routerrpc::SendPaymentRequest;
+use openssl::bn::BigNumContext;
+use openssl::ec::{EcGroup, EcKey, PointConversionForm};
+use openssl::ecdsa::EcdsaSig;
+use openssl::nid::Nid;
 use reqwest::Client;
 use serde_json::{Value, json};
 use spawn_lnd::NodeConfig;
@@ -86,8 +91,10 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
             .public_key
             .clone();
 
-        let (config, _config_path) =
+        let (mut config, _config_path) =
             write_dunder_config(&cluster, "dunder", temp_dir.path()).expect("write dunder config");
+        // Trust loopback so the admin login scenario can exercise X-Forwarded-Proto: https.
+        config.limits.trusted_proxies = vec!["127.0.0.1".to_string()];
         let app = App::start(config.clone()).await.expect("start dunder");
         let base_url = format!("http://{}", app.listen_addr());
 
@@ -622,9 +629,560 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
         assert_eq!(reg_item["channelPoint"], opened_channel_point);
         assert!(reg_item.get("preimage").is_none());
 
+        // --- Admin LNURL-auth login, session, cross-site, and read-only API scenario ---
+        Box::pin(run_admin_api_scenario(
+            &http,
+            &base_url,
+            Path::new(&config.database_path),
+            &reg_payment_hash,
+            &opened_channel_point,
+        ))
+        .await
+        .expect("admin API scenario");
+
         wallet_acceptor.stop().await;
         app.shutdown().await.expect("clean dunder shutdown");
         cluster
     })
     .await;
+}
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn generate_secp256k1_keypair() -> TestResult<(EcKey<openssl::pkey::Private>, String)> {
+    let group = EcGroup::from_curve_name(Nid::SECP256K1)?;
+    let key = EcKey::generate(&group)?;
+    let mut ctx = BigNumContext::new()?;
+    let pub_bytes = key
+        .public_key()
+        .to_bytes(&group, PointConversionForm::COMPRESSED, &mut ctx)?;
+    Ok((key, dunder::hex::encode(&pub_bytes)))
+}
+
+fn sign_k1_der_hex(key: &EcKey<openssl::pkey::Private>, k1_hex: &str) -> TestResult<String> {
+    let k1_bytes = dunder::hex::decode(k1_hex)?;
+    let sig = EcdsaSig::sign(&k1_bytes, key)?;
+    Ok(dunder::hex::encode(&sig.to_der()?))
+}
+
+async fn run_admin_api_scenario(
+    http: &Client,
+    base_url: &str,
+    db_path: &Path,
+    opened_payment_hash: &str,
+    opened_channel_point: &str,
+) -> TestResult {
+    let origin = "https://dunder.test";
+    let (admin_priv, admin_pubkey) = generate_secp256k1_keypair()?;
+    let (stranger_priv, stranger_pubkey) = generate_secp256k1_keypair()?;
+    let (_second_priv, second_pubkey) = generate_secp256k1_keypair()?;
+
+    // Unauthenticated requests (no cookie and made-up cookie) are refused.
+    let no_cookie_resp = http
+        .get(format!("{base_url}/admin/api/requests"))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(no_cookie_resp.status(), 401);
+    assert_eq!(
+        no_cookie_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(
+        no_cookie_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+
+    let fake_cookie = format!("{}={}", dunder::admin::SESSION_COOKIE_NAME, "cd".repeat(32));
+    let fake_cookie_resp = http
+        .get(format!("{base_url}/admin/api/requests"))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", &fake_cookie)
+        .send()
+        .await?;
+    assert_eq!(fake_cookie_resp.status(), 401);
+
+    // Add first admin via CLI helper while Dunder is running and holding the database lock.
+    dunder::admin::cli_add_admin(db_path, &admin_pubkey, "Primary Operator")?;
+
+    // --- Bad case: non-admin wallet signs k1 -> callback refused, completing login fails ---
+    let bad_start: Value = http
+        .post(format!("{base_url}/admin/api/login/start"))
+        .header("origin", origin)
+        .header("x-forwarded-proto", "https")
+        .json(&json!({}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(bad_start["status"], "OK");
+    let bad_k1 = bad_start["k1"].as_str().ok_or("missing bad k1")?;
+    let bad_token = bad_start["token"].as_str().ok_or("missing bad token")?;
+    let bad_sig = sign_k1_der_hex(&stranger_priv, bad_k1)?;
+
+    let stranger_cb = http
+        .get(format!(
+            "{base_url}/admin/api/login?tag=login&k1={bad_k1}&action=login&sig={bad_sig}&key={stranger_pubkey}"
+        ))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(stranger_cb.status(), 400);
+    let stranger_cb_json: Value = stranger_cb.json().await?;
+    assert_eq!(stranger_cb_json["status"], "ERROR");
+    assert!(
+        stranger_cb_json["reason"]
+            .as_str()
+            .ok_or("missing stranger reason")?
+            .contains(&stranger_pubkey),
+        "non-admin rejection must name the verified key for bootstrap discovery"
+    );
+
+    // Completing that login stays pending (no cookie set).
+    let stranger_complete = http
+        .post(format!("{base_url}/admin/api/login/complete"))
+        .header("origin", origin)
+        .header("x-forwarded-proto", "https")
+        .json(&json!({ "token": bad_token, "k1": bad_k1 }))
+        .send()
+        .await?;
+    assert_eq!(stranger_complete.status(), 200);
+    assert!(stranger_complete.headers().get("set-cookie").is_none());
+    let stranger_complete_json: Value = stranger_complete.json().await?;
+    assert_eq!(stranger_complete_json["state"], "pending");
+
+    // --- Good case: admin starts login, wallet signs k1, browser completes over HTTPS ---
+    let start_resp = http
+        .post(format!("{base_url}/admin/api/login/start"))
+        .header("origin", origin)
+        .header("x-forwarded-proto", "https")
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(start_resp.status(), 200);
+    assert_eq!(
+        start_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let start_json: Value = start_resp.json().await?;
+    assert_eq!(start_json["status"], "OK");
+    let lnurl = start_json["lnurl"].as_str().ok_or("missing lnurl")?;
+    let k1 = start_json["k1"].as_str().ok_or("missing k1")?;
+    let token = start_json["token"].as_str().ok_or("missing token")?;
+    assert!(lnurl.starts_with("lnurl1"));
+    assert_eq!(k1.len(), 64);
+    assert_eq!(token.len(), 64);
+    assert_eq!(start_json["expiresInSecs"], 300);
+
+    // Bad case: the admin's valid signature over a k1 that this Dunder did not issue (here
+    // the real one with its last byte changed) is refused, with the generic reason.
+    let last_digit = if k1.ends_with('0') { '1' } else { '0' };
+    let foreign_k1 = format!("{}{last_digit}", &k1[..63]);
+    let foreign_sig = sign_k1_der_hex(&admin_priv, &foreign_k1)?;
+    let foreign_cb_resp = http
+        .get(format!(
+            "{base_url}/admin/api/login?tag=login&k1={foreign_k1}&action=login&sig={foreign_sig}&key={admin_pubkey}"
+        ))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(foreign_cb_resp.status(), 400);
+    let foreign_cb_json: Value = foreign_cb_resp.json().await?;
+    assert_eq!(foreign_cb_json["status"], "ERROR");
+
+    // Wallet callback with admin's secp256k1 signature succeeds once.
+    let admin_sig = sign_k1_der_hex(&admin_priv, k1)?;
+    let cb_resp = http
+        .get(format!(
+            "{base_url}/admin/api/login?tag=login&k1={k1}&action=login&sig={admin_sig}&key={admin_pubkey}"
+        ))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(cb_resp.status(), 200);
+    let cb_json: Value = cb_resp.json().await?;
+    assert_eq!(cb_json["status"], "OK");
+
+    // Bad case: the same k1 cannot be used a second time, and gives the same generic reason
+    // as a bad signature.
+    let replay_cb_resp = http
+        .get(format!(
+            "{base_url}/admin/api/login?tag=login&k1={k1}&action=login&sig={admin_sig}&key={admin_pubkey}"
+        ))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(replay_cb_resp.status(), 400);
+    let replay_cb_json: Value = replay_cb_resp.json().await?;
+    assert_eq!(replay_cb_json["status"], "ERROR");
+
+    let bad_sig_cb_resp = http
+        .get(format!(
+            "{base_url}/admin/api/login?tag=login&k1={k1}&action=login&sig={bad_sig}&key={admin_pubkey}"
+        ))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(bad_sig_cb_resp.status(), 400);
+    let bad_sig_cb_json: Value = bad_sig_cb_resp.json().await?;
+    assert_eq!(bad_sig_cb_json["reason"], replay_cb_json["reason"]);
+    assert_eq!(foreign_cb_json["reason"], replay_cb_json["reason"]);
+
+    // Bad case: someone who saw the QR code knows the approved k1 but not its token. The
+    // token of another login is refused and does not use up the approval.
+    let wrong_token_resp = http
+        .post(format!("{base_url}/admin/api/login/complete"))
+        .header("origin", origin)
+        .header("x-forwarded-proto", "https")
+        .json(&json!({ "token": bad_token, "k1": k1 }))
+        .send()
+        .await?;
+    assert_eq!(wrong_token_resp.status(), 401);
+    assert!(wrong_token_resp.headers().get("set-cookie").is_none());
+
+    // Complete login over HTTPS via trusted proxy -> sets __Host- Secure HttpOnly SameSite=Strict cookie.
+    let complete_resp = http
+        .post(format!("{base_url}/admin/api/login/complete"))
+        .header("origin", origin)
+        .header("x-forwarded-proto", "https")
+        .json(&json!({ "token": token, "k1": k1 }))
+        .send()
+        .await?;
+    assert_eq!(complete_resp.status(), 200);
+    let set_cookie = complete_resp
+        .headers()
+        .get("set-cookie")
+        .ok_or("missing Set-Cookie header")?
+        .to_str()?
+        .to_string();
+    assert!(set_cookie.starts_with("__Host-dunder_session="));
+    assert!(set_cookie.contains("Path=/"));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("Secure"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(!set_cookie.contains("Domain="));
+    let cookie_header = set_cookie
+        .split(';')
+        .next()
+        .ok_or("missing cookie pair")?
+        .to_string();
+
+    let complete_json: Value = complete_resp.json().await?;
+    assert_eq!(complete_json["status"], "OK");
+    assert_eq!(complete_json["state"], "authenticated");
+    assert_eq!(complete_json["admin"]["pubkey"], admin_pubkey);
+
+    // Reusing the browser token after completion is refused.
+    let reuse_tok_resp = http
+        .post(format!("{base_url}/admin/api/login/complete"))
+        .header("origin", origin)
+        .header("x-forwarded-proto", "https")
+        .json(&json!({ "token": token, "k1": k1 }))
+        .send()
+        .await?;
+    assert_eq!(reuse_tok_resp.status(), 401);
+
+    // Bad case: authenticated GET without X-Forwarded-Proto: https is refused.
+    let no_https_get_resp = http
+        .get(format!("{base_url}/admin/api/requests"))
+        .header("cookie", &cookie_header)
+        .send()
+        .await?;
+    assert_eq!(no_https_get_resp.status(), 403);
+    let no_https_get_json: Value = no_https_get_resp.json().await?;
+    assert_eq!(no_https_get_json["code"], "HTTPS_REQUIRED");
+
+    // Bad case: authenticated GET with Sec-Fetch-Site: same-site (sibling subdomain) is refused.
+    let same_site_get_resp = http
+        .get(format!("{base_url}/admin/api/requests"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-site")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?;
+    assert_eq!(same_site_get_resp.status(), 403);
+
+    // Authenticated GET /admin/api/session, /overview, /requests, /requests/<id>, /open-attempts, /pending-channels.
+    let session_json: Value = http
+        .get(format!("{base_url}/admin/api/session"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(session_json["status"], "OK");
+    assert_eq!(session_json["admin"]["pubkey"], admin_pubkey);
+    assert_eq!(session_json["admin"]["name"], "Primary Operator");
+
+    let overview_json: Value = http
+        .get(format!("{base_url}/admin/api/overview"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(overview_json["status"], "OK");
+    assert_eq!(overview_json["channelOpeningEnabled"], true);
+    assert_eq!(overview_json["requestsByState"]["opened"], 1);
+    assert_eq!(overview_json["requestsByState"]["registered"], 1);
+    assert_eq!(overview_json["owed"]["count"], 0);
+    assert_eq!(overview_json["owed"]["receivePushSat"], 0);
+    assert_eq!(overview_json["unknownOpenAttemptCount"], 0);
+
+    let reqs_resp = http
+        .get(format!("{base_url}/admin/api/requests"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?;
+    assert_eq!(reqs_resp.status(), 200);
+    assert_eq!(
+        reqs_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let reqs_json: Value = reqs_resp.json().await?;
+    assert_eq!(reqs_json["status"], "OK");
+    let reqs = reqs_json["requests"]
+        .as_array()
+        .ok_or("missing requests array")?;
+    assert_eq!(reqs.len(), 2);
+    let opened_req = reqs
+        .iter()
+        .find(|r| r["paymentHash"] == opened_payment_hash)
+        .ok_or("opened request absent from admin list")?;
+    assert_eq!(opened_req["state"], "opened");
+    assert_eq!(opened_req["channelPoint"], opened_channel_point);
+    assert!(opened_req.get("preimage").is_none());
+    let opened_id = opened_req["id"]
+        .as_i64()
+        .ok_or("missing opened request id")?;
+
+    let detail_json: Value = http
+        .get(format!("{base_url}/admin/api/requests/{opened_id}"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(detail_json["status"], "OK");
+    assert_eq!(detail_json["request"]["id"], opened_id);
+    assert!(detail_json["request"].get("preimage").is_none());
+    let htlcs = detail_json["htlcs"]
+        .as_array()
+        .ok_or("missing htlcs array")?;
+    assert!(!htlcs.is_empty());
+    assert_eq!(htlcs[0]["resolution"], "settled");
+    assert_eq!(htlcs[0]["offchain"], true);
+    assert_eq!(detail_json["htlcsTruncated"], false);
+    let attempts = detail_json["openAttempts"]
+        .as_array()
+        .ok_or("missing openAttempts array")?;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(detail_json["openAttemptsTruncated"], false);
+    let attempt_id = attempts[0]["id"].as_str().ok_or("missing attempt id")?;
+    assert_eq!(attempts[0]["state"], "opened");
+
+    let attempts_list: Value = http
+        .get(format!(
+            "{base_url}/admin/api/open-attempts?state=opened&limit=10"
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(attempts_list["status"], "OK");
+    let listed_attempts = attempts_list["openAttempts"]
+        .as_array()
+        .ok_or("missing openAttempts list")?;
+    assert_eq!(listed_attempts.len(), 1);
+    assert_eq!(listed_attempts[0]["id"], attempt_id);
+
+    let attempt_detail: Value = http
+        .get(format!("{base_url}/admin/api/open-attempts/{attempt_id}"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(attempt_detail["status"], "OK");
+    assert_eq!(attempt_detail["openAttempt"]["id"], attempt_id);
+    assert_eq!(
+        attempt_detail["openAttempt"]["channelPoint"],
+        opened_channel_point
+    );
+
+    let pending_json: Value = http
+        .get(format!("{base_url}/admin/api/pending-channels"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(pending_json["status"], "OK");
+    assert_eq!(pending_json["lndAvailable"], true);
+
+    // Bad case: POST with another Origin (sibling subdomain) is refused despite valid cookie.
+    let bad_origin_resp = http
+        .post(format!("{base_url}/admin/api/admins"))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", &cookie_header)
+        .header("origin", "https://evil.dunder.test")
+        .json(&json!({ "pubkey": second_pubkey, "name": "Evil" }))
+        .send()
+        .await?;
+    assert_eq!(bad_origin_resp.status(), 403);
+
+    // Good case: list admins, add a second admin via API, remove it, refuse deleting last admin.
+    let admins_before: Value = http
+        .get(format!("{base_url}/admin/api/admins"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(admins_before["admins"].as_array().map(Vec::len), Some(1));
+
+    let add_second_resp = http
+        .post(format!("{base_url}/admin/api/admins"))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", &cookie_header)
+        .header("origin", origin)
+        .json(&json!({ "pubkey": second_pubkey, "name": "Second Operator" }))
+        .send()
+        .await?;
+    assert_eq!(add_second_resp.status(), 200);
+
+    let del_second_resp = http
+        .delete(format!("{base_url}/admin/api/admins/{second_pubkey}"))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", &cookie_header)
+        .header("origin", origin)
+        .header("content-type", "application/json")
+        .send()
+        .await?;
+    assert_eq!(del_second_resp.status(), 200);
+
+    let del_last_resp = http
+        .delete(format!("{base_url}/admin/api/admins/{admin_pubkey}"))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", &cookie_header)
+        .header("origin", origin)
+        .header("content-type", "application/json")
+        .send()
+        .await?;
+    assert_eq!(del_last_resp.status(), 409);
+
+    // Bad case: after the admin is removed (via CLI), the same session cookie is refused at once,
+    // and remains refused even after the admin is added again (proving ON DELETE CASCADE deleted
+    // the session rows).
+    dunder::admin::cli_remove_admin(db_path, &admin_pubkey)?;
+    let revoked_resp = http
+        .get(format!("{base_url}/admin/api/requests"))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?;
+    assert_eq!(revoked_resp.status(), 401);
+
+    dunder::admin::cli_add_admin(db_path, &admin_pubkey, "Primary Operator")?;
+    let revoked_after_readd_resp = http
+        .get(format!("{base_url}/admin/api/requests"))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?;
+    assert_eq!(revoked_after_readd_resp.status(), 401);
+
+    // Good case: POST /admin/api/logout clears cookie with Max-Age=0 and deletes active session.
+    let start2: Value = http
+        .post(format!("{base_url}/admin/api/login/start"))
+        .header("origin", origin)
+        .header("x-forwarded-proto", "https")
+        .json(&json!({}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let k1_2 = start2["k1"].as_str().ok_or("missing k1_2")?;
+    let tok_2 = start2["token"].as_str().ok_or("missing tok_2")?;
+    let sig_2 = sign_k1_der_hex(&admin_priv, k1_2)?;
+    let cb2 = http
+        .get(format!(
+            "{base_url}/admin/api/login?tag=login&k1={k1_2}&sig={sig_2}&key={admin_pubkey}"
+        ))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(cb2.status(), 200);
+    let comp2 = http
+        .post(format!("{base_url}/admin/api/login/complete"))
+        .header("origin", origin)
+        .header("x-forwarded-proto", "https")
+        .json(&json!({ "token": tok_2, "k1": k1_2 }))
+        .send()
+        .await?;
+    assert_eq!(comp2.status(), 200);
+    let cookie2 = comp2
+        .headers()
+        .get("set-cookie")
+        .ok_or("missing Set-Cookie 2")?
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("missing cookie pair 2")?
+        .to_string();
+
+    let logout_resp = http
+        .post(format!("{base_url}/admin/api/logout"))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", &cookie2)
+        .header("origin", origin)
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(logout_resp.status(), 200);
+    let clear_cookie = logout_resp
+        .headers()
+        .get("set-cookie")
+        .ok_or("missing logout Set-Cookie")?
+        .to_str()?;
+    assert!(clear_cookie.contains("Max-Age=0"));
+    assert!(clear_cookie.contains("Secure"));
+
+    let after_logout = http
+        .get(format!("{base_url}/admin/api/session"))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", &cookie2)
+        .send()
+        .await?;
+    assert_eq!(after_logout.status(), 401);
+
+    Ok(())
 }

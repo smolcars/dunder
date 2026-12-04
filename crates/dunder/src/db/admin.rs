@@ -1,0 +1,1583 @@
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+use super::{
+    ChannelOpenAttempt, DbError, HtlcResolution, OpenAttemptState, RequestKind, RequestState,
+    decode_open_attempt_row,
+};
+
+/// Admin session idle timeout: 30 minutes without activity.
+pub const SESSION_IDLE_TIMEOUT_SECS: i64 = 30 * 60;
+
+/// Admin session absolute lifetime: 12 hours from creation.
+pub const SESSION_ABSOLUTE_TIMEOUT_SECS: i64 = 12 * 60 * 60;
+
+/// Minimum interval between `last_seen_at` writes on a session so ordinary reads do not
+/// perform a write on every request.
+pub const SESSION_TOUCH_INTERVAL_SECS: i64 = 60;
+
+/// Stored `admin` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admin {
+    pub pubkey: String,
+    pub name: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertAdminOutcome {
+    Inserted(Admin),
+    AlreadyExists,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveAdminOutcome {
+    Removed,
+    NotFound,
+    LastAdmin,
+}
+
+/// Result of an admin write executed through [`with_authenticated_admin_tx`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminWriteOutcome<T> {
+    /// The acting session was missing, its admin was removed, or either timeout elapsed
+    /// before the write transaction began; nothing was written.
+    Unauthorized,
+    /// The session was valid at the start of the `BEGIN IMMEDIATE` transaction and the
+    /// write committed.
+    Done(T),
+}
+
+/// Authenticated admin session loaded from `admin_session JOIN admin`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminSession {
+    pub pubkey: String,
+    pub name: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub expires_at: i64,
+}
+
+impl AdminSession {
+    /// Earliest Unix second at which this session will expire due to inactivity (capped by
+    /// the absolute `expires_at` deadline).
+    pub fn idle_expires_at(&self) -> i64 {
+        self.expires_at
+            .min(self.last_seen_at.saturating_add(SESSION_IDLE_TIMEOUT_SECS))
+    }
+}
+
+/// Full non-secret view of a `channel_request` row for the admin API.
+///
+/// Intentionally omits `preimage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminChannelRequest {
+    pub id: i64,
+    pub kind: RequestKind,
+    pub pubkey: String,
+    pub payment_hash: String,
+    pub invoice: Option<String>,
+    pub lnd_add_index: Option<u64>,
+    pub invoice_amount_msat: i64,
+    pub fee_msat: i64,
+    pub capacity_sat: i64,
+    pub push_sat: i64,
+    pub state: RequestState,
+    pub amount_paid_msat: Option<i64>,
+    pub channel_point: Option<String>,
+    pub note: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub updated_at: i64,
+    pub settled_at: Option<i64>,
+    pub opened_at: Option<i64>,
+}
+
+/// Stored `request_htlc` row including how lnd resolved it (`offchain`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminRequestHtlc {
+    pub chan_id: u64,
+    pub htlc_index: u64,
+    pub amount_msat: i64,
+    pub expiry_height: u32,
+    pub resolution: HtlcResolution,
+    /// `None` while `pending`; `Some(true)` if resolved in-channel; `Some(false)` if on-chain.
+    pub offchain: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminRequestDetail {
+    pub request: AdminChannelRequest,
+    pub htlcs: Vec<AdminRequestHtlc>,
+    pub htlcs_truncated: bool,
+    pub open_attempts: Vec<ChannelOpenAttempt>,
+    pub open_attempts_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminRequestsPage {
+    pub requests: Vec<AdminChannelRequest>,
+    pub next_before_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAttemptCursor {
+    pub created_at: i64,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminOpenAttemptsPage {
+    pub open_attempts: Vec<ChannelOpenAttempt>,
+    pub next_cursor: Option<OpenAttemptCursor>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdminOverview {
+    pub registered: u64,
+    pub settling: u64,
+    pub settled: u64,
+    pub opened: u64,
+    pub cancelled: u64,
+    pub review: u64,
+    pub refunded: u64,
+    pub owed_receive_push_sat: u64,
+    pub unknown_open_attempt_count: u64,
+}
+
+/// Returns true iff `pubkey` exists in the `admin` table.
+pub fn is_admin(conn: &Connection, pubkey: &str) -> Result<bool, DbError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM admin WHERE pubkey = ?1",
+            params![pubkey],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Lists configured admins ordered by `created_at ASC, pubkey ASC`, bounded by `limit`.
+pub fn list_admins(conn: &Connection, limit: usize) -> Result<Vec<Admin>, DbError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(
+        "SELECT pubkey, name, created_at
+         FROM admin
+         ORDER BY created_at ASC, pubkey ASC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit_i64], |row| {
+        Ok(Admin {
+            pubkey: row.get(0)?,
+            name: row.get(1)?,
+            created_at: row.get(2)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Inserts a new admin inside an existing `BEGIN IMMEDIATE` transaction, returning
+/// `AlreadyExists` if `pubkey` is already present.
+pub fn insert_admin_in_tx(
+    tx: &Transaction<'_>,
+    pubkey: &str,
+    name: &str,
+    now: i64,
+) -> Result<InsertAdminOutcome, DbError> {
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM admin WHERE pubkey = ?1",
+            params![pubkey],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_some() {
+        return Ok(InsertAdminOutcome::AlreadyExists);
+    }
+    tx.execute(
+        "INSERT INTO admin (pubkey, name, created_at) VALUES (?1, ?2, ?3)",
+        params![pubkey, name, now],
+    )?;
+    Ok(InsertAdminOutcome::Inserted(Admin {
+        pubkey: pubkey.to_string(),
+        name: name.to_string(),
+        created_at: now,
+    }))
+}
+
+/// Inserts a new admin inside `BEGIN IMMEDIATE`, returning `AlreadyExists` if `pubkey`
+/// is already present.
+pub fn insert_admin(
+    conn: &mut Connection,
+    pubkey: &str,
+    name: &str,
+    now: i64,
+) -> Result<InsertAdminOutcome, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let outcome = insert_admin_in_tx(&tx, pubkey, name, now)?;
+    if matches!(outcome, InsertAdminOutcome::Inserted(_)) {
+        tx.commit()?;
+    }
+    Ok(outcome)
+}
+
+/// Removes `pubkey` from `admin` inside an existing `BEGIN IMMEDIATE` transaction
+/// (cascading to `admin_session`).
+///
+/// When `keep_at_least_one` is true, refuses with [`RemoveAdminOutcome::LastAdmin`] if
+/// deleting `pubkey` would leave zero admins.
+pub fn remove_admin_in_tx(
+    tx: &Transaction<'_>,
+    pubkey: &str,
+    keep_at_least_one: bool,
+) -> Result<RemoveAdminOutcome, DbError> {
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM admin WHERE pubkey = ?1",
+            params![pubkey],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Ok(RemoveAdminOutcome::NotFound);
+    }
+    if keep_at_least_one {
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM admin", [], |row| row.get(0))?;
+        if count <= 1 {
+            return Ok(RemoveAdminOutcome::LastAdmin);
+        }
+    }
+    tx.execute("DELETE FROM admin WHERE pubkey = ?1", params![pubkey])?;
+    Ok(RemoveAdminOutcome::Removed)
+}
+
+/// Removes `pubkey` from `admin` inside `BEGIN IMMEDIATE` (cascading to `admin_session`).
+///
+/// When `keep_at_least_one` is true, refuses with [`RemoveAdminOutcome::LastAdmin`] if
+/// deleting `pubkey` would leave zero admins.
+pub fn remove_admin(
+    conn: &mut Connection,
+    pubkey: &str,
+    keep_at_least_one: bool,
+) -> Result<RemoveAdminOutcome, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let outcome = remove_admin_in_tx(&tx, pubkey, keep_at_least_one)?;
+    if outcome == RemoveAdminOutcome::Removed {
+        tx.commit()?;
+    }
+    Ok(outcome)
+}
+
+fn load_admin_session(
+    conn: &Connection,
+    token_hash: &str,
+) -> Result<Option<AdminSession>, DbError> {
+    conn.query_row(
+        "SELECT s.pubkey, a.name, s.created_at, s.last_seen_at, s.expires_at
+         FROM admin_session s
+         INNER JOIN admin a ON a.pubkey = s.pubkey
+         WHERE s.token_hash = ?1",
+        params![token_hash],
+        |row| {
+            Ok(AdminSession {
+                pubkey: row.get(0)?,
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+                last_seen_at: row.get(3)?,
+                expires_at: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+fn session_is_active_at(session: &AdminSession, now: i64) -> bool {
+    let idle_cutoff = now.saturating_sub(SESSION_IDLE_TIMEOUT_SECS);
+    now < session.expires_at && session.last_seen_at > idle_cutoff
+}
+
+/// Executes an admin write inside a single `BEGIN IMMEDIATE` transaction after re-verifying
+/// that `token_hash` still names an active session belonging to an existing admin within
+/// both timeouts.
+///
+/// `clock` is read after the write transaction is held, so time spent waiting for the
+/// database (the queue of jobs, another writer's lock) counts against the session: a write
+/// that was queued before a timeout and gets the lock after it is refused. The same time is
+/// passed to `write` for the rows it stamps.
+///
+/// If the session was deleted, its admin was removed, or either timeout elapsed while the
+/// request was in flight, the closure is not called, nothing is written, and
+/// [`AdminWriteOutcome::Unauthorized`] is returned.
+pub fn with_authenticated_admin_tx<T, F>(
+    conn: &mut Connection,
+    token_hash: &str,
+    clock: &dyn Fn() -> i64,
+    write: F,
+) -> Result<AdminWriteOutcome<T>, DbError>
+where
+    F: FnOnce(&Transaction<'_>, &AdminSession, i64) -> Result<T, DbError>,
+{
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock();
+    let Some(session) = load_admin_session(&tx, token_hash)? else {
+        return Ok(AdminWriteOutcome::Unauthorized);
+    };
+    if !session_is_active_at(&session, now) {
+        return Ok(AdminWriteOutcome::Unauthorized);
+    }
+    let result = write(&tx, &session, now)?;
+    tx.commit()?;
+    Ok(AdminWriteOutcome::Done(result))
+}
+
+fn delete_expired_sessions(conn: &Connection, now: i64) -> Result<(), DbError> {
+    let idle_cutoff = now.saturating_sub(SESSION_IDLE_TIMEOUT_SECS);
+    conn.execute(
+        "DELETE FROM admin_session WHERE expires_at <= ?1 OR last_seen_at <= ?2",
+        params![now, idle_cutoff],
+    )?;
+    Ok(())
+}
+
+/// Creates a new `admin_session` for `pubkey` if `pubkey` still exists in `admin`,
+/// sweeping expired sessions in the same transaction. The session starts at the time
+/// `clock` gives once the write lock is held.
+pub fn create_admin_session(
+    conn: &mut Connection,
+    token_hash: &str,
+    pubkey: &str,
+    clock: &dyn Fn() -> i64,
+) -> Result<Option<AdminSession>, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock();
+    delete_expired_sessions(&tx, now)?;
+
+    let name: Option<String> = tx
+        .query_row(
+            "SELECT name FROM admin WHERE pubkey = ?1",
+            params![pubkey],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(name) = name else {
+        tx.commit()?;
+        return Ok(None);
+    };
+
+    let expires_at = now.saturating_add(SESSION_ABSOLUTE_TIMEOUT_SECS);
+    tx.execute(
+        "INSERT INTO admin_session (token_hash, pubkey, created_at, last_seen_at, expires_at)
+         VALUES (?1, ?2, ?3, ?3, ?4)",
+        params![token_hash, pubkey, now, expires_at],
+    )?;
+    tx.commit()?;
+    Ok(Some(AdminSession {
+        pubkey: pubkey.to_string(),
+        name,
+        created_at: now,
+        last_seen_at: now,
+        expires_at,
+    }))
+}
+
+/// Authenticates an admin session by its SHA-256 `token_hash`.
+///
+/// `clock` is read here, with the connection already in hand, and not by the caller: a
+/// request that arrived before a timeout and waited for the database past it is refused.
+/// The write that refreshes `last_seen_at` reads `clock` again once it holds the write
+/// lock, and judges the session by that time, so a session cannot be renewed after it
+/// has expired.
+///
+/// Enforces:
+/// - The owning admin still exists (`INNER JOIN admin`).
+/// - Absolute expiry (`now < expires_at`) and idle expiry
+///   (`now < last_seen_at + SESSION_IDLE_TIMEOUT_SECS`).
+/// - `last_seen_at` is written only when `refresh_last_seen` is true (a request proven to
+///   come from our own origin) and at most once every [`SESSION_TOUCH_INTERVAL_SECS`]
+///   seconds so reads within that window perform no database writes.
+/// - Expired session rows are swept whenever a session row is touched or an expired row is
+///   encountered.
+pub fn authenticate_admin_session(
+    conn: &mut Connection,
+    token_hash: &str,
+    clock: &dyn Fn() -> i64,
+    refresh_last_seen: bool,
+) -> Result<Option<AdminSession>, DbError> {
+    let now = clock();
+    let Some(mut session) = load_admin_session(conn, token_hash)? else {
+        return Ok(None);
+    };
+
+    if !session_is_active_at(&session, now) {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        delete_expired_sessions(&tx, clock())?;
+        tx.commit()?;
+        return Ok(None);
+    }
+
+    if refresh_last_seen && refresh_is_due(&session, now) {
+        // Everything is judged again with the write lock held: by the time read now, and
+        // on the row as it is now.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = clock();
+        delete_expired_sessions(&tx, now)?;
+        let Some(mut current) = load_admin_session(&tx, token_hash)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if refresh_is_due(&current, now) {
+            tx.execute(
+                "UPDATE admin_session SET last_seen_at = ?1 WHERE token_hash = ?2",
+                params![now, token_hash],
+            )?;
+            current.last_seen_at = now;
+        }
+        tx.commit()?;
+        session = current;
+    }
+
+    Ok(Some(session))
+}
+
+/// Whether `last_seen_at` should be written at `now`: at most once every
+/// [`SESSION_TOUCH_INTERVAL_SECS`], and never to an earlier time.
+fn refresh_is_due(session: &AdminSession, now: i64) -> bool {
+    now >= session
+        .last_seen_at
+        .saturating_add(SESSION_TOUCH_INTERVAL_SECS)
+}
+
+/// Deletes a session by `token_hash` and sweeps expired sessions.
+pub fn delete_admin_session(
+    conn: &mut Connection,
+    token_hash: &str,
+    clock: &dyn Fn() -> i64,
+) -> Result<bool, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock();
+    let deleted = tx.execute(
+        "DELETE FROM admin_session WHERE token_hash = ?1",
+        params![token_hash],
+    )?;
+    delete_expired_sessions(&tx, now)?;
+    tx.commit()?;
+    Ok(deleted > 0)
+}
+
+fn decode_admin_request_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<AdminChannelRequest, DbError>> {
+    let id: i64 = row.get(0)?;
+    let kind_str: String = row.get(1)?;
+    let pubkey: String = row.get(2)?;
+    let payment_hash: String = row.get(3)?;
+    let invoice: Option<String> = row.get(4)?;
+    let lnd_add_index_raw: Option<i64> = row.get(5)?;
+    let invoice_amount_msat: i64 = row.get(6)?;
+    let fee_msat: i64 = row.get(7)?;
+    let capacity_sat: i64 = row.get(8)?;
+    let push_sat: i64 = row.get(9)?;
+    let state_str: String = row.get(10)?;
+    let amount_paid_msat: Option<i64> = row.get(11)?;
+    let channel_point: Option<String> = row.get(12)?;
+    let note: Option<String> = row.get(13)?;
+    let created_at: i64 = row.get(14)?;
+    let expires_at: i64 = row.get(15)?;
+    let updated_at: i64 = row.get(16)?;
+    let settled_at: Option<i64> = row.get(17)?;
+    let opened_at: Option<i64> = row.get(18)?;
+
+    let parsed = (|| -> Result<AdminChannelRequest, DbError> {
+        let kind = RequestKind::parse(&kind_str)
+            .ok_or_else(|| DbError::CorruptData(format!("unknown request kind {kind_str:?}")))?;
+        let state = RequestState::parse(&state_str)
+            .ok_or_else(|| DbError::CorruptData(format!("unknown request state {state_str:?}")))?;
+        let lnd_add_index = lnd_add_index_raw
+            .map(|v| {
+                u64::try_from(v).map_err(|_| {
+                    DbError::CorruptData(format!("negative lnd_add_index {v} on request {id}"))
+                })
+            })
+            .transpose()?;
+        Ok(AdminChannelRequest {
+            id,
+            kind,
+            pubkey,
+            payment_hash,
+            invoice,
+            lnd_add_index,
+            invoice_amount_msat,
+            fee_msat,
+            capacity_sat,
+            push_sat,
+            state,
+            amount_paid_msat,
+            channel_point,
+            note,
+            created_at,
+            expires_at,
+            updated_at,
+            settled_at,
+            opened_at,
+        })
+    })();
+
+    Ok(parsed)
+}
+
+const ADMIN_REQUEST_SELECT: &str = "SELECT id, kind, pubkey, payment_hash, invoice, lnd_add_index,
+        invoice_amount_msat, fee_msat, capacity_sat, push_sat,
+        state, amount_paid_msat, channel_point, note,
+        created_at, expires_at, updated_at, settled_at, opened_at
+ FROM channel_request";
+
+/// Lists channel requests newest first (`id DESC`), optionally filtered by `state` and/or
+/// `pubkey`, paged by `before_id` with a bounded `limit`. Never queries `preimage`.
+pub fn list_admin_requests(
+    conn: &Connection,
+    state: Option<RequestState>,
+    pubkey: Option<&str>,
+    before_id: Option<i64>,
+    limit: usize,
+) -> Result<AdminRequestsPage, DbError> {
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut requests = Vec::new();
+
+    match (state, pubkey, before_id) {
+        (None, None, None) => {
+            let mut stmt =
+                conn.prepare(&format!("{ADMIN_REQUEST_SELECT} ORDER BY id DESC LIMIT ?1"))?;
+            for row in stmt.query_map(params![fetch_limit], decode_admin_request_row)? {
+                requests.push(row??);
+            }
+        }
+        (None, None, Some(cursor)) => {
+            let mut stmt = conn.prepare(&format!(
+                "{ADMIN_REQUEST_SELECT} WHERE id < ?1 ORDER BY id DESC LIMIT ?2"
+            ))?;
+            for row in stmt.query_map(params![cursor, fetch_limit], decode_admin_request_row)? {
+                requests.push(row??);
+            }
+        }
+        (Some(st), None, None) => {
+            let mut stmt = conn.prepare(&format!(
+                "{ADMIN_REQUEST_SELECT} WHERE state = ?1 ORDER BY id DESC LIMIT ?2"
+            ))?;
+            for row in
+                stmt.query_map(params![st.as_str(), fetch_limit], decode_admin_request_row)?
+            {
+                requests.push(row??);
+            }
+        }
+        (Some(st), None, Some(cursor)) => {
+            let mut stmt = conn.prepare(&format!(
+                "{ADMIN_REQUEST_SELECT} WHERE state = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
+            ))?;
+            for row in stmt.query_map(
+                params![st.as_str(), cursor, fetch_limit],
+                decode_admin_request_row,
+            )? {
+                requests.push(row??);
+            }
+        }
+        (None, Some(pk), None) => {
+            let mut stmt = conn.prepare(&format!(
+                "{ADMIN_REQUEST_SELECT} WHERE pubkey = ?1 ORDER BY id DESC LIMIT ?2"
+            ))?;
+            for row in stmt.query_map(params![pk, fetch_limit], decode_admin_request_row)? {
+                requests.push(row??);
+            }
+        }
+        (None, Some(pk), Some(cursor)) => {
+            let mut stmt = conn.prepare(&format!(
+                "{ADMIN_REQUEST_SELECT} WHERE pubkey = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
+            ))?;
+            for row in stmt.query_map(params![pk, cursor, fetch_limit], decode_admin_request_row)? {
+                requests.push(row??);
+            }
+        }
+        (Some(st), Some(pk), None) => {
+            let mut stmt = conn.prepare(&format!(
+                "{ADMIN_REQUEST_SELECT} WHERE pubkey = ?1 AND state = ?2 ORDER BY id DESC LIMIT ?3"
+            ))?;
+            for row in stmt.query_map(
+                params![pk, st.as_str(), fetch_limit],
+                decode_admin_request_row,
+            )? {
+                requests.push(row??);
+            }
+        }
+        (Some(st), Some(pk), Some(cursor)) => {
+            let mut stmt = conn.prepare(&format!(
+                "{ADMIN_REQUEST_SELECT} WHERE pubkey = ?1 AND state = ?2 AND id < ?3 ORDER BY id DESC LIMIT ?4"
+            ))?;
+            for row in stmt.query_map(
+                params![pk, st.as_str(), cursor, fetch_limit],
+                decode_admin_request_row,
+            )? {
+                requests.push(row??);
+            }
+        }
+    }
+
+    let next_before_id = if requests.len() > limit {
+        requests.truncate(limit);
+        requests.last().map(|r| r.id)
+    } else {
+        None
+    };
+
+    Ok(AdminRequestsPage {
+        requests,
+        next_before_id,
+    })
+}
+
+/// Loads one channel request by id (without `preimage`) along with its `request_htlc` parts
+/// and `channel_open_attempt` rows.
+pub fn get_admin_request_detail(
+    conn: &Connection,
+    request_id: i64,
+    max_htlcs: usize,
+    max_attempts: usize,
+) -> Result<Option<AdminRequestDetail>, DbError> {
+    let request = conn
+        .query_row(
+            &format!("{ADMIN_REQUEST_SELECT} WHERE id = ?1"),
+            params![request_id],
+            decode_admin_request_row,
+        )
+        .optional()?
+        .transpose()?;
+
+    let Some(request) = request else {
+        return Ok(None);
+    };
+
+    let (htlcs, htlcs_truncated) = list_admin_request_htlcs(conn, request_id, max_htlcs)?;
+    let (open_attempts, open_attempts_truncated) =
+        list_request_open_attempts(conn, request_id, max_attempts)?;
+
+    Ok(Some(AdminRequestDetail {
+        request,
+        htlcs,
+        htlcs_truncated,
+        open_attempts,
+        open_attempts_truncated,
+    }))
+}
+
+fn list_admin_request_htlcs(
+    conn: &Connection,
+    request_id: i64,
+    limit: usize,
+) -> Result<(Vec<AdminRequestHtlc>, bool), DbError> {
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(
+        "SELECT chan_id, htlc_index, amount_msat, expiry_height, resolution, offchain
+         FROM request_htlc
+         WHERE request_id = ?1
+         ORDER BY chan_id ASC, htlc_index ASC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![request_id, fetch_limit], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<i64>>(5)?,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (chan_id_str, htlc_index_str, amount_msat, expiry_height_i64, res_str, offchain_raw) =
+            row?;
+        let chan_id = chan_id_str.parse::<u64>().map_err(|_| {
+            DbError::CorruptData(format!(
+                "invalid chan_id {chan_id_str:?} on request {request_id}"
+            ))
+        })?;
+        let htlc_index = htlc_index_str.parse::<u64>().map_err(|_| {
+            DbError::CorruptData(format!(
+                "invalid htlc_index {htlc_index_str:?} on request {request_id}"
+            ))
+        })?;
+        let expiry_height = u32::try_from(expiry_height_i64).map_err(|_| {
+            DbError::CorruptData(format!(
+                "invalid expiry_height {expiry_height_i64} on request {request_id}"
+            ))
+        })?;
+        let resolution = HtlcResolution::parse(&res_str).ok_or_else(|| {
+            DbError::CorruptData(format!(
+                "unknown request_htlc resolution {res_str:?} on request {request_id}"
+            ))
+        })?;
+        let offchain = offchain_raw
+            .map(|v| match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(DbError::CorruptData(format!(
+                    "invalid offchain value {v} on request {request_id}"
+                ))),
+            })
+            .transpose()?;
+        out.push(AdminRequestHtlc {
+            chan_id,
+            htlc_index,
+            amount_msat,
+            expiry_height,
+            resolution,
+            offchain,
+        });
+    }
+    let truncated = out.len() > limit;
+    if truncated {
+        out.truncate(limit);
+    }
+    Ok((out, truncated))
+}
+
+fn list_request_open_attempts(
+    conn: &Connection,
+    request_id: i64,
+    limit: usize,
+) -> Result<(Vec<ChannelOpenAttempt>, bool), DbError> {
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(
+        "SELECT id, request_id, pubkey, state, capacity_sat, push_sat,
+                zero_conf, taproot, baseline_open_channel_points,
+                baseline_closed_channel_points, channel_point, failure_kind,
+                error, created_at, updated_at
+         FROM channel_open_attempt
+         WHERE request_id = ?1
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![request_id, fetch_limit], decode_open_attempt_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row??);
+    }
+    let truncated = out.len() > limit;
+    if truncated {
+        out.truncate(limit);
+    }
+    Ok((out, truncated))
+}
+
+const ADMIN_OPEN_ATTEMPT_SELECT: &str =
+    "SELECT id, request_id, pubkey, state, capacity_sat, push_sat,
+        zero_conf, taproot, baseline_open_channel_points,
+        baseline_closed_channel_points, channel_point, failure_kind,
+        error, created_at, updated_at
+ FROM channel_open_attempt";
+
+/// Lists channel open attempts newest first (`created_at DESC, id DESC`), optionally
+/// filtered by `state` and paged with a `(created_at, id)` cursor.
+pub fn list_admin_open_attempts(
+    conn: &Connection,
+    state: Option<OpenAttemptState>,
+    cursor: Option<&OpenAttemptCursor>,
+    limit: usize,
+) -> Result<AdminOpenAttemptsPage, DbError> {
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut open_attempts = Vec::new();
+
+    match (state, cursor) {
+        (None, None) => {
+            let mut stmt = conn.prepare(&format!(
+                "{ADMIN_OPEN_ATTEMPT_SELECT} ORDER BY created_at DESC, id DESC LIMIT ?1"
+            ))?;
+            for row in stmt.query_map(params![fetch_limit], decode_open_attempt_row)? {
+                open_attempts.push(row??);
+            }
+        }
+        (None, Some(cur)) => {
+            let mut stmt = conn.prepare(&format!(
+                "{ADMIN_OPEN_ATTEMPT_SELECT}
+                 WHERE (created_at, id) < (?1, ?2)
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?3"
+            ))?;
+            for row in stmt.query_map(
+                params![cur.created_at, cur.id, fetch_limit],
+                decode_open_attempt_row,
+            )? {
+                open_attempts.push(row??);
+            }
+        }
+        (Some(st), None) => {
+            let mut stmt = conn.prepare(&format!(
+                "{ADMIN_OPEN_ATTEMPT_SELECT}
+                 WHERE state = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?2"
+            ))?;
+            for row in stmt.query_map(params![st.as_str(), fetch_limit], decode_open_attempt_row)? {
+                open_attempts.push(row??);
+            }
+        }
+        (Some(st), Some(cur)) => {
+            let mut stmt = conn.prepare(&format!(
+                "{ADMIN_OPEN_ATTEMPT_SELECT}
+                 WHERE state = ?1 AND (created_at, id) < (?2, ?3)
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?4"
+            ))?;
+            for row in stmt.query_map(
+                params![st.as_str(), cur.created_at, cur.id, fetch_limit],
+                decode_open_attempt_row,
+            )? {
+                open_attempts.push(row??);
+            }
+        }
+    }
+
+    let next_cursor = if open_attempts.len() > limit {
+        open_attempts.truncate(limit);
+        open_attempts.last().map(|a| OpenAttemptCursor {
+            created_at: a.created_at,
+            id: a.id.clone(),
+        })
+    } else {
+        None
+    };
+
+    Ok(AdminOpenAttemptsPage {
+        open_attempts,
+        next_cursor,
+    })
+}
+
+/// Computes the dashboard overview counts and owed receive-push sum.
+pub fn get_admin_overview(conn: &Connection) -> Result<AdminOverview, DbError> {
+    let mut overview = AdminOverview::default();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT state, COUNT(*)
+             FROM channel_request
+             GROUP BY state",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (state_str, count_i64) = row?;
+            let count = u64::try_from(count_i64).map_err(|_| {
+                DbError::CorruptData(format!("negative request state count {count_i64}"))
+            })?;
+            let state = RequestState::parse(&state_str).ok_or_else(|| {
+                DbError::CorruptData(format!("unknown request state {state_str:?}"))
+            })?;
+            match state {
+                RequestState::Registered => overview.registered = count,
+                RequestState::Settling => overview.settling = count,
+                RequestState::Settled => overview.settled = count,
+                RequestState::Opened => overview.opened = count,
+                RequestState::Cancelled => overview.cancelled = count,
+                RequestState::Review => overview.review = count,
+                RequestState::Refunded => overview.refunded = count,
+            }
+        }
+    }
+
+    let owed_push_i64: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(push_sat), 0)
+         FROM channel_request
+         WHERE state = 'settled' AND kind = 'receive'",
+        [],
+        |row| row.get(0),
+    )?;
+    overview.owed_receive_push_sat = u64::try_from(owed_push_i64).map_err(|_| {
+        DbError::CorruptData(format!("negative owed receive push sum {owed_push_i64}"))
+    })?;
+
+    let unknown_i64: i64 = conn.query_row(
+        "SELECT COUNT(*)
+         FROM channel_open_attempt
+         WHERE state = 'unknown'",
+        [],
+        |row| row.get(0),
+    )?;
+    overview.unknown_open_attempt_count = u64::try_from(unknown_i64).map_err(|_| {
+        DbError::CorruptData(format!("negative unknown open attempt count {unknown_i64}"))
+    })?;
+
+    Ok(overview)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{
+        Db, NewChannelOpenAttempt, NewChannelRequest, NewRequestHtlc, insert_channel_open_attempt,
+        insert_channel_request, settle_request_with_htlcs, transition_request_state,
+    };
+    use crate::preimage::Preimage;
+
+    fn sample_pk(ch: char) -> String {
+        format!("02{}", ch.to_string().repeat(64))
+    }
+
+    fn sample_hash(ch: char) -> String {
+        ch.to_string().repeat(64)
+    }
+
+    #[test]
+    fn admin_session_enforces_idle_absolute_touch_interval_and_removed_admin() {
+        let db = Db::open_in_memory().unwrap();
+        let admin_pk = sample_pk('a');
+        let other_pk = sample_pk('b');
+        let tok1 = sample_hash('1');
+        let tok2 = sample_hash('2');
+        let t0: i64 = 1_731_628_800;
+
+        db.with_conn(|conn| {
+            // Cannot create session for non-existent admin.
+            assert_eq!(create_admin_session(conn, &tok1, &admin_pk, &|| t0)?, None);
+
+            assert!(matches!(
+                insert_admin(conn, &admin_pk, "Alice", t0)?,
+                InsertAdminOutcome::Inserted(_)
+            ));
+            // Duplicate insert reports AlreadyExists.
+            assert_eq!(
+                insert_admin(conn, &admin_pk, "Alice 2", t0)?,
+                InsertAdminOutcome::AlreadyExists
+            );
+            // Cannot remove last admin when keep_at_least_one = true.
+            assert_eq!(
+                remove_admin(conn, &admin_pk, true)?,
+                RemoveAdminOutcome::LastAdmin
+            );
+
+            let created = create_admin_session(conn, &tok1, &admin_pk, &|| t0)?.unwrap();
+            assert_eq!(created.pubkey, admin_pk);
+            assert_eq!(created.name, "Alice");
+            assert_eq!(created.created_at, t0);
+            assert_eq!(created.last_seen_at, t0);
+            assert_eq!(created.expires_at, t0 + SESSION_ABSOLUTE_TIMEOUT_SECS);
+            assert_eq!(created.idle_expires_at(), t0 + SESSION_IDLE_TIMEOUT_SECS);
+
+            // Within 60 s: valid, and last_seen_at is NOT written.
+            let within_min = authenticate_admin_session(
+                conn,
+                &tok1,
+                &|| t0 + SESSION_TOUCH_INTERVAL_SECS - 1,
+                true,
+            )?
+            .unwrap();
+            assert_eq!(within_min.last_seen_at, t0);
+            let stored_last_seen: i64 = conn.query_row(
+                "SELECT last_seen_at FROM admin_session WHERE token_hash = ?1",
+                params![&tok1],
+                |row| row.get(0),
+            )?;
+            assert_eq!(stored_last_seen, t0);
+
+            // At +60 s: valid, and last_seen_at IS updated when refresh_last_seen = true.
+            let t_touch = t0 + SESSION_TOUCH_INTERVAL_SECS;
+            let touched = authenticate_admin_session(conn, &tok1, &|| t_touch, true)?.unwrap();
+            assert_eq!(touched.last_seen_at, t_touch);
+            let stored_last_seen: i64 = conn.query_row(
+                "SELECT last_seen_at FROM admin_session WHERE token_hash = ?1",
+                params![&tok1],
+                |row| row.get(0),
+            )?;
+            assert_eq!(stored_last_seen, t_touch);
+
+            // At t_touch + idle_timeout - 1: still valid.
+            let just_before_idle = t_touch + SESSION_IDLE_TIMEOUT_SECS - 1;
+            let still_ok =
+                authenticate_admin_session(conn, &tok1, &|| just_before_idle, true)?.unwrap();
+            assert_eq!(still_ok.last_seen_at, just_before_idle);
+
+            // At idle_timeout after last_seen_at: expired and swept from DB.
+            let at_idle_expiry = just_before_idle + SESSION_IDLE_TIMEOUT_SECS;
+            assert_eq!(
+                authenticate_admin_session(conn, &tok1, &|| at_idle_expiry, true)?,
+                None
+            );
+            let remaining: i64 =
+                conn.query_row("SELECT COUNT(*) FROM admin_session", [], |r| r.get(0))?;
+            assert_eq!(remaining, 0);
+
+            // Absolute timeout: even if touched repeatedly, expires at created_at + 12h.
+            let _ = create_admin_session(conn, &tok1, &admin_pk, &|| t0)?.unwrap();
+            let near_abs = t0 + SESSION_ABSOLUTE_TIMEOUT_SECS - 10;
+            // Keep session alive in 20-minute steps up to near_abs.
+            let mut cursor_t = t0 + 1_200;
+            while cursor_t <= near_abs {
+                assert!(authenticate_admin_session(conn, &tok1, &|| cursor_t, true)?.is_some());
+                cursor_t += 1_200;
+            }
+            let just_before_abs =
+                authenticate_admin_session(conn, &tok1, &|| near_abs, true)?.unwrap();
+            assert_eq!(
+                just_before_abs.idle_expires_at(),
+                just_before_abs.expires_at
+            );
+            // At exact absolute expiry, rejected even though last_seen_at was only 10 s ago.
+            assert_eq!(
+                authenticate_admin_session(
+                    conn,
+                    &tok1,
+                    &|| t0 + SESSION_ABSOLUTE_TIMEOUT_SECS,
+                    true,
+                )?,
+                None
+            );
+
+            // Removing an admin cascades to admin_session and rejects active sessions at once,
+            // even if the same admin pubkey is added again afterwards.
+            assert!(matches!(
+                insert_admin(conn, &other_pk, "Bob", t0)?,
+                InsertAdminOutcome::Inserted(_)
+            ));
+            assert!(create_admin_session(conn, &tok2, &other_pk, &|| t0)?.is_some());
+            assert_eq!(
+                remove_admin(conn, &other_pk, true)?,
+                RemoveAdminOutcome::Removed
+            );
+            assert_eq!(
+                authenticate_admin_session(conn, &tok2, &|| t0 + 5, true)?,
+                None
+            );
+            let session_rows: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM admin_session WHERE pubkey = ?1",
+                params![&other_pk],
+                |r| r.get(0),
+            )?;
+            assert_eq!(session_rows, 0);
+            assert!(matches!(
+                insert_admin(conn, &other_pk, "Bob Re-added", t0 + 6)?,
+                InsertAdminOutcome::Inserted(_)
+            ));
+            assert_eq!(
+                authenticate_admin_session(conn, &tok2, &|| t0 + 7, true)?,
+                None
+            );
+            let session_rows_after_readd: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM admin_session WHERE pubkey = ?1",
+                params![&other_pk],
+                |r| r.get(0),
+            )?;
+            assert_eq!(session_rows_after_readd, 0);
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn non_refreshing_auth_leaves_last_seen_unchanged_until_session_idles_out() {
+        let db = Db::open_in_memory().unwrap();
+        let admin_pk = sample_pk('a');
+        let tok = sample_hash('9');
+        let t0: i64 = 1_731_628_800;
+
+        db.with_conn(|conn| {
+            assert!(matches!(
+                insert_admin(conn, &admin_pk, "Alice", t0)?,
+                InsertAdminOutcome::Inserted(_)
+            ));
+            assert!(create_admin_session(conn, &tok, &admin_pk, &|| t0)?.is_some());
+
+            // Non-refreshing reads at +60 s, +600 s, +1200 s, and +1799 s all succeed
+            // while leaving last_seen_at pinned at t0.
+            for offset in [
+                SESSION_TOUCH_INTERVAL_SECS,
+                600,
+                1_200,
+                SESSION_IDLE_TIMEOUT_SECS - 1,
+            ] {
+                let s = authenticate_admin_session(conn, &tok, &|| t0 + offset, false)?.unwrap();
+                assert_eq!(s.last_seen_at, t0);
+                let stored: i64 = conn.query_row(
+                    "SELECT last_seen_at FROM admin_session WHERE token_hash = ?1",
+                    params![&tok],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(stored, t0);
+            }
+
+            // At idle timeout, the session expires and is swept despite the non-refreshing
+            // requests that kept arriving.
+            assert_eq!(
+                authenticate_admin_session(conn, &tok, &|| t0 + SESSION_IDLE_TIMEOUT_SECS, false)?,
+                None
+            );
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM admin_session WHERE token_hash = ?1",
+                params![&tok],
+                |r| r.get(0),
+            )?;
+            assert_eq!(remaining, 0);
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn authenticated_admin_write_helper_rechecks_session_inside_write_tx() {
+        let db = Db::open_in_memory().unwrap();
+        let admin_a = sample_pk('a');
+        let admin_b = sample_pk('b');
+        let admin_c = sample_pk('c');
+        let admin_d = sample_pk('d');
+        let tok_a = sample_hash('1');
+        let tok_b = sample_hash('2');
+        let t0: i64 = 1_731_628_800;
+
+        db.with_conn(|conn| {
+            assert!(matches!(
+                insert_admin(conn, &admin_a, "Alice", t0)?,
+                InsertAdminOutcome::Inserted(_)
+            ));
+            assert!(create_admin_session(conn, &tok_a, &admin_a, &|| t0)?.is_some());
+
+            // 1. Valid session commits the write.
+            let ok = with_authenticated_admin_tx(conn, &tok_a, &|| t0 + 5, |tx, session, now| {
+                assert_eq!(session.pubkey, admin_a);
+                assert_eq!(now, t0 + 5);
+                insert_admin_in_tx(tx, &admin_b, "Bob", now)
+            })?;
+            assert!(matches!(
+                ok,
+                AdminWriteOutcome::Done(InsertAdminOutcome::Inserted(_))
+            ));
+            assert!(is_admin(conn, &admin_b)?);
+
+            // 2. Session deleted between early check and write -> refused, nothing written.
+            assert!(delete_admin_session(conn, &tok_a, &|| t0 + 6)?);
+            let mut ran = false;
+            let after_logout =
+                with_authenticated_admin_tx(conn, &tok_a, &|| t0 + 7, |tx, _, now| {
+                    ran = true;
+                    insert_admin_in_tx(tx, &admin_c, "Charlie", now)
+                })?;
+            assert_eq!(after_logout, AdminWriteOutcome::Unauthorized);
+            assert!(!ran);
+            assert!(!is_admin(conn, &admin_c)?);
+
+            // 3. Admin removed between early check and write -> refused, nothing written.
+            assert!(create_admin_session(conn, &tok_b, &admin_b, &|| t0 + 10)?.is_some());
+            assert_eq!(
+                remove_admin(conn, &admin_b, true)?,
+                RemoveAdminOutcome::Removed
+            );
+            let after_remove =
+                with_authenticated_admin_tx(conn, &tok_b, &|| t0 + 11, |tx, _, now| {
+                    ran = true;
+                    insert_admin_in_tx(tx, &admin_c, "Charlie", now)
+                })?;
+            assert_eq!(after_remove, AdminWriteOutcome::Unauthorized);
+            assert!(!ran);
+            assert!(!is_admin(conn, &admin_c)?);
+
+            // 4. Session expired (idle and absolute) between early check and write ->
+            // refused, nothing written.
+            assert!(create_admin_session(conn, &tok_a, &admin_a, &|| t0 + 20)?.is_some());
+            let idle_expired = with_authenticated_admin_tx(
+                conn,
+                &tok_a,
+                &|| t0 + 20 + SESSION_IDLE_TIMEOUT_SECS,
+                |tx, _, now| {
+                    ran = true;
+                    insert_admin_in_tx(tx, &admin_c, "Charlie", now)
+                },
+            )?;
+            assert_eq!(idle_expired, AdminWriteOutcome::Unauthorized);
+            assert!(!ran);
+            assert!(!is_admin(conn, &admin_c)?);
+
+            // Keep session active near absolute limit, then let absolute limit expire.
+            let near_abs = t0 + 20 + SESSION_ABSOLUTE_TIMEOUT_SECS - 10;
+            let mut cursor_t = t0 + 20 + 1_200;
+            while cursor_t <= near_abs {
+                assert!(authenticate_admin_session(conn, &tok_a, &|| cursor_t, true)?.is_some());
+                cursor_t += 1_200;
+            }
+            let abs_expired = with_authenticated_admin_tx(
+                conn,
+                &tok_a,
+                &|| t0 + 20 + SESSION_ABSOLUTE_TIMEOUT_SECS,
+                |tx, _, now| {
+                    ran = true;
+                    insert_admin_in_tx(tx, &admin_d, "Dave", now)
+                },
+            )?;
+            assert_eq!(abs_expired, AdminWriteOutcome::Unauthorized);
+            assert!(!ran);
+            assert!(!is_admin(conn, &admin_d)?);
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The session's timeouts are judged at the moment the write lock is held, not when the
+    /// request was accepted: a write that waited for the database past a timeout is refused.
+    #[test]
+    fn authenticated_admin_write_reads_the_clock_once_it_holds_the_write_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "dunder-db-admin-clock-{}",
+            crate::random::random_hex::<8>().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("dunder.db");
+        let db = Db::open_sync(&db_path).unwrap();
+
+        let admin_a = sample_pk('a');
+        let admin_b = sample_pk('b');
+        let tok = sample_hash('1');
+        let t0: i64 = 1_731_628_800;
+        let clock_calls = std::cell::Cell::new(0u32);
+
+        db.with_conn(|conn| {
+            insert_admin(conn, &admin_a, "Alice", t0)?;
+            assert!(create_admin_session(conn, &tok, &admin_a, &|| t0)?.is_some());
+
+            // The clock is asked while no other connection can start a write, and the time
+            // it gives then (the idle timeout has just passed) is the one that decides.
+            let clock = || {
+                clock_calls.set(clock_calls.get() + 1);
+                let other = Connection::open(&db_path).unwrap();
+                other.busy_timeout(std::time::Duration::ZERO).unwrap();
+                let err = other.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+                assert_eq!(
+                    err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+                t0 + SESSION_IDLE_TIMEOUT_SECS
+            };
+            let mut ran = false;
+            let outcome = with_authenticated_admin_tx(conn, &tok, &clock, |tx, _, now| {
+                ran = true;
+                insert_admin_in_tx(tx, &admin_b, "Bob", now)
+            })?;
+            assert_eq!(outcome, AdminWriteOutcome::Unauthorized);
+            assert!(!ran);
+            assert_eq!(clock_calls.get(), 1);
+            assert!(!is_admin(conn, &admin_b)?);
+            Ok(())
+        })
+        .unwrap();
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request that arrived just before the idle timeout and got the write lock just
+    /// after it must not renew the session: the refresh judges the session by the time it
+    /// reads once it holds the lock.
+    #[test]
+    fn session_refresh_judges_the_session_once_it_holds_the_write_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "dunder-db-session-clock-{}",
+            crate::random::random_hex::<8>().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("dunder.db");
+        let db = Db::open_sync(&db_path).unwrap();
+
+        let admin_a = sample_pk('a');
+        let tok = sample_hash('1');
+        let t0: i64 = 1_731_628_800;
+        let clock_calls = std::cell::Cell::new(0u32);
+
+        db.with_conn(|conn| {
+            insert_admin(conn, &admin_a, "Alice", t0)?;
+            assert!(create_admin_session(conn, &tok, &admin_a, &|| t0)?.is_some());
+
+            // The system clock is set back between the two readings: the session stays
+            // valid and `last_seen_at` does not move backwards.
+            let stepped_back = || {
+                clock_calls.set(clock_calls.get() + 1);
+                if clock_calls.get() == 1 {
+                    t0 + SESSION_TOUCH_INTERVAL_SECS
+                } else {
+                    t0 - 60
+                }
+            };
+            let session = authenticate_admin_session(conn, &tok, &stepped_back, true)?.unwrap();
+            assert_eq!(clock_calls.get(), 2);
+            assert_eq!(session.last_seen_at, t0);
+            let stored: i64 = conn.query_row(
+                "SELECT last_seen_at FROM admin_session WHERE token_hash = ?1",
+                params![&tok],
+                |r| r.get(0),
+            )?;
+            assert_eq!(stored, t0);
+            clock_calls.set(0);
+
+            // First reading: one second before the idle timeout. Second reading, taken
+            // while no other connection can start a write: the timeout has passed.
+            let clock = || {
+                clock_calls.set(clock_calls.get() + 1);
+                if clock_calls.get() == 1 {
+                    return t0 + SESSION_IDLE_TIMEOUT_SECS - 1;
+                }
+                let other = Connection::open(&db_path).unwrap();
+                other.busy_timeout(std::time::Duration::ZERO).unwrap();
+                let err = other.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+                assert_eq!(
+                    err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+                t0 + SESSION_IDLE_TIMEOUT_SECS
+            };
+            assert_eq!(authenticate_admin_session(conn, &tok, &clock, true)?, None);
+            assert_eq!(clock_calls.get(), 2);
+
+            // The session was not renewed; it is gone.
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM admin_session WHERE token_hash = ?1",
+                params![&tok],
+                |r| r.get(0),
+            )?;
+            assert_eq!(remaining, 0);
+            Ok(())
+        })
+        .unwrap();
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admin_list_queries_use_indexes_and_overview_counts_owed_receive_push() {
+        let db = Db::open_in_memory().unwrap();
+        let wallet_a = sample_pk('1');
+        let wallet_b = sample_pk('2');
+        let t0: i64 = 1_731_628_800;
+
+        db.with_conn(|conn| {
+            // Verify EXPLAIN QUERY PLAN for every filtered list query uses an index (no SCAN).
+            let plans = [
+                "EXPLAIN QUERY PLAN SELECT id FROM channel_request WHERE id < 10 ORDER BY id DESC LIMIT 50",
+                "EXPLAIN QUERY PLAN SELECT id FROM channel_request WHERE state = 'settled' AND id < 10 ORDER BY id DESC LIMIT 50",
+                "EXPLAIN QUERY PLAN SELECT id FROM channel_request WHERE pubkey = '02' AND id < 10 ORDER BY id DESC LIMIT 50",
+                "EXPLAIN QUERY PLAN SELECT id FROM channel_request WHERE pubkey = '02' AND state = 'settled' AND id < 10 ORDER BY id DESC LIMIT 50",
+                "EXPLAIN QUERY PLAN SELECT id FROM channel_open_attempt WHERE request_id = 1 ORDER BY created_at DESC, id DESC LIMIT 50",
+                "EXPLAIN QUERY PLAN SELECT id FROM channel_open_attempt WHERE (created_at, id) < (100, 'aa') ORDER BY created_at DESC, id DESC LIMIT 50",
+                "EXPLAIN QUERY PLAN SELECT id FROM channel_open_attempt WHERE state = 'unknown' AND (created_at, id) < (100, 'aa') ORDER BY created_at DESC, id DESC LIMIT 50",
+            ];
+            for sql in plans {
+                let mut stmt = conn.prepare(sql)?;
+                let details: Vec<String> = stmt
+                    .query_map([], |row| row.get::<_, String>(3))?
+                    .collect::<Result<_, _>>()?;
+                assert!(
+                    !details.iter().any(|d| d.starts_with("SCAN ") || d.contains("TEMP B-TREE")),
+                    "query {sql} unexpectedly scanned or temp-sorted: {details:?}"
+                );
+            }
+
+            // Insert one settled receive request (push 95_000 sat) and one settled purchase request (push 0),
+            // plus an unknown open attempt on the receive request.
+            let pre1 = Preimage::from_bytes([0x11; 32]);
+            let req1_id = insert_channel_request(
+                conn,
+                &NewChannelRequest {
+                    kind: RequestKind::Receive,
+                    pubkey: wallet_a.clone(),
+                    payment_hash: pre1.payment_hash_hex(),
+                    preimage: pre1,
+                    invoice: Some("lnbc1".to_string()),
+                    lnd_add_index: Some(1),
+                    invoice_amount_msat: 100_000_000,
+                    fee_msat: 5_000_000,
+                    capacity_sat: 1_010_000,
+                    push_sat: 95_000,
+                    created_at: t0,
+                    expires_at: t0 + 600,
+                },
+            )?;
+            transition_request_state(
+                conn,
+                req1_id,
+                RequestState::Registered,
+                RequestState::Settling,
+                &crate::db::TransitionDetails {
+                    now: t0 + 1,
+                    ..Default::default()
+                },
+            )?;
+            settle_request_with_htlcs(
+                conn,
+                req1_id,
+                &[
+                    NewRequestHtlc {
+                        chan_id: 100,
+                        htlc_index: 1,
+                        amount_msat: 60_000_000,
+                        expiry_height: 850_000,
+                    },
+                    NewRequestHtlc {
+                        chan_id: 101,
+                        htlc_index: 2,
+                        amount_msat: 40_000_000,
+                        expiry_height: 850_000,
+                    },
+                ],
+                t0 + 2,
+            )?;
+            crate::db::apply_htlc_resolutions(
+                conn,
+                req1_id,
+                &[
+                    crate::db::HtlcResolutionUpdate {
+                        chan_id: 100,
+                        htlc_index: 1,
+                        resolution: HtlcResolution::Settled,
+                        offchain: true,
+                    },
+                    crate::db::HtlcResolutionUpdate {
+                        chan_id: 101,
+                        htlc_index: 2,
+                        resolution: HtlcResolution::Settled,
+                        offchain: true,
+                    },
+                ],
+                t0 + 3,
+            )?;
+            let prior_attempt_id = "99".repeat(16);
+            insert_channel_open_attempt(
+                conn,
+                &NewChannelOpenAttempt {
+                    id: prior_attempt_id.clone(),
+                    request_id: req1_id,
+                    pubkey: wallet_a.clone(),
+                    capacity_sat: 1_010_000,
+                    push_sat: 95_000,
+                    zero_conf: true,
+                    taproot: true,
+                    baseline_open_channel_points: "[]".to_string(),
+                    baseline_closed_channel_points: "[]".to_string(),
+                    created_at: t0 + 3,
+                },
+            )?;
+            assert!(crate::db::cancel_open_attempt(
+                conn,
+                &prior_attempt_id,
+                OpenAttemptState::Reserved,
+                Some("peer disconnected before send"),
+                t0 + 3,
+            )?);
+            let attempt_id = "aa".repeat(16);
+            insert_channel_open_attempt(
+                conn,
+                &NewChannelOpenAttempt {
+                    id: attempt_id.clone(),
+                    request_id: req1_id,
+                    pubkey: wallet_a.clone(),
+                    capacity_sat: 1_010_000,
+                    push_sat: 95_000,
+                    zero_conf: true,
+                    taproot: true,
+                    baseline_open_channel_points: "[]".to_string(),
+                    baseline_closed_channel_points: "[]".to_string(),
+                    created_at: t0 + 4,
+                },
+            )?;
+            crate::db::mark_open_attempt_sent(conn, &attempt_id, t0 + 5)?;
+            crate::db::mark_open_attempt_unknown(
+                conn,
+                &attempt_id,
+                crate::db::FailureKind::Ambiguous,
+                Some("timeout"),
+                t0 + 6,
+            )?;
+
+            let pre2 = Preimage::from_bytes([0x22; 32]);
+            let req2_id = insert_channel_request(
+                conn,
+                &NewChannelRequest {
+                    kind: RequestKind::Purchase,
+                    pubkey: wallet_b.clone(),
+                    payment_hash: pre2.payment_hash_hex(),
+                    preimage: pre2,
+                    invoice: Some("lnbc2".to_string()),
+                    lnd_add_index: Some(2),
+                    invoice_amount_msat: 5_000_000,
+                    fee_msat: 5_000_000,
+                    capacity_sat: 200_000,
+                    push_sat: 0,
+                    created_at: t0 + 10,
+                    expires_at: t0 + 610,
+                },
+            )?;
+            transition_request_state(
+                conn,
+                req2_id,
+                RequestState::Registered,
+                RequestState::Settling,
+                &crate::db::TransitionDetails {
+                    now: t0 + 11,
+                    ..Default::default()
+                },
+            )?;
+            settle_request_with_htlcs(
+                conn,
+                req2_id,
+                &[NewRequestHtlc {
+                    chan_id: 200,
+                    htlc_index: 2,
+                    amount_msat: 5_000_000,
+                    expiry_height: 850_000,
+                }],
+                t0 + 12,
+            )?;
+
+            let overview = get_admin_overview(conn)?;
+            assert_eq!(overview.settled, 2);
+            assert_eq!(overview.owed_receive_push_sat, 95_000);
+            assert_eq!(overview.unknown_open_attempt_count, 1);
+
+            // Cursor paging on requests returns newest first (req2 then req1).
+            let p1 = list_admin_requests(conn, Some(RequestState::Settled), None, None, 1)?;
+            assert_eq!(p1.requests.len(), 1);
+            assert_eq!(p1.requests[0].id, req2_id);
+            assert_eq!(p1.next_before_id, Some(req2_id));
+
+            let p2 =
+                list_admin_requests(conn, Some(RequestState::Settled), None, p1.next_before_id, 1)?;
+            assert_eq!(p2.requests.len(), 1);
+            assert_eq!(p2.requests[0].id, req1_id);
+            assert_eq!(p2.next_before_id, None);
+
+            // Detail returns HTLC offchain flags, open attempts, and accurate truncation flags.
+            let detail = get_admin_request_detail(conn, req1_id, 100, 100)?.unwrap();
+            assert_eq!(detail.htlcs.len(), 2);
+            assert!(!detail.htlcs_truncated);
+            assert_eq!(detail.htlcs[0].offchain, Some(true));
+            assert_eq!(detail.open_attempts.len(), 2);
+            assert!(!detail.open_attempts_truncated);
+            assert_eq!(detail.open_attempts[0].id, attempt_id);
+
+            let truncated = get_admin_request_detail(conn, req1_id, 1, 1)?.unwrap();
+            assert_eq!(truncated.htlcs.len(), 1);
+            assert!(truncated.htlcs_truncated);
+            assert_eq!(truncated.open_attempts.len(), 1);
+            assert!(truncated.open_attempts_truncated);
+
+            let exact = get_admin_request_detail(conn, req1_id, 2, 2)?.unwrap();
+            assert_eq!(exact.htlcs.len(), 2);
+            assert!(!exact.htlcs_truncated);
+            assert_eq!(exact.open_attempts.len(), 2);
+            assert!(!exact.open_attempts_truncated);
+
+            Ok(())
+        })
+        .unwrap();
+    }
+}
