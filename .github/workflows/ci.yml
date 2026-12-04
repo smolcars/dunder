@@ -79,87 +79,125 @@ jobs:
       - name: Compile e2e tests
         run: |
           set -euo pipefail
-          # The channels job builds only its own target (it fails if that target is gone).
-          # The core job builds every test target Cargo finds in the package and runs all of
-          # them except channels, so a target added later (a new file in tests/, or a
-          # directory with a main.rs) is built and run without a change to this file.
+          export LC_ALL=C
+          # Cargo's own list of the package's targets that carry tests, one "kind<TAB>name"
+          # per line. The two jobs split it: the channels job takes the test target
+          # `channels`, the core job takes every other target. A target added later (a new
+          # file in tests/, a directory with a main.rs, a binary) is on the core job's list
+          # without a change to this file, and only the targets a job runs are compiled.
+          cargo metadata --no-deps --format-version 1 --locked > /tmp/e2e-metadata.json
+          jq -r '.packages[] | select(.name == "dunder-e2e") | .targets[] | select(.test) | "\(.kind[0])\t\(.name)"' \
+            /tmp/e2e-metadata.json | sort > /tmp/e2e-targets-all.tsv
+          cat /tmp/e2e-targets-all.tsv
+          # Both jobs fail if the channels target is gone, so the split always covers the list.
+          grep -qxF $'test\tchannels' /tmp/e2e-targets-all.tsv
           if [[ "${{ matrix.suite }}" == "channels" ]]; then
-            targets=(--test channels)
+            grep -xF $'test\tchannels' /tmp/e2e-targets-all.tsv > /tmp/e2e-targets.tsv
           else
-            targets=()
+            grep -vxF $'test\tchannels' /tmp/e2e-targets-all.tsv > /tmp/e2e-targets.tsv || true
           fi
-          cargo test -p dunder-e2e "${targets[@]}" --no-run --locked --message-format=json-render-diagnostics \
-            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.name)\t\(.executable)"' \
-            > /tmp/e2e-bins.tsv
+          test -s /tmp/e2e-targets.tsv
+
+          build_args=()
+          while IFS=$'\t' read -r kind name; do
+            case "$kind" in
+              lib) build_args+=(--lib) ;;
+              bin) build_args+=(--bin "$name") ;;
+              test) build_args+=(--test "$name") ;;
+              *)
+                echo "::error::ci.yml does not know how to build the $kind target $name"
+                exit 1
+                ;;
+            esac
+          done < /tmp/e2e-targets.tsv
+
+          # One line per test executable: "kind<TAB>name<TAB>path". A library and a test
+          # target may share a name, so an executable is known by kind and name together.
+          cargo test -p dunder-e2e "${build_args[@]}" --no-run --locked --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.kind[0])\t\(.target.name)\t\(.executable)"' \
+            | sort > /tmp/e2e-bins.tsv
           cat /tmp/e2e-bins.tsv
-          test -s /tmp/e2e-bins.tsv
+          # Each target on the list has exactly one executable, and there is no other.
+          diff <(cut -f1,2 /tmp/e2e-bins.tsv) /tmp/e2e-targets.tsv
       - name: End-to-end tests
         run: |
           set -euo pipefail
           logdir="$(mktemp -d)"
           trap 'rm -rf "$logdir"' EXIT
 
-          # Each command gets a time limit well under the job's, so that when one hangs it
-          # is stopped (non-zero exit) and every log is still printed below.
+          # All commands of this step share one deadline, well inside the job's time limit:
+          # a command that hangs is stopped (non-zero exit), the ones after it get what is
+          # left, and every log is still printed below.
+          deadline=$(( $(date +%s) + 660 ))
           run_logged() {
-            local name="$1"
+            local label="$1"
             shift
-            local t0 t1 rc
+            local t0 t1 rc left
             t0="$(date +%s)"
+            left=$(( deadline - t0 ))
+            if (( left < 1 )); then
+              left=1
+            fi
             set +e
-            timeout --kill-after=30 600 "$@" >"$logdir/$name.log" 2>&1
+            timeout --kill-after=30 "$left" "$@" >"$logdir/$label.log" 2>&1
             rc=$?
             set -e
             t1="$(date +%s)"
-            echo "$rc $((t1 - t0))" >"$logdir/$name.status"
+            echo "$rc $((t1 - t0))" >"$logdir/$label.status"
             return "$rc"
           }
 
-          declare -A bin_by_name=()
-          while IFS=$'\t' read -r name bin; do
-            bin_by_name["$name"]="$bin"
+          # Two parallel lanes keep the number of containers at one time low on a 4-vCPU
+          # runner. Lane 2 takes wallet_api and, in the core job, the lint and the doc tests
+          # (`cargo test --no-run` builds no executable for those). Lane 1 takes every
+          # other executable: in the channels job that is channels alone, in the core job
+          # today payments, startup and the library's unit tests.
+          lane1_labels=()
+          lane1_bins=()
+          lane2_labels=()
+          lane2_bins=()
+          while IFS=$'\t' read -r kind name bin; do
+            if [[ "$kind-$name" == "test-wallet_api" ]]; then
+              lane2_labels+=("$kind-$name")
+              lane2_bins+=("$bin")
+            else
+              lane1_labels+=("$kind-$name")
+              lane1_bins+=("$bin")
+            fi
           done < /tmp/e2e-bins.tsv
 
-          overall=0
-          if [[ "${{ matrix.suite }}" == "channels" ]]; then
-            run_logged channels "${bin_by_name[channels]}" || overall=1
-          else
-            # Two parallel lanes keep peak container count low on a 4-vCPU runner:
-            #   Lane 1: every test binary Cargo built, except channels (its own job) and
-            #           wallet_api (lane 2): today payments, startup and the library's tests
-            #   Lane 2: wallet_api -> clippy (dunder-e2e)
-            mapfile -t lane1_names < <(printf '%s\n' "${!bin_by_name[@]}" | grep -vxE 'channels|wallet_api' | sort)
-            lane1() {
-              local fail=0 t
-              for t in "${lane1_names[@]}"; do
-                run_logged "$t" "${bin_by_name[$t]}" || fail=1
-              done
-              return "$fail"
-            }
-            lane2() {
-              local fail=0
-              if [[ -n "${bin_by_name[wallet_api]:-}" ]]; then
-                run_logged wallet_api "${bin_by_name[wallet_api]}" || fail=1
-              fi
-              run_logged clippy cargo clippy -p dunder-e2e --all-targets --locked -- -D warnings || fail=1
-              return "$fail"
-            }
-
-            declare -a pids=()
-            lane1 & pids+=($!)
-            lane2 & pids+=($!)
-            for pid in "${pids[@]}"; do
-              if ! wait "$pid"; then
-                overall=1
-              fi
+          lane1() {
+            local fail=0 i
+            for i in "${!lane1_bins[@]}"; do
+              run_logged "${lane1_labels[$i]}" "${lane1_bins[$i]}" || fail=1
             done
-          fi
+            return "$fail"
+          }
+          lane2() {
+            local fail=0 i
+            for i in "${!lane2_bins[@]}"; do
+              run_logged "${lane2_labels[$i]}" "${lane2_bins[$i]}" || fail=1
+            done
+            if [[ "${{ matrix.suite }}" == "core" ]]; then
+              run_logged clippy cargo clippy -p dunder-e2e --all-targets --locked -- -D warnings || fail=1
+              run_logged doctests cargo test -p dunder-e2e --doc --locked || fail=1
+            fi
+            return "$fail"
+          }
+
+          overall=0
+          lane1 &
+          pid1=$!
+          lane2 &
+          pid2=$!
+          wait "$pid1" || overall=1
+          wait "$pid2" || overall=1
 
           for status_file in "$logdir"/*.status; do
-            name="$(basename "$status_file" .status)"
+            label="$(basename "$status_file" .status)"
             read -r rc secs < "$status_file"
-            echo "=== $name (exit=$rc, ${secs}s) ==="
-            cat "$logdir/$name.log"
+            echo "=== $label (exit=$rc, ${secs}s) ==="
+            cat "$logdir/$label.log"
             if [[ "$rc" -ne 0 ]]; then
               overall=1
             fi

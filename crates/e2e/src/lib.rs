@@ -91,10 +91,15 @@ const DOCKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Upper bound for removing a cluster's containers and network.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
-/// After a start-up or scenario that did not end normally: how often, and how far apart, to
-/// look again for containers that Docker finished creating after the first removal.
-const STRAGGLER_SWEEPS: u32 = 3;
-const STRAGGLER_SWEEP_INTERVAL: Duration = Duration::from_millis(500);
+/// After a start-up or scenario that did not end normally: how long to wait before trying the
+/// removal again (a Docker create still under way, or a removal or listing that failed).
+const CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+/// Upper bound for one scenario. The slowest file takes about a minute; a scenario that goes
+/// on this long is stuck (an lnd call that never answers, say), and is stopped so that its
+/// containers are still removed and the test fails with a message.
+const SCENARIO_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long to wait for a stopped scenario's task to end before cleaning up regardless.
+const SCENARIO_ABORT_WAIT: Duration = Duration::from_secs(5);
 const CLUSTER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Per-attempt timeout for startup readiness RPCs so a half-open connection during daemon
 /// initialization (e.g. LND switching from WalletUnlocker to Lightning gRPC) never hangs.
@@ -793,15 +798,90 @@ fn static_ip(network_base: u32, offset: u32) -> String {
     Ipv4Addr::from(network_base + offset).to_string()
 }
 
+/// Counts the Docker "create" requests that are under way, so cleanup can wait for them.
+///
+/// A create request whose caller is cancelled (the start-up time limit, a failed sibling
+/// task) can still complete in Docker afterwards and leave a container or network behind
+/// that a removal done in the meantime did not see. So each create runs in a task of its
+/// own, which is not cancelled with its caller, and holds a slot here until Docker has
+/// answered. Cleanup closes the gate, after which no create can start, and waits until every
+/// slot is free before it removes the cluster.
+#[derive(Default)]
+struct CreateGate {
+    state: Mutex<CreateGateState>,
+}
+
+#[derive(Default)]
+struct CreateGateState {
+    closed: bool,
+    in_flight: usize,
+}
+
+struct CreateSlot(Arc<CreateGate>);
+
+impl CreateGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, CreateGateState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn begin(self: &Arc<Self>) -> Result<CreateSlot, BoxError> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err("the cluster is being removed; no Docker create may start".into());
+        }
+        state.in_flight += 1;
+        Ok(CreateSlot(Arc::clone(self)))
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+    }
+
+    fn in_flight(&self) -> usize {
+        self.lock().in_flight
+    }
+}
+
+impl Drop for CreateSlot {
+    fn drop(&mut self) {
+        self.0.lock().in_flight -= 1;
+    }
+}
+
+/// Runs one Docker create request to its end, whatever happens to the caller (see
+/// [`CreateGate`]). The outer error means the request was never sent.
+async fn gated_create<Fut>(gate: &Arc<CreateGate>, create: Fut) -> Result<Fut::Output, BoxError>
+where
+    Fut: Future + Send + 'static,
+    Fut::Output: Send + 'static,
+{
+    let slot = gate.begin()?;
+    let task = tokio::spawn(async move {
+        let _slot = slot;
+        create.await
+    });
+    task.await
+        .map_err(|err| format!("Docker create task failed: {err}").into())
+}
+
 async fn create_cluster_network(
     docker: &DockerClient,
+    gate: &Arc<CreateGate>,
     cluster_id: &str,
 ) -> Result<ManagedNetwork, BoxError> {
     let mut last_err = None;
     for attempt in 0..GENERATED_SUBNET_ATTEMPTS {
         let subnet = generated_cluster_subnet(cluster_id, attempt);
         let spec = NetworkSpec::new(cluster_id).subnet(subnet);
-        match docker.create_network(spec).await {
+        let create_docker = docker.clone();
+        let created = gated_create(
+            gate,
+            async move { create_docker.create_network(spec).await },
+        )
+        .await?;
+        match created {
             Ok(net) => return Ok(net),
             Err(err) if format!("{err:?}").to_ascii_lowercase().contains("overlap") => {
                 last_err = Some(err);
@@ -819,6 +899,7 @@ async fn create_cluster_network(
 /// (`-blockfilterindex`, `-coinstatsindex`) and bounds each readiness RPC attempt.
 async fn spawn_regtest_bitcoind(
     docker: &DockerClient,
+    gate: &Arc<CreateGate>,
     cluster_id: &str,
     network_name: &str,
     ipv4_address: &str,
@@ -843,7 +924,12 @@ async fn spawn_regtest_bitcoind(
         .expose_ports([BITCOIND_RPC_PORT, BITCOIND_P2P_PORT])
         .network(network_name)
         .ipv4_address(ipv4_address);
-    let container = docker.create_and_start(spec).await?;
+    let create_docker = docker.clone();
+    let container = gated_create(
+        gate,
+        async move { create_docker.create_and_start(spec).await },
+    )
+    .await??;
     let rpc_port = container
         .host_port(BITCOIND_RPC_PORT)
         .ok_or("bitcoind container missing published RPC port")?;
@@ -883,6 +969,7 @@ async fn spawn_regtest_bitcoind(
 }
 
 struct LndNodeSpawnSpec {
+    gate: Arc<CreateGate>,
     cluster_id: String,
     network_name: String,
     ipv4_address: String,
@@ -900,6 +987,7 @@ async fn spawn_regtest_lnd_node(
     spawn_spec: LndNodeSpawnSpec,
 ) -> Result<(TestNode, LndClient), String> {
     let LndNodeSpawnSpec {
+        gate,
         cluster_id,
         network_name,
         ipv4_address,
@@ -939,10 +1027,14 @@ async fn spawn_regtest_lnd_node(
         .expose_ports([LND_GRPC_PORT, LND_P2P_PORT])
         .network(network_name)
         .ipv4_address(ipv4_address);
-    let container = docker
-        .create_and_start(spec)
-        .await
-        .map_err(|err| format!("create/start LND {alias}: {err}"))?;
+    let create_docker = docker.clone();
+    let container = gated_create(
+        &gate,
+        async move { create_docker.create_and_start(spec).await },
+    )
+    .await
+    .map_err(|err| format!("create/start LND {alias}: {err}"))?
+    .map_err(|err| format!("create/start LND {alias}: {err}"))?;
     let container_id = container.id.clone();
 
     let rpc_port = container
@@ -1127,29 +1219,60 @@ async fn cleanup_cluster_fast(docker: &DockerClient, cluster_id: &str) -> Result
     }
 }
 
-/// Cleanup after a start-up or scenario that did not end normally. A Docker "create" request
-/// that was in flight when its task was cancelled can still complete afterwards, so after the
-/// first removal this looks again a few times and removes whatever has turned up.
-async fn cleanup_after_failure(docker: &DockerClient, cluster_id: &str) -> Result<(), BoxError> {
-    let sweep = async {
-        let mut result = remove_cluster_once(docker, cluster_id).await;
-        for _ in 0..STRAGGLER_SWEEPS {
-            tokio::time::sleep(STRAGGLER_SWEEP_INTERVAL).await;
-            let containers = docker.cluster_container_ids(cluster_id).await?;
-            let networks = docker.cluster_network_ids(cluster_id).await?;
-            if !containers.is_empty() || !networks.is_empty() {
-                result = remove_cluster_once(docker, cluster_id).await;
+/// Cleanup after a start-up or scenario that did not end normally.
+///
+/// Closes the create gate and waits until every Docker create request that was under way has
+/// been answered: only then is everything that belongs to the cluster visible to a removal.
+/// Then removes the cluster and checks that nothing with its label is left. A removal or a
+/// listing that fails is tried again until [`CLEANUP_TIMEOUT`] has passed.
+async fn cleanup_after_failure(
+    docker: &DockerClient,
+    gate: &CreateGate,
+    cluster_id: &str,
+) -> Result<(), BoxError> {
+    gate.close();
+    let mut last_problem = String::new();
+    let cleanup = async {
+        loop {
+            let in_flight = gate.in_flight();
+            if in_flight > 0 {
+                last_problem = format!("{in_flight} Docker create request(s) still under way");
+            } else {
+                match remove_cluster_and_verify(docker, cluster_id).await {
+                    Ok(()) => return,
+                    Err(err) => last_problem = err.to_string(),
+                }
             }
+            tokio::time::sleep(CLEANUP_RETRY_INTERVAL).await;
         }
-        result
     };
-    match tokio::time::timeout(CLEANUP_TIMEOUT, Box::pin(sweep)).await {
-        Ok(result) => result,
+    let outcome = tokio::time::timeout(CLEANUP_TIMEOUT, Box::pin(cleanup)).await;
+    match outcome {
+        Ok(()) => Ok(()),
         Err(_) => Err(format!(
-            "cleanup of cluster {cluster_id} did not finish within {CLEANUP_TIMEOUT:?}"
+            "cleanup of cluster {cluster_id} did not finish within {CLEANUP_TIMEOUT:?}: {last_problem}"
         )
         .into()),
     }
+}
+
+/// Removes the cluster, then fails if a container or network with its label is still there.
+async fn remove_cluster_and_verify(
+    docker: &DockerClient,
+    cluster_id: &str,
+) -> Result<(), BoxError> {
+    remove_cluster_once(docker, cluster_id).await?;
+    let containers = docker.cluster_container_ids(cluster_id).await?;
+    let networks = docker.cluster_network_ids(cluster_id).await?;
+    if containers.is_empty() && networks.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} container(s) and {} network(s) of cluster {cluster_id} are still present",
+        containers.len(),
+        networks.len()
+    )
+    .into())
 }
 
 /// What one start-up task of [`spawn_cluster_inner`] finished.
@@ -1186,6 +1309,7 @@ async fn spawn_cluster_inner(
     cluster_id: String,
     nodes: Vec<NodeConfig>,
     status: Arc<Mutex<(String, BTreeSet<String>)>>,
+    gate: Arc<CreateGate>,
 ) -> Result<TestCluster, BoxError> {
     let set_phase = |phase: &str| {
         let mut guard = status
@@ -1195,13 +1319,13 @@ async fn spawn_cluster_inner(
     };
 
     set_phase("creating Docker network");
-    let network = create_cluster_network(&docker, &cluster_id).await?;
+    let network = create_cluster_network(&docker, &gate, &cluster_id).await?;
     let network_base = parse_subnet_network(&network.subnet)?;
 
     set_phase("spawning bitcoind");
     let bitcoind_ip = static_ip(network_base, FIRST_STATIC_IP_OFFSET);
     let bitcoind =
-        spawn_regtest_bitcoind(&docker, &cluster_id, &network.name, &bitcoind_ip).await?;
+        spawn_regtest_bitcoind(&docker, &gate, &cluster_id, &network.name, &bitcoind_ip).await?;
 
     let target_height = INITIAL_MINING_BLOCKS;
 
@@ -1245,12 +1369,14 @@ async fn spawn_cluster_inner(
         let cluster_id_clone = cluster_id.clone();
         let network_name = network.name.clone();
         let status_clone = Arc::clone(&status);
+        let gate_clone = Arc::clone(&gate);
 
         spawn_set.spawn(async move {
             let (node, client) = spawn_regtest_lnd_node(
                 &docker_clone,
                 &bitcoind_clone,
                 LndNodeSpawnSpec {
+                    gate: gate_clone,
                     cluster_id: cluster_id_clone,
                     network_name,
                     ipv4_address: lnd_ip,
@@ -1305,7 +1431,8 @@ async fn spawn_cluster_inner(
 }
 
 /// Spawns a regtest cluster with the pinned images, runs `scenario`, and always shuts
-/// down and removes all Docker containers even if startup times out or `scenario` panics.
+/// down and removes all Docker containers even if startup times out or `scenario` panics
+/// or does not finish within [`SCENARIO_TIMEOUT`].
 pub async fn with_cluster<I, F, Fut>(nodes: I, scenario: F)
 where
     I: IntoIterator<Item = NodeConfig>,
@@ -1339,6 +1466,8 @@ where
         BTreeSet::<String>::new(),
     )));
 
+    let gate = Arc::new(CreateGate::default());
+
     let spawn_started = Instant::now();
     let spawn_result = tokio::time::timeout(
         CLUSTER_SPAWN_TIMEOUT,
@@ -1348,6 +1477,7 @@ where
             cluster_id.clone(),
             node_list,
             Arc::clone(&status),
+            Arc::clone(&gate),
         )),
     )
     .await;
@@ -1355,7 +1485,7 @@ where
     let cluster = match spawn_result {
         Ok(Ok(cluster)) => cluster,
         Ok(Err(err)) => {
-            let cleanup_note = match cleanup_after_failure(&docker, &cluster_id).await {
+            let cleanup_note = match cleanup_after_failure(&docker, &gate, &cluster_id).await {
                 Ok(()) => "cleaned up partial containers".to_string(),
                 Err(cleanup_err) => format!("cleanup also failed: {cleanup_err}"),
             };
@@ -1368,7 +1498,7 @@ where
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (guard.0.clone(), guard.1.clone())
             };
-            let cleanup_note = match cleanup_after_failure(&docker, &cluster_id).await {
+            let cleanup_note = match cleanup_after_failure(&docker, &gate, &cluster_id).await {
                 Ok(()) => "cleaned up partial containers".to_string(),
                 Err(err) => format!("cleanup also failed: {err}"),
             };
@@ -1379,22 +1509,35 @@ where
         }
     };
 
-    let join = tokio::spawn(scenario(cluster));
+    let mut join = tokio::spawn(scenario(cluster));
+    let outcome = tokio::time::timeout(SCENARIO_TIMEOUT, &mut join).await;
 
-    match join.await {
-        Ok(mut cluster) => {
+    match outcome {
+        Ok(Ok(mut cluster)) => {
             if let Err(err) = cluster.shutdown().await {
                 panic!("failed to shut down e2e cluster {cluster_id}: {err}");
             }
         }
-        Err(join_err) => {
-            if let Err(err) = cleanup_after_failure(&docker, &cluster_id).await {
+        Ok(Err(join_err)) => {
+            if let Err(err) = cleanup_after_failure(&docker, &gate, &cluster_id).await {
                 eprintln!("cleanup of e2e cluster {cluster_id} after a failed scenario: {err}");
             }
             if join_err.is_panic() {
                 std::panic::resume_unwind(join_err.into_panic());
             }
             panic!("e2e scenario task failed: {join_err}");
+        }
+        Err(_) => {
+            // Stop the scenario before the containers under it are removed.
+            join.abort();
+            let _ = tokio::time::timeout(SCENARIO_ABORT_WAIT, &mut join).await;
+            let cleanup_note = match cleanup_after_failure(&docker, &gate, &cluster_id).await {
+                Ok(()) => "containers removed".to_string(),
+                Err(err) => format!("cleanup also failed: {err}"),
+            };
+            panic!(
+                "e2e scenario on cluster {cluster_id} did not finish within {SCENARIO_TIMEOUT:?} ({cleanup_note})"
+            );
         }
     }
 }
