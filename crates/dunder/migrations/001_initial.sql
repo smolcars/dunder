@@ -14,9 +14,10 @@ CREATE TABLE channel_request (
         CHECK (length(payment_hash) = 64 AND payment_hash = lower(payment_hash) AND payment_hash NOT GLOB '*[^0-9a-f]*'),
     preimage TEXT NOT NULL UNIQUE
         CHECK (length(preimage) = 64 AND preimage = lower(preimage) AND preimage NOT GLOB '*[^0-9a-f]*'),
-    invoice TEXT NULL,
+    invoice TEXT NULL
+        CHECK (invoice IS NULL OR length(trim(invoice)) > 0),
     invoice_amount_msat INTEGER NOT NULL
-        CHECK (invoice_amount_msat >= 0),
+        CHECK (invoice_amount_msat > 0),
     fee_msat INTEGER NOT NULL
         CHECK (fee_msat >= 0),
     capacity_sat INTEGER NOT NULL
@@ -32,6 +33,8 @@ CREATE TABLE channel_request (
     channel_point TEXT NULL,
     note TEXT NULL,
     created_at INTEGER NOT NULL,
+    -- Earliest Unix timestamp when the hold invoice can expire (computed before calling lnd;
+    -- lnd measures expiry from its own creation time, so the invoice carries the exact expiry).
     expires_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     settled_at INTEGER NULL,
@@ -40,14 +43,16 @@ CREATE TABLE channel_request (
     UNIQUE (id, pubkey, capacity_sat, push_sat),
     CHECK (push_sat < capacity_sat),
     CHECK (kind != 'purchase' OR (push_sat = 0 AND fee_msat = invoice_amount_msat)),
-    CHECK (kind != 'receive' OR (push_sat <= invoice_amount_msat / 1000 AND fee_msat <= invoice_amount_msat - push_sat * 1000)),
+    CHECK (kind != 'receive' OR push_sat > 0),
+    CHECK (kind != 'receive' OR (push_sat <= invoice_amount_msat / 1000 AND fee_msat = invoice_amount_msat - push_sat * 1000)),
     CHECK (state != 'opened' OR (channel_point IS NOT NULL AND length(trim(channel_point)) > 0)),
     CHECK (state = 'opened' OR channel_point IS NULL),
     CHECK (state NOT IN ('settled', 'opened', 'review', 'refunded') OR (amount_paid_msat IS NOT NULL AND amount_paid_msat >= invoice_amount_msat)),
     CHECK (state IN ('settled', 'opened', 'review', 'refunded') OR amount_paid_msat IS NULL)
 ) STRICT;
 
-CREATE INDEX idx_channel_request_pubkey ON channel_request(pubkey);
+CREATE INDEX idx_channel_request_pubkey_state ON channel_request(pubkey, state);
+CREATE INDEX idx_channel_request_pubkey_created_at ON channel_request(pubkey, created_at DESC, id DESC);
 CREATE INDEX idx_channel_request_state ON channel_request(state);
 
 CREATE TABLE request_htlc (
@@ -173,12 +178,13 @@ BEGIN
        OR NEW.push_sat IS NOT OLD.push_sat;
 END;
 
--- What was paid and which channel was opened cannot be rewritten once recorded.
+-- The created invoice, what was paid, and which channel was opened cannot be rewritten once recorded.
 CREATE TRIGGER trg_channel_request_outcome_is_fixed
-BEFORE UPDATE OF amount_paid_msat, channel_point ON channel_request
+BEFORE UPDATE OF invoice, amount_paid_msat, channel_point ON channel_request
 BEGIN
-    SELECT RAISE(ABORT, 'channel_request amount_paid_msat and channel_point cannot change once set')
-    WHERE (OLD.amount_paid_msat IS NOT NULL AND NEW.amount_paid_msat IS NOT OLD.amount_paid_msat)
+    SELECT RAISE(ABORT, 'channel_request invoice, amount_paid_msat and channel_point cannot change once set')
+    WHERE (OLD.invoice IS NOT NULL AND NEW.invoice IS NOT OLD.invoice)
+       OR (OLD.amount_paid_msat IS NOT NULL AND NEW.amount_paid_msat IS NOT OLD.amount_paid_msat)
        OR (OLD.channel_point IS NOT NULL AND NEW.channel_point IS NOT OLD.channel_point);
 END;
 

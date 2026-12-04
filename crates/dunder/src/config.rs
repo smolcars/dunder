@@ -10,8 +10,22 @@ use crate::logging;
 
 /// Minimum channel funding size accepted by lnd (20,000 sat).
 pub const MIN_LND_CHANNEL_CAPACITY_SAT: u64 = 20_000;
-/// Maximum wumbo channel funding size accepted by lnd (10 BTC = 1,000,000,000 sat).
-pub const MAX_LND_CHANNEL_CAPACITY_SAT: u64 = 1_000_000_000;
+/// Largest channel lnd opens unless both peers have large ("wumbo") channels switched on:
+/// 2^24 - 1 sat. Dunder cannot see whether a wallet supports them, and a quote for a
+/// channel that cannot be opened must never be paid, so larger channels are not sold.
+pub const MAX_LND_CHANNEL_CAPACITY_SAT: u64 = 16_777_215;
+/// Minimum extra capacity on Dunder's side for Product A (10,000 sat).
+/// When the wallet receives the maximum payment with the fee fully subsidised, this extra
+/// capacity is all that remains on Dunder's side to pay the commitment fee and anchor outputs,
+/// and lnd refuses to open a channel whose funder cannot afford them. 10,000 sat is the fixed
+/// value the original Dunder used in production.
+pub const MIN_EXTRA_CHANNEL_CAPACITY_SAT: u64 = 10_000;
+/// Maximum invoice expiry accepted by lnd (`time.Hour * 24 * 365` in `lnrpc/invoicesrpc/addinvoice.go`).
+pub const MAX_LND_INVOICE_EXPIRY_SECS: u64 = 365 * 24 * 60 * 60;
+/// Minimum user-chosen final CLTV delta accepted by lnd (`routing.MinCLTVDelta` in `routing/router.go`).
+pub const MIN_LND_FINAL_CLTV_DELTA: u32 = 24;
+/// Maximum final CLTV delta accepted by lnd (`invoices.MaxFinalCltvDelta` in `invoices/invoices.go`).
+pub const MAX_LND_FINAL_CLTV_DELTA: u32 = 65_535;
 /// Maximum parts-per-million rate (100%).
 pub const MAX_FEE_RATE_PPM: u64 = 1_000_000;
 
@@ -260,6 +274,11 @@ impl Config {
         logging::parse_level(&self.log_level).unwrap_or(LevelFilter::Info)
     }
 
+    /// Returns the lower-case `host` (with `:port`, if any) of `publicDomain`.
+    pub fn public_domain_host(&self) -> Option<String> {
+        extract_http_origin_host(&self.public_domain)
+    }
+
     /// Validates all fields and returns every detected error together.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let mut errors = Vec::new();
@@ -271,11 +290,20 @@ impl Config {
             ));
         }
 
-        if !is_valid_http_origin(&self.public_domain) {
-            errors.push(format!(
-                "publicDomain must be a valid http:// or https:// URL with a host, got {:?}",
-                self.public_domain
-            ));
+        match parse_http_origin(&self.public_domain) {
+            Ok(_) => {}
+            Err(HttpOriginError::ExplicitDefaultPort { scheme, port }) => {
+                errors.push(format!(
+                    "publicDomain must not include the default {scheme} port :{port} (drop the port because wallet URL parsers strip default ports), got {:?}",
+                    self.public_domain
+                ));
+            }
+            Err(HttpOriginError::Invalid) => {
+                errors.push(format!(
+                    "publicDomain must be a valid http:// or https:// URL with a host, got {:?}",
+                    self.public_domain
+                ));
+            }
         }
 
         let db_path = self.database_path.trim();
@@ -344,11 +372,11 @@ impl Config {
                 self.receive.min_payment_fee_multiplier
             ));
         }
-        if self.receive.extra_channel_capacity_sat == 0 {
-            errors.push(
-                "receive.extraChannelCapacitySat must be greater than zero so push_sat < capacity_sat"
-                    .to_string(),
-            );
+        if self.receive.extra_channel_capacity_sat < MIN_EXTRA_CHANNEL_CAPACITY_SAT {
+            errors.push(format!(
+                "receive.extraChannelCapacitySat must be at least {MIN_EXTRA_CHANNEL_CAPACITY_SAT} sat so Dunder's side can cover the commitment fee and anchor outputs at maximum subsidised payment, got {}",
+                self.receive.extra_channel_capacity_sat
+            ));
         }
         match self
             .receive
@@ -411,11 +439,19 @@ impl Config {
         }
 
         // invoice
-        if self.invoice.expiry_secs == 0 {
-            errors.push("invoice.expirySecs must be greater than zero".to_string());
+        if self.invoice.expiry_secs == 0 || self.invoice.expiry_secs > MAX_LND_INVOICE_EXPIRY_SECS {
+            errors.push(format!(
+                "invoice.expirySecs must be between 1 and {MAX_LND_INVOICE_EXPIRY_SECS} seconds (lnd's 1-year maximum), got {}",
+                self.invoice.expiry_secs
+            ));
         }
-        if self.invoice.final_cltv_delta == 0 {
-            errors.push("invoice.finalCltvDelta must be greater than zero".to_string());
+        if self.invoice.final_cltv_delta < MIN_LND_FINAL_CLTV_DELTA
+            || self.invoice.final_cltv_delta > MAX_LND_FINAL_CLTV_DELTA
+        {
+            errors.push(format!(
+                "invoice.finalCltvDelta must be between {MIN_LND_FINAL_CLTV_DELTA} and {MAX_LND_FINAL_CLTV_DELTA} blocks (lnd's invoice CLTV bounds), got {}",
+                self.invoice.final_cltv_delta
+            ));
         }
         if self.invoice.max_hold_secs == 0 {
             errors.push("invoice.maxHoldSecs must be greater than zero".to_string());
@@ -514,13 +550,24 @@ fn is_valid_host_port(value: &str) -> bool {
     matches!(port_str.parse::<u16>(), Ok(p) if p > 0)
 }
 
-fn is_valid_http_origin(value: &str) -> bool {
-    let rest = if let Some(r) = value.strip_prefix("https://") {
-        r
-    } else if let Some(r) = value.strip_prefix("http://") {
-        r
+enum HttpOriginError {
+    Invalid,
+    ExplicitDefaultPort { scheme: &'static str, port: u16 },
+}
+
+/// Extracts the lower-case authority (`host` or `host:port`) from a validated
+/// `http://` or `https://` origin URL.
+pub(crate) fn extract_http_origin_host(value: &str) -> Option<String> {
+    parse_http_origin(value).ok()
+}
+
+fn parse_http_origin(value: &str) -> Result<String, HttpOriginError> {
+    let (scheme, default_port, rest) = if let Some(rest) = value.strip_prefix("https://") {
+        ("https", 443u16, rest)
+    } else if let Some(rest) = value.strip_prefix("http://") {
+        ("http", 80u16, rest)
     } else {
-        return false;
+        return Err(HttpOriginError::Invalid);
     };
 
     if rest.is_empty()
@@ -529,28 +576,32 @@ fn is_valid_http_origin(value: &str) -> bool {
         || rest.contains('?')
         || rest.contains('#')
     {
-        return false;
+        return Err(HttpOriginError::Invalid);
     }
 
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() {
-        return false;
+        return Err(HttpOriginError::Invalid);
     }
 
     if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((ipv6, after_close)) = after_open.split_once(']') else {
-            return false;
-        };
-        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
+        let (ipv6, after_close) = after_open.split_once(']').ok_or(HttpOriginError::Invalid)?;
+        // Only the canonical spelling is accepted (see `parse_nonzero_port`).
+        match ipv6.parse::<std::net::Ipv6Addr>() {
+            Ok(addr) if !ipv6.contains('.') && addr.to_string() == ipv6.to_ascii_lowercase() => {}
+            _ => return Err(HttpOriginError::Invalid),
         }
         if after_close.is_empty() {
-            return true;
+            return Ok(authority.to_ascii_lowercase());
         }
-        let Some(port_str) = after_close.strip_prefix(':') else {
-            return false;
-        };
-        return matches!(port_str.parse::<u16>(), Ok(p) if p > 0);
+        let port_str = after_close
+            .strip_prefix(':')
+            .ok_or(HttpOriginError::Invalid)?;
+        let port = parse_nonzero_port(port_str)?;
+        if port == default_port {
+            return Err(HttpOriginError::ExplicitDefaultPort { scheme, port });
+        }
+        return Ok(authority.to_ascii_lowercase());
     }
 
     let (host, port_opt) = match authority.split_once(':') {
@@ -565,12 +616,45 @@ fn is_valid_http_origin(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
     {
-        return false;
+        return Err(HttpOriginError::Invalid);
+    }
+
+    // A URL parser reads a host whose last label is a number as an IPv4 address and
+    // rewrites it (`127.1` becomes `127.0.0.1`), so only the full dotted form is accepted.
+    // "A number" is what the URL standard's ends-in-a-number check calls one: all decimal
+    // digits, or `0x` followed only by hex digits. `0xdunder` is an ordinary name.
+    let last_label = host.rsplit('.').next().unwrap_or(host).to_ascii_lowercase();
+    let looks_numeric = last_label.bytes().all(|b| b.is_ascii_digit())
+        || last_label
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if looks_numeric && host.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(HttpOriginError::Invalid);
     }
 
     match port_opt {
-        None => true,
-        Some(p) => matches!(p.parse::<u16>(), Ok(port) if port > 0),
+        None => Ok(authority.to_ascii_lowercase()),
+        Some(p) => {
+            let port = parse_nonzero_port(p)?;
+            if port == default_port {
+                return Err(HttpOriginError::ExplicitDefaultPort { scheme, port });
+            }
+            Ok(authority.to_ascii_lowercase())
+        }
+    }
+}
+
+/// Wallets take the signed `domain` from a URL parser, which rewrites the host and port
+/// into one canonical spelling (`:08443` becomes `:8443`, an IPv6 address is compressed).
+/// A `publicDomain` spelt any other way would never match what wallets sign, so it is
+/// refused at startup.
+fn parse_nonzero_port(raw: &str) -> Result<u16, HttpOriginError> {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HttpOriginError::Invalid);
+    }
+    match raw.parse::<u16>() {
+        Ok(port) if port > 0 => Ok(port),
+        _ => Err(HttpOriginError::Invalid),
     }
 }
 
@@ -717,5 +801,144 @@ mod tests {
                 .iter()
                 .any(|p| p.contains("receive channel capacity"))
         );
+    }
+
+    #[test]
+    fn enforces_minimum_extra_channel_capacity() {
+        let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+        cfg.receive.extra_channel_capacity_sat = MIN_EXTRA_CHANNEL_CAPACITY_SAT - 1;
+        let ConfigError::Validation(problems) = cfg.validate().unwrap_err() else {
+            panic!("expected validation error");
+        };
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("extraChannelCapacitySat") && p.contains("10000"))
+        );
+
+        cfg.receive.extra_channel_capacity_sat = MIN_EXTRA_CHANNEL_CAPACITY_SAT;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn enforces_lnd_invoice_expiry_and_cltv_bounds() {
+        let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+        cfg.invoice.expiry_secs = MAX_LND_INVOICE_EXPIRY_SECS + 1;
+        let ConfigError::Validation(problems) = cfg.validate().unwrap_err() else {
+            panic!("expected validation error");
+        };
+        assert!(problems.iter().any(|p| p.contains("invoice.expirySecs")));
+
+        cfg.invoice.expiry_secs = MAX_LND_INVOICE_EXPIRY_SECS;
+        assert!(cfg.validate().is_ok());
+
+        // Below lnd's MinCLTVDelta (24) and above MaxFinalCltvDelta (65535) are rejected.
+        cfg.invoice.min_htlc_expiry_blocks = 20;
+        cfg.invoice.final_cltv_delta = MIN_LND_FINAL_CLTV_DELTA - 1;
+        let ConfigError::Validation(low_problems) = cfg.validate().unwrap_err() else {
+            panic!("expected validation error");
+        };
+        assert!(
+            low_problems
+                .iter()
+                .any(|p| p.contains("invoice.finalCltvDelta"))
+        );
+
+        cfg.invoice.final_cltv_delta = MAX_LND_FINAL_CLTV_DELTA + 1;
+        let ConfigError::Validation(high_problems) = cfg.validate().unwrap_err() else {
+            panic!("expected validation error");
+        };
+        assert!(
+            high_problems
+                .iter()
+                .any(|p| p.contains("invoice.finalCltvDelta"))
+        );
+
+        // Exact lnd bounds pass.
+        cfg.invoice.final_cltv_delta = MIN_LND_FINAL_CLTV_DELTA;
+        assert!(cfg.validate().is_ok());
+        cfg.invoice.final_cltv_delta = MAX_LND_FINAL_CLTV_DELTA;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_public_domain_a_url_parser_would_spell_differently() {
+        // A wallet's URL parser turns each of these into another string, so the `domain`
+        // it signs would never equal the configured one.
+        for bad in [
+            "https://dunder.example.com:08443",
+            "https://[0:0:0:0:0:0:0:1]:8443",
+            "https://[::ffff:1.2.3.4]:8443",
+            "https://127.1:8443",
+            "https://0x7f.0.0.1:8443",
+            "https://dunder.0x7f:8443",
+            "https://0x:8443",
+        ] {
+            let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+            cfg.public_domain = bad.to_string();
+            assert!(cfg.validate().is_err(), "{bad:?} must be refused");
+        }
+        // Not numbers to a URL parser, so they are left alone.
+        for good in [
+            "http://127.0.0.1:8080",
+            "https://0xdunder:8443",
+            "https://0x7f.example.com",
+            "https://127.0.0.1.nip.io",
+        ] {
+            let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+            cfg.public_domain = good.to_string();
+            assert!(cfg.validate().is_ok(), "{good:?} must be accepted");
+        }
+    }
+
+    #[test]
+    fn rejects_channels_larger_than_lnd_opens_without_wumbo() {
+        let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+        cfg.purchase.max_channel_capacity_sat = MAX_LND_CHANNEL_CAPACITY_SAT;
+        assert!(cfg.validate().is_ok());
+        cfg.purchase.max_channel_capacity_sat = MAX_LND_CHANNEL_CAPACITY_SAT + 1;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+        cfg.receive.max_payment_sat =
+            MAX_LND_CHANNEL_CAPACITY_SAT - cfg.receive.extra_channel_capacity_sat + 1;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_public_domain_with_explicit_default_port() {
+        for bad in [
+            "https://dunder.example.com:443",
+            "https://dunder.example.com:443/",
+            "http://dunder.example.com:80",
+            "https://[::1]:443",
+            "http://[::1]:80",
+        ] {
+            let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+            cfg.public_domain = bad.to_string();
+            let ConfigError::Validation(problems) = cfg.validate().unwrap_err() else {
+                panic!("expected validation error for {bad:?}");
+            };
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("publicDomain") && p.contains("drop the port")),
+                "expected explicit-default-port error for {bad:?}, got {problems:#?}"
+            );
+        }
+
+        for good in [
+            "https://dunder.example.com",
+            "https://dunder.example.com:8443",
+            "http://dunder.example.com:8080",
+            "https://[::1]:8443",
+        ] {
+            let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+            cfg.public_domain = good.to_string();
+            assert!(
+                cfg.validate().is_ok(),
+                "expected {good:?} to pass validation"
+            );
+        }
     }
 }

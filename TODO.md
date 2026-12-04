@@ -23,22 +23,24 @@ Each milestone below is one pull request. Tick items off in the pull request tha
 
 ## M2. Wallet API
 
-- [ ] HTTP server
-- [ ] Signed requests: endpoint, domain, timestamp within 30 seconds, nonce accepted once. Signature checked with lnd's `VerifyMessage`
-- [ ] Rate limits: per wallet pubkey, per client IP behind a trusted proxy, cap on unpaid requests per wallet
-- [ ] CORS on the wallet API only, never on admin
-- [ ] `info`, `service-status` (including B's price and size limits), `estimate-fee` (cached for 30 seconds)
-- [ ] Fee maths for A and B
-- [ ] `register` (A) and `purchase` (B): verify, check, store the request, create the hold invoice, return it
-- [ ] `check-status`, `claim`
-- [ ] docs/api.md: the wallet API, for the Blixt Wallet change
-- [ ] End-to-end: a registered invoice can be paid and is held; a forged or replayed request is rejected
+- [x] HTTP server
+- [x] Signed requests: endpoint, domain, timestamp within 30 seconds, nonce accepted once. Signature checked with lnd's `VerifyMessage`
+- [x] Rate limits: per wallet pubkey, per client IP behind a trusted proxy, cap on unpaid requests per wallet
+- [x] CORS on the wallet API only, never on admin
+- [x] `info`, `service-status` (including B's price and size limits), `estimate-fee` (cached for 30 seconds)
+- [x] Fee maths for A and B
+- [x] `register` (A) and `purchase` (B): verify, check, store the request, create the hold invoice, return it
+- [x] `check-status`
+- [x] docs/api.md: the wallet API, for the Blixt Wallet change
+- [x] End-to-end: a registered invoice can be paid and is held; a forged or replayed request is rejected
 
 ## M3. Payment handling
 
 - [ ] The one function that advances a request, driven by lnd's invoice state
 - [ ] Invoice subscription and a timer both call it; so does startup
 - [ ] Checks while the payment is held; cancel on failure
+- [ ] Add the two held-payment checks M2's shared check leaves out: no pending channel with the wallet, enough blocks left on every part
+- [ ] Cancel a `registered` request lnd has no invoice for once its expiry plus the lnd call timeout has passed; fill in the payment request of a row whose invoice lnd has but Dunder did not save
 - [ ] Record the decision, settle, confirm with lnd, store the payment's parts
 - [ ] Wait for every part to be final; send to `review` if a part is not settled
 - [ ] Watchdog: cancel any invoice held longer than the configured time without a decision to settle
@@ -54,7 +56,7 @@ This is where funds move. Port the original's logic with care.
 - [ ] Zero-conf and taproot options
 - [ ] Guards: on/off switch, fee ceiling, balance minus anchor reserve, no other pending channel to the peer, backoff after failures
 - [ ] Owed payouts: `claim`, retry when the wallet reconnects (rate limited), background timer
-- [ ] End-to-end: A with a single payment and with a multi-part payment; B; the wallet rejects the channel; Dunder restarts mid-flow
+- [ ] End-to-end: A with a single payment at the maximum amount (the least Dunder can have left in the channel) and with a multi-part payment; B; the wallet rejects the channel; Dunder restarts mid-flow
 - [ ] End-to-end: Dunder's balance never drops without a matching settled, final payment
 
 ## M5. Node policy
