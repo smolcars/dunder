@@ -73,7 +73,7 @@ This is where funds move. Port the original's logic with care.
 - [ ] API: requests, open attempts (with a safe cancel for stuck ones), pending channels, owed payouts, requests in review, admins, on/off switch state
 - [ ] B: an admin can mark an owed request as refunded
 - [ ] Requests in review: show each part's outcome and whether it was resolved on-chain; returning a request to `settled` is an admin action only
-- [ ] A `settling` request whose invoice lnd no longer has (lnd deleted it after a cancel) stays `settling` and is logged; give the admin a way to close it
+- [ ] A `settling` request whose invoice lnd no longer has (lnd deleted it after a cancel), or whose invoice is too large to read, stays `settling` and is logged; give the admin a way to resolve it
 
 ## M7. Admin dashboard
 

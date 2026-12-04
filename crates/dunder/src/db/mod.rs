@@ -2909,9 +2909,12 @@ mod tests {
             drop(first);
 
             // Opened through the symlink, the real file's WAL (it holds preimages) is
-            // still made owner-only.
+            // still made owner-only. The WAL must be in use and hold a write: SQLite
+            // replaces an empty one itself, which would hide a missing fix.
+            let other = Connection::open(&path).unwrap();
+            other.execute_batch("PRAGMA application_id = 1").unwrap();
             let wal = dir.join("dunder.sqlite-wal");
-            fs::write(&wal, b"").unwrap();
+            assert!(fs::metadata(&wal).unwrap().len() > 0);
             fs::set_permissions(&wal, fs::Permissions::from_mode(0o644)).unwrap();
             let second = Db::open_sync(&alias).unwrap();
             assert_eq!(
@@ -2920,6 +2923,7 @@ mod tests {
             );
             runtime.block_on(second.close());
             drop(second);
+            drop(other);
         }
         #[cfg(not(unix))]
         {

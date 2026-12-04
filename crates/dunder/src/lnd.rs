@@ -37,17 +37,17 @@ const MAX_INVOICE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Largest invoice, as lnd encodes it, that Dunder will settle.
 ///
 /// Once an invoice is `ACCEPTED` no HTLC is added to it, and settling adds only a few
-/// bytes per HTLC, so an invoice within this size when Dunder decides to settle is at
-/// most twice it afterwards and can always be read back. Without this, an invoice just
+/// bytes per HTLC, so an invoice within this size when Dunder decides to settle stays
+/// far below the read limit afterwards and can be read back. Without this, an invoice just
 /// under the read limit could be settled and then never read again, with the payer's
 /// money taken and the request stuck. A normal invoice is a few kilobytes.
 pub const MAX_SETTLE_INVOICE_BYTES: usize = 1024 * 1024;
 const _: () = assert!(MAX_SETTLE_INVOICE_BYTES * 2 <= MAX_INVOICE_MESSAGE_BYTES);
 
 // gRPC status code tonic gives a response larger than the decode limit
-// (`tonic::Code::OutOfRange`), with this text.
+// (`tonic::Code::OutOfRange`). lnd itself never answers with this code, and tonic's only
+// other use of it is for an oversized request, which a 32-byte payment hash is not.
 const GRPC_CODE_OUT_OF_RANGE: i32 = 11;
-const TONIC_MESSAGE_TOO_LARGE: &str = "decoded message length too large";
 
 /// Page size used when paginating `ListInvoices`.
 const LIST_INVOICES_PAGE_SIZE: u64 = 100;
@@ -571,9 +571,8 @@ impl Lnd {
             }) => Ok(InvoiceLookup::NotFound),
             Err(LndError::Rpc {
                 code: GRPC_CODE_OUT_OF_RANGE,
-                message,
                 ..
-            }) if message.contains(TONIC_MESSAGE_TOO_LARGE) => Ok(InvoiceLookup::TooLarge),
+            }) => Ok(InvoiceLookup::TooLarge),
             Err(err) => Err(err),
         }
     }
@@ -652,8 +651,10 @@ impl Lnd {
 
     /// Cancels an open or accepted hold invoice by its 32-byte payment hash.
     ///
-    /// Callers must never infer cancellation from the return value; they must look up
-    /// the invoice again on the next pass.
+    /// lnd answers OK only when the invoice is now cancelled or already was; for a settled
+    /// or missing invoice it answers with an error. Callers still look the invoice up
+    /// again on the next pass and record what lnd reports. The one caller that relies on
+    /// the OK answer is the step for an invoice too large to be read at all.
     pub async fn cancel_invoice(&self, payment_hash: &[u8; 32]) -> Result<(), LndError> {
         let mut client = self.client.clone();
         let req = CancelInvoiceMsg {
