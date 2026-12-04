@@ -99,8 +99,9 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
             .public_key
             .clone();
 
-        let (mut config, _config_path) =
-            write_dunder_config(&cluster, "dunder", temp_dir.path()).expect("write dunder config");
+        let (mut config, _config_path) = write_dunder_config(&cluster, "dunder", temp_dir.path())
+            .await
+            .expect("write dunder config");
         // Trust loopback so the admin login scenario can exercise X-Forwarded-Proto: https.
         config.limits.trusted_proxies = vec!["127.0.0.1".to_string()];
         let channel_timings = ChannelTimings {

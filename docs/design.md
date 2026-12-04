@@ -341,7 +341,7 @@ The original settled payments through lnd's HTLC interceptor, with a preimage su
 
 Each of these is an assumption about lnd's behaviour with hold invoices and is confirmed by an end-to-end test before the old logic is dropped.
 
-Dunder's lnd macaroon also gets smaller: `CloseChannel` and `BumpForceCloseFee` are no longer needed.
+Dunder's lnd macaroon also gets smaller: `CloseChannel` and `BumpForceCloseFee` are no longer needed. The exact list of 19 lnd RPC URI permissions Dunder calls is kept in [deploy/lnd-macaroon-permissions.txt](../deploy/lnd-macaroon-permissions.txt) (no broad `entity:action` pairs, so calls that send funds such as `SendCoins` and `SendPaymentV2` are refused by lnd) and is proven by running the entire end-to-end test suite on a macaroon baked from that file. Operational setup (lnd configuration, reverse proxy, Docker image, systemd service, backups, and cutover) is documented in [docs/deployment.md](deployment.md).
 
 ## What is kept
 

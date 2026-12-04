@@ -1,0 +1,32 @@
+# Restricted lnd macaroon permissions for Dunder.
+#
+# Single source of truth for both the end-to-end test harness and the
+# `lncli bakemacaroon` command in docs/deployment.md.
+#
+# One lnd URI permission per line (`uri:/<package>.<Service>/<Method>`).
+# Blank lines and `#` comments are ignored.
+
+# lnrpc.Lightning
+uri:/lnrpc.Lightning/GetInfo
+uri:/lnrpc.Lightning/VerifyMessage
+uri:/lnrpc.Lightning/ListPeers
+uri:/lnrpc.Lightning/NewAddress
+uri:/lnrpc.Lightning/EstimateFee
+uri:/lnrpc.Lightning/WalletBalance
+uri:/lnrpc.Lightning/PendingChannels
+uri:/lnrpc.Lightning/ListChannels
+uri:/lnrpc.Lightning/ClosedChannels
+uri:/lnrpc.Lightning/OpenChannelSync
+uri:/lnrpc.Lightning/DisconnectPeer
+uri:/lnrpc.Lightning/ListInvoices
+uri:/lnrpc.Lightning/LookupInvoice
+uri:/lnrpc.Lightning/LookupHtlcResolution
+
+# invoicesrpc.Invoices
+uri:/invoicesrpc.Invoices/AddHoldInvoice
+uri:/invoicesrpc.Invoices/SubscribeSingleInvoice
+uri:/invoicesrpc.Invoices/SettleInvoice
+uri:/invoicesrpc.Invoices/CancelInvoice
+
+# routerrpc.Router (used when nodePolicy.rejectPublicToPublicForwards is true)
+uri:/routerrpc.Router/HtlcInterceptor

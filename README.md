@@ -45,7 +45,7 @@ Dunder is in development and has not been released.
 | Admin actions: pause channel opening, record a refund, return a request from review | Done |
 | Admin actions for channel opens and payments that need a person to decide | Done |
 | Admin dashboard (web page) | In progress (serving, login, overview, lists, details, and charts done; operator actions and admin management next) |
-| Deployment guide and cutover | Not started |
+| Deployment guide, container image, and restricted macaroon | Done (see [docs/deployment.md](docs/deployment.md)) |
 
 [TODO.md](TODO.md) has the full work list.
 
@@ -54,7 +54,7 @@ Dunder is in development and has not been released.
 - **Rust** 1.99.0. `rustup` installs it from [rust-toolchain.toml](rust-toolchain.toml).
 - **lnd** v0.21 or later, set up as described in [Setting up lnd](#setting-up-lnd). Dunder is tested against v0.21.8.
 - **A reverse proxy** that terminates TLS. Dunder itself serves plain HTTP.
-- **Docker**, only if you want to run the end-to-end tests.
+- **Docker**, to run the published container image or the end-to-end tests.
 - **Bun** 1.4.4 or later (CI uses the version in [dashboard/.bun-version](dashboard/.bun-version)), only if you want to build the admin dashboard. Node.js and npm are not needed.
 
 SQLite is built in; there is no database server to install.
@@ -120,6 +120,7 @@ Dunder needs lnd configured in a certain way. It checks what it can at startup.
 - Keep several confirmed coins in lnd's wallet. Dunder only spends confirmed coins, so the change from one channel open cannot fund the next until it confirms.
 - Keep lnd's clock and Dunder's clock in step. Running both on the same host is enough.
 - Leave `max-commit-fee-rate-anchors` at its default of 10 sat/vB. If you raise it, raise `receive.extraChannelCapacitySat` too: 281 sat for each sat/vB, plus 2,000 sat.
+- Run Dunder with a restricted macaroon baked from [deploy/lnd-macaroon-permissions.txt](deploy/lnd-macaroon-permissions.txt) rather than `admin.macaroon`. See [docs/deployment.md](docs/deployment.md) for the exact `lncli bakemacaroon` command and full setup instructions.
 
 ## Reverse proxy
 
@@ -190,13 +191,15 @@ Layout:
 | `crates/dunder/migrations` | The database schema. |
 | `crates/e2e` | End-to-end tests. |
 | `dashboard` | Admin web dashboard (SolidJS 2 and Vite). |
-| `docs` | Design notes and API references. |
+| `deploy` | Restricted lnd macaroon permissions, Compose file, and systemd unit. |
+| `docs` | Design notes, API references, and deployment guide. |
 
 Changes land through pull requests against `master`. [AGENTS.md](AGENTS.md) has the rules for working on the code, in particular for anything that handles money.
 
 ## Documentation
 
 - [docs/design.md](docs/design.md): how Dunder works and why.
+- [docs/deployment.md](docs/deployment.md): how to deploy Dunder (with or without Docker), bake the restricted macaroon, and cut over from the original.
 - [docs/api.md](docs/api.md): the API wallets use.
 - [docs/admin-api.md](docs/admin-api.md): the API admins use.
 - [TODO.md](TODO.md): what is done and what is left.

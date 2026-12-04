@@ -1,0 +1,51 @@
+[Unit]
+Description=Dunder Lightning Service Provider
+Documentation=https://github.com/smolcars/dunder/blob/master/docs/deployment.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dunder
+Group=dunder
+ExecStart=/usr/local/bin/dunder --config /etc/dunder/config.json
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=15s
+
+# Database, WAL sidecars, and .lock file live under /var/lib/dunder (mode 0700).
+StateDirectory=dunder
+StateDirectoryMode=0700
+UMask=0077
+
+# Hardening: Dunder reads /etc/dunder and /usr/share/dunder/dashboard, writes
+# only /var/lib/dunder, binds an unprivileged loopback port, and makes outbound
+# TCP connections to lnd.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
