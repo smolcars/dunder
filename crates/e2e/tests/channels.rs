@@ -11,12 +11,14 @@ use dunder_e2e::{
     sign_wallet_request, wallet_lnd_node, with_cluster, write_dunder_config,
 };
 use lnd_grpc_rust::LndClient;
+use lnd_grpc_rust::lnrpc::failure::FailureCode;
+use lnd_grpc_rust::lnrpc::htlc_attempt::HtlcStatus;
 use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
 use lnd_grpc_rust::lnrpc::{
-    Channel, CommitmentType, DisconnectPeerRequest, Invoice, ListChannelsRequest, ListPeersRequest,
-    PendingChannelsRequest, WalletBalanceRequest,
+    Channel, CommitmentType, DisconnectPeerRequest, Hop, Invoice, ListChannelsRequest,
+    ListPeersRequest, MppRecord, PendingChannelsRequest, Route, WalletBalanceRequest,
 };
-use lnd_grpc_rust::routerrpc::SendPaymentRequest;
+use lnd_grpc_rust::routerrpc::{SendPaymentRequest, SendToRouteRequest};
 use reqwest::Client;
 use serde_json::{Value, json};
 use spawn_lnd::{NodeConfig, SpawnedCluster};
@@ -1111,6 +1113,248 @@ async fn verify_global_financial_invariants(
     Ok(())
 }
 
+struct TwoHopForward<'a> {
+    dunder_pub: &'a str,
+    recipient_pub: &'a str,
+    in_chan_id: u64,
+    out_chan_id: u64,
+    amount_sat: i64,
+    block_height: u32,
+}
+
+/// Builds a two-hop `payer -> dunder -> recipient` route by hand (explicit hop pubkeys,
+/// so no gossip sync is needed) and sends a payment to `recipient_lnd`'s fresh invoice via
+/// `SendToRouteV2`.
+async fn send_two_hop_forward(
+    payer_lnd: &mut LndClient,
+    recipient_lnd: &mut LndClient,
+    params: TwoHopForward<'_>,
+) -> DynResult<lnd_grpc_rust::lnrpc::HtlcAttempt> {
+    let inv = recipient_lnd
+        .lightning()
+        .add_invoice(Invoice {
+            value: params.amount_sat,
+            cltv_expiry: 40,
+            memo: "node policy forward test".to_string(),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+
+    let amt_msat = params.amount_sat * 1_000;
+    let fee_msat = 5_000i64;
+    let final_expiry = params.block_height + 60;
+    let total_time_lock = final_expiry + 100;
+
+    let route = Route {
+        total_time_lock,
+        total_amt_msat: amt_msat + fee_msat,
+        total_fees_msat: fee_msat,
+        hops: vec![
+            Hop {
+                chan_id: params.in_chan_id,
+                pub_key: params.dunder_pub.to_string(),
+                amt_to_forward_msat: amt_msat,
+                fee_msat,
+                expiry: final_expiry,
+                ..Default::default()
+            },
+            Hop {
+                chan_id: params.out_chan_id,
+                pub_key: params.recipient_pub.to_string(),
+                amt_to_forward_msat: amt_msat,
+                fee_msat: 0,
+                expiry: final_expiry,
+                mpp_record: Some(MppRecord {
+                    payment_addr: inv.payment_addr,
+                    total_amt_msat: amt_msat,
+                }),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let attempt = payer_lnd
+        .router()
+        .send_to_route_v2(SendToRouteRequest {
+            payment_hash: inv.r_hash,
+            route: Some(route),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    Ok(attempt)
+}
+
+/// Scenario 5 (M5 node policy):
+/// - Good case: a forward from `payer`'s public channel through Dunder to `wallet2`'s
+///   private zero-conf channel (addressed by its alias SCID) succeeds with policy on.
+/// - Bad case: open a new public channel `dunder -> wallet4` after the channel map is
+///   cached; a forward from `payer`'s public channel through Dunder to that public
+///   channel fails at Dunder with `TEMPORARY_CHANNEL_FAILURE` (after a cache-miss reload),
+///   and Dunder's balances do not change.
+/// - Control: restart Dunder with `nodePolicy.rejectPublicToPublicForwards = false`; the
+///   same public-to-public forward now succeeds, proving the interceptor caused the failure.
+async fn scenario_5_node_policy_forwards(
+    ctx: &mut TestCtx,
+    app: AppHandle,
+) -> DynResult<AppHandle> {
+    assert!(
+        ctx.config.node_policy.reject_public_to_public_forwards,
+        "shared e2e config must run with node policy enabled"
+    );
+
+    let dunder_pub = app.node_info().identity_pubkey.clone();
+    let block_height = app.lnd().block_height().await?;
+
+    // Pick a confirmed public channel payer -> dunder with enough outbound balance.
+    let pub_in_chan = list_channels_with_peer(&mut ctx.payer_lnd, &dunder_pub)
+        .await?
+        .into_iter()
+        .find(|ch| !ch.private && ch.active && ch.local_balance >= 50_000)
+        .ok_or("no active public payer -> dunder channel with sufficient local balance")?;
+
+    // Good case: forward public -> private zero-conf channel (named by alias SCID).
+    let wallet2_priv_chan = list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet2_pub)
+        .await?
+        .into_iter()
+        .find(|ch| ch.private && ch.active && ch.local_balance >= 20_000)
+        .ok_or("no active private dunder -> wallet2 channel with sufficient local balance")?;
+    let wallet2_out_id = wallet2_priv_chan
+        .alias_scids
+        .first()
+        .copied()
+        .filter(|&id| id != 0)
+        .unwrap_or(wallet2_priv_chan.chan_id);
+
+    let priv_attempt = send_two_hop_forward(
+        &mut ctx.payer_lnd,
+        &mut ctx.wallet2_lnd,
+        TwoHopForward {
+            dunder_pub: &dunder_pub,
+            recipient_pub: &ctx.wallet2_pub,
+            in_chan_id: pub_in_chan.chan_id,
+            out_chan_id: wallet2_out_id,
+            amount_sat: 10_000,
+            block_height,
+        },
+    )
+    .await?;
+    assert_eq!(
+        priv_attempt.status,
+        HtlcStatus::Succeeded as i32,
+        "public-to-private forward (alias {wallet2_out_id}) must succeed with policy on: {priv_attempt:?}"
+    );
+    let after_priv_forward = Instant::now();
+
+    // Bad case: open a fresh public channel dunder -> wallet4 (not yet in the 30s cache).
+    ctx.cluster
+        .open_channel_with_amount("dunder", "wallet4", 100_000)
+        .await?;
+
+    // Wait past the 1s miss-reload cooldown so the first forward on the new public channel
+    // is guaranteed to trigger the cache-miss reload rather than hitting the rate limit.
+    let min_gap = Duration::from_millis(1_100);
+    if let Some(remaining) = min_gap.checked_sub(after_priv_forward.elapsed()) {
+        tokio::time::sleep(remaining).await;
+    }
+
+    let pub_out_chan = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let chans = list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet4_pub).await?;
+            if let Some(ch) = chans
+                .into_iter()
+                .find(|ch| !ch.private && ch.active && ch.local_balance >= 50_000)
+            {
+                return Ok::<_, lnd_grpc_rust::LndClientError>(ch);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+
+    let block_height = app.lnd().block_height().await?;
+    let onchain_before = total_onchain_balance_sat(&mut ctx.dunder_lnd).await?;
+    let (chan_local_before, chan_commit_before) =
+        total_all_channels_local_and_commit_sat(&mut ctx.dunder_lnd).await?;
+
+    let rejected_attempt = send_two_hop_forward(
+        &mut ctx.payer_lnd,
+        &mut ctx.wallet4_lnd,
+        TwoHopForward {
+            dunder_pub: &dunder_pub,
+            recipient_pub: &ctx.wallet4_pub,
+            in_chan_id: pub_in_chan.chan_id,
+            out_chan_id: pub_out_chan.chan_id,
+            amount_sat: 10_000,
+            block_height,
+        },
+    )
+    .await?;
+    assert_eq!(
+        rejected_attempt.status,
+        HtlcStatus::Failed as i32,
+        "public-to-public forward must fail with policy on: {rejected_attempt:?}"
+    );
+    let failure = rejected_attempt
+        .failure
+        .as_ref()
+        .ok_or("failed public-to-public forward missing failure details")?;
+    assert_eq!(
+        failure.code,
+        FailureCode::TemporaryChannelFailure as i32,
+        "expected TEMPORARY_CHANNEL_FAILURE from interceptor, got {failure:?}"
+    );
+    assert_eq!(
+        failure.failure_source_index, 1,
+        "failure must originate at Dunder (hop 1), got {failure:?}"
+    );
+
+    let onchain_after = total_onchain_balance_sat(&mut ctx.dunder_lnd).await?;
+    let (chan_local_after, chan_commit_after) =
+        total_all_channels_local_and_commit_sat(&mut ctx.dunder_lnd).await?;
+    assert_eq!(onchain_after, onchain_before);
+    assert_eq!(chan_local_after, chan_local_before);
+    assert_eq!(chan_commit_after, chan_commit_before);
+
+    // Control: restart Dunder with the policy off and send the exact same route.
+    app.shutdown().await?;
+    let mut off_config = ctx.config.clone();
+    off_config.node_policy.reject_public_to_public_forwards = false;
+    let app_off = Box::pin(App::start_with_timings(
+        off_config,
+        ctx.timings,
+        PaymentWorkerTimings::default(),
+    ))
+    .await?;
+
+    let allowed_attempt = send_two_hop_forward(
+        &mut ctx.payer_lnd,
+        &mut ctx.wallet4_lnd,
+        TwoHopForward {
+            dunder_pub: &dunder_pub,
+            recipient_pub: &ctx.wallet4_pub,
+            in_chan_id: pub_in_chan.chan_id,
+            out_chan_id: pub_out_chan.chan_id,
+            amount_sat: 10_000,
+            block_height,
+        },
+    )
+    .await?;
+    assert_eq!(
+        allowed_attempt.status,
+        HtlcStatus::Succeeded as i32,
+        "same public-to-public forward must succeed when policy is off: {allowed_attempt:?}"
+    );
+    eprintln!(
+        "scenario 5 (node policy): public->private (alias={}) succeeded, public->public ({}->{}) rejected at hop 1 then succeeded with policy off",
+        wallet2_out_id, pub_in_chan.chan_id, pub_out_chan.chan_id
+    );
+
+    Ok(app_off)
+}
+
 async fn setup_test_ctx(cluster: SpawnedCluster, temp_dir: &TempDir) -> DynResult<(TestCtx, i64)> {
     cluster
         .fund_nodes_with_amount(
@@ -1246,10 +1490,13 @@ async fn channel_opening_lifecycle_reconciliation_and_safety_invariants() {
         ))
         .await
         .expect("financial invariants");
+        let app = Box::pin(scenario_5_node_policy_forwards(&mut ctx, app))
+            .await
+            .expect("scenario 5 (node policy)");
 
         app.shutdown().await.expect("final shutdown");
         eprintln!(
-            "all M4 channel e2e scenarios passed in {:?}",
+            "all M4/M5 channel and node-policy e2e scenarios passed in {:?}",
             started.elapsed()
         );
         ctx.cluster

@@ -2,10 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use futures_core::Stream;
 use lnd_grpc_rust::invoicesrpc::{
     AddHoldInvoiceRequest, CancelInvoiceMsg, SettleInvoiceMsg, SubscribeSingleInvoiceRequest,
 };
@@ -17,8 +20,9 @@ use lnd_grpc_rust::lnrpc::{
     ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest, OpenChannelRequest,
     PaymentHash, PendingChannelsRequest, VerifyMessageRequest, WalletBalanceRequest,
 };
+use lnd_grpc_rust::routerrpc::{ForwardHtlcInterceptRequest, ForwardHtlcInterceptResponse};
 use lnd_grpc_rust::{LndClient, LndClientError};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, mpsc};
 
 use crate::config::{ChannelConfig, LndConfig};
 use crate::fees::{self, FeeEstimate};
@@ -354,6 +358,35 @@ pub enum InvoiceLookup {
 pub struct HtlcFinalResolution {
     pub settled: bool,
     pub offchain: bool,
+}
+
+/// Channel identity and visibility fields returned by `ListChannels`, used by the
+/// node-policy HTLC interceptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelVisibilityInfo {
+    pub private: bool,
+    pub chan_id: u64,
+    pub zero_conf_confirmed_scid: u64,
+    pub alias_scids: Vec<u64>,
+    pub peer_scid_alias: u64,
+}
+
+/// Handler invoked for each intercepted forward on `routerrpc.HtlcInterceptor`.
+pub trait HtlcInterceptHandler {
+    fn handle(
+        &mut self,
+        req: ForwardHtlcInterceptRequest,
+    ) -> impl std::future::Future<Output = Option<ForwardHtlcInterceptResponse>> + Send;
+}
+
+struct MpscStream<T>(mpsc::Receiver<T>);
+
+impl<T> Stream for MpscStream<T> {
+    type Item = T;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
 }
 
 /// Thin wrapper over `lnd_grpc_rust::LndClient` enforcing a timeout on every RPC.
@@ -864,6 +897,95 @@ impl Lnd {
                 Err(status) => {
                     return Err(LndError::Rpc {
                         method: "SubscribeSingleInvoice",
+                        code: status.code() as i32,
+                        message: status.message().to_string(),
+                        from_lnd: std::error::Error::source(&status).is_none(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Lists all channels (active or inactive, public or private) with a caller-chosen
+    /// short deadline, returning the IDs and visibility needed by the node-policy
+    /// interceptor.
+    pub async fn list_channels_for_policy(
+        &self,
+        deadline: Duration,
+    ) -> Result<Vec<ChannelVisibilityInfo>, LndError> {
+        let mut client = self.client.clone();
+        let resp = self
+            .with_deadline("ListChannels", deadline, async move {
+                client
+                    .lightning()
+                    .clone()
+                    .max_decoding_message_size(MAX_CHANNEL_LIST_MESSAGE_BYTES)
+                    .list_channels(ListChannelsRequest {
+                        active_only: false,
+                        inactive_only: false,
+                        public_only: false,
+                        private_only: false,
+                        peer: Vec::new(),
+                        peer_alias_lookup: false,
+                    })
+                    .await
+            })
+            .await?
+            .into_inner();
+
+        Ok(resp
+            .channels
+            .into_iter()
+            .map(|ch| ChannelVisibilityInfo {
+                private: ch.private,
+                chan_id: ch.chan_id,
+                zero_conf_confirmed_scid: ch.zero_conf_confirmed_scid,
+                alias_scids: ch.alias_scids,
+                peer_scid_alias: ch.peer_scid_alias,
+            })
+            .collect())
+    }
+
+    /// Opens `routerrpc.HtlcInterceptor` on the dedicated stream connection and drives it
+    /// until lnd ends the stream (`Ok(())`) or an RPC/transport error occurs (`Err`).
+    ///
+    /// lnd does not flush HTTP/2 response headers until it sends the first intercepted
+    /// forward (or rejects registration immediately, e.g. when another interceptor is
+    /// already active), so opening the stream has no timeout; callers cancel the future on
+    /// shutdown. For each request, `decide` returns `Some(response)` to send or `None` to
+    /// leave the request unanswered (used for on-chain HTLCs, for which lnd accepts only
+    /// `SETTLE` and terminates the stream on `RESUME` or `FAIL`).
+    pub async fn run_htlc_interceptor<H>(&self, handler: &mut H) -> Result<(), LndError>
+    where
+        H: HtlcInterceptHandler + Send,
+    {
+        let mut client = LndClient::clone(&self.stream_client);
+        let (resp_tx, resp_rx) = mpsc::channel::<ForwardHtlcInterceptResponse>(64);
+
+        // Boxed: tonic's bidirectional stream setup future is large.
+        let mut stream = Box::pin(client.router().htlc_interceptor(MpscStream(resp_rx)))
+            .await
+            .map_err(|status| LndError::Rpc {
+                method: "HtlcInterceptor",
+                code: status.code() as i32,
+                message: status.message().to_string(),
+                from_lnd: std::error::Error::source(&status).is_none(),
+            })?
+            .into_inner();
+
+        loop {
+            match stream.message().await {
+                Ok(Some(req)) => {
+                    if let Some(resp) = handler.handle(req).await
+                        && resp_tx.send(resp).await.is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                Ok(None) => return Ok(()),
+                Err(status) => {
+                    return Err(LndError::Rpc {
+                        method: "HtlcInterceptor",
                         code: status.code() as i32,
                         message: status.message().to_string(),
                         from_lnd: std::error::Error::source(&status).is_none(),

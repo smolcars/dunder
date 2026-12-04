@@ -200,6 +200,20 @@ A signed wallet endpoint (same signature, domain, timestamp, nonce, and rate-lim
 
 If `channel.zeroConf` is enabled, Dunder verifies at startup that `GetInfo.features` advertises both `zero-conf` (bits 50/51) and `option-scid-alias` (bits 46/47). If `channel.taproot` is enabled, it verifies `simple-taproot-chans` staging bits (180/181); otherwise it verifies `anchors-zero-fee-htlc-tx` (bits 22/23). Dunder refuses to start with a clear error naming the needed lnd flags if a required feature is absent.
 
+## Node policy
+
+When `nodePolicy.rejectPublicToPublicForwards` is `true`, Dunder runs one background task that connects to lnd's `routerrpc.HtlcInterceptor` on the second gRPC connection (`stream_client`) so it does not compete with payment or channel-opening RPCs. When `false`, Dunder does not register an interceptor at all.
+
+This is a liquidity policy, not a safety check: it must never cause a wallet user's payment to fail. It holds no persistent state, moves no money, and never sends `SETTLE`. For each forwarded HTLC (payments to Dunder's own hold invoices are not forwards and never reach the interceptor):
+
+- It rejects (`FAIL` with `TEMPORARY_CHANNEL_FAILURE`) **only** when both the incoming channel id and the requested outgoing channel id are present and non-zero, both appear in the channel map, and both channels are public.
+- It lets the forward through (`RESUME`) in every other case: either channel private, either id missing or zero, an id not in the map (including node-ID forwards), or a failure to load the channel list.
+- For an HTLC whose incoming channel has force-closed and moved on-chain (`auto_fail_height == incoming_expiry`), lnd accepts only `SETTLE` and terminates the stream on `RESUME` or `FAIL`, so Dunder leaves it unanswered.
+
+The channel map lives in memory only and is built from `ListChannels` (all channels, active or inactive), indexing every channel by its `chan_id`, `zero_conf_confirmed_scid`, `alias_scids`, and `peer_scid_alias` so private zero-conf wallet channels are recognised under every alias. The snapshot is reused for 30 seconds. If a forward names an id not in the map and neither side is already known to be private, Dunder reloads `ListChannels` once (with its own 3-second deadline, independent of `lnd.callTimeoutSecs`) and checks again; reloads are rate-limited to at most once per second so forwards naming nonexistent channels cannot load lnd.
+
+Dunder starts and runs normally whether or not the interceptor can be registered. If the stream ends or cannot be opened (for example while lnd is restarting or another interceptor is already registered), Dunder logs once per kind of failure and retries with backoff (1 second doubling to 30 seconds). While Dunder is down or disconnected, lnd forwards normally (and releases any forwards held when the stream closed), provided lnd is not run with `--requireinterceptor`.
+
 ## Consequences for the wallet
 
 - The invoice names Dunder's node as the payee, not the wallet's node.

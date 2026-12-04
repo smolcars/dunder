@@ -68,8 +68,8 @@ This is where funds move. Port the original's logic with care.
 
 ## M5. Node policy
 
-- [ ] Reject public-to-public forwards with a small interceptor: no state, no money, lets a forward through when it cannot tell
-- [ ] End-to-end: a public-to-public forward fails; a forward to a private channel succeeds
+- [x] Reject public-to-public forwards with a small interceptor: no state, no money, lets a forward through when it cannot tell
+- [x] End-to-end: a public-to-public forward fails; a forward to a private channel succeeds
 - [ ] Blixt users only: parked, see docs/design.md
 
 ## M6. Admin API

@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use dunder::config::{
-    ChannelConfig, Config, InvoiceConfig, LimitsConfig, LndConfig, OnChainFeeConfig,
-    PurchaseConfig, ReceiveConfig,
+    ChannelConfig, Config, InvoiceConfig, LimitsConfig, LndConfig, NodePolicyConfig,
+    OnChainFeeConfig, PurchaseConfig, ReceiveConfig,
 };
 use dunder::{App, AppError, AppHandle};
 use futures_core::Stream;
@@ -160,7 +160,9 @@ pub fn write_dunder_config(
         },
         invoice: InvoiceConfig::default(),
         limits: LimitsConfig::default(),
-        reject_public_to_public_forwards: false,
+        node_policy: NodePolicyConfig {
+            reject_public_to_public_forwards: true,
+        },
     };
 
     let json = serde_json::to_string_pretty(&config)?;

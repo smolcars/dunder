@@ -101,8 +101,7 @@ pub struct Config {
     pub invoice: InvoiceConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
-    #[serde(default)]
-    pub reject_public_to_public_forwards: bool,
+    pub node_policy: NodePolicyConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +149,12 @@ pub struct ChannelConfig {
     pub opening_enabled: bool,
     pub zero_conf: bool,
     pub taproot: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodePolicyConfig {
+    pub reject_public_to_public_forwards: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -700,6 +705,31 @@ mod tests {
         assert_eq!(cfg.invoice.final_cltv_delta, 144);
         assert_eq!(cfg.invoice.max_hold_secs, 60);
         assert_eq!(cfg.invoice.min_htlc_expiry_blocks, 40);
+        assert!(cfg.node_policy.reject_public_to_public_forwards);
+    }
+
+    #[test]
+    fn requires_node_policy_reject_public_to_public_forwards_field() {
+        let mut val: serde_json::Value = serde_json::from_str(EXAMPLE_CONFIG).unwrap();
+        val.as_object_mut().unwrap().remove("nodePolicy");
+        let err = Config::parse_json(&val.to_string()).unwrap_err();
+        assert!(matches!(err, ConfigError::ParseJson { .. }));
+
+        let mut val: serde_json::Value = serde_json::from_str(EXAMPLE_CONFIG).unwrap();
+        val["nodePolicy"]
+            .as_object_mut()
+            .unwrap()
+            .remove("rejectPublicToPublicForwards");
+        let err = Config::parse_json(&val.to_string()).unwrap_err();
+        assert!(matches!(err, ConfigError::ParseJson { .. }));
+
+        let mut val: serde_json::Value = serde_json::from_str(EXAMPLE_CONFIG).unwrap();
+        val["nodePolicy"]
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected".to_string(), serde_json::json!(true));
+        let err = Config::parse_json(&val.to_string()).unwrap_err();
+        assert!(matches!(err, ConfigError::ParseJson { .. }));
     }
 
     #[test]
