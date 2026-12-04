@@ -1,5 +1,5 @@
-// Minimal declarations for Node built-ins used in tests and vite.config.ts,
-// avoiding an extra @types/node package dependency.
+// Minimal declarations for the `node:` built-in modules used in tests and vite.config.ts
+// (Bun provides them), avoiding an extra types package.
 
 declare const process: {
   readonly env: Record<string, string | undefined>;
