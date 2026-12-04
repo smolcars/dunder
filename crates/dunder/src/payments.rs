@@ -56,10 +56,7 @@ pub enum LndInvoiceStatus {
 pub enum CancelReason {
     InvoiceMismatch(String),
     CheckFailed(HeldCheckFailure),
-    HoldTimeExceeded {
-        earliest_accept_time_secs: i64,
-        error: String,
-    },
+    HoldTimeExceeded { earliest_accept_time_secs: i64 },
     SettlingInvoiceReopened,
 }
 
@@ -70,10 +67,9 @@ impl fmt::Display for CancelReason {
             Self::CheckFailed(failure) => write!(f, "held-payment check failed: {failure}"),
             Self::HoldTimeExceeded {
                 earliest_accept_time_secs,
-                error,
             } => write!(
                 f,
-                "payment held past maxHoldSecs since {earliest_accept_time_secs} while checks could not complete: {error}"
+                "payment held past maxHoldSecs since {earliest_accept_time_secs} without a decision to settle"
             ),
             Self::SettlingInvoiceReopened => {
                 write!(f, "settling invoice returned to open state on lnd")
@@ -100,11 +96,9 @@ pub enum PaymentStep {
     RecordAndSettle,
     RetrySettle,
     RecordUnexpectedSettle {
-        amount_paid_msat: i64,
         htlcs: Vec<NewRequestHtlc>,
     },
     MarkSettled {
-        amount_paid_msat: i64,
         htlcs: Vec<NewRequestHtlc>,
     },
     CheckHtlcResolutions,
@@ -169,15 +163,26 @@ pub fn verify_accepted_invoice_matches_row<'a>(
     Ok(accepted_htlcs)
 }
 
+/// The time lnd accepted the first of the held parts; the hold-time limit counts from it.
+fn earliest_accept_time_secs(accepted_htlcs: &[&LndInvoiceHtlc]) -> i64 {
+    accepted_htlcs
+        .iter()
+        .map(|h| h.accept_time_secs)
+        .min()
+        .unwrap_or(0)
+}
+
+/// Returns the settled parts of a `SETTLED` invoice, refusing it unless those parts alone
+/// cover the invoice amount.
+///
+/// lnd's `amt_paid_msat` is not used: an invoice keeps the parts of earlier attempts that
+/// were cancelled, and Dunder records as paid only what the settled parts add up to.
 fn extract_settled_htlcs(
     row: &ChannelRequest,
     inv: &LndInvoice,
 ) -> Result<Vec<NewRequestHtlc>, &'static str> {
     if inv.payment_hash != row.payment_hash {
         return Err("settled invoice payment_hash does not match stored row");
-    }
-    if inv.amount_paid_msat < row.invoice_amount_msat {
-        return Err("settled invoice amount_paid_msat is below invoice_amount_msat");
     }
     let htlcs: Vec<NewRequestHtlc> = inv
         .htlcs
@@ -192,6 +197,13 @@ fn extract_settled_htlcs(
         .collect();
     if htlcs.is_empty() {
         return Err("settled invoice reported zero settled HTLC parts");
+    }
+    if htlcs.iter().any(|h| h.amount_msat < 0) {
+        return Err("settled invoice has an HTLC part with a negative amount");
+    }
+    let settled_sum_msat: i128 = htlcs.iter().map(|h| i128::from(h.amount_msat)).sum();
+    if settled_sum_msat < i128::from(row.invoice_amount_msat) {
+        return Err("settled HTLC parts of the invoice sum to less than invoice_amount_msat");
     }
     Ok(htlcs)
 }
@@ -208,12 +220,13 @@ pub fn decide_step(
     timings: PaymentTimings,
 ) -> PaymentStep {
     match row.state {
-        RequestState::Opened
-        | RequestState::Cancelled
-        | RequestState::Review
-        | RequestState::Refunded => PaymentStep::Noop,
+        RequestState::Opened | RequestState::Cancelled | RequestState::Refunded => {
+            PaymentStep::Noop
+        }
 
-        RequestState::Settled => PaymentStep::CheckHtlcResolutions,
+        // A request in `review` keeps having its pending parts looked up, so an admin
+        // sees how each part ended; it stays in `review`.
+        RequestState::Settled | RequestState::Review => PaymentStep::CheckHtlcResolutions,
 
         RequestState::Registered => match lnd_status {
             LndInvoiceStatus::NotAsked => PaymentStep::Noop,
@@ -259,33 +272,28 @@ pub fn decide_step(
                         }
                     };
 
+                    // The hold-time limit comes first: a payment held too long is
+                    // cancelled even if the checks would now pass.
+                    let earliest_accept_time_secs = earliest_accept_time_secs(&accepted_htlcs);
+                    if eligibility::hold_time_exceeded(
+                        earliest_accept_time_secs,
+                        now_secs,
+                        timings.max_hold_secs,
+                    ) {
+                        return PaymentStep::CancelInvoice {
+                            reason: CancelReason::HoldTimeExceeded {
+                                earliest_accept_time_secs,
+                            },
+                        };
+                    }
+
                     match held_check {
                         Some(HeldCheckOutcome::Passed) => PaymentStep::RecordAndSettle,
                         Some(HeldCheckOutcome::Failed(failure)) => PaymentStep::CancelInvoice {
                             reason: CancelReason::CheckFailed(failure.clone()),
                         },
-                        Some(HeldCheckOutcome::Indeterminate(err)) => {
-                            let earliest_accept_time_secs = accepted_htlcs
-                                .iter()
-                                .map(|h| h.accept_time_secs)
-                                .min()
-                                .unwrap_or(0);
-                            if eligibility::hold_time_exceeded(
-                                earliest_accept_time_secs,
-                                now_secs,
-                                timings.max_hold_secs,
-                            ) {
-                                PaymentStep::CancelInvoice {
-                                    reason: CancelReason::HoldTimeExceeded {
-                                        earliest_accept_time_secs,
-                                        error: err.clone(),
-                                    },
-                                }
-                            } else {
-                                PaymentStep::Noop
-                            }
-                        }
-                        None => PaymentStep::Noop,
+                        // Could not find out; try again on the next pass.
+                        Some(HeldCheckOutcome::Indeterminate(_)) | None => PaymentStep::Noop,
                     }
                 }
 
@@ -295,10 +303,7 @@ pub fn decide_step(
                 },
 
                 LndInvoiceState::Settled => match extract_settled_htlcs(row, inv) {
-                    Ok(htlcs) => PaymentStep::RecordUnexpectedSettle {
-                        amount_paid_msat: inv.amount_paid_msat,
-                        htlcs,
-                    },
+                    Ok(htlcs) => PaymentStep::RecordUnexpectedSettle { htlcs },
                     Err(msg) => PaymentStep::LogError(msg),
                 },
             },
@@ -312,13 +317,24 @@ pub fn decide_step(
             }
 
             LndInvoiceStatus::Found(inv) => match inv.state {
-                LndInvoiceState::Accepted => PaymentStep::RetrySettle,
+                // The decision to settle may be old (Dunder stopped before the call reached
+                // lnd). Settle only if the same payment is still held in full and still has
+                // enough blocks left; `held_check` here is the expiry check alone.
+                LndInvoiceState::Accepted => match verify_accepted_invoice_matches_row(row, inv) {
+                    Err(msg) => PaymentStep::CancelInvoice {
+                        reason: CancelReason::InvoiceMismatch(msg),
+                    },
+                    Ok(_) => match held_check {
+                        Some(HeldCheckOutcome::Passed) => PaymentStep::RetrySettle,
+                        Some(HeldCheckOutcome::Failed(failure)) => PaymentStep::CancelInvoice {
+                            reason: CancelReason::CheckFailed(failure.clone()),
+                        },
+                        Some(HeldCheckOutcome::Indeterminate(_)) | None => PaymentStep::Noop,
+                    },
+                },
 
                 LndInvoiceState::Settled => match extract_settled_htlcs(row, inv) {
-                    Ok(htlcs) => PaymentStep::MarkSettled {
-                        amount_paid_msat: inv.amount_paid_msat,
-                        htlcs,
-                    },
+                    Ok(htlcs) => PaymentStep::MarkSettled { htlcs },
                     Err(msg) => PaymentStep::LogError(msg),
                 },
 
@@ -413,8 +429,12 @@ pub async fn run_pass(config: &Config, db: &Db, lnd: &Lnd) {
         Some(min_idx) => match lnd.list_pending_invoices(min_idx, &wanted_hashes).await {
             Ok(map) => map,
             Err(err) => {
-                log::warn!("payment pass ListInvoices failed: {err}");
-                return;
+                // Carry on: every row is then looked up on its own, and settled rows
+                // need no invoice at all.
+                log::warn!(
+                    "payment pass ListInvoices failed, looking up each invoice instead: {err}"
+                );
+                HashMap::new()
             }
         },
         None => HashMap::new(),
@@ -478,15 +498,12 @@ async fn advance(
 
     if matches!(
         row.state,
-        RequestState::Opened
-            | RequestState::Cancelled
-            | RequestState::Review
-            | RequestState::Refunded
+        RequestState::Opened | RequestState::Cancelled | RequestState::Refunded
     ) {
         return Ok(());
     }
 
-    let lnd_status = if row.state == RequestState::Settled {
+    let lnd_status = if matches!(row.state, RequestState::Settled | RequestState::Review) {
         LndInvoiceStatus::NotAsked
     } else if let Some(inv) = prefetched {
         LndInvoiceStatus::Found(inv.clone())
@@ -498,30 +515,45 @@ async fn advance(
         }
     };
 
+    let timings = PaymentTimings::from_config(config);
     let held_check = match (&row.state, &lnd_status) {
-        (RequestState::Registered, LndInvoiceStatus::Found(inv))
+        (RequestState::Registered | RequestState::Settling, LndInvoiceStatus::Found(inv))
             if inv.state == LndInvoiceState::Accepted =>
         {
             match verify_accepted_invoice_matches_row(&row, inv) {
                 Ok(accepted_htlcs) => {
                     let expiry_heights: Vec<u32> =
                         accepted_htlcs.iter().map(|h| h.expiry_height).collect();
-                    let outcome = eligibility::check_held_payment_eligibility(
-                        config,
-                        db,
-                        lnd,
-                        &row,
-                        &expiry_heights,
-                    )
-                    .await;
-                    if let HeldCheckOutcome::Indeterminate(err) = &outcome {
+                    let outcome = if row.state == RequestState::Settling {
+                        // Every other check was passed when the decision was stored.
+                        Some(eligibility::check_htlc_expiry(config, lnd, &expiry_heights).await)
+                    } else if eligibility::hold_time_exceeded(
+                        earliest_accept_time_secs(&accepted_htlcs),
+                        time::unix_now_secs(),
+                        timings.max_hold_secs,
+                    ) {
+                        // Held too long already: it will be cancelled whatever the checks say.
+                        None
+                    } else {
+                        Some(
+                            eligibility::check_held_payment_eligibility(
+                                config,
+                                db,
+                                lnd,
+                                &row,
+                                &expiry_heights,
+                            )
+                            .await,
+                        )
+                    };
+                    if let Some(HeldCheckOutcome::Indeterminate(err)) = &outcome {
                         log::warn!(
                             "request_id={} payment_hash={} held-payment checks could not complete (will retry): {err}",
                             row.id,
                             row.payment_hash
                         );
                     }
-                    Some(outcome)
+                    outcome
                 }
                 Err(_) => None,
             }
@@ -529,8 +561,8 @@ async fn advance(
         _ => None,
     };
 
+    // Read after the checks, which can take a while, so the hold-time limit sees them.
     let now_secs = time::unix_now_secs();
-    let timings = PaymentTimings::from_config(config);
     let step = decide_step(&row, &lnd_status, held_check.as_ref(), now_secs, timings);
     execute_step(db, lnd, &row, step, now_secs).await
 }
@@ -650,10 +682,7 @@ async fn execute_step(
             settle_if_settling(db, lnd, row).await
         }
 
-        PaymentStep::RecordUnexpectedSettle {
-            amount_paid_msat,
-            htlcs,
-        } => {
+        PaymentStep::RecordUnexpectedSettle { htlcs } => {
             log::error!(
                 "request_id={} payment_hash={} invoice is already settled on lnd while request is registered; recording settled truth",
                 row.id,
@@ -682,13 +711,10 @@ async fn execute_step(
                 row.id,
                 row.payment_hash
             );
-            record_settled(db, row, amount_paid_msat, htlcs, now_secs).await
+            record_settled(db, row, htlcs, now_secs).await
         }
 
-        PaymentStep::MarkSettled {
-            amount_paid_msat,
-            htlcs,
-        } => record_settled(db, row, amount_paid_msat, htlcs, now_secs).await,
+        PaymentStep::MarkSettled { htlcs } => record_settled(db, row, htlcs, now_secs).await,
 
         PaymentStep::CheckHtlcResolutions => check_htlc_resolutions(db, lnd, row, now_secs).await,
 
@@ -717,13 +743,13 @@ async fn settle_if_settling(db: &Db, lnd: &Lnd, row: &ChannelRequest) -> Result<
 async fn record_settled(
     db: &Db,
     row: &ChannelRequest,
-    amount_paid_msat: i64,
     htlcs: Vec<NewRequestHtlc>,
     now_secs: i64,
 ) -> Result<(), AdvanceError> {
     let htlc_count = htlcs.len();
+    let amount_paid_msat: i128 = htlcs.iter().map(|h| i128::from(h.amount_msat)).sum();
     let moved = db
-        .settle_request_with_htlcs(row.id, amount_paid_msat, htlcs, now_secs)
+        .settle_request_with_htlcs(row.id, htlcs, now_secs)
         .await?;
     if moved {
         log::info!(
@@ -770,6 +796,7 @@ async fn check_htlc_resolutions(
                     chan_id: part.chan_id,
                     htlc_index: part.htlc_index,
                     resolution: target,
+                    offchain: res.offchain,
                 });
             }
             Ok(None) => {
@@ -788,23 +815,23 @@ async fn check_htlc_resolutions(
         }
     }
 
-    let already_has_failed = parts.iter().any(|p| p.resolution == HtlcResolution::Failed);
-    if updates.is_empty() && !already_has_failed {
+    if updates.is_empty() {
         return Ok(());
     }
 
     let outcome = db.apply_htlc_resolutions(row.id, updates, now_secs).await?;
     if outcome.moved_to_review {
         log::warn!(
-            "request_id={} payment_hash={} state settled -> review (HTLC part resolved as failed)",
+            "request_id={} payment_hash={} state settled -> review (an HTLC part failed or was resolved on-chain)",
             row.id,
             row.payment_hash
         );
-    } else if outcome.all_parts_settled && outcome.updated_parts > 0 {
+    } else if outcome.no_part_pending && outcome.updated_parts > 0 {
         log::info!(
-            "request_id={} payment_hash={} all {} HTLC part(s) finally settled",
+            "request_id={} payment_hash={} state={} all {} HTLC part(s) are final",
             row.id,
             row.payment_hash,
+            row.state,
             parts.len()
         );
     }
@@ -1021,22 +1048,29 @@ mod tests {
             ),
             PaymentStep::Noop
         );
-        // 1 second later (held == 61 > maxHoldSecs 60) -> cancel invoice.
-        assert_eq!(
-            decide_step(
-                &row,
-                &LndInvoiceStatus::Found(mpp_inv),
-                Some(&indet),
-                NOW + 1,
-                TIMINGS
-            ),
-            PaymentStep::CancelInvoice {
-                reason: CancelReason::HoldTimeExceeded {
-                    earliest_accept_time_secs: NOW - 60,
-                    error: "lnd timeout".to_string(),
-                },
-            }
-        );
+        // 1 second later (held == 61 > maxHoldSecs 60) -> cancel invoice, whatever the
+        // checks say: a payment held too long is not settled even if they now pass.
+        for check in [
+            Some(&indet),
+            Some(&HeldCheckOutcome::Passed),
+            Some(&failed),
+            None,
+        ] {
+            assert_eq!(
+                decide_step(
+                    &row,
+                    &LndInvoiceStatus::Found(mpp_inv.clone()),
+                    check,
+                    NOW + 1,
+                    TIMINGS
+                ),
+                PaymentStep::CancelInvoice {
+                    reason: CancelReason::HoldTimeExceeded {
+                        earliest_accept_time_secs: NOW - 60,
+                    },
+                }
+            );
+        }
 
         // Overpayment is accepted (terms remain fixed at registration).
         let mut overpaid = inv.clone();
@@ -1177,7 +1211,6 @@ mod tests {
                 TIMINGS
             ),
             PaymentStep::RecordUnexpectedSettle {
-                amount_paid_msat: 100_000_000,
                 htlcs: vec![NewRequestHtlc {
                     chan_id: 987_654_321,
                     htlc_index: 3,
@@ -1192,17 +1225,60 @@ mod tests {
     fn settling_covers_all_lnd_states() {
         let row = sample_row(RequestState::Settling);
 
-        // settling + accepted -> retry SettleInvoice.
+        // settling + accepted -> retry SettleInvoice, but only once the expiry check has
+        // passed again: the decision may be from before a restart.
+        let accepted = LndInvoiceStatus::Found(sample_invoice(LndInvoiceState::Accepted));
         assert_eq!(
             decide_step(
                 &row,
-                &LndInvoiceStatus::Found(sample_invoice(LndInvoiceState::Accepted)),
-                None,
+                &accepted,
+                Some(&HeldCheckOutcome::Passed),
                 NOW,
                 TIMINGS
             ),
             PaymentStep::RetrySettle
         );
+        let too_soon = HeldCheckFailure::HtlcExpiryTooSoon {
+            current_block_height: 850_124,
+            min_required_blocks: 40,
+        };
+        assert_eq!(
+            decide_step(
+                &row,
+                &accepted,
+                Some(&HeldCheckOutcome::Failed(too_soon.clone())),
+                NOW,
+                TIMINGS
+            ),
+            PaymentStep::CancelInvoice {
+                reason: CancelReason::CheckFailed(too_soon),
+            }
+        );
+        // Block height unknown -> neither settle nor cancel; ask again on the next pass.
+        for check in [
+            None,
+            Some(&HeldCheckOutcome::Indeterminate("lnd timeout".to_string())),
+        ] {
+            assert_eq!(
+                decide_step(&row, &accepted, check, NOW, TIMINGS),
+                PaymentStep::Noop
+            );
+        }
+        // The held payment no longer covers the invoice -> cancel, never settle.
+        let mut short = sample_invoice(LndInvoiceState::Accepted);
+        short.htlcs[0].amount_msat -= 1;
+        assert!(matches!(
+            decide_step(
+                &row,
+                &LndInvoiceStatus::Found(short),
+                Some(&HeldCheckOutcome::Passed),
+                NOW,
+                TIMINGS
+            ),
+            PaymentStep::CancelInvoice {
+                reason: CancelReason::InvoiceMismatch(_),
+            }
+        ));
 
         // settling + settled -> store settled HTLCs and move to settled.
         let mut settled_inv = sample_invoice(LndInvoiceState::Settled);
@@ -1235,7 +1311,6 @@ mod tests {
                 TIMINGS
             ),
             PaymentStep::MarkSettled {
-                amount_paid_msat: 100_000_500,
                 htlcs: vec![
                     NewRequestHtlc {
                         chan_id: 111,
@@ -1252,6 +1327,25 @@ mod tests {
                 ],
             }
         );
+
+        // lnd says the invoice amount was paid, but the settled parts are one msat short
+        // (lnd's total can include parts of cancelled attempts) -> never record it as paid.
+        let mut short_settled = sample_invoice(LndInvoiceState::Settled);
+        short_settled.amount_paid_msat = 120_000_000;
+        short_settled.htlcs = vec![
+            sample_htlc(LndHtlcState::Cancelled, 20_000_001, NOW - 30),
+            sample_htlc(LndHtlcState::Settled, 99_999_999, NOW - 5),
+        ];
+        assert!(matches!(
+            decide_step(
+                &row,
+                &LndInvoiceStatus::Found(short_settled),
+                None,
+                NOW,
+                TIMINGS
+            ),
+            PaymentStep::LogError(_)
+        ));
 
         // settling + settled with zero settled HTLCs -> LogError (never record empty parts).
         let mut empty_settled = sample_invoice(LndInvoiceState::Settled);
@@ -1314,20 +1408,21 @@ mod tests {
             LndInvoiceStatus::Found(sample_invoice(LndInvoiceState::Cancelled)),
         ];
 
-        // settled always checks HTLC resolutions (never cancels or re-settles).
-        let settled_row = sample_row(RequestState::Settled);
-        for status in &all_lnd_states {
-            assert_eq!(
-                decide_step(&settled_row, status, None, NOW, TIMINGS),
-                PaymentStep::CheckHtlcResolutions
-            );
+        // settled and review only check HTLC resolutions (never cancel or re-settle).
+        for state in [RequestState::Settled, RequestState::Review] {
+            let row = sample_row(state);
+            for status in &all_lnd_states {
+                assert_eq!(
+                    decide_step(&row, status, None, NOW, TIMINGS),
+                    PaymentStep::CheckHtlcResolutions
+                );
+            }
         }
 
-        // opened, cancelled, review, refunded always noop.
+        // opened, cancelled, refunded always noop.
         for terminal in [
             RequestState::Opened,
             RequestState::Cancelled,
-            RequestState::Review,
             RequestState::Refunded,
         ] {
             let row = sample_row(terminal);

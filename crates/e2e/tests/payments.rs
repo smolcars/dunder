@@ -144,7 +144,8 @@ async fn wait_for_cancelled(
 ///
 /// Scenarios:
 /// 1. Paid and settled (with finality verified via `LookupHtlcResolution`).
-/// 2. Second payment for the same wallet is refused (409) while an earlier request is `settled`.
+/// 2. A wallet with a `settled` request pays a second invoice it registered earlier: the held
+///    payment is cancelled and the payer refunded. A new registration is refused (409).
 /// 3. Wallet offline -> held invoice cancelled, payer refunded, no `request_htlc` rows.
 /// 4. Dunder shuts down and restarts while a payment is held -> advances to `settled` and final.
 #[tokio::test]
@@ -244,6 +245,33 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             .expect("paymentHash")
             .to_string();
 
+        // A second invoice for the same wallet, registered while neither is paid. Paying
+        // both is the attempt in scenario 2.
+        let extra_body = sign_wallet_request(
+            &mut wallet1_lnd,
+            &wallet1_pubkey,
+            "/api/v1/register",
+            json!({ "amountSat": 60_000, "description": "scenario 2 second invoice" }),
+        )
+        .await
+        .expect("sign wallet1 extra register");
+        let extra_resp = http
+            .post(format!("{base_url}/api/v1/register"))
+            .json(&extra_body)
+            .send()
+            .await
+            .expect("POST extra register for wallet1");
+        assert_eq!(extra_resp.status(), 200);
+        let extra_json: Value = extra_resp.json().await.expect("parse extra JSON");
+        let extra_payreq = extra_json["paymentRequest"]
+            .as_str()
+            .expect("paymentRequest")
+            .to_string();
+        let extra_hash = extra_json["paymentHash"]
+            .as_str()
+            .expect("paymentHash")
+            .to_string();
+
         let pay1_started = Instant::now();
         let pay1_status = tokio::time::timeout(
             Duration::from_secs(20),
@@ -292,12 +320,32 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         assert_eq!(status1_resp.status(), 200);
         let status1_json: Value = status1_resp.json().await.expect("parse status1");
         let reqs1 = status1_json["requests"].as_array().expect("requests array");
-        assert_eq!(reqs1.len(), 1);
-        assert_eq!(reqs1[0]["paymentHash"], reg1_hash);
-        assert_eq!(reqs1[0]["state"], "settled");
-        assert_eq!(reqs1[0]["invoiceAmountMsat"], amount1_msat);
+        assert_eq!(reqs1.len(), 2);
+        let paid1 = reqs1
+            .iter()
+            .find(|r| r["paymentHash"] == reg1_hash)
+            .expect("scenario 1 request listed");
+        assert_eq!(paid1["state"], "settled");
+        assert_eq!(paid1["invoiceAmountMsat"], amount1_msat);
 
-        // --- Scenario 2: Second payment for the same wallet is refused (409) ---
+        // --- Scenario 2: a wallet with a paid request cannot get a second one ---
+        // Paying the invoice registered before the first payment: Dunder holds the payment,
+        // sees the wallet's paid request, and cancels, so the payer is refunded.
+        let extra_status = tokio::time::timeout(
+            Duration::from_secs(20),
+            send_payment_to_completion(payer_lnd.clone(), extra_payreq),
+        )
+        .await
+        .expect("scenario 2 payment timed out")
+        .expect("scenario 2 SendPaymentV2");
+        assert_eq!(extra_status, Some(PaymentStatus::Failed as i32));
+        let (extra_paid, extra_htlc_count) = wait_for_cancelled(&app, &extra_hash)
+            .await
+            .expect("scenario 2 second invoice cancelled");
+        assert_eq!(extra_paid, None);
+        assert_eq!(extra_htlc_count, 0);
+
+        // Registering a new request is refused outright (409).
         let second_body = sign_wallet_request(
             &mut wallet1_lnd,
             &wallet1_pubkey,

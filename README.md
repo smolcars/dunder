@@ -33,6 +33,8 @@ Copy [config.example.json](config.example.json) and adjust the lnd paths and pol
 What Dunder needs around it:
 
 - lnd started with `store-final-htlc-resolutions=true`. Dunder refuses to start without it.
+- lnd must keep cancelled invoices: leave `gc-canceled-invoices-on-startup` and `gc-canceled-invoices-on-the-fly` off. Dunder learns that a payer was refunded by reading the cancelled invoice.
+- One Dunder process per database. A running Dunder holds a lock on `<databasePath>.lock`, and a second one refuses to start.
 - lnd's `max-commit-fee-rate-anchors` left at its default of 10 sat/vB. If you raise it, raise `receive.extraChannelCapacitySat` as well: allow 281 sat for each sat/vB, plus 2,000 sat.
 - A TLS-terminating reverse proxy in front, listed in `limits.trustedProxies`. Dunder serves plain HTTP.
 - `publicDomain` written the way a URL parser prints it: no default port, no leading zeros in the port, an IP address in its usual full form.

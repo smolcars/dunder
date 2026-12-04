@@ -40,6 +40,10 @@ pub enum DbError {
     CorruptData(String),
     TaskJoin(tokio::task::JoinError),
     Closed,
+    /// Another process (or another `Db` in this one) holds the database's lock file.
+    InUse {
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for DbError {
@@ -48,6 +52,11 @@ impl fmt::Display for DbError {
             Self::Io { path, source } => {
                 write!(f, "database file error at {}: {source}", path.display())
             }
+            Self::InUse { path } => write!(
+                f,
+                "database {} is already in use by another dunder process",
+                path.display()
+            ),
             Self::Sqlite(err) => write!(f, "sqlite error: {err}"),
             Self::UnsupportedSchemaVersion { found, supported } => write!(
                 f,
@@ -100,6 +109,9 @@ pub struct Db {
     /// Read-held by every call until its closure has run; `close` takes it for writing.
     /// The value is true once the database is closed.
     gate: Arc<tokio::sync::RwLock<bool>>,
+    /// The locked `<database>.lock` file; dropped by `close`, which releases the lock.
+    /// `None` for an in-memory database.
+    lock: Arc<Mutex<Option<fs::File>>>,
 }
 
 impl fmt::Debug for Db {
@@ -119,12 +131,14 @@ impl Db {
     }
 
     fn open_sync(path: &Path) -> Result<Self, DbError> {
+        let lock = lock_database(path)?;
         prepare_database_file(path)?;
         let mut conn = Connection::open(path)?;
         configure_and_migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             gate: Arc::new(tokio::sync::RwLock::new(false)),
+            lock: Arc::new(Mutex::new(Some(lock))),
         })
     }
 
@@ -135,6 +149,7 @@ impl Db {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             gate: Arc::new(tokio::sync::RwLock::new(false)),
+            lock: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -172,6 +187,11 @@ impl Db {
     pub async fn close(&self) {
         let mut closed = self.gate.write().await;
         *closed = true;
+        // Nothing can write any more, so another process may now take the database.
+        self.lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     /// Runs a synchronous database closure directly on the calling thread (tests only).
@@ -215,8 +235,8 @@ impl Db {
         .await
     }
 
-    /// Stores the BOLT11 payment request and lnd add index on a `channel_request` row
-    /// whose `invoice` and `lnd_add_index` are still NULL.
+    /// Stores the BOLT11 payment request and lnd add index on a `channel_request` row.
+    /// Returns true if the row now holds exactly these values.
     pub async fn set_request_invoice(
         &self,
         request_id: i64,
@@ -237,8 +257,8 @@ impl Db {
             .await
     }
 
-    /// Lists all requests that need attention during a payment-handling pass:
-    /// `registered`, `settling`, or `settled` with at least one `pending` (or `failed`) part.
+    /// Lists all requests that need attention during a payment-handling pass: `registered`,
+    /// `settling`, and `settled` or `review` with at least one `pending` part.
     pub async fn list_active_payment_requests(&self) -> Result<Vec<ChannelRequest>, DbError> {
         self.call(|conn| list_active_payment_requests(conn)).await
     }
@@ -272,23 +292,20 @@ impl Db {
             .await
     }
 
-    /// Atomically moves a request from `settling` to `settled`, records `amount_paid_msat`,
-    /// and inserts all settled HTLC parts in `pending` resolution inside one transaction.
+    /// Atomically moves a request from `settling` to `settled`, inserts all settled HTLC
+    /// parts in `pending` resolution and records their sum as `amount_paid_msat`.
     pub async fn settle_request_with_htlcs(
         &self,
         request_id: i64,
-        amount_paid_msat: i64,
         htlcs: Vec<NewRequestHtlc>,
         now: i64,
     ) -> Result<bool, DbError> {
-        self.call(move |conn| {
-            settle_request_with_htlcs(conn, request_id, amount_paid_msat, &htlcs, now)
-        })
-        .await
+        self.call(move |conn| settle_request_with_htlcs(conn, request_id, &htlcs, now))
+            .await
     }
 
-    /// Atomically records final HTLC resolutions for a `settled` request and moves the
-    /// request to `review` if any of its parts is `failed`.
+    /// Atomically records final HTLC resolutions for a `settled` or `review` request and
+    /// moves a `settled` request to `review` if a part failed or was resolved on-chain.
     pub async fn apply_htlc_resolutions(
         &self,
         request_id: i64,
@@ -328,6 +345,39 @@ impl Db {
     ) -> Result<bool, DbError> {
         self.call(move |conn| has_incomplete_paid_request(conn, &pubkey, exclude_request_id))
             .await
+    }
+}
+
+/// Takes an exclusive lock on `<path>.lock`, held until the database is closed.
+///
+/// Two Dunder processes on one database would each run a payment worker, and the checks
+/// one makes while a payment is held (one paid request per wallet, enough balance for
+/// everything already committed) would not see what the other is about to decide.
+fn lock_database(path: &Path) -> Result<fs::File, DbError> {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path).map_err(|source| DbError::Io {
+        path: lock_path.clone(),
+        source,
+    })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(DbError::InUse {
+            path: path.to_path_buf(),
+        }),
+        Err(fs::TryLockError::Error(source)) => Err(DbError::Io {
+            path: lock_path,
+            source,
+        }),
     }
 }
 
@@ -507,6 +557,8 @@ pub struct HtlcResolutionUpdate {
     pub chan_id: u64,
     pub htlc_index: u64,
     pub resolution: HtlcResolution,
+    /// True if lnd resolved the part in the channel, false if on-chain.
+    pub offchain: bool,
 }
 
 /// Result of applying final HTLC resolutions to a `settled` request.
@@ -514,7 +566,7 @@ pub struct HtlcResolutionUpdate {
 pub struct ApplyResolutionsOutcome {
     pub updated_parts: usize,
     pub moved_to_review: bool,
-    pub all_parts_settled: bool,
+    pub no_part_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -640,8 +692,12 @@ pub fn insert_channel_request_with_cap(
     Ok(InsertRequestOutcome::Inserted { id, expires_at })
 }
 
-/// Records the BOLT11 invoice and lnd add index on a request row once (returns `false`
-/// if the row does not exist or already has an invoice).
+/// Records the BOLT11 invoice and lnd add index on a request row once.
+///
+/// Returns `true` if the row now holds exactly these values, whether this call stored them
+/// or an earlier one did: the HTTP handler and the payment worker can both learn of a new
+/// invoice and store it, in either order. Returns `false` if the row does not exist or
+/// holds a different invoice.
 pub fn set_request_invoice(
     conn: &Connection,
     request_id: i64,
@@ -663,7 +719,18 @@ pub fn set_request_invoice(
          WHERE id = ?4 AND invoice IS NULL AND lnd_add_index IS NULL",
         params![invoice, add_index_i64, now, request_id],
     )?;
-    Ok(updated == 1)
+    if updated == 1 {
+        return Ok(true);
+    }
+    let already_stored: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM channel_request
+             WHERE id = ?1 AND invoice = ?2 AND lnd_add_index = ?3",
+            params![request_id, invoice, add_index_i64],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(already_stored.is_some())
 }
 
 fn decode_channel_request_row(
@@ -736,9 +803,9 @@ pub fn get_channel_request(
     row.transpose()
 }
 
-/// Lists all requests that need attention during a payment-handling pass:
-/// `registered`, `settling`, or `settled` rows that still have a `pending` (or `failed`)
-/// HTLC part. Ordered by `id ASC` so older requests advance first.
+/// Lists all requests that need attention during a payment-handling pass: `registered`
+/// and `settling` rows, and `settled` or `review` rows that still have a `pending` HTLC
+/// part. Ordered by `id ASC` so older requests advance first.
 pub fn list_active_payment_requests(conn: &Connection) -> Result<Vec<ChannelRequest>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT id, kind, pubkey, payment_hash, invoice, lnd_add_index,
@@ -747,11 +814,11 @@ pub fn list_active_payment_requests(conn: &Connection) -> Result<Vec<ChannelRequ
          FROM channel_request
          WHERE state IN ('registered', 'settling')
             OR (
-                state = 'settled'
+                state IN ('settled', 'review')
                 AND EXISTS (
                     SELECT 1 FROM request_htlc h
                     WHERE h.request_id = channel_request.id
-                      AND h.resolution IN ('pending', 'failed')
+                      AND h.resolution = 'pending'
                 )
             )
          ORDER BY id ASC",
@@ -838,16 +905,19 @@ pub fn get_settling_preimage(
     .transpose()
 }
 
-/// Atomically moves `request_id` from `settling` to `settled`, records `amount_paid_msat`,
-/// and inserts every settled HTLC part with resolution `pending` inside one `BEGIN IMMEDIATE`
-/// transaction.
+/// Atomically moves `request_id` from `settling` to `settled`, inserts every settled HTLC
+/// part with resolution `pending`, and records the sum of those parts as `amount_paid_msat`,
+/// inside one `BEGIN IMMEDIATE` transaction.
+///
+/// The paid amount is the sum of the parts stored here and nothing else, so what the row
+/// says was paid is always backed by parts whose finality is then checked. The table's
+/// CHECK refuses a sum below the invoice amount.
 ///
 /// Returns `Ok(false)` if the row is no longer in `settling` (stale CAS). Returns an error
 /// without committing if `htlcs` is empty or any constraint/insert fails.
 pub fn settle_request_with_htlcs(
     conn: &mut Connection,
     request_id: i64,
-    amount_paid_msat: i64,
     htlcs: &[NewRequestHtlc],
     now: i64,
 ) -> Result<bool, DbError> {
@@ -856,6 +926,17 @@ pub fn settle_request_with_htlcs(
             to: RequestState::Settled,
             field: "htlcs",
         });
+    }
+    let mut amount_paid_msat: i64 = 0;
+    for htlc in htlcs {
+        amount_paid_msat = (htlc.amount_msat >= 0)
+            .then(|| amount_paid_msat.checked_add(htlc.amount_msat))
+            .flatten()
+            .ok_or_else(|| {
+                DbError::CorruptData(format!(
+                    "HTLC part amounts of request {request_id} are negative or overflow"
+                ))
+            })?;
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -896,9 +977,14 @@ pub fn settle_request_with_htlcs(
     Ok(true)
 }
 
-/// Atomically applies final HTLC resolution updates (`pending -> settled` or `pending -> failed`)
-/// for a `settled` request, and moves the request from `settled` to `review` if any of its
-/// recorded HTLC parts is `failed`.
+/// Atomically records final HTLC resolutions (`pending -> settled` or `pending -> failed`)
+/// for a `settled` or `review` request, and moves a `settled` request to `review` if a part
+/// recorded by this call failed or was resolved on-chain.
+///
+/// A part settled on-chain is not trusted as final: lnd records it when the claim
+/// confirms, and a reorg could still replace the claim with the payer's timeout. An admin
+/// checks it and decides. Only parts recorded by this call count, so a request an admin
+/// has returned from `review` to `settled` is not sent back by its old parts.
 pub fn apply_htlc_resolutions(
     conn: &mut Connection,
     request_id: i64,
@@ -916,45 +1002,45 @@ pub fn apply_htlc_resolutions(
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut updated_parts = 0usize;
+    let mut needs_review = false;
     {
         let mut stmt = tx.prepare(
             "UPDATE request_htlc
-             SET resolution = ?1
-             WHERE request_id = ?2
-               AND chan_id = ?3
-               AND htlc_index = ?4
+             SET resolution = ?1, offchain = ?2
+             WHERE request_id = ?3
+               AND chan_id = ?4
+               AND htlc_index = ?5
                AND resolution = 'pending'",
         )?;
         for upd in updates {
             let n = stmt.execute(params![
                 upd.resolution.as_str(),
+                i64::from(upd.offchain),
                 request_id,
                 upd.chan_id.to_string(),
                 upd.htlc_index.to_string(),
             ])?;
             updated_parts += n;
+            if n > 0 && (upd.resolution == HtlcResolution::Failed || !upd.offchain) {
+                needs_review = true;
+            }
         }
     }
 
-    let (total_parts, settled_parts, failed_parts): (i64, i64, i64) = tx.query_row(
-        "SELECT
-             COUNT(*),
-             COALESCE(SUM(CASE WHEN resolution = 'settled' THEN 1 ELSE 0 END), 0),
-             COALESCE(SUM(CASE WHEN resolution = 'failed' THEN 1 ELSE 0 END), 0)
-         FROM request_htlc
-         WHERE request_id = ?1",
+    let pending_parts: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM request_htlc WHERE request_id = ?1 AND resolution = 'pending'",
         params![request_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| row.get(0),
     )?;
 
-    let moved_to_review = if failed_parts > 0 {
+    let moved_to_review = if needs_review {
         transition_request_state(
             &tx,
             request_id,
             RequestState::Settled,
             RequestState::Review,
             &TransitionDetails {
-                note: Some("one or more settled HTLC parts resolved as failed".to_string()),
+                note: Some("an HTLC part failed or was resolved on-chain".to_string()),
                 now,
                 ..Default::default()
             },
@@ -967,7 +1053,7 @@ pub fn apply_htlc_resolutions(
     Ok(ApplyResolutionsOutcome {
         updated_parts,
         moved_to_review,
-        all_parts_settled: total_parts > 0 && settled_parts == total_parts,
+        no_part_pending: pending_parts == 0,
     })
 }
 
@@ -1362,15 +1448,14 @@ mod tests {
     }
 
     fn sample_request_seq(kind: RequestKind, seq: u32) -> NewChannelRequest {
-        let hex_chars = b"0123456789abcdef";
-        let seed = hex_chars[(seq as usize) % 16] as char;
         let (invoice_amount_msat, fee_msat, push_sat) = match kind {
             RequestKind::Receive => (100_000_000, 5_000_000, 95_000),
             RequestKind::Purchase => (5_000_000, 5_000_000, 0),
         };
         NewChannelRequest {
             kind,
-            pubkey: sample_pubkey(seed),
+            // One wallet per request: a wallet can have only one paid request at a time.
+            pubkey: format!("02{seq:064x}"),
             payment_hash: format!("{seq:064x}"),
             preimage: sample_preimage(seq),
             invoice: Some("lnbc1test".to_string()),
@@ -1829,42 +1914,10 @@ mod tests {
                 .is_err()
             );
 
-            // Active attempts block refund/review, and per-pubkey uniqueness blocks a second active attempt.
+            // Active attempts block refund/review. (A second active attempt for the same wallet
+            // would need a second paid request, which the request table already refuses.)
             let active_attempt = attempt_for(&settled_req, settled_id, 2020);
             insert_channel_open_attempt(conn, &active_attempt)?;
-
-            // Another settled request with the SAME pubkey cannot start an active attempt simultaneously.
-            let mut same_pubkey_req = sample_request_seq(RequestKind::Receive, 22);
-            same_pubkey_req.pubkey = settled_req.pubkey.clone();
-            let same_pubkey_id = insert_channel_request(conn, &same_pubkey_req)?;
-            transition_request_state(
-                conn,
-                same_pubkey_id,
-                RequestState::Registered,
-                RequestState::Settling,
-                &TransitionDetails {
-                    now: 1_700_000_050,
-                    ..Default::default()
-                },
-            )?;
-            transition_request_state(
-                conn,
-                same_pubkey_id,
-                RequestState::Settling,
-                RequestState::Settled,
-                &TransitionDetails {
-                    amount_paid_msat: Some(same_pubkey_req.invoice_amount_msat),
-                    now: 1_700_000_050,
-                    ..Default::default()
-                },
-            )?;
-            assert!(
-                insert_channel_open_attempt(
-                    conn,
-                    &attempt_for(&same_pubkey_req, same_pubkey_id, 2021),
-                )
-                .is_err()
-            );
 
             // While the attempt is still reserved: replacing it must hit the no-delete trigger
             // (this needs recursive_triggers), and it cannot carry a channel point yet.
@@ -2403,8 +2456,7 @@ mod tests {
                 insert_request_in_state(conn, RequestKind::Receive, RequestState::Settling, 1);
 
             // Empty HTLC list is refused without mutating state.
-            let empty_err =
-                settle_request_with_htlcs(conn, id, req.invoice_amount_msat, &[], 1_700_000_100);
+            let empty_err = settle_request_with_htlcs(conn, id, &[], 1_700_000_100);
             assert!(matches!(
                 empty_err,
                 Err(DbError::MissingTransitionField {
@@ -2431,16 +2483,19 @@ mod tests {
                     expiry_height: 850_100,
                 },
             ];
-            assert!(
-                settle_request_with_htlcs(
-                    conn,
-                    id,
-                    req.invoice_amount_msat,
-                    &duplicate_htlcs,
-                    1_700_000_100
-                )
-                .is_err()
-            );
+            assert!(settle_request_with_htlcs(conn, id, &duplicate_htlcs, 1_700_000_100).is_err());
+            assert_eq!(read_state(conn, id), RequestState::Settling);
+            assert!(list_request_htlcs(conn, id)?.is_empty());
+
+            // Parts that add up to one msat less than the invoice amount are refused: the
+            // paid amount is their sum, and the table does not accept a short one.
+            let short_htlcs = [NewRequestHtlc {
+                chan_id: 123_456_789,
+                htlc_index: 0,
+                amount_msat: req.invoice_amount_msat - 1,
+                expiry_height: 850_120,
+            }];
+            assert!(settle_request_with_htlcs(conn, id, &short_htlcs, 1_700_000_100).is_err());
             assert_eq!(read_state(conn, id), RequestState::Settling);
             assert!(list_request_htlcs(conn, id)?.is_empty());
 
@@ -2449,26 +2504,29 @@ mod tests {
                 NewRequestHtlc {
                     chan_id: u64::MAX - 5,
                     htlc_index: 7,
-                    amount_msat: 60_000_000,
+                    amount_msat: req.invoice_amount_msat - 40_000_000,
                     expiry_height: 850_100,
                 },
                 NewRequestHtlc {
                     chan_id: 123_456_789,
                     htlc_index: 0,
-                    amount_msat: 40_000_000,
+                    amount_msat: 40_000_500,
                     expiry_height: 850_120,
                 },
             ];
             assert!(settle_request_with_htlcs(
                 conn,
                 id,
-                req.invoice_amount_msat,
                 &valid_htlcs,
                 1_700_000_100
             )?);
             assert_eq!(read_state(conn, id), RequestState::Settled);
+            // The paid amount is the sum of the stored parts (here an overpayment of 500 msat).
             let stored_req = get_channel_request(conn, id)?.unwrap();
-            assert_eq!(stored_req.amount_paid_msat, Some(req.invoice_amount_msat));
+            assert_eq!(
+                stored_req.amount_paid_msat,
+                Some(req.invoice_amount_msat + 500)
+            );
             let parts = list_request_htlcs(conn, id)?;
             assert_eq!(parts.len(), 2);
             assert!(
@@ -2491,7 +2549,6 @@ mod tests {
             assert!(!settle_request_with_htlcs(
                 conn,
                 id,
-                req.invoice_amount_msat,
                 &[NewRequestHtlc {
                     chan_id: 999,
                     htlc_index: 1,
@@ -2556,18 +2613,17 @@ mod tests {
                          VALUES (?1, '200', ?2, 50000, 800000, 'pending')",
                         params![settled_id, idx_str],
                     )?;
+                    // `offchain` is set together with a final resolution.
+                    let set_resolution = "UPDATE request_htlc
+                         SET resolution = ?1,
+                             offchain = CASE WHEN ?1 = 'pending' THEN NULL ELSE 1 END
+                         WHERE chan_id = '200' AND htlc_index = ?2";
                     if from != HtlcResolution::Pending {
-                        conn.execute(
-                            "UPDATE request_htlc SET resolution = ?1 WHERE chan_id = '200' AND htlc_index = ?2",
-                            params![from.as_str(), idx_str],
-                        )?;
+                        conn.execute(set_resolution, params![from.as_str(), idx_str])?;
                     }
 
                     let expected = from.can_transition_to(to);
-                    let res = conn.execute(
-                        "UPDATE request_htlc SET resolution = ?1 WHERE chan_id = '200' AND htlc_index = ?2",
-                        params![to.as_str(), idx_str],
-                    );
+                    let res = conn.execute(set_resolution, params![to.as_str(), idx_str]);
                     if expected {
                         assert!(res.is_ok(), "expected SQL {from} -> {to} to succeed");
                     } else {
@@ -2626,74 +2682,92 @@ mod tests {
                 insert_request_in_state(conn, RequestKind::Receive, RequestState::Registered, 1);
             let (settling_id, settling_req) =
                 insert_request_in_state(conn, RequestKind::Receive, RequestState::Settling, 2);
-            let (settled_pending_id, sp_req) =
+            let (two_part_id, _) =
                 insert_request_in_state(conn, RequestKind::Receive, RequestState::Settling, 3);
-            let (settled_final_id, sf_req) =
+            let (offchain_id, offchain_req) =
                 insert_request_in_state(conn, RequestKind::Receive, RequestState::Settling, 4);
+            let (onchain_id, onchain_req) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Settling, 8);
             let _ = insert_request_in_state(conn, RequestKind::Receive, RequestState::Cancelled, 5);
             let _ = insert_request_in_state(conn, RequestKind::Receive, RequestState::Opened, 6);
             let _ = insert_request_in_state(conn, RequestKind::Receive, RequestState::Review, 7);
 
-            // Settle two requests with HTLC parts.
+            let part = |chan_id, htlc_index, amount_msat| NewRequestHtlc {
+                chan_id,
+                htlc_index,
+                amount_msat,
+                expiry_height: 900_000,
+            };
+            let resolved = |chan_id, htlc_index, resolution, offchain| HtlcResolutionUpdate {
+                chan_id,
+                htlc_index,
+                resolution,
+                offchain,
+            };
+            let active_ids = |conn: &Connection| -> Result<Vec<i64>, DbError> {
+                Ok(list_active_payment_requests(conn)?
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect())
+            };
+
             assert!(settle_request_with_htlcs(
                 conn,
-                settled_pending_id,
-                sp_req.invoice_amount_msat,
-                &[
-                    NewRequestHtlc {
-                        chan_id: 10,
-                        htlc_index: 1,
-                        amount_msat: 50_000_000,
-                        expiry_height: 900_000,
-                    },
-                    NewRequestHtlc {
-                        chan_id: 10,
-                        htlc_index: 2,
-                        amount_msat: 50_000_000,
-                        expiry_height: 900_000,
-                    },
-                ],
+                two_part_id,
+                &[part(10, 1, 50_000_000), part(10, 2, 50_000_000)],
                 1_700_000_100
             )?);
             assert!(settle_request_with_htlcs(
                 conn,
-                settled_final_id,
-                sf_req.invoice_amount_msat,
-                &[NewRequestHtlc {
-                    chan_id: 11,
-                    htlc_index: 1,
-                    amount_msat: sf_req.invoice_amount_msat,
-                    expiry_height: 900_000,
-                }],
+                offchain_id,
+                &[part(11, 1, offchain_req.invoice_amount_msat)],
+                1_700_000_100
+            )?);
+            assert!(settle_request_with_htlcs(
+                conn,
+                onchain_id,
+                &[part(12, 1, onchain_req.invoice_amount_msat)],
                 1_700_000_100
             )?);
 
-            // Mark settled_final_id's only part as settled.
-            let final_out = apply_htlc_resolutions(
-                conn,
-                settled_final_id,
-                &[HtlcResolutionUpdate {
-                    chan_id: 11,
-                    htlc_index: 1,
-                    resolution: HtlcResolution::Settled,
-                }],
-                1_700_000_110,
-            )?;
+            // A part settled in the channel is final: the request stays `settled` and
+            // needs no more attention.
             assert_eq!(
-                final_out,
+                apply_htlc_resolutions(
+                    conn,
+                    offchain_id,
+                    &[resolved(11, 1, HtlcResolution::Settled, true)],
+                    1_700_000_110,
+                )?,
                 ApplyResolutionsOutcome {
                     updated_parts: 1,
                     moved_to_review: false,
-                    all_parts_settled: true,
+                    no_part_pending: true,
                 }
             );
+            assert_eq!(read_state(conn, offchain_id), RequestState::Settled);
 
-            // Active list has registered, settling, and settled-with-pending (not settled-final or final states).
-            let active_ids: Vec<i64> = list_active_payment_requests(conn)?
-                .into_iter()
-                .map(|r| r.id)
-                .collect();
-            assert_eq!(active_ids, vec![reg_id, settling_id, settled_pending_id]);
+            // A part settled on-chain is not trusted as final: the request goes to `review`.
+            assert_eq!(
+                apply_htlc_resolutions(
+                    conn,
+                    onchain_id,
+                    &[resolved(12, 1, HtlcResolution::Settled, false)],
+                    1_700_000_110,
+                )?,
+                ApplyResolutionsOutcome {
+                    updated_parts: 1,
+                    moved_to_review: true,
+                    no_part_pending: true,
+                }
+            );
+            assert_eq!(read_state(conn, onchain_id), RequestState::Review);
+
+            assert_eq!(
+                active_ids(conn)?,
+                vec![reg_id, settling_id, two_part_id],
+                "registered, settling, and settled with a pending part"
+            );
 
             // Preimage is readable ONLY for rows in `settling`.
             assert!(get_settling_preimage(conn, reg_id)?.is_none());
@@ -2701,46 +2775,114 @@ mod tests {
                 get_settling_preimage(conn, settling_id)?,
                 Some(settling_req.preimage)
             );
-            assert!(get_settling_preimage(conn, settled_pending_id)?.is_none());
-            assert!(get_settling_preimage(conn, settled_final_id)?.is_none());
+            assert!(get_settling_preimage(conn, two_part_id)?.is_none());
+            assert!(get_settling_preimage(conn, offchain_id)?.is_none());
 
-            // Failing one part of settled_pending_id moves the request to review atomically.
-            let rev_out = apply_htlc_resolutions(
-                conn,
-                settled_pending_id,
-                &[
-                    HtlcResolutionUpdate {
-                        chan_id: 10,
-                        htlc_index: 1,
-                        resolution: HtlcResolution::Settled,
-                    },
-                    HtlcResolutionUpdate {
-                        chan_id: 10,
-                        htlc_index: 2,
-                        resolution: HtlcResolution::Failed,
-                    },
-                ],
-                1_700_000_120,
-            )?;
+            // One part fails while the other is still pending: the request moves to
+            // `review` and stays in the active set until its last part is final.
             assert_eq!(
-                rev_out,
+                apply_htlc_resolutions(
+                    conn,
+                    two_part_id,
+                    &[resolved(10, 2, HtlcResolution::Failed, false)],
+                    1_700_000_120,
+                )?,
                 ApplyResolutionsOutcome {
-                    updated_parts: 2,
+                    updated_parts: 1,
                     moved_to_review: true,
-                    all_parts_settled: false,
+                    no_part_pending: false,
                 }
             );
-            assert_eq!(read_state(conn, settled_pending_id), RequestState::Review);
+            assert_eq!(read_state(conn, two_part_id), RequestState::Review);
+            assert_eq!(active_ids(conn)?, vec![reg_id, settling_id, two_part_id]);
 
-            // Once in review, it leaves the active payment-handling set.
-            let active_ids: Vec<i64> = list_active_payment_requests(conn)?
-                .into_iter()
-                .map(|r| r.id)
-                .collect();
-            assert_eq!(active_ids, vec![reg_id, settling_id]);
+            // An admin returns it to `settled`. The last part then settles in the channel:
+            // it is recorded, and the part that failed earlier does not send the request
+            // back to `review`.
+            assert!(transition_request_state(
+                conn,
+                two_part_id,
+                RequestState::Review,
+                RequestState::Settled,
+                &TransitionDetails {
+                    amount_paid_msat: Some(100_000_000),
+                    now: 1_700_000_130,
+                    ..Default::default()
+                },
+            )?);
+            assert_eq!(
+                apply_htlc_resolutions(
+                    conn,
+                    two_part_id,
+                    &[resolved(10, 1, HtlcResolution::Settled, true)],
+                    1_700_000_140,
+                )?,
+                ApplyResolutionsOutcome {
+                    updated_parts: 1,
+                    moved_to_review: false,
+                    no_part_pending: true,
+                }
+            );
+            assert_eq!(read_state(conn, two_part_id), RequestState::Settled);
+            assert_eq!(active_ids(conn)?, vec![reg_id, settling_id]);
 
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_wallet_cannot_have_two_paid_requests_and_a_database_cannot_be_opened_twice() {
+        // The index behind the "one paid request per wallet" rule refuses a second
+        // `settling` row for the same wallet even when the Rust checks are bypassed.
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            let first = sample_request_seq(RequestKind::Receive, 1);
+            let mut second = sample_request_seq(RequestKind::Receive, 2);
+            second.pubkey.clone_from(&first.pubkey);
+            let first_id = insert_channel_request(conn, &first)?;
+            let second_id = insert_channel_request(conn, &second)?;
+            let details = TransitionDetails {
+                now: 1_700_000_050,
+                ..Default::default()
+            };
+            assert!(transition_request_state(
+                conn,
+                first_id,
+                RequestState::Registered,
+                RequestState::Settling,
+                &details
+            )?);
+            assert!(
+                transition_request_state(
+                    conn,
+                    second_id,
+                    RequestState::Registered,
+                    RequestState::Settling,
+                    &details
+                )
+                .is_err()
+            );
+            assert_eq!(read_state(conn, second_id), RequestState::Registered);
+            Ok(())
+        })
+        .unwrap();
+
+        // A second `Db` on the same file is refused until the first is closed.
+        let dir = std::env::temp_dir().join(format!(
+            "dunder-lock-test-{}-{}",
+            std::process::id(),
+            crate::random::random_hex::<8>().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dunder.sqlite");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let first = Db::open_sync(&path).unwrap();
+        assert!(matches!(Db::open_sync(&path), Err(DbError::InUse { .. })));
+        runtime.block_on(first.close());
+        Db::open_sync(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

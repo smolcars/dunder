@@ -289,6 +289,17 @@ pub async fn check_held_payment_eligibility(
         Err(err) => return HeldCheckOutcome::Indeterminate(err.to_string()),
     }
 
+    check_htlc_expiry(config, lnd, accepted_expiry_heights).await
+}
+
+/// Checks that every accepted HTLC part still has at least `invoice.minHtlcExpiryBlocks`
+/// left at lnd's current block height. Run before every `SettleInvoice` call, including a
+/// retry of a settle decided earlier.
+pub async fn check_htlc_expiry(
+    config: &Config,
+    lnd: &Lnd,
+    accepted_expiry_heights: &[u32],
+) -> HeldCheckOutcome {
     let current_block_height = match lnd.block_height().await {
         Ok(height) => height,
         Err(err) => return HeldCheckOutcome::Indeterminate(err.to_string()),

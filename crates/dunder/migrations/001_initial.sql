@@ -55,6 +55,11 @@ CREATE TABLE channel_request (
 ) STRICT;
 
 CREATE INDEX idx_channel_request_pubkey_state ON channel_request(pubkey, state);
+
+-- A wallet has at most one paid request that is not finished. The held-payment checks
+-- refuse a second one; this refuses it again if they are ever wrong or bypassed.
+CREATE UNIQUE INDEX idx_channel_request_one_paid_per_wallet ON channel_request(pubkey)
+    WHERE state IN ('settling', 'settled', 'review');
 CREATE INDEX idx_channel_request_pubkey_created_at ON channel_request(pubkey, created_at DESC, id DESC);
 CREATE INDEX idx_channel_request_state ON channel_request(state);
 
@@ -73,8 +78,12 @@ CREATE TABLE request_htlc (
         CHECK (expiry_height >= 0),
     resolution TEXT NOT NULL
         CHECK (resolution IN ('pending', 'settled', 'failed')),
+    -- How lnd says the part became final: 1 in the channel, 0 on-chain. Set with the resolution.
+    offchain INTEGER NULL
+        CHECK (offchain IS NULL OR offchain IN (0, 1)),
 
-    PRIMARY KEY (chan_id, htlc_index)
+    PRIMARY KEY (chan_id, htlc_index),
+    CHECK ((resolution = 'pending') = (offchain IS NULL))
 ) STRICT;
 
 CREATE INDEX idx_request_htlc_request_id_resolution ON request_htlc(request_id, resolution);
