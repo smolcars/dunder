@@ -8,7 +8,9 @@ import {
   type SessionResponse,
   classifyApiError,
   getSession,
+  hasInFlightWriteForEpoch,
   logout,
+  setAuthenticatedReadHandler,
   setSessionEpochProvider,
   setUnauthorizedHandler,
 } from "./api.ts";
@@ -20,10 +22,11 @@ import { PendingChannelsView } from "./PendingChannelsView.tsx";
 import { RequestDetailView } from "./RequestDetailView.tsx";
 import { RequestsView } from "./RequestsView.tsx";
 import { type DashboardRoute, parseHashRoute } from "./router.ts";
-import { judgeSessionAnswer } from "./session.ts";
+import { describeSessionChangeNotice, judgeSessionAnswer } from "./session.ts";
 import { type SelfRemovalOutcomeKind, SessionAuthGuard } from "./sessionGuard.ts";
 import { Shell } from "./Shell.tsx";
 import { StatisticsView } from "./StatisticsView.tsx";
+import { UnknownOutcomeStore } from "./unknownOutcomes.ts";
 
 type AuthState =
   | { readonly kind: "checking" }
@@ -43,18 +46,21 @@ export function App() {
   // Tracks the session epoch and any in-flight self-removal so a late `401` cannot touch a
   // newer session or clobber the self-removal outcome.
   const sessionGuard = new SessionAuthGuard();
+  const unknownOutcomes = new UnknownOutcomeStore();
   let deadlinesRequest: AbortController | null = null;
 
   // Called wherever the session on screen ends or is replaced.
   const nextSessionEpoch = (): number => {
     deadlinesRequest?.abort();
     deadlinesRequest = null;
+    unknownOutcomes.clearAll();
     return sessionGuard.advanceEpoch();
   };
 
   const showUnauthenticated = (notice: string): void => {
     deadlinesRequest?.abort();
     deadlinesRequest = null;
+    unknownOutcomes.clearAll();
     setLogoutError(null);
     setSessionNotice(null);
     setAuth({ kind: "unauthenticated", notice });
@@ -67,7 +73,11 @@ export function App() {
     }
   };
 
-  const handleSelfRemovalStart = (): number => sessionGuard.beginSelfRemoval();
+  const handleSelfRemovalStart = (): number => {
+    deadlinesRequest?.abort();
+    deadlinesRequest = null;
+    return sessionGuard.beginSelfRemoval();
+  };
 
   const handleSelfRemovalFinish = (
     requestEpoch: number,
@@ -132,6 +142,7 @@ export function App() {
   onSettled(() => {
     setSessionEpochProvider(() => sessionGuard.currentEpoch());
     setUnauthorizedHandler(handleUnauthorizedForEpoch);
+    setAuthenticatedReadHandler((requestEpoch) => sessionGuard.noteAuthenticatedRead(requestEpoch));
 
     const onHashChange = (): void => {
       setRoute(parseHashRoute(window.location.hash));
@@ -143,6 +154,7 @@ export function App() {
     return () => {
       setSessionEpochProvider(null);
       setUnauthorizedHandler(null);
+      setAuthenticatedReadHandler(null);
       window.removeEventListener("hashchange", onHashChange);
     };
   });
@@ -179,11 +191,20 @@ export function App() {
       case "older":
         // Read before what is shown: it would move the idle deadline back.
         return;
-      case "different":
+      case "different": {
         // Another tab signed in. What is on screen was loaded under the earlier session:
         // drop it and start again under the one the browser has now.
+        const notice = describeSessionChangeNotice(
+          a.session,
+          session,
+          hasInFlightWriteForEpoch(sessionGuard.currentEpoch()),
+        );
+        if (notice !== null) {
+          setSessionNotice(notice);
+        }
         void checkSession();
         return;
+      }
     }
   };
 
@@ -401,6 +422,7 @@ export function App() {
               <Match when={route().view === "overview"}>
                 <OverviewView
                   actingAdmin={session().admin}
+                  unknownOutcomes={unknownOutcomes}
                   onSessionUpdated={adoptSession}
                   onActingAdminMismatch={handleActingAdminMismatch}
                 />
@@ -420,6 +442,7 @@ export function App() {
                   <RequestDetailView
                     id={id}
                     actingAdmin={session().admin}
+                    unknownOutcomes={unknownOutcomes}
                     onLoaded={refreshSessionDeadlines}
                     onActingAdminMismatch={handleActingAdminMismatch}
                   />
@@ -439,6 +462,7 @@ export function App() {
                   <OpenAttemptDetailView
                     id={id}
                     actingAdmin={session().admin}
+                    unknownOutcomes={unknownOutcomes}
                     onLoaded={refreshSessionDeadlines}
                     onActingAdminMismatch={handleActingAdminMismatch}
                   />
@@ -456,6 +480,7 @@ export function App() {
               <Match when={route().view === "admins"}>
                 <AdminsView
                   actingAdmin={session().admin}
+                  unknownOutcomes={unknownOutcomes}
                   onLoaded={refreshSessionDeadlines}
                   onActingAdminMismatch={handleActingAdminMismatch}
                   onSelfRemovalStart={handleSelfRemovalStart}

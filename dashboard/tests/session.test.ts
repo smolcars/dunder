@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import type { SessionResponse } from "../src/api.ts";
-import { judgeSessionAnswer } from "../src/session.ts";
+import { describeSessionChangeNotice, judgeSessionAnswer } from "../src/session.ts";
 
 const alice = "02".padEnd(66, "a");
 const bob = "03".padEnd(66, "b");
@@ -39,5 +39,28 @@ describe("an answer about the session, while one is on screen", () => {
       judgeSessionAnswer(shown, session({ createdAt: 1_731_628_900, lastSeenAt: 1_731_628_900 })),
       "different",
     );
+  });
+
+  it("warns about an in-flight write when restarting due to a session change", () => {
+    const aliceSession = session({});
+    const bobSession = session({ admin: { pubkey: bob, name: "Bob" }, createdAt: 1_731_628_900 });
+    const aliceNewSession = session({ createdAt: 1_731_628_900 });
+
+    const adminChangedNoWrite = describeSessionChangeNotice(aliceSession, bobSession, false);
+    assert.ok(adminChangedNoWrite !== null);
+    assert.match(adminChangedNoWrite, /another admin/i);
+    assert.doesNotMatch(adminChangedNoWrite, /write was in progress/i);
+
+    const adminChangedWithWrite = describeSessionChangeNotice(aliceSession, bobSession, true);
+    assert.ok(adminChangedWithWrite !== null);
+    assert.match(adminChangedWithWrite, /another admin/i);
+    assert.match(adminChangedWithWrite, /write was in progress/i);
+    assert.match(adminChangedWithWrite, /check whether it was recorded/i);
+
+    assert.equal(describeSessionChangeNotice(aliceSession, aliceNewSession, false), null);
+    const sameAdminWithWrite = describeSessionChangeNotice(aliceSession, aliceNewSession, true);
+    assert.ok(sameAdminWithWrite !== null);
+    assert.match(sameAdminWithWrite, /write was in progress/i);
+    assert.match(sameAdminWithWrite, /check whether it was recorded/i);
   });
 });

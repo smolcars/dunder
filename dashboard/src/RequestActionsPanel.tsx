@@ -67,17 +67,20 @@ interface RequestActionDraft {
 type RequestActionPayload =
   | {
       readonly kind: "refund";
+      readonly requestId: number;
       readonly amountMsat: number;
       readonly note: string;
       readonly actingAdmin: AdminIdentity;
     }
   | {
       readonly kind: "return-to-settled";
+      readonly requestId: number;
       readonly note: string;
       readonly actingAdmin: AdminIdentity;
     }
   | {
       readonly kind: "cancel-settling";
+      readonly requestId: number;
       readonly note: string;
       readonly actingAdmin: AdminIdentity;
     };
@@ -158,8 +161,12 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
             kind: "closed",
             badge: "Form closed",
             subject: `Request #${id}`,
-            summary: "The request changed while the form was open. Nothing was sent.",
+            summary:
+              "The request changed while the form was open. The form was closed and nothing more was sent.",
           });
+        } else if (currentForm.phase === "reviewing") {
+          // A reload finished while the review step remained open: restart the 600 ms delay.
+          confirmDelay.start();
         }
       }
     },
@@ -285,10 +292,12 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
       return;
     }
 
+    const requestId = props.detail.request.id;
     let payload: RequestActionPayload;
     if (draft.kind === "refund") {
       payload = {
         kind: "refund",
+        requestId,
         amountMsat: parsedAmountMsat,
         note: noteCheck.value,
         actingAdmin: props.actingAdmin,
@@ -296,12 +305,14 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
     } else if (draft.kind === "return-to-settled") {
       payload = {
         kind: "return-to-settled",
+        requestId,
         note: noteCheck.value,
         actingAdmin: props.actingAdmin,
       };
     } else {
       payload = {
         kind: "cancel-settling",
+        requestId,
         note: noteCheck.value,
         actingAdmin: props.actingAdmin,
       };
@@ -328,8 +339,8 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
     }
     confirmDelay.clear();
     setForm(started.nextState);
-    const submittedRequestId = props.detail.request.id;
     const payload = started.payload;
+    const submittedRequestId = payload.requestId;
 
     let outcome;
     if (payload.kind === "refund") {
@@ -679,16 +690,16 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
                     >
                       <h4 class="review-heading">
                         {payload().kind === "refund"
-                          ? `Confirm manual refund for Request #${props.detail.request.id}`
+                          ? `Confirm manual refund for Request #${payload().requestId}`
                           : payload().kind === "return-to-settled"
-                            ? `Confirm return of Request #${props.detail.request.id} to settled`
-                            : `Confirm cancellation of settling Request #${props.detail.request.id}`}
+                            ? `Confirm return of Request #${payload().requestId} to settled`
+                            : `Confirm cancellation of settling Request #${payload().requestId}`}
                       </h4>
 
                       <Show when={payload().kind === "refund"}>
                         <p class="review-consequence">
                           Dunder does not pay anything. Recording this refund closes Request #
-                          {props.detail.request.id} as refunded so no channel can open later; send
+                          {payload().requestId} as refunded so no channel can open later; send
                           the money back by hand afterwards. This cannot be undone.
                         </p>
                       </Show>
@@ -720,7 +731,7 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
                       <dl class="kv-list kv-list-wide review-kv">
                         <dt>Request ID</dt>
                         <dd class="mono">
-                          #{props.detail.request.id} ({props.detail.request.kind})
+                          #{payload().requestId} ({props.detail.request.kind})
                         </dd>
                         <dt>Current state</dt>
                         <dd>
@@ -816,8 +827,8 @@ export function RequestActionsPanel(props: RequestActionsPanelProps) {
                                     .amountMsat,
                                 )}`
                               : payload().kind === "return-to-settled"
-                                ? `Return request #${props.detail.request.id} to settled`
-                                : `Cancel settling request #${props.detail.request.id}`}
+                                ? `Return request #${payload().requestId} to settled`
+                                : `Cancel settling request #${payload().requestId}`}
                         </button>
                       </div>
                     </div>

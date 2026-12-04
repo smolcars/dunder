@@ -17,6 +17,7 @@ import type { SelfRemovalOutcomeKind } from "./sessionGuard.ts";
 import { RequestGuard } from "./stale.ts";
 import { SubmissionTracker } from "./submissionToken.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
+import type { PendingUnknownOutcome, UnknownOutcomeStore } from "./unknownOutcomes.ts";
 import {
   MAX_ADMIN_NAME_BYTES,
   formatPubkeyGroups,
@@ -48,6 +49,7 @@ import {
 
 export interface AdminsViewProps {
   readonly actingAdmin: AdminIdentity;
+  readonly unknownOutcomes: UnknownOutcomeStore;
   /** Called after a load has succeeded: the server has counted it as activity. */
   readonly onLoaded: () => void;
   readonly onActingAdminMismatch: () => void;
@@ -79,13 +81,14 @@ type AddAdminFormState = WriteFormState<AddAdminDraft, AddAdminPayload, AddAdmin
 type RemoveAdminFormState = WriteFormState<AdminRecord, RemoveAdminPayload, DeleteAdminResponse>;
 
 export function AdminsView(props: AdminsViewProps) {
+  const initialUnknown = props.unknownOutcomes.get({ page: "admins" });
   const [data, setData] = createSignal<AdminsListResponse | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
   const [loadedAt, setLoadedAt] = createSignal<string | null>(null);
   const [reloadTick, setReloadTick] = createSignal(0);
-  const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(null);
-  const [unknownLocked, setUnknownLocked] = createSignal(false);
+  const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(initialUnknown);
+  const [unknownLocked, setUnknownLocked] = createSignal(initialUnknown !== null);
   const [reloadingAfterUnknown, setReloadingAfterUnknown] = createSignal(false);
 
   let unlockNextLoad = false;
@@ -122,6 +125,41 @@ export function AdminsView(props: AdminsViewProps) {
     guard.dispose();
   });
 
+  const reconcileRemoveFormWithList = (resp: AdminsListResponse): void => {
+    if (currentRemoveForm === null || currentRemoveForm.phase !== "reviewing") {
+      return;
+    }
+    const target = currentRemoveForm.payload.target;
+    const fresh = resp.admins.find((a) => a.pubkey === target.pubkey);
+    if (fresh === undefined) {
+      removeSubmissions.invalidate();
+      removeConfirmDelay.clear();
+      setRemoveForm(null);
+      setWriteNotice({
+        kind: "closed",
+        badge: "Form closed",
+        subject: "Admins",
+        summary: `Admin "${target.name}" (${shortenMiddle(target.pubkey)}) is no longer in the list of admins. The removal review was closed and nothing was sent.`,
+      });
+      return;
+    }
+    if (fresh.name !== target.name || fresh.createdAt !== target.createdAt) {
+      removeSubmissions.invalidate();
+      removeConfirmDelay.clear();
+      setRemoveForm(null);
+      const renamedNote = fresh.name !== target.name ? ` (name is now "${fresh.name}")` : "";
+      setWriteNotice({
+        kind: "closed",
+        badge: "Form closed",
+        subject: "Admins",
+        summary: `The record for admin "${target.name}" (${shortenMiddle(target.pubkey)}) changed while the removal review was open${renamedNote}. The review was closed and nothing was sent.`,
+      });
+      return;
+    }
+    // Unchanged after reload: restart the 600 ms confirm delay.
+    removeConfirmDelay.start();
+  };
+
   const runLoad = async (): Promise<void> => {
     const { stamp, signal } = guard.begin("admins");
     const unlockThisLoad = unlockNextLoad;
@@ -140,9 +178,11 @@ export function AdminsView(props: AdminsViewProps) {
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
       if (unlockThisLoad) {
+        props.unknownOutcomes.clear({ page: "admins" });
         setUnknownLocked(false);
         setReloadingAfterUnknown(false);
       }
+      reconcileRemoveFormWithList(resp);
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
         return;
@@ -152,6 +192,11 @@ export function AdminsView(props: AdminsViewProps) {
         setData(null);
         setLoadedAt(null);
         setError(message);
+        if (currentRemoveForm !== null && currentRemoveForm.phase !== "sending") {
+          removeSubmissions.invalidate();
+          removeConfirmDelay.clear();
+          setRemoveForm(null);
+        }
       }
       if (unlockThisLoad) {
         setReloadingAfterUnknown(false);
@@ -300,20 +345,25 @@ export function AdminsView(props: AdminsViewProps) {
     }
     finishSendUnknown(currentAddForm!, outcome.message);
     setAddForm(null);
-    setUnknownLocked(true);
-    setWriteNotice({
+    const unknownNotice: PendingUnknownOutcome = {
       kind: "unknown",
       badge: "Outcome not known",
       subject: `Add admin "${payload.name}"`,
       summary: formatUnknownOutcomeMessage("admins"),
-    });
+    };
+    props.unknownOutcomes.set({ page: "admins" }, unknownNotice);
+    setUnknownLocked(true);
+    setWriteNotice(unknownNotice);
     setReloadTick((n) => n + 1);
   };
 
   // --- Remove admin flow ---
 
-  const openRemoveReview = (admin: AdminRecord): void => {
-    if (isAnySending() || unknownLocked()) {
+  const openRemoveReview = (admin: AdminRecord, clickDetail: number): void => {
+    if (clickDetail > 1) {
+      return;
+    }
+    if (isAnySending() || unknownLocked() || currentRemoveForm !== null) {
       return;
     }
     addSubmissions.invalidate();
@@ -337,7 +387,7 @@ export function AdminsView(props: AdminsViewProps) {
   };
 
   const handleConfirmRemove = async (event: MouseEvent): Promise<void> => {
-    if (currentRemoveForm === null) {
+    if (currentRemoveForm === null || loading()) {
       return;
     }
     if (!removeConfirmDelay.allowClick(event.detail)) {
@@ -401,13 +451,15 @@ export function AdminsView(props: AdminsViewProps) {
     }
     finishSendUnknown(currentRemoveForm!, outcome.message);
     setRemoveForm(null);
-    setUnknownLocked(true);
-    setWriteNotice({
+    const unknownNotice: PendingUnknownOutcome = {
       kind: "unknown",
       badge: "Outcome not known",
       subject: `Remove admin "${target.name}"`,
       summary: formatUnknownOutcomeMessage("admins"),
-    });
+    };
+    props.unknownOutcomes.set({ page: "admins" }, unknownNotice);
+    setUnknownLocked(true);
+    setWriteNotice(unknownNotice);
     setReloadTick((n) => n + 1);
   };
 
@@ -715,7 +767,7 @@ export function AdminsView(props: AdminsViewProps) {
                       <button
                         type="button"
                         class="btn btn-sm btn-danger"
-                        disabled={isSending() || removeConfirmDelay.coolingDown()}
+                        disabled={isSending() || loading() || removeConfirmDelay.coolingDown()}
                         data-confirm="remove-admin"
                         onClick={(e) => void handleConfirmRemove(e)}
                       >
@@ -808,10 +860,12 @@ export function AdminsView(props: AdminsViewProps) {
                                 <button
                                   type="button"
                                   class="btn btn-xs"
-                                  disabled={isAnySending() || unknownLocked()}
+                                  disabled={
+                                    isAnySending() || unknownLocked() || removeForm() !== null
+                                  }
                                   data-open-action="remove-admin"
                                   data-admin-pubkey={adm.pubkey}
-                                  onClick={() => openRemoveReview(adm)}
+                                  onClick={(e) => openRemoveReview(adm, e.detail)}
                                 >
                                   Remove…
                                 </button>

@@ -6,7 +6,7 @@
 export type UnknownOutcomePage = "overview" | "request" | "open-attempt" | "admins";
 
 export const UNKNOWN_OUTCOME_MESSAGE =
-  "It is not known whether this was recorded. Dunder may still be working on it for up to about 45 seconds. Do not repeat the action before checking.";
+  'It is not known whether this was recorded. Dunder stops answering after 45 seconds, but a write it had already begun can still complete later, so waiting never makes "not recorded" certain. Do not repeat the action before checking.';
 
 const UNKNOWN_CHECK_WHERE: Readonly<Record<UnknownOutcomePage, string>> = {
   overview: "Check the channel opening status on the overview before doing anything else.",

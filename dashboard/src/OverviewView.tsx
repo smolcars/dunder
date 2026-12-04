@@ -26,6 +26,7 @@ import { CopyButton } from "./CopyButton.tsx";
 import { openAttemptsHash, requestsHash } from "./router.ts";
 import { SubmissionTracker } from "./submissionToken.ts";
 import { formatClockTime } from "./time.ts";
+import type { PendingUnknownOutcome, UnknownOutcomeStore } from "./unknownOutcomes.ts";
 import { validateOptionalNote } from "./validation.ts";
 import { formatUnknownOutcomeMessage } from "./writeErrors.ts";
 import {
@@ -60,6 +61,7 @@ interface NodeLoadError {
 
 export interface OverviewViewProps {
   readonly actingAdmin: AdminIdentity;
+  readonly unknownOutcomes: UnknownOutcomeStore;
   readonly onSessionUpdated: (session: SessionResponse) => void;
   readonly onActingAdminMismatch: () => void;
 }
@@ -108,11 +110,12 @@ export function OverviewView(props: OverviewViewProps) {
   const [nodeUpdated, setNodeUpdated] = createSignal<string | null>(null);
 
   // Pause/resume form state lives solely in memory and is independent of auto-refresh.
+  const initialUnknown = props.unknownOutcomes.get({ page: "overview" });
   let currentSwitchForm: SwitchFormState | null = null;
   const [switchForm, setSwitchFormSignal] = createSignal<SwitchFormState | null>(null);
   const [noteError, setNoteError] = createSignal<string | null>(null);
-  const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(null);
-  const [unknownLocked, setUnknownLocked] = createSignal(false);
+  const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(initialUnknown);
+  const [unknownLocked, setUnknownLocked] = createSignal(initialUnknown !== null);
   const [reloadingAfterUnknown, setReloadingAfterUnknown] = createSignal(false);
 
   const confirmDelay = createConfirmDelay();
@@ -208,8 +211,12 @@ export function OverviewView(props: OverviewViewProps) {
         setOverview(loaded);
         setOverviewError(null);
         setOverviewUpdated(formatClockTime(new Date()));
+        if (currentSwitchForm?.phase === "reviewing") {
+          confirmDelay.start();
+        }
         if (pendingUnknownUnlockSeq === seq) {
           pendingUnknownUnlockSeq = null;
+          props.unknownOutcomes.clear({ page: "overview" });
           setUnknownLocked(false);
           setReloadingAfterUnknown(false);
         }
@@ -390,13 +397,15 @@ export function OverviewView(props: OverviewViewProps) {
     // Unknown outcome: close the form, lock forms until explicit Load again succeeds, and reload.
     finishSendUnknown(currentSwitchForm!, outcome.message);
     setSwitchForm(null);
-    setUnknownLocked(true);
-    setWriteNotice({
+    const unknownNotice: PendingUnknownOutcome = {
       kind: "unknown",
       badge: "Outcome not known",
       subject: paused ? "Pause channel opening" : "Resume channel opening",
       summary: formatUnknownOutcomeMessage("overview"),
-    });
+    };
+    props.unknownOutcomes.set({ page: "overview" }, unknownNotice);
+    setUnknownLocked(true);
+    setWriteNotice(unknownNotice);
     void loadAll(true);
   };
 

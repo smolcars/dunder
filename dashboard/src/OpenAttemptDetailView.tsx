@@ -36,6 +36,7 @@ import {
 import { RequestGuard } from "./stale.ts";
 import { SubmissionTracker } from "./submissionToken.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
+import type { PendingUnknownOutcome, UnknownOutcomeStore } from "./unknownOutcomes.ts";
 import { validateRequiredNote } from "./validation.ts";
 import { formatUnknownOutcomeMessage } from "./writeErrors.ts";
 import {
@@ -63,6 +64,7 @@ export interface OpenAttemptDetailViewProps {
   /** Called after a load has succeeded: the server has counted it as activity. */
   readonly onLoaded: () => void;
   readonly actingAdmin: AdminIdentity;
+  readonly unknownOutcomes: UnknownOutcomeStore;
   readonly onActingAdminMismatch: () => void;
   readonly id: string;
 }
@@ -78,6 +80,8 @@ interface ChannelActionDraft {
 
 interface ChannelActionPayload {
   readonly kind: ChannelActionKind;
+  readonly attemptId: string;
+  readonly requestId: number;
   readonly channelPoint: string;
   readonly channel: ObservedChannelJudgement;
   readonly note: string;
@@ -149,14 +153,15 @@ function BaselineSection(props: {
 }
 
 export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
+  const initialUnknown = props.unknownOutcomes.get({ page: "open-attempt", id: props.id });
   const [data, setData] = createSignal<OpenAttemptDetailResponse | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
   const [loadedAt, setLoadedAt] = createSignal<string | null>(null);
   const [reloadTick, setReloadTick] = createSignal(0);
-  const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(null);
+  const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(initialUnknown);
   const [noteError, setNoteError] = createSignal<string | null>(null);
-  const [unknownLocked, setUnknownLocked] = createSignal(false);
+  const [unknownLocked, setUnknownLocked] = createSignal(initialUnknown !== null);
   const [reloadingAfterUnknown, setReloadingAfterUnknown] = createSignal(false);
 
   let activeAttemptId: string | null = null;
@@ -181,16 +186,18 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
     guard.dispose();
   });
 
-  // Drop form state and prior notices immediately whenever the attempt id changes.
+  // Drop form state and prior notices immediately whenever the attempt id changes, and
+  // restore any pending unknown outcome for the target attempt from the session store.
   createEffect(
     () => props.id,
     (id) => {
       if (activeAttemptId !== null && id !== activeAttemptId) {
         submissions.invalidate();
         confirmDelay.clear();
-        setWriteNotice(null);
+        const pending = props.unknownOutcomes.get({ page: "open-attempt", id });
+        setWriteNotice(pending);
         setNoteError(null);
-        setUnknownLocked(false);
+        setUnknownLocked(pending !== null);
         setReloadingAfterUnknown(false);
         unlockNextLoad = false;
         setForm(null);
@@ -228,7 +235,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
         kind: "closed",
         badge: "Form closed",
         subject: `Open attempt ${shortenMiddle(id)}`,
-        summary: `Nothing was sent. lnd could not be reached, so channel ${target.channelPoint} could not be checked again, and the form for it was closed.`,
+        summary: `lnd could not be reached, so channel ${target.channelPoint} could not be checked again. The form for it was closed and nothing more was sent.`,
         detail: refusalDetail ?? null,
       });
       return;
@@ -252,8 +259,8 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
         subject: `Open attempt ${shortenMiddle(id)}`,
         summary:
           fresh === undefined
-            ? `Nothing was sent. lnd no longer lists channel ${target.channelPoint} for this wallet, so the form for it was closed.`
-            : `Nothing was sent. What Dunder and lnd report changed, and "${target.kind === "acknowledge" ? "Acknowledge channel" : "Mark opened"}" no longer applies to channel ${target.channelPoint}, so the form for it was closed. See the current rows below.`,
+            ? `lnd no longer lists channel ${target.channelPoint} for this wallet. The form for it was closed and nothing more was sent.`
+            : `What Dunder and lnd report changed, and "${target.kind === "acknowledge" ? "Acknowledge channel" : "Mark opened"}" no longer applies to channel ${target.channelPoint}. The form for it was closed and nothing more was sent. See the current rows below.`,
         detail: refusalDetail ?? null,
       });
       return;
@@ -296,10 +303,11 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
       if (unlockThisLoad) {
+        props.unknownOutcomes.clear({ page: "open-attempt", id: resp.openAttempt.id });
         setUnknownLocked(false);
         setReloadingAfterUnknown(false);
       }
-      reconcileFormWithDetail(resp, id);
+      reconcileFormWithDetail(resp, resp.openAttempt.id);
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
         return;
@@ -376,7 +384,9 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
   };
 
   const handleReview = (): void => {
+    const loaded = data();
     if (
+      loaded === null ||
       currentForm === null ||
       (currentForm.phase !== "editing" && currentForm.phase !== "refused")
     ) {
@@ -392,6 +402,8 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
     setForm(
       enterReview(currentForm, {
         kind: currentForm.draft.kind,
+        attemptId: loaded.openAttempt.id,
+        requestId: loaded.openAttempt.requestId,
         channelPoint: currentForm.draft.channelPoint,
         channel: currentForm.draft.channel,
         note: checked.value,
@@ -417,9 +429,9 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
     }
     confirmDelay.clear();
     setForm(started.nextState);
-    const submittedAttemptId = props.id;
-    const submittedRequestId = data()?.requestId ?? null;
     const payload = started.payload;
+    const submittedAttemptId = payload.attemptId;
+    const submittedRequestId = payload.requestId;
 
     const outcome =
       payload.kind === "acknowledge"
@@ -428,13 +440,14 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
             payload.channelPoint,
             payload.note,
             payload.actingAdmin.pubkey,
+            submittedRequestId,
           )
         : await markAttemptOpened(
             submittedAttemptId,
             payload.channelPoint,
             payload.note,
             payload.actingAdmin.pubkey,
-            submittedRequestId ?? undefined,
+            submittedRequestId,
           );
 
     if (!submissions.isCurrent(token) || activeAttemptId !== submittedAttemptId) {
@@ -470,10 +483,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
           kind: "done",
           badge: "Recorded",
           subject: `Open attempt ${shortenMiddle(submittedAttemptId)}`,
-          summary:
-            submittedRequestId !== null
-              ? `Marked attempt and Request #${submittedRequestId} as opened with channel ${payload.channelPoint}. The payout is recorded as made and Dunder will not open another channel for this request.`
-              : `Marked attempt as opened with channel ${payload.channelPoint}. The payout is recorded as made and Dunder will not open another channel for this request.`,
+          summary: `Marked attempt and Request #${submittedRequestId} as opened with channel ${payload.channelPoint}. The payout is recorded as made and Dunder will not open another channel for this request.`,
           actionId: markData.action.id,
         });
       }
@@ -507,13 +517,15 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
     // Unknown outcome: close form, lock forms until Load again succeeds, and reload.
     finishSendUnknown(currentForm!, outcome.message);
     setForm(null);
-    setUnknownLocked(true);
-    setWriteNotice({
+    const unknownNotice: PendingUnknownOutcome = {
       kind: "unknown",
       badge: "Outcome not known",
       subject: `Open attempt ${shortenMiddle(submittedAttemptId)}`,
       summary: formatUnknownOutcomeMessage("open-attempt"),
-    });
+    };
+    props.unknownOutcomes.set({ page: "open-attempt", id: submittedAttemptId }, unknownNotice);
+    setUnknownLocked(true);
+    setWriteNotice(unknownNotice);
     setReloadTick((n) => n + 1);
   };
 
@@ -877,10 +889,10 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
 
                                 <dl class="kv-list kv-list-wide review-kv">
                                   <dt>Attempt ID</dt>
-                                  <dd class="mono">{detail().openAttempt.id}</dd>
+                                  <dd class="mono">{payload().attemptId}</dd>
                                   <dt>Request</dt>
                                   <dd class="mono">
-                                    #{detail().requestId} ({detail().requestState})
+                                    #{payload().requestId} ({detail().requestState})
                                   </dd>
                                   <dt>Channel point</dt>
                                   <dd class="mono">{payload().channelPoint}</dd>

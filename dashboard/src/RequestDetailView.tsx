@@ -17,24 +17,27 @@ import { RequestActionsPanel } from "./RequestActionsPanel.tsx";
 import { openAttemptDetailHash, requestsHash } from "./router.ts";
 import { RequestGuard } from "./stale.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
+import type { UnknownOutcomeStore } from "./unknownOutcomes.ts";
 import { type PageWriteNotice, WriteOutcomeBanner } from "./WriteFeedback.tsx";
 
 export interface RequestDetailViewProps {
   /** Called after a load has succeeded: the server has counted it as activity. */
   readonly onLoaded: () => void;
   readonly actingAdmin: AdminIdentity;
+  readonly unknownOutcomes: UnknownOutcomeStore;
   readonly onActingAdminMismatch: () => void;
   readonly id: number;
 }
 
 export function RequestDetailView(props: RequestDetailViewProps) {
+  const initialUnknown = props.unknownOutcomes.get({ page: "request", id: props.id });
   const [data, setData] = createSignal<RequestDetailResponse | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
   const [loadedAt, setLoadedAt] = createSignal<string | null>(null);
   const [reloadTick, setReloadTick] = createSignal(0);
-  const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(null);
-  const [unknownLocked, setUnknownLocked] = createSignal(false);
+  const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(initialUnknown);
+  const [unknownLocked, setUnknownLocked] = createSignal(initialUnknown !== null);
   const [reloadingAfterUnknown, setReloadingAfterUnknown] = createSignal(false);
   const [sendingWrite, setSendingWrite] = createSignal(false);
 
@@ -45,13 +48,15 @@ export function RequestDetailView(props: RequestDetailViewProps) {
 
   onSettled(() => () => guard.dispose());
 
-  // Never keep a notice or lock from one request when moving to another request.
+  // Never keep a notice or lock from one request when moving to another request; restore
+  // any pending unknown outcome for the target request from the session store.
   createEffect(
     () => props.id,
     (id) => {
       if (lastNoticeId !== null && id !== lastNoticeId) {
-        setWriteNotice(null);
-        setUnknownLocked(false);
+        const pending = props.unknownOutcomes.get({ page: "request", id });
+        setWriteNotice(pending);
+        setUnknownLocked(pending !== null);
         setReloadingAfterUnknown(false);
         unlockNextLoad = false;
       }
@@ -83,6 +88,7 @@ export function RequestDetailView(props: RequestDetailViewProps) {
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
       if (unlockThisLoad) {
+        props.unknownOutcomes.clear({ page: "request", id: resp.request.id });
         setUnknownLocked(false);
         setReloadingAfterUnknown(false);
       }
@@ -284,6 +290,15 @@ export function RequestDetailView(props: RequestDetailViewProps) {
                       onSendingChange={setSendingWrite}
                       onOutcome={(notice) => {
                         if (notice.kind === "unknown") {
+                          props.unknownOutcomes.set(
+                            { page: "request", id: detail().request.id },
+                            {
+                              kind: "unknown",
+                              badge: notice.badge,
+                              subject: notice.subject,
+                              summary: notice.summary,
+                            },
+                          );
                           setUnknownLocked(true);
                         }
                         setWriteNotice(notice);

@@ -607,7 +607,21 @@ export function setUnauthorizedHandler(handler: ((requestEpoch: number) => void)
   unauthorizedHandler = handler;
 }
 
-export interface ApiRequestOptions {
+let authenticatedReadHandler: ((requestEpoch: number) => void) | null = null;
+
+export function setAuthenticatedReadHandler(
+  handler: ((requestEpoch: number) => void) | null,
+): void {
+  authenticatedReadHandler = handler;
+}
+
+const inFlightWritesByEpoch = new Map<number, number>();
+
+export function hasInFlightWriteForEpoch(epoch: number): boolean {
+  return (inFlightWritesByEpoch.get(epoch) ?? 0) > 0;
+}
+
+export interface ApiRequestOptions<T = unknown> {
   readonly method?: "GET" | "POST" | "DELETE";
   readonly body?: Record<string, unknown>;
   readonly headers?: Readonly<Record<string, string>>;
@@ -618,6 +632,8 @@ export interface ApiRequestOptions {
   readonly requireHttp200?: boolean;
   /** Set false when probing session state on startup so it doesn't recursively notify. */
   readonly notifyUnauthorized?: boolean;
+  /** Optional post-shape check (e.g. matching requested record id); returns an error reason if invalid. */
+  readonly verifyBody?: (data: T) => string | null;
 }
 
 /**
@@ -1026,7 +1042,7 @@ function isAbort(err: unknown): boolean {
 export async function apiRequest<T>(
   path: string,
   hasShape: (body: Body) => boolean,
-  options: ApiRequestOptions = {},
+  options: ApiRequestOptions<T> = {},
 ): Promise<T> {
   const method = options.method ?? "GET";
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
@@ -1159,8 +1175,18 @@ export async function apiRequest<T>(
       "Unexpected answer: it lacks the fields this page reads. It did not come from Dunder, or this dashboard build does not match the running Dunder.",
     );
   }
+  const typed = parsed as T;
+  if (options.verifyBody !== undefined) {
+    const mismatchReason = options.verifyBody(typed);
+    if (mismatchReason !== null) {
+      throw new ApiError(response.status, "INVALID_RESPONSE", mismatchReason);
+    }
+  }
+  if (method === "GET" && authenticatedReadHandler !== null) {
+    authenticatedReadHandler(requestEpoch);
+  }
 
-  return parsed as T;
+  return typed;
 }
 
 export function startLogin(signal?: AbortSignal): Promise<LoginStartResponse> {
@@ -1278,6 +1304,10 @@ export function getRequestDetail(
     {
       method: "GET",
       signal,
+      verifyBody: (detail) =>
+        detail.request.id === id
+          ? null
+          : `Unexpected answer: asked for request #${id}, but received request #${detail.request.id}.`,
     },
   );
 }
@@ -1331,6 +1361,15 @@ export function getOpenAttemptDetail(
     {
       method: "GET",
       signal,
+      verifyBody: (detail) => {
+        if (detail.openAttempt.id !== id) {
+          return `Unexpected answer: asked for open attempt ${id}, but received ${detail.openAttempt.id}.`;
+        }
+        if (detail.openAttempt.requestId !== detail.requestId) {
+          return `Unexpected answer: open attempt ${id} reported mismatched request ids (#${detail.openAttempt.requestId} vs #${detail.requestId}).`;
+        }
+        return null;
+      },
     },
   );
 }
@@ -1469,6 +1508,8 @@ export async function apiWrite<T>(
   hasShape: (body: Body) => boolean,
   options: ApiWriteOptions<T>,
 ): Promise<WriteOutcome<T>> {
+  const writeEpoch = sessionEpochProvider();
+  inFlightWritesByEpoch.set(writeEpoch, (inFlightWritesByEpoch.get(writeEpoch) ?? 0) + 1);
   try {
     const data = await apiRequest<T>(path, hasShape, {
       method: options.method,
@@ -1487,6 +1528,13 @@ export async function apiWrite<T>(
     return { kind: "done", data };
   } catch (err) {
     return classifyWriteError(err);
+  } finally {
+    const remaining = (inFlightWritesByEpoch.get(writeEpoch) ?? 1) - 1;
+    if (remaining <= 0) {
+      inFlightWritesByEpoch.delete(writeEpoch);
+    } else {
+      inFlightWritesByEpoch.set(writeEpoch, remaining);
+    }
   }
 }
 
@@ -1625,6 +1673,7 @@ export function acknowledgeChannel(
   channelPoint: string,
   note: string,
   actingAdmin: string,
+  expectedRequestId: number,
 ): Promise<WriteOutcome<AcknowledgeChannelResponse>> {
   if (!/^[0-9a-f]{32}$/.test(attemptId)) {
     return Promise.resolve({
@@ -1649,6 +1698,7 @@ export function acknowledgeChannel(
           (data.action !== null &&
             data.action.action === "acknowledge_channel" &&
             data.action.attemptId === attemptId &&
+            data.action.requestId === expectedRequestId &&
             data.action.channelPoint === channelPoint &&
             data.action.adminPubkey === actingAdmin)),
     },

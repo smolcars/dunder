@@ -70,7 +70,7 @@ export function focusOnMount(el: HTMLElement): void {
 export interface PageWriteNotice {
   /**
    * `done` and `unknown` are outcomes of a write. `closed` says that a form was closed
-   * without anything being sent, because the data it was about changed.
+   * without sending anything more, because the data it was about changed.
    */
   readonly kind: "done" | "unknown" | "closed";
   readonly badge: string;

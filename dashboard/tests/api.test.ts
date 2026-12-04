@@ -10,12 +10,16 @@ import {
   apiRequest,
   apiWrite,
   classifyApiError,
+  getOpenAttemptDetail,
+  getRequestDetail,
+  hasInFlightWriteForEpoch,
   isRawBaseline,
   markAttemptOpened,
   parseRetryAfterHeader,
   refundRequest,
   removeAdmin,
   responseShapes,
+  setAuthenticatedReadHandler,
   setChannelOpening,
   setSessionEpochProvider,
   setUnauthorizedHandler,
@@ -779,6 +783,7 @@ describe("apiWrite outcome classification", () => {
     } finally {
       globalThis.fetch = orig;
       setUnauthorizedHandler(null);
+      setAuthenticatedReadHandler(null);
       setSessionEpochProvider(null);
     }
   }
@@ -918,8 +923,54 @@ describe("apiWrite outcome classification", () => {
           action: null,
         })) as typeof fetch,
       async () => {
-        const out = await acknowledgeChannel(ATTEMPT_ID, CHANNEL_POINT, "unrelated", ADMIN_PUBKEY);
+        const out = await acknowledgeChannel(ATTEMPT_ID, CHANNEL_POINT, "unrelated", ADMIN_PUBKEY, 42);
         assert.equal(out.kind, "unknown");
+      },
+    );
+
+    // acknowledgeChannel: 200 with changed=true and action.requestId naming another request -> unknown
+    await withMockFetch(
+      (async () =>
+        jsonResponse(200, {
+          status: "OK",
+          attemptId: ATTEMPT_ID,
+          channelPoint: CHANNEL_POINT,
+          changed: true,
+          action: {
+            ...SAMPLE_ACTION,
+            action: "acknowledge_channel",
+            requestId: 99,
+            attemptId: ATTEMPT_ID,
+            channelPoint: CHANNEL_POINT,
+            amountMsat: null,
+          },
+        })) as typeof fetch,
+      async () => {
+        const out = await acknowledgeChannel(ATTEMPT_ID, CHANNEL_POINT, "unrelated", ADMIN_PUBKEY, 42);
+        assert.equal(out.kind, "unknown");
+      },
+    );
+
+    // acknowledgeChannel: 200 with changed=true and matching action.requestId -> done
+    await withMockFetch(
+      (async () =>
+        jsonResponse(200, {
+          status: "OK",
+          attemptId: ATTEMPT_ID,
+          channelPoint: CHANNEL_POINT,
+          changed: true,
+          action: {
+            ...SAMPLE_ACTION,
+            action: "acknowledge_channel",
+            requestId: 42,
+            attemptId: ATTEMPT_ID,
+            channelPoint: CHANNEL_POINT,
+            amountMsat: null,
+          },
+        })) as typeof fetch,
+      async () => {
+        const out = await acknowledgeChannel(ATTEMPT_ID, CHANNEL_POINT, "unrelated", ADMIN_PUBKEY, 42);
+        assert.equal(out.kind, "done");
       },
     );
 
@@ -1019,7 +1070,7 @@ describe("apiWrite outcome classification", () => {
     );
   });
 
-  it("uses a 50 s write timeout (> 45 s server timeout) and 30 s read timeout, and page-specific unknown messages", () => {
+  it("uses a 50 s write timeout (> 45 s server timeout) and 30 s read timeout, and page-specific unknown messages without promising a completion bound", () => {
     assert.equal(REQUEST_TIMEOUT_MS, 30_000);
     assert.equal(WRITE_REQUEST_TIMEOUT_MS, 50_000);
     assert.ok(WRITE_REQUEST_TIMEOUT_MS > 45_000);
@@ -1027,11 +1078,143 @@ describe("apiWrite outcome classification", () => {
     for (const page of ["overview", "open-attempt", "admins"] as const) {
       const msg = formatUnknownOutcomeMessage(page);
       assert.match(msg, /45 seconds/);
+      assert.doesNotMatch(msg, /for up to about 45 seconds/i);
+      assert.match(msg, /not recorded/i);
       assert.doesNotMatch(msg, /recorded actions below/i);
     }
     const reqMsg = formatUnknownOutcomeMessage("request");
     assert.match(reqMsg, /45 seconds/);
+    assert.doesNotMatch(reqMsg, /for up to about 45 seconds/i);
     assert.match(reqMsg, /recorded actions below/i);
+  });
+
+  it("refuses detail GET answers whose record id differs from what was asked for", async () => {
+    const otherAttempt = "9".repeat(32);
+    const readSuccessEpochs: number[] = [];
+
+    async function expectInvalidResponse(fn: () => Promise<unknown>): Promise<void> {
+      let caught: unknown = null;
+      try {
+        await fn();
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof ApiError, "expected ApiError");
+      assert.equal(caught.code, "INVALID_RESPONSE");
+    }
+
+    // getRequestDetail: asked for #42, server answers #99 -> INVALID_RESPONSE
+    await withMockFetch(
+      (async () =>
+        jsonResponse(200, {
+          status: "OK",
+          request: { ...SAMPLE_REQUEST, id: 99 },
+          receivedMsat: 100_000_000,
+          htlcs: [],
+          htlcsTruncated: false,
+          openAttempts: [],
+          openAttemptsTruncated: false,
+          actions: [],
+          actionsTruncated: false,
+        })) as typeof fetch,
+      async () => {
+        setSessionEpochProvider(() => 5);
+        setAuthenticatedReadHandler((ep) => readSuccessEpochs.push(ep));
+        await expectInvalidResponse(() => getRequestDetail(42));
+        assert.deepEqual(readSuccessEpochs, []);
+      },
+    );
+
+    // getOpenAttemptDetail: asked for ATTEMPT_ID, server answers otherAttempt -> INVALID_RESPONSE
+    await withMockFetch(
+      (async () =>
+        jsonResponse(200, {
+          status: "OK",
+          openAttempt: { ...SAMPLE_ATTEMPT, id: otherAttempt },
+          requestId: 42,
+          requestState: "settled",
+          baselinesParse: true,
+          acknowledgedChannels: [],
+          lndAvailable: true,
+          error: null,
+          verdict: { status: "clean", channelPoint: null, reason: null },
+          channels: [],
+        })) as typeof fetch,
+      async () => {
+        setSessionEpochProvider(() => 5);
+        setAuthenticatedReadHandler((ep) => readSuccessEpochs.push(ep));
+        await expectInvalidResponse(() => getOpenAttemptDetail(ATTEMPT_ID));
+        assert.deepEqual(readSuccessEpochs, []);
+      },
+    );
+
+    // getOpenAttemptDetail: matching attempt id, mismatched openAttempt.requestId vs requestId -> INVALID_RESPONSE
+    await withMockFetch(
+      (async () =>
+        jsonResponse(200, {
+          status: "OK",
+          openAttempt: { ...SAMPLE_ATTEMPT, id: ATTEMPT_ID, requestId: 42 },
+          requestId: 99,
+          requestState: "settled",
+          baselinesParse: true,
+          acknowledgedChannels: [],
+          lndAvailable: true,
+          error: null,
+          verdict: { status: "clean", channelPoint: null, reason: null },
+          channels: [],
+        })) as typeof fetch,
+      async () => {
+        await expectInvalidResponse(() => getOpenAttemptDetail(ATTEMPT_ID));
+      },
+    );
+
+    // Matching detail answers succeed and report the authenticated read epoch.
+    await withMockFetch(
+      (async () =>
+        jsonResponse(200, {
+          status: "OK",
+          request: { ...SAMPLE_REQUEST, id: 42 },
+          receivedMsat: 100_000_000,
+          htlcs: [],
+          htlcsTruncated: false,
+          openAttempts: [],
+          openAttemptsTruncated: false,
+          actions: [],
+          actionsTruncated: false,
+        })) as typeof fetch,
+      async () => {
+        setSessionEpochProvider(() => 5);
+        setAuthenticatedReadHandler((ep) => readSuccessEpochs.push(ep));
+        const detail = await getRequestDetail(42);
+        assert.equal(detail.request.id, 42);
+        assert.deepEqual(readSuccessEpochs, [5]);
+      },
+    );
+  });
+
+  it("tracks in-flight writes per session epoch", async () => {
+    let resolveFetch!: (resp: Response) => void;
+    await withMockFetch(
+      (() =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        })) as typeof fetch,
+      async () => {
+        setSessionEpochProvider(() => 11);
+        assert.equal(hasInFlightWriteForEpoch(11), false);
+        const promise = apiWrite("/admin/api/test", responseShapes.ok, {
+          method: "POST",
+          body: {},
+          actingAdmin: ADMIN_PUBKEY,
+        });
+        assert.equal(hasInFlightWriteForEpoch(11), true);
+        assert.equal(hasInFlightWriteForEpoch(12), false);
+        resolveFetch(jsonResponse(200, { status: "OK" }));
+        const out = await promise;
+        assert.equal(out.kind, "done");
+        assert.equal(hasInFlightWriteForEpoch(11), false);
+      },
+    );
   });
 
   it("sends exact JSON bodies and Dunder-Acting-Admin for refundRequest and setChannelOpening", async () => {

@@ -981,11 +981,12 @@ function buildDailyStats(now: number, days: number, isEmpty: boolean) {
 function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
   let loggedOut = mode === "login";
   const initialNow = Math.floor(Date.now() / 1000);
-  const sessionCreatedAt = initialNow - 1200;
+  let sessionCreatedAt = initialNow - 1200;
   const store = createFixtureStore(initialNow, mode);
   let sessionAdmin = { pubkey: ADMIN_PUBKEY, name: "Alice" };
   let attemptGetCount = 0;
   let request51GetCount = 0;
+  let adminsGetCount = 0;
 
   const checkActingAdminHeader = (req: FixtureReq, res: HeaderWriter): boolean => {
     // In `acting-admin-mismatch` mode, another tab signed in as Bob after this tab loaded Alice.
@@ -1217,6 +1218,12 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
           )
         ) {
           return;
+        }
+        if (mode === "session-change-during-write") {
+          // Another tab signs in as Bob while Alice's write is in flight.
+          sessionAdmin = { pubkey: ADMIN_BOB_PUBKEY, name: "Bob" };
+          sessionCreatedAt = now;
+          await new Promise((r) => setTimeout(r, 600));
         }
         const targetPaused = body["paused"];
         if (mode === "write-unchanged" || store.channelOpeningPaused === targetPaused) {
@@ -1620,6 +1627,15 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
     // Admins list & add
     if (pathname === "/admin/api/admins") {
       if (method === "GET") {
+        if (mode === "admins-reload-changed") {
+          adminsGetCount += 1;
+          if (adminsGetCount >= 2) {
+            const bob = store.admins.find((a) => a.pubkey === ADMIN_BOB_PUBKEY);
+            if (bob) {
+              bob.name = "Bob (renamed)";
+            }
+          }
+        }
         sendJson(httpRes, 200, { status: "OK", admins: store.admins });
         return;
       }
@@ -1722,6 +1738,13 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
         store.admins.splice(idx, 1);
         if (targetPubkey === sessionAdmin.pubkey) {
           loggedOut = true;
+          // In `self-remove-unknown-401`, commit the self-removal (revoking the session)
+          // and drop the connection without answering so the client sees an unknown outcome
+          // followed by 401 on the list reload.
+          if (mode === "self-remove-unknown-401") {
+            httpReq.socket?.destroy();
+            return;
+          }
           // In `self-remove-401-race`, hold the DELETE answer briefly after revoking the
           // session so a concurrent GET (admins list or session deadline) answers 401 first.
           if (mode === "self-remove-401-race") {
