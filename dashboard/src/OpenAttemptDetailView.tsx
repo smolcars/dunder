@@ -153,7 +153,10 @@ function BaselineSection(props: {
 }
 
 export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
-  const initialUnknown = props.unknownOutcomes.get({ page: "open-attempt", id: props.id });
+  // Capture the signed-in view's store once at creation so a late write answer can only
+  // reach the store of the view tree it was sent from (which is retired on session change).
+  const unknownOutcomes = props.unknownOutcomes;
+  const initialUnknown = unknownOutcomes.get({ page: "open-attempt", id: props.id });
   const [data, setData] = createSignal<OpenAttemptDetailResponse | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
@@ -194,7 +197,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
       if (activeAttemptId !== null && id !== activeAttemptId) {
         submissions.invalidate();
         confirmDelay.clear();
-        const pending = props.unknownOutcomes.get({ page: "open-attempt", id });
+        const pending = unknownOutcomes.get({ page: "open-attempt", id });
         setWriteNotice(pending);
         setNoteError(null);
         setUnknownLocked(pending !== null);
@@ -303,7 +306,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
       if (unlockThisLoad) {
-        props.unknownOutcomes.clear({ page: "open-attempt", id: resp.openAttempt.id });
+        unknownOutcomes.clear({ page: "open-attempt", id: resp.openAttempt.id });
         setUnknownLocked(false);
         setReloadingAfterUnknown(false);
       }
@@ -523,7 +526,7 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
       subject: `Open attempt ${shortenMiddle(submittedAttemptId)}`,
       summary: formatUnknownOutcomeMessage("open-attempt"),
     };
-    props.unknownOutcomes.set({ page: "open-attempt", id: submittedAttemptId }, unknownNotice);
+    unknownOutcomes.set({ page: "open-attempt", id: submittedAttemptId }, unknownNotice);
     setUnknownLocked(true);
     setWriteNotice(unknownNotice);
     setReloadTick((n) => n + 1);

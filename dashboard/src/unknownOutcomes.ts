@@ -1,11 +1,13 @@
 /**
- * In-memory store of pending "outcome not known" write notices for the current signed-in
- * session, keyed by page and target.
+ * In-memory store of pending "outcome not known" write notices for one signed-in view,
+ * keyed by page and target.
  *
  * Kept strictly in memory (never `localStorage` or `sessionStorage`) so leaving a page and
  * coming back keeps the notice and form lock until the admin explicitly presses "Load again"
- * and that reload succeeds, while signing out, a new login, or a session-change restart
- * forgets every entry.
+ * and that reload succeeds. When the session on screen ends or is replaced, the store is
+ * permanently retired and a fresh store is created for the next signed-in view; a late write
+ * handler from the previous view tree holds a reference to the retired store, which ignores
+ * `set` and `clear` and cannot pollute the new session's store.
  */
 
 export type UnknownOutcomeTarget =
@@ -36,28 +38,55 @@ export function unknownOutcomeKey(target: UnknownOutcomeTarget): string {
 
 export class UnknownOutcomeStore {
   private readonly entries = new Map<string, PendingUnknownOutcome>();
+  private retired = false;
+
+  isRetired(): boolean {
+    return this.retired;
+  }
+
+  /**
+   * Permanently retires this store, clearing its entries and returning how many were
+   * dropped. Subsequent `set`/`clear` calls are ignored and reads return `null`/`false`/`0`.
+   */
+  retire(): number {
+    if (this.retired) {
+      return 0;
+    }
+    const dropped = this.entries.size;
+    this.entries.clear();
+    this.retired = true;
+    return dropped;
+  }
 
   get(target: UnknownOutcomeTarget): PendingUnknownOutcome | null {
+    if (this.retired) {
+      return null;
+    }
     return this.entries.get(unknownOutcomeKey(target)) ?? null;
   }
 
   set(target: UnknownOutcomeTarget, notice: PendingUnknownOutcome): void {
+    if (this.retired) {
+      return;
+    }
     this.entries.set(unknownOutcomeKey(target), notice);
   }
 
   clear(target: UnknownOutcomeTarget): void {
+    if (this.retired) {
+      return;
+    }
     this.entries.delete(unknownOutcomeKey(target));
   }
 
-  clearAll(): void {
-    this.entries.clear();
-  }
-
   has(target: UnknownOutcomeTarget): boolean {
+    if (this.retired) {
+      return false;
+    }
     return this.entries.has(unknownOutcomeKey(target));
   }
 
   size(): number {
-    return this.entries.size;
+    return this.retired ? 0 : this.entries.size;
   }
 }

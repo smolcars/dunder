@@ -28,24 +28,67 @@ export function judgeSessionAnswer(
   return answer.lastSeenAt < shown.lastSeenAt ? "older" : "current";
 }
 
+export interface SessionRestartNoticeInput {
+  /** Why the signed-in view is restarting. */
+  readonly cause: "session-answer" | "acting-admin-mismatch";
+  /** True when the browser's session now belongs to a different admin than the one shown. */
+  readonly adminChanged: boolean;
+  /** True when a write sent under the previous session epoch is still in flight. */
+  readonly writeInFlight: boolean;
+  /** Number of pending "outcome not known" entries dropped when retiring the previous store. */
+  readonly droppedUnknownCount: number;
+}
+
 /**
- * Operator notice to show after restarting the signed-in view because `judgeSessionAnswer`
- * returned `"different"`. When a write was in flight while the session changed, tells the
- * operator to check whether that write was recorded.
+ * Operator notice to show after restarting the signed-in view, covering both restart paths
+ * (`judgeSessionAnswer` returning `"different"` and `ACTING_ADMIN_MISMATCH` refusals), any
+ * write still in flight for the retiring epoch, and any pending "outcome not known" entries
+ * dropped when the previous view's store was retired.
  */
-export function describeSessionChangeNotice(
-  shown: SessionResponse,
-  answer: SessionResponse,
-  writeInFlight: boolean,
-): string | null {
-  const adminChanged = answer.admin.pubkey !== shown.admin.pubkey;
-  if (adminChanged) {
-    return writeInFlight
-      ? "This browser is now signed in as another admin. A write was in progress when the session changed; check whether it was recorded before doing anything else."
-      : "This browser is now signed in as another admin.";
+export function describeSessionRestartNotice(input: SessionRestartNoticeInput): string | null {
+  const parts: string[] = [];
+
+  if (input.cause === "acting-admin-mismatch") {
+    if (input.adminChanged) {
+      parts.push(
+        "This browser is now signed in as another admin. The action you confirmed was refused and not recorded.",
+      );
+    } else {
+      parts.push("The action you confirmed was refused and not recorded.");
+    }
+  } else if (input.adminChanged) {
+    parts.push("This browser is now signed in as another admin.");
+  } else if (input.writeInFlight || input.droppedUnknownCount > 0) {
+    parts.push("This browser started a new admin session.");
+  } else {
+    return null;
   }
-  if (writeInFlight) {
-    return "This browser started a new admin session. A write was in progress when the session changed; check whether it was recorded before doing anything else.";
+
+  if (input.writeInFlight) {
+    parts.push(
+      "A write was in progress when the session changed; check whether it was recorded before doing anything else.",
+    );
   }
-  return null;
+
+  if (input.droppedUnknownCount > 0) {
+    parts.push(
+      input.droppedUnknownCount === 1
+        ? "1 action had an unknown outcome and is no longer marked on its page; check the Admin actions page before repeating anything."
+        : `${input.droppedUnknownCount} actions had unknown outcomes and are no longer marked on their pages; check the Admin actions page before repeating anything.`,
+    );
+  }
+
+  return parts.join(" ");
+}
+
+/**
+ * Operator notice shown on the login view after logging out. When a write was in flight for
+ * the session being ended, warns the admin to check after logging in again whether it was
+ * recorded.
+ */
+export function describeLogoutNotice(writeInFlight: boolean): string {
+  if (!writeInFlight) {
+    return "Logged out.";
+  }
+  return "Logged out. An action was being sent; after logging in again, check whether it was recorded (Admin actions page).";
 }

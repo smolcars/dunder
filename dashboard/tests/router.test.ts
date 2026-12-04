@@ -8,6 +8,8 @@ import {
   parseHashRoute,
   requestDetailHash,
   requestsHash,
+  routeToHash,
+  routesEqual,
   statisticsHash,
 } from "../src/router.ts";
 
@@ -139,6 +141,35 @@ describe("hash route parser", () => {
     for (const hash of refused) {
       const route = parseHashRoute(hash);
       assert.equal(route.view, "not-found", `expected ${hash} to be refused`);
+    }
+  });
+
+  it("compares routes by semantics and restores each route to its canonical hash", () => {
+    assert.equal(routesEqual(parseHashRoute("#/"), parseHashRoute("#/overview")), true);
+    assert.equal(routesEqual(parseHashRoute("#/requests/50"), parseHashRoute("#/requests/51")), false);
+    assert.equal(routesEqual(parseHashRoute("#/requests/50"), parseHashRoute("#/requests")), false);
+    assert.equal(
+      routesEqual(
+        parseHashRoute(requestsHash({ state: "review", pubkey: VALID_PUBKEY })),
+        parseHashRoute(requestsHash({ state: "review", pubkey: VALID_PUBKEY })),
+      ),
+      true,
+    );
+    const roundTrips = [
+      "#/",
+      requestsHash({ state: "review", pubkey: VALID_PUBKEY, beforeId: 42 }),
+      requestDetailHash(50),
+      openAttemptsHash({ state: "unknown", cursor: `1731628805:${VALID_ATTEMPT_ID}` }),
+      openAttemptDetailHash(VALID_ATTEMPT_ID),
+      "#/pending-channels",
+      actionsHash(12),
+      statisticsHash(7),
+      "#/admins",
+    ];
+    for (const hash of roundTrips) {
+      const parsed = parseHashRoute(hash);
+      assert.equal(routeToHash(parsed), hash);
+      assert.equal(routesEqual(parseHashRoute(routeToHash(parsed)), parsed), true);
     }
   });
 });

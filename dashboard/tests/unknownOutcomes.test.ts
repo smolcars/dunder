@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  describeLogoutNotice,
+  describeSessionRestartNotice,
+} from "../src/session.ts";
+import {
   type PendingUnknownOutcome,
   UnknownOutcomeStore,
   unknownOutcomeKey,
@@ -16,64 +20,135 @@ function notice(subject: string): PendingUnknownOutcome {
   };
 }
 
-describe("UnknownOutcomeStore", () => {
-  it("keys entries distinctly by page and target id", () => {
-    assert.equal(unknownOutcomeKey({ page: "overview" }), "overview");
-    assert.equal(unknownOutcomeKey({ page: "request", id: 50 }), "request:50");
-    assert.equal(unknownOutcomeKey({ page: "request", id: 51 }), "request:51");
-    assert.equal(
-      unknownOutcomeKey({ page: "open-attempt", id: "a".repeat(32) }),
-      `open-attempt:${"a".repeat(32)}`,
+describe("UnknownOutcomeStore retirement and target keys", () => {
+  it("retires a store permanently so a late set or clear from the previous view is ignored", () => {
+    const oldStore = new UnknownOutcomeStore();
+    const target = { page: "request" as const, id: 50 };
+    oldStore.set(target, notice("Request #50"));
+    oldStore.set({ page: "overview" }, notice("Overview"));
+
+    assert.equal(oldStore.isRetired(), false);
+    assert.equal(oldStore.retire(), 2);
+    assert.equal(oldStore.isRetired(), true);
+    assert.equal(oldStore.retire(), 0);
+    assert.equal(oldStore.size(), 0);
+    assert.equal(oldStore.get(target), null);
+    assert.equal(oldStore.has(target), false);
+
+    // Late write handler from the previous view tries to record an unknown outcome.
+    oldStore.set(target, notice("Late Request #50"));
+    oldStore.clear(target);
+    assert.equal(oldStore.size(), 0);
+    assert.equal(oldStore.get(target), null);
+    assert.equal(oldStore.has(target), false);
+
+    // A fresh store created for the next signed-in view starts clean and stays independent.
+    const nextStore = new UnknownOutcomeStore();
+    assert.equal(nextStore.isRetired(), false);
+    assert.equal(nextStore.get(target), null);
+    assert.equal(nextStore.size(), 0);
+  });
+
+  it("never collides keys across target kinds or same-suffix ids", () => {
+    const keys = [
+      unknownOutcomeKey({ page: "overview" }),
+      unknownOutcomeKey({ page: "admins" }),
+      unknownOutcomeKey({ page: "request", id: 1 }),
+      unknownOutcomeKey({ page: "open-attempt", id: "1" }),
+      unknownOutcomeKey({ page: "request", id: 2 }),
+      unknownOutcomeKey({ page: "open-attempt", id: "2" }),
+    ];
+    assert.equal(new Set(keys).size, keys.length);
+    assert.notEqual(
+      unknownOutcomeKey({ page: "request", id: 1 }),
+      unknownOutcomeKey({ page: "open-attempt", id: "1" }),
     );
-    assert.equal(unknownOutcomeKey({ page: "admins" }), "admins");
+  });
+});
+
+describe("describeSessionRestartNotice (all restart combinations)", () => {
+  const causes = ["session-answer", "acting-admin-mismatch"] as const;
+  const booleans = [false, true] as const;
+  const droppedCounts = [0, 1, 2] as const;
+
+  it("produces an accurate notice for every combination of cause, admin change, in-flight write, and dropped entries", () => {
+    for (const cause of causes) {
+      for (const adminChanged of booleans) {
+        for (const writeInFlight of booleans) {
+          for (const droppedUnknownCount of droppedCounts) {
+            const msg = describeSessionRestartNotice({
+              cause,
+              adminChanged,
+              writeInFlight,
+              droppedUnknownCount,
+            });
+            const label = `cause=${cause} adminChanged=${adminChanged} writeInFlight=${writeInFlight} dropped=${droppedUnknownCount}`;
+
+            // Only session-answer with unchanged admin, no in-flight write, and 0 dropped entries returns null.
+            if (
+              cause === "session-answer" &&
+              !adminChanged &&
+              !writeInFlight &&
+              droppedUnknownCount === 0
+            ) {
+              assert.equal(msg, null, label);
+              continue;
+            }
+
+            assert.ok(msg !== null, `expected non-null notice for ${label}`);
+
+            if (cause === "acting-admin-mismatch") {
+              assert.match(msg, /The action you confirmed was refused and not recorded\./, label);
+              assert.doesNotMatch(msg, /Nothing was recorded\./, label);
+            } else {
+              assert.doesNotMatch(msg, /The action you confirmed was refused/, label);
+            }
+
+            if (adminChanged) {
+              assert.match(msg, /This browser is now signed in as another admin\./, label);
+            } else {
+              assert.doesNotMatch(msg, /another admin/, label);
+              if (cause === "session-answer") {
+                assert.match(msg, /This browser started a new admin session\./, label);
+              }
+            }
+
+            if (writeInFlight) {
+              assert.match(msg, /A write was in progress when the session changed/, label);
+              assert.match(msg, /check whether it was recorded/, label);
+            } else {
+              assert.doesNotMatch(msg, /write was in progress/, label);
+            }
+
+            if (droppedUnknownCount === 0) {
+              assert.doesNotMatch(msg, /unknown outcome/, label);
+            } else if (droppedUnknownCount === 1) {
+              assert.match(
+                msg,
+                /1 action had an unknown outcome and is no longer marked on its page; check the Admin actions page before repeating anything\./,
+                label,
+              );
+            } else {
+              assert.match(
+                msg,
+                new RegExp(
+                  `${droppedUnknownCount} actions had unknown outcomes and are no longer marked on their pages; check the Admin actions page before repeating anything\\.`,
+                ),
+                label,
+              );
+            }
+          }
+        }
+      }
+    }
   });
 
-  it("remembers and clears individual targets independently", () => {
-    const store = new UnknownOutcomeStore();
-    const req50 = { page: "request" as const, id: 50 };
-    const req51 = { page: "request" as const, id: 51 };
-    const overview = { page: "overview" as const };
-    const attempt = { page: "open-attempt" as const, id: "b".repeat(32) };
-    const admins = { page: "admins" as const };
-
-    assert.equal(store.get(req50), null);
-    assert.equal(store.has(req50), false);
-
-    const n50 = notice("Request #50");
-    const nOv = notice("Pause channel opening");
-    const nAtt = notice("Open attempt bbbb…bbbb");
-    const nAdm = notice("Add admin");
-
-    store.set(req50, n50);
-    store.set(overview, nOv);
-    store.set(attempt, nAtt);
-    store.set(admins, nAdm);
-
-    assert.equal(store.size(), 4);
-    assert.deepEqual(store.get(req50), n50);
-    assert.equal(store.get(req51), null);
-    assert.deepEqual(store.get(overview), nOv);
-    assert.deepEqual(store.get(attempt), nAtt);
-    assert.deepEqual(store.get(admins), nAdm);
-
-    // Clearing one target leaves the rest intact.
-    store.clear(req50);
-    assert.equal(store.get(req50), null);
-    assert.equal(store.size(), 3);
-    assert.deepEqual(store.get(overview), nOv);
-  });
-
-  it("forgets all entries on clearAll (sign-out, new login, or session change)", () => {
-    const store = new UnknownOutcomeStore();
-    store.set({ page: "overview" }, notice("Overview"));
-    store.set({ page: "request", id: 42 }, notice("Request #42"));
-    store.set({ page: "admins" }, notice("Admins"));
-    assert.equal(store.size(), 3);
-
-    store.clearAll();
-    assert.equal(store.size(), 0);
-    assert.equal(store.get({ page: "overview" }), null);
-    assert.equal(store.get({ page: "request", id: 42 }), null);
-    assert.equal(store.get({ page: "admins" }), null);
+  it("adds an in-flight action warning to the logout notice only when a write was in flight", () => {
+    assert.equal(describeLogoutNotice(false), "Logged out.");
+    const withWrite = describeLogoutNotice(true);
+    assert.ok(withWrite.startsWith("Logged out. "));
+    assert.match(withWrite, /action was being sent/i);
+    assert.match(withWrite, /after logging in again/i);
+    assert.match(withWrite, /Admin actions page/);
   });
 });

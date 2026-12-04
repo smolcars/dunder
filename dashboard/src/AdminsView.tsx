@@ -81,7 +81,10 @@ type AddAdminFormState = WriteFormState<AddAdminDraft, AddAdminPayload, AddAdmin
 type RemoveAdminFormState = WriteFormState<AdminRecord, RemoveAdminPayload, DeleteAdminResponse>;
 
 export function AdminsView(props: AdminsViewProps) {
-  const initialUnknown = props.unknownOutcomes.get({ page: "admins" });
+  // Capture the signed-in view's store once at creation so a late write answer can only
+  // reach the store of the view tree it was sent from (which is retired on session change).
+  const unknownOutcomes = props.unknownOutcomes;
+  const initialUnknown = unknownOutcomes.get({ page: "admins" });
   const [data, setData] = createSignal<AdminsListResponse | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
@@ -178,7 +181,7 @@ export function AdminsView(props: AdminsViewProps) {
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
       if (unlockThisLoad) {
-        props.unknownOutcomes.clear({ page: "admins" });
+        unknownOutcomes.clear({ page: "admins" });
         setUnknownLocked(false);
         setReloadingAfterUnknown(false);
       }
@@ -351,7 +354,7 @@ export function AdminsView(props: AdminsViewProps) {
       subject: `Add admin "${payload.name}"`,
       summary: formatUnknownOutcomeMessage("admins"),
     };
-    props.unknownOutcomes.set({ page: "admins" }, unknownNotice);
+    unknownOutcomes.set({ page: "admins" }, unknownNotice);
     setUnknownLocked(true);
     setWriteNotice(unknownNotice);
     setReloadTick((n) => n + 1);
@@ -457,7 +460,7 @@ export function AdminsView(props: AdminsViewProps) {
       subject: `Remove admin "${target.name}"`,
       summary: formatUnknownOutcomeMessage("admins"),
     };
-    props.unknownOutcomes.set({ page: "admins" }, unknownNotice);
+    unknownOutcomes.set({ page: "admins" }, unknownNotice);
     setUnknownLocked(true);
     setWriteNotice(unknownNotice);
     setReloadTick((n) => n + 1);

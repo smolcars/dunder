@@ -339,3 +339,79 @@ export function actionsHash(beforeId?: number | null): string {
 export function statisticsHash(days: StatsWindowDays): string {
   return days === 30 ? "#/statistics" : `#/statistics?days=${days}`;
 }
+
+export function routeToHash(route: DashboardRoute): string {
+  switch (route.view) {
+    case "overview":
+      return "#/";
+    case "requests":
+      return requestsHash({
+        state: route.state,
+        pubkey: route.pubkey,
+        beforeId: route.beforeId,
+      });
+    case "request-detail":
+      return requestDetailHash(route.id);
+    case "open-attempts":
+      return openAttemptsHash({
+        state: route.state,
+        cursor: route.cursor,
+      });
+    case "open-attempt-detail":
+      return openAttemptDetailHash(route.id);
+    case "pending-channels":
+      return "#/pending-channels";
+    case "actions":
+      return actionsHash(route.beforeId);
+    case "statistics":
+      return statisticsHash(route.days);
+    case "admins":
+      return "#/admins";
+    case "not-found":
+      return `#${route.rawPath}`;
+  }
+}
+
+export function routesEqual(a: DashboardRoute, b: DashboardRoute): boolean {
+  if (a.view !== b.view) {
+    return false;
+  }
+  switch (a.view) {
+    case "overview":
+    case "pending-channels":
+    case "admins":
+      return true;
+    case "requests": {
+      const other = b as Extract<DashboardRoute, { readonly view: "requests" }>;
+      return (
+        a.state === other.state &&
+        a.pubkey === other.pubkey &&
+        a.beforeId === other.beforeId
+      );
+    }
+    case "request-detail": {
+      const other = b as Extract<DashboardRoute, { readonly view: "request-detail" }>;
+      return a.id === other.id;
+    }
+    case "open-attempts": {
+      const other = b as Extract<DashboardRoute, { readonly view: "open-attempts" }>;
+      return a.state === other.state && a.cursor === other.cursor;
+    }
+    case "open-attempt-detail": {
+      const other = b as Extract<DashboardRoute, { readonly view: "open-attempt-detail" }>;
+      return a.id === other.id;
+    }
+    case "actions": {
+      const other = b as Extract<DashboardRoute, { readonly view: "actions" }>;
+      return a.beforeId === other.beforeId;
+    }
+    case "statistics": {
+      const other = b as Extract<DashboardRoute, { readonly view: "statistics" }>;
+      return a.days === other.days;
+    }
+    case "not-found": {
+      const other = b as Extract<DashboardRoute, { readonly view: "not-found" }>;
+      return a.rawPath === other.rawPath;
+    }
+  }
+}

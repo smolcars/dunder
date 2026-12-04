@@ -109,8 +109,11 @@ export function OverviewView(props: OverviewViewProps) {
   const [overviewUpdated, setOverviewUpdated] = createSignal<string | null>(null);
   const [nodeUpdated, setNodeUpdated] = createSignal<string | null>(null);
 
+  // Capture the signed-in view's store once at creation so a late write answer can only
+  // reach the store of the view tree it was sent from (which is retired on session change).
+  const unknownOutcomes = props.unknownOutcomes;
   // Pause/resume form state lives solely in memory and is independent of auto-refresh.
-  const initialUnknown = props.unknownOutcomes.get({ page: "overview" });
+  const initialUnknown = unknownOutcomes.get({ page: "overview" });
   let currentSwitchForm: SwitchFormState | null = null;
   const [switchForm, setSwitchFormSignal] = createSignal<SwitchFormState | null>(null);
   const [noteError, setNoteError] = createSignal<string | null>(null);
@@ -216,7 +219,7 @@ export function OverviewView(props: OverviewViewProps) {
         }
         if (pendingUnknownUnlockSeq === seq) {
           pendingUnknownUnlockSeq = null;
-          props.unknownOutcomes.clear({ page: "overview" });
+          unknownOutcomes.clear({ page: "overview" });
           setUnknownLocked(false);
           setReloadingAfterUnknown(false);
         }
@@ -403,7 +406,7 @@ export function OverviewView(props: OverviewViewProps) {
       subject: paused ? "Pause channel opening" : "Resume channel opening",
       summary: formatUnknownOutcomeMessage("overview"),
     };
-    props.unknownOutcomes.set({ page: "overview" }, unknownNotice);
+    unknownOutcomes.set({ page: "overview" }, unknownNotice);
     setUnknownLocked(true);
     setWriteNotice(unknownNotice);
     void loadAll(true);

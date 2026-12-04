@@ -616,6 +616,21 @@ export function setAuthenticatedReadHandler(
 }
 
 const inFlightWritesByEpoch = new Map<number, number>();
+type InFlightWriteListener = () => void;
+const inFlightWriteListeners = new Set<InFlightWriteListener>();
+
+function notifyInFlightWriteListeners(): void {
+  for (const listener of inFlightWriteListeners) {
+    listener();
+  }
+}
+
+export function subscribeInFlightWrites(listener: InFlightWriteListener): () => void {
+  inFlightWriteListeners.add(listener);
+  return () => {
+    inFlightWriteListeners.delete(listener);
+  };
+}
 
 export function hasInFlightWriteForEpoch(epoch: number): boolean {
   return (inFlightWritesByEpoch.get(epoch) ?? 0) > 0;
@@ -1510,6 +1525,7 @@ export async function apiWrite<T>(
 ): Promise<WriteOutcome<T>> {
   const writeEpoch = sessionEpochProvider();
   inFlightWritesByEpoch.set(writeEpoch, (inFlightWritesByEpoch.get(writeEpoch) ?? 0) + 1);
+  notifyInFlightWriteListeners();
   try {
     const data = await apiRequest<T>(path, hasShape, {
       method: options.method,
@@ -1535,6 +1551,7 @@ export async function apiWrite<T>(
     } else {
       inFlightWritesByEpoch.set(writeEpoch, remaining);
     }
+    notifyInFlightWriteListeners();
   }
 }
 

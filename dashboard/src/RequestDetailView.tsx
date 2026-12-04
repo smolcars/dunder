@@ -30,7 +30,10 @@ export interface RequestDetailViewProps {
 }
 
 export function RequestDetailView(props: RequestDetailViewProps) {
-  const initialUnknown = props.unknownOutcomes.get({ page: "request", id: props.id });
+  // Capture the signed-in view's store once at creation so a late write answer can only
+  // reach the store of the view tree it was sent from (which is retired on session change).
+  const unknownOutcomes = props.unknownOutcomes;
+  const initialUnknown = unknownOutcomes.get({ page: "request", id: props.id });
   const [data, setData] = createSignal<RequestDetailResponse | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
@@ -54,7 +57,7 @@ export function RequestDetailView(props: RequestDetailViewProps) {
     () => props.id,
     (id) => {
       if (lastNoticeId !== null && id !== lastNoticeId) {
-        const pending = props.unknownOutcomes.get({ page: "request", id });
+        const pending = unknownOutcomes.get({ page: "request", id });
         setWriteNotice(pending);
         setUnknownLocked(pending !== null);
         setReloadingAfterUnknown(false);
@@ -88,7 +91,7 @@ export function RequestDetailView(props: RequestDetailViewProps) {
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
       if (unlockThisLoad) {
-        props.unknownOutcomes.clear({ page: "request", id: resp.request.id });
+        unknownOutcomes.clear({ page: "request", id: resp.request.id });
         setUnknownLocked(false);
         setReloadingAfterUnknown(false);
       }
@@ -290,7 +293,7 @@ export function RequestDetailView(props: RequestDetailViewProps) {
                       onSendingChange={setSendingWrite}
                       onOutcome={(notice) => {
                         if (notice.kind === "unknown") {
-                          props.unknownOutcomes.set(
+                          unknownOutcomes.set(
                             { page: "request", id: detail().request.id },
                             {
                               kind: "unknown",

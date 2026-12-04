@@ -23,6 +23,7 @@ import {
   setChannelOpening,
   setSessionEpochProvider,
   setUnauthorizedHandler,
+  subscribeInFlightWrites,
 } from "../src/api.ts";
 import { formatUnknownOutcomeMessage } from "../src/writeErrors.ts";
 
@@ -1192,8 +1193,9 @@ describe("apiWrite outcome classification", () => {
     );
   });
 
-  it("tracks in-flight writes per session epoch", async () => {
+  it("tracks in-flight writes per session epoch and notifies subscribers", async () => {
     let resolveFetch!: (resp: Response) => void;
+    const states: boolean[] = [];
     await withMockFetch(
       (() =>
         new Promise<Response>((resolve) => {
@@ -1201,6 +1203,9 @@ describe("apiWrite outcome classification", () => {
         })) as typeof fetch,
       async () => {
         setSessionEpochProvider(() => 11);
+        const unsubscribe = subscribeInFlightWrites(() => {
+          states.push(hasInFlightWriteForEpoch(11));
+        });
         assert.equal(hasInFlightWriteForEpoch(11), false);
         const promise = apiWrite("/admin/api/test", responseShapes.ok, {
           method: "POST",
@@ -1213,6 +1218,8 @@ describe("apiWrite outcome classification", () => {
         const out = await promise;
         assert.equal(out.kind, "done");
         assert.equal(hasInFlightWriteForEpoch(11), false);
+        assert.deepEqual(states, [true, false]);
+        unsubscribe();
       },
     );
   });
