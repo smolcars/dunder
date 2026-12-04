@@ -151,6 +151,7 @@ struct HttpState {
     lnd: Lnd,
     channel_timings: ChannelTimings,
     channel_wake: Arc<Notify>,
+    payment_wake: Arc<Notify>,
     trusted_proxies: TrustedProxies,
     ip_limiter: FixedWindowLimiter<ClientKey>,
     pubkey_limiter: FixedWindowLimiter<String>,
@@ -253,6 +254,7 @@ pub struct ServeConfig {
     pub lnd: Lnd,
     pub channel_timings: ChannelTimings,
     pub channel_wake: Arc<Notify>,
+    pub payment_wake: Arc<Notify>,
     pub started: Instant,
 }
 
@@ -270,6 +272,7 @@ pub async fn serve(
         lnd,
         channel_timings,
         channel_wake,
+        payment_wake,
         started,
     } = serve_cfg;
     let expected_domain = config.public_domain_host().unwrap_or_default();
@@ -302,6 +305,7 @@ pub async fn serve(
         lnd,
         channel_timings,
         channel_wake,
+        payment_wake,
         trusted_proxies,
     });
 
@@ -1285,6 +1289,11 @@ async fn handle_channel_request(
         }
     };
 
+    // Tell the payment worker now, not only once the invoice exists: if this handler is
+    // dropped below (the wallet closed the connection), the invoice may still be created
+    // and paid, and the worker must already be watching the request.
+    state.payment_wake.notify_one();
+
     // Only after the row is committed, create the hold invoice on lnd.
     // On failure or timeout, leave the row intact so M3 can reconcile its state with lnd.
     let hold_invoice = match state
@@ -1303,6 +1312,7 @@ async fn handle_channel_request(
             log::error!(
                 "AddHoldInvoice failed for request_id={request_id} payment_hash={payment_hash_hex}: {err}"
             );
+            state.payment_wake.notify_one();
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "SERVICE_UNAVAILABLE",
@@ -1322,17 +1332,21 @@ async fn handle_channel_request(
         )
         .await
     {
-        Ok(true) => {}
+        Ok(true) => {
+            state.payment_wake.notify_one();
+        }
         Ok(false) => {
             log::error!(
                 "set_request_invoice did not update request_id={request_id} payment_hash={payment_hash_hex}"
             );
+            state.payment_wake.notify_one();
             return internal_error_response();
         }
         Err(err) => {
             log::error!(
                 "failed to persist invoice for request_id={request_id} payment_hash={payment_hash_hex}: {err}"
             );
+            state.payment_wake.notify_one();
             return internal_error_response();
         }
     }

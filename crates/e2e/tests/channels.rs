@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use dunder::channels::{ChannelTimings, attempt_memo};
 use dunder::config::Config;
 use dunder::db::{Db, FailureKind, HtlcResolution, OpenAttemptState};
+use dunder::payments::PaymentWorkerTimings;
 use dunder::{App, AppHandle};
 use dunder_e2e::{
     AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, dunder_lnd_node,
@@ -370,7 +371,12 @@ async fn scenario_1_max_amount_and_idempotency(
 
     let onchain_before_restart = total_onchain_balance_sat(&mut ctx.dunder_lnd).await?;
     app.shutdown().await?;
-    app = App::start_with_timings(ctx.config.clone(), ctx.timings).await?;
+    app = App::start_with_timings(
+        ctx.config.clone(),
+        ctx.timings,
+        PaymentWorkerTimings::default(),
+    )
+    .await?;
     let restarted_url = format!("http://{}", app.listen_addr());
     tokio::time::sleep(Duration::from_millis(600)).await;
 
@@ -813,7 +819,12 @@ async fn scenario_4a_stop_mid_open_then_accept(
 
     // Restart Dunder: startup reconcile moves `sent -> unknown (ambiguous)`, immediately
     // matches the channel by memo, and finalizes WITHOUT opening a second channel.
-    app = App::start_with_timings(ctx.config.clone(), ctx.timings).await?;
+    app = App::start_with_timings(
+        ctx.config.clone(),
+        ctx.timings,
+        PaymentWorkerTimings::default(),
+    )
+    .await?;
     let (_, cp4a, attempt4a_id) =
         wait_for_request_opened(&app, &reg4a_hash, Duration::from_secs(15)).await?;
     assert_eq!(attempt4a_id, sent_4a_id);
@@ -905,7 +916,12 @@ async fn scenario_4b_stop_mid_open_then_reject(
     // Restart Dunder: `sent -> unknown (ambiguous)` -> after the shortened 3s ambiguous
     // delay Dunder has its node disconnect the wallet, sees it gone, and releases the
     // attempt (clean non-empty baseline) -> backoff -> retry opens 1 channel.
-    app = App::start_with_timings(ctx.config.clone(), ctx.timings).await?;
+    app = App::start_with_timings(
+        ctx.config.clone(),
+        ctx.timings,
+        PaymentWorkerTimings::default(),
+    )
+    .await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let aid = sent_4b_id.clone();
@@ -1197,9 +1213,13 @@ async fn channel_opening_lifecycle_reconciliation_and_safety_invariants() {
             .await
             .expect("setup e2e cluster");
 
-        let app = Box::pin(App::start_with_timings(ctx.config.clone(), ctx.timings))
-            .await
-            .expect("start dunder");
+        let app = Box::pin(App::start_with_timings(
+            ctx.config.clone(),
+            ctx.timings,
+            PaymentWorkerTimings::default(),
+        ))
+        .await
+        .expect("start dunder");
         let app = Box::pin(scenario_1_max_amount_and_idempotency(&mut ctx, app))
             .await
             .expect("scenario 1");

@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::config::Config;
 use crate::db::{
@@ -18,12 +20,111 @@ use crate::lnd::{
 };
 use crate::time;
 
-/// Interval between payment-handling passes.
-pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Fast poll interval used when anything in a pass will not announce itself via a live stream.
+pub const DEFAULT_FAST_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Slow fallback poll interval used when every active request is `registered` with a live stream.
+pub const DEFAULT_SLOW_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Minimum pause between the end of one payment pass and the start of the next,
+/// whatever wakes arrive.
+pub const MIN_PASS_GAP: Duration = Duration::from_millis(100);
+
+/// Maximum number of concurrent `SubscribeSingleInvoice` streams.
+pub const MAX_INVOICE_STREAMS: usize = 32;
+
+/// Initial delay before re-subscribing after a stream ends or fails.
+pub const STREAM_RECONNECT_INITIAL: Duration = Duration::from_secs(1);
+
+/// Maximum delay before re-subscribing after a stream ends or fails.
+pub const STREAM_RECONNECT_MAX: Duration = Duration::from_secs(30);
 
 /// Extra seconds added to `lnd.callTimeoutSecs` before cancelling a `registered` request
 /// that lnd has no invoice for.
 pub const NOT_FOUND_EXPIRY_MARGIN_SECS: u64 = 5;
+
+/// Poll intervals for the payment worker (not exposed in the config file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaymentWorkerTimings {
+    pub fast_poll_interval: Duration,
+    pub slow_poll_interval: Duration,
+}
+
+impl Default for PaymentWorkerTimings {
+    fn default() -> Self {
+        Self {
+            fast_poll_interval: DEFAULT_FAST_POLL_INTERVAL,
+            slow_poll_interval: DEFAULT_SLOW_POLL_INTERVAL,
+        }
+    }
+}
+
+impl PaymentWorkerTimings {
+    /// Keeps the slow timer within half of `invoice.maxHoldSecs`.
+    ///
+    /// The slow timer is what notices a held payment when a stream that looked alive did
+    /// not report it. A payment noticed only after its hold limit would be cancelled
+    /// although nothing was wrong with it, so it must be noticed well inside the limit.
+    #[must_use]
+    pub fn bounded_by_hold_limit(self, max_hold_secs: u64) -> Self {
+        Self {
+            slow_poll_interval: self
+                .slow_poll_interval
+                .min(Duration::from_secs(max_hold_secs) / 2),
+            ..self
+        }
+    }
+}
+
+/// Summary of a single payment-handling pass, used by [`next_poll_interval`] to choose
+/// between the fast and slow poll intervals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PassSummary {
+    /// At least one request took a non-noop step in this pass (the next step may be due at once).
+    pub step_taken: bool,
+    /// At least one active request is in `settling`.
+    pub has_settling: bool,
+    /// At least one active request is waiting for payment finality (`settled` or `review`
+    /// with a `pending` HTLC part).
+    pub has_finality_wait: bool,
+    /// At least one request was left as it is for a reason other than its invoice being
+    /// open and unpaid (a held payment whose checks gave no answer, an invoice lnd does not
+    /// have yet): it must be looked at again soon.
+    pub has_undecided: bool,
+    /// An lnd or database call failed during the pass (or `decide_step` logged an error).
+    pub had_error: bool,
+    /// At least one `registered` request does not have a live `SubscribeSingleInvoice` stream
+    /// (not yet subscribed, failed/reconnecting, over the stream cap, or no invoice yet).
+    pub has_unstreamed_registered: bool,
+}
+
+/// Chooses the timer interval until the next payment pass.
+///
+/// Chooses the fast interval whenever anything in the pass will not announce itself through
+/// a live invoice stream, and the slow fallback interval only when every active request is
+/// `registered` with a live stream (including when there are no active requests).
+///
+/// The slow interval counts from the start of the pass, so `pass_elapsed` is taken off it:
+/// it bounds how long a payment that a stream did not report can go unseen, and what the
+/// pass saw, it saw near its start. The fast interval counts from the end of the pass, so
+/// that a slow lnd is not asked again the moment it has answered.
+pub const fn next_poll_interval(
+    summary: PassSummary,
+    timings: PaymentWorkerTimings,
+    pass_elapsed: Duration,
+) -> Duration {
+    if summary.step_taken
+        || summary.has_settling
+        || summary.has_finality_wait
+        || summary.has_undecided
+        || summary.had_error
+        || summary.has_unstreamed_registered
+    {
+        timings.fast_poll_interval
+    } else {
+        timings.slow_poll_interval.saturating_sub(pass_elapsed)
+    }
+}
 
 /// Timing parameters used by the pure payment decision function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,23 +518,182 @@ impl From<LndError> for AdvanceError {
     }
 }
 
+struct InvoiceStreamHandle {
+    live: Arc<AtomicBool>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for InvoiceStreamHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Manages per-invoice `SubscribeSingleInvoice` stream tasks for active `registered` and
+/// `settling` requests that have an invoice in lnd, capped at [`MAX_INVOICE_STREAMS`].
+struct InvoiceStreams {
+    tasks: HashMap<i64, InvoiceStreamHandle>,
+}
+
+impl InvoiceStreams {
+    fn new() -> Self {
+        Self {
+            tasks: HashMap::new(),
+        }
+    }
+
+    fn is_live(&self, request_id: i64) -> bool {
+        self.tasks
+            .get(&request_id)
+            .is_some_and(|handle| handle.live.load(Ordering::Acquire))
+    }
+
+    fn remove(&mut self, request_id: i64) {
+        self.tasks.remove(&request_id);
+    }
+
+    fn sync(&mut self, active: &[ChannelRequest], lnd: &Lnd, payment_wake: &Arc<Notify>) {
+        let wanted: HashSet<i64> = active
+            .iter()
+            .filter(|row| {
+                matches!(row.state, RequestState::Registered | RequestState::Settling)
+                    && row.invoice.is_some()
+                    && row.lnd_add_index.is_some()
+            })
+            .map(|row| row.id)
+            .collect();
+
+        // Stop streams no longer needed before spawning new ones so slots under the cap free up.
+        self.tasks.retain(|id, _| wanted.contains(id));
+
+        for row in active {
+            if self.tasks.len() >= MAX_INVOICE_STREAMS {
+                break;
+            }
+            if !wanted.contains(&row.id) || self.tasks.contains_key(&row.id) {
+                continue;
+            }
+            let Ok(payment_hash) = decode_payment_hash(row) else {
+                continue;
+            };
+            let live = Arc::new(AtomicBool::new(false));
+            let task = spawn_invoice_stream(
+                row.id,
+                payment_hash,
+                row.payment_hash.clone(),
+                lnd.clone(),
+                Arc::clone(&live),
+                Arc::clone(payment_wake),
+            );
+            self.tasks
+                .insert(row.id, InvoiceStreamHandle { live, task });
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        let handles: Vec<InvoiceStreamHandle> = self.tasks.drain().map(|(_, h)| h).collect();
+        for mut handle in handles {
+            handle.task.abort();
+            let _ = (&mut handle.task).await;
+        }
+    }
+}
+
+/// Spawns one stream task for a single invoice.
+///
+/// The task never reads invoice contents and never touches the database or changes state:
+/// every message, clean stream end, and error simply wakes the payment worker.
+fn spawn_invoice_stream(
+    request_id: i64,
+    payment_hash: [u8; 32],
+    payment_hash_hex: String,
+    lnd: Lnd,
+    live: Arc<AtomicBool>,
+    payment_wake: Arc<Notify>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut backoff = STREAM_RECONNECT_INITIAL;
+        loop {
+            let mut first_message_at: Option<Instant> = None;
+            let result = lnd
+                .subscribe_single_invoice_events(&payment_hash, || {
+                    if first_message_at.is_none() {
+                        first_message_at = Some(Instant::now());
+                        live.store(true, Ordering::Release);
+                    }
+                    payment_wake.notify_one();
+                })
+                .await;
+
+            live.store(false, Ordering::Release);
+            payment_wake.notify_one();
+
+            match result {
+                Ok(()) => {
+                    log::debug!(
+                        "invoice stream ended for request_id={request_id} payment_hash={payment_hash_hex}"
+                    );
+                }
+                Err(err) => {
+                    log::warn!(
+                        "invoice stream failed for request_id={request_id} payment_hash={payment_hash_hex}: {err}"
+                    );
+                }
+            }
+
+            if first_message_at.is_some_and(|since| since.elapsed() >= STREAM_RECONNECT_INITIAL) {
+                backoff = STREAM_RECONNECT_INITIAL;
+            }
+
+            tokio::time::sleep(backoff).await;
+            backoff = backoff.saturating_mul(2).min(STREAM_RECONNECT_MAX);
+        }
+    })
+}
+
+enum PassOutcome {
+    Completed(PassSummary),
+    DbClosed,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AdvanceOutcome {
+    step_taken: bool,
+    undecided: bool,
+    logged_error: bool,
+    stop_stream: bool,
+}
+
 /// Runs one sequential payment-handling pass over all active requests.
 ///
-/// Uses `ListInvoices(pending_only = true)` from the smallest active `lnd_add_index` to
-/// fetch open/accepted invoices in bulk, and falls back to `LookupInvoice` for rows absent
+/// Syncs the running `SubscribeSingleInvoice` streams with active `registered`/`settling`
+/// requests, uses `ListInvoices(pending_only = true)` from the smallest active `lnd_add_index`
+/// to fetch open/accepted invoices in bulk, and falls back to `LookupInvoice` for rows absent
 /// from that list (settled, cancelled, never created, or missing `lnd_add_index`).
-pub async fn run_pass(config: &Config, db: &Db, lnd: &Lnd, channel_wake: &Notify) {
+async fn run_pass(
+    config: &Config,
+    db: &Db,
+    lnd: &Lnd,
+    channel_wake: &Notify,
+    payment_wake: &Arc<Notify>,
+    streams: &mut InvoiceStreams,
+) -> PassOutcome {
+    let mut summary = PassSummary::default();
+
     let active = match db.list_active_payment_requests().await {
         Ok(rows) => rows,
-        Err(DbError::Closed) => return,
+        Err(DbError::Closed) => return PassOutcome::DbClosed,
         Err(err) => {
             log::warn!("payment pass failed to list active requests: {err}");
-            return;
+            summary.had_error = true;
+            return PassOutcome::Completed(summary);
         }
     };
 
+    streams.sync(&active, lnd, payment_wake);
+
     if active.is_empty() {
-        return;
+        return PassOutcome::Completed(summary);
     }
 
     let mut min_add_index: Option<u64> = None;
@@ -459,6 +719,7 @@ pub async fn run_pass(config: &Config, db: &Db, lnd: &Lnd, channel_wake: &Notify
                 log::warn!(
                     "payment pass ListInvoices failed, looking up each invoice instead: {err}"
                 );
+                summary.had_error = true;
                 HashMap::new()
             }
         },
@@ -467,47 +728,115 @@ pub async fn run_pass(config: &Config, db: &Db, lnd: &Lnd, channel_wake: &Notify
 
     // Process requests strictly one at a time so per-wallet and committed-balance checks
     // never interleave across concurrent payments.
-    for row in active {
+    for row in &active {
+        match row.state {
+            RequestState::Settling => summary.has_settling = true,
+            RequestState::Settled | RequestState::Review => summary.has_finality_wait = true,
+            RequestState::Registered
+            | RequestState::Opened
+            | RequestState::Cancelled
+            | RequestState::Refunded => {}
+        }
+
         let prefetched = pending_invoices.get(&row.payment_hash);
-        if let Err(err) = advance(config, db, lnd, channel_wake, row.id, prefetched).await {
-            if matches!(err, AdvanceError::Db(DbError::Closed)) {
-                return;
+        match advance(config, db, lnd, channel_wake, row.id, prefetched).await {
+            Ok(outcome) => {
+                if outcome.step_taken {
+                    summary.step_taken = true;
+                }
+                if outcome.undecided {
+                    summary.has_undecided = true;
+                }
+                if outcome.logged_error {
+                    summary.had_error = true;
+                }
+                if outcome.stop_stream {
+                    streams.remove(row.id);
+                }
             }
-            log::warn!(
-                "failed to advance request_id={} payment_hash={}: {err}",
-                row.id,
-                row.payment_hash
-            );
+            Err(AdvanceError::Db(DbError::Closed)) => return PassOutcome::DbClosed,
+            Err(err) => {
+                summary.had_error = true;
+                log::warn!(
+                    "failed to advance request_id={} payment_hash={}: {err}",
+                    row.id,
+                    row.payment_hash
+                );
+            }
         }
     }
+
+    for row in &active {
+        if row.state == RequestState::Registered && !streams.is_live(row.id) {
+            summary.has_unstreamed_registered = true;
+            break;
+        }
+    }
+
+    PassOutcome::Completed(summary)
 }
 
-/// Background worker loop: runs a pass immediately at startup, then every second until
-/// `shutdown_rx` fires.
+/// Background worker loop: runs a pass immediately at startup, then waits for the first of
+/// a wake (new invoice or stream event) or the fast/slow timer until `shutdown_rx` fires.
 ///
-/// Stopping drops a running pass at whatever lnd or database call it is waiting on. That is
-/// the same as a crash at that point, which every step is built to recover from: a database
-/// write already submitted still completes before [`Db::close`] returns, and an lnd call
-/// that may or may not have gone through is found out about on the next start.
+/// Stopping drops a running pass at whatever lnd or database call it is waiting on and stops
+/// all running invoice stream tasks. That is the same as a crash at that point, which every
+/// step is built to recover from: a database write already submitted still completes before
+/// [`Db::close`] returns, and an lnd call that may or may not have gone through is found out
+/// about on the next start.
 pub async fn run_worker(
     config: Config,
     db: Db,
     lnd: Lnd,
+    timings: PaymentWorkerTimings,
+    payment_wake: Arc<Notify>,
     channel_wake: Arc<Notify>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
+    let mut streams = InvoiceStreams::new();
+    let timings = timings.bounded_by_hold_limit(config.invoice.max_hold_secs);
+
     loop {
+        let pass_started = Instant::now();
+        let pass = tokio::select! {
+            biased;
+            _ = &mut shutdown_rx => break,
+            pass = Box::pin(run_pass(
+                &config,
+                &db,
+                &lnd,
+                &channel_wake,
+                &payment_wake,
+                &mut streams,
+            )) => pass,
+        };
+
+        let summary = match pass {
+            PassOutcome::Completed(summary) => summary,
+            PassOutcome::DbClosed => break,
+        };
+
+        let wait = next_poll_interval(summary, timings, pass_started.elapsed());
+
+        // Always leave at least MIN_PASS_GAP between the end of one pass and the start of
+        // the next, whatever wakes arrive, so rapid invoice events cannot spin back-to-back
+        // passes. Any wake arriving during the pass or this gap stays stored in `payment_wake`.
         tokio::select! {
             biased;
             _ = &mut shutdown_rx => break,
-            () = run_pass(&config, &db, &lnd, &channel_wake) => {}
+            () = tokio::time::sleep(MIN_PASS_GAP) => {}
         }
+
+        let remaining = wait.saturating_sub(MIN_PASS_GAP);
         tokio::select! {
             biased;
             _ = &mut shutdown_rx => break,
-            () = tokio::time::sleep(POLL_INTERVAL) => {}
+            () = payment_wake.notified() => {}
+            () = tokio::time::sleep(remaining) => {}
         }
     }
+
+    streams.shutdown().await;
     log::info!("payment worker stopped cleanly");
 }
 
@@ -523,16 +852,22 @@ async fn advance(
     channel_wake: &Notify,
     request_id: i64,
     prefetched: Option<&LndInvoice>,
-) -> Result<(), AdvanceError> {
+) -> Result<AdvanceOutcome, AdvanceError> {
     let Some(row) = db.get_channel_request(request_id).await? else {
-        return Ok(());
+        return Ok(AdvanceOutcome {
+            stop_stream: true,
+            ..Default::default()
+        });
     };
 
     if matches!(
         row.state,
         RequestState::Opened | RequestState::Cancelled | RequestState::Refunded
     ) {
-        return Ok(());
+        return Ok(AdvanceOutcome {
+            stop_stream: true,
+            ..Default::default()
+        });
     }
 
     let lnd_status = if matches!(row.state, RequestState::Settled | RequestState::Review) {
@@ -606,7 +941,27 @@ async fn advance(
     // Read after the checks, which can take a while, so the hold-time limit sees them.
     let now_secs = time::unix_now_secs();
     let step = decide_step(&row, &lnd_status, held_check.as_ref(), now_secs, timings);
-    execute_step(db, lnd, channel_wake, &row, step, now_secs).await
+    let outcome = AdvanceOutcome {
+        step_taken: !matches!(step, PaymentStep::Noop | PaymentStep::LogError(_)),
+        // Nothing was done, and not because the invoice is simply open and unpaid: a held
+        // payment whose checks gave no answer, an invoice lnd does not have yet, an
+        // invoice that was not read. A stream will not announce the moment to look again.
+        undecided: matches!(step, PaymentStep::Noop)
+            && !matches!(
+                &lnd_status,
+                LndInvoiceStatus::Found(inv) if matches!(inv.state, LndInvoiceState::Open)
+            ),
+        logged_error: matches!(step, PaymentStep::LogError(_)),
+        stop_stream: matches!(
+            step,
+            PaymentStep::MarkCancelled { .. }
+                | PaymentStep::CancelUnreadableInvoice
+                | PaymentStep::RecordUnexpectedSettle { .. }
+                | PaymentStep::MarkSettled { .. }
+        ),
+    };
+    execute_step(db, lnd, channel_wake, &row, step, now_secs).await?;
+    Ok(outcome)
 }
 
 async fn execute_step(
@@ -1642,6 +1997,98 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn next_poll_interval_chooses_slow_only_when_every_registered_request_has_a_live_stream() {
+        let timings = PaymentWorkerTimings {
+            fast_poll_interval: Duration::from_secs(1),
+            slow_poll_interval: Duration::from_secs(30),
+        };
+
+        // Only case for slow: no step taken, no settling, no finality wait, no indeterminate
+        // held check, no error, and every registered request has a live stream.
+        assert_eq!(
+            next_poll_interval(PassSummary::default(), timings, Duration::ZERO),
+            timings.slow_poll_interval
+        );
+        // The slow interval counts from the start of the pass; the fast one does not.
+        assert_eq!(
+            next_poll_interval(PassSummary::default(), timings, Duration::from_secs(12)),
+            Duration::from_secs(18)
+        );
+        assert_eq!(
+            next_poll_interval(PassSummary::default(), timings, Duration::from_secs(40)),
+            Duration::ZERO
+        );
+
+        // Each reason for fast on its own must pick the fast interval.
+        let fast_cases = [
+            (
+                "step_taken",
+                PassSummary {
+                    step_taken: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "has_settling",
+                PassSummary {
+                    has_settling: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "has_finality_wait",
+                PassSummary {
+                    has_finality_wait: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "has_undecided",
+                PassSummary {
+                    has_undecided: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "had_error",
+                PassSummary {
+                    had_error: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "has_unstreamed_registered",
+                PassSummary {
+                    has_unstreamed_registered: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        // The slow timer stays well inside the hold limit, whatever it was set to.
+        assert_eq!(
+            timings.bounded_by_hold_limit(60).slow_poll_interval,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            timings.bounded_by_hold_limit(10).slow_poll_interval,
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            timings.bounded_by_hold_limit(1).slow_poll_interval,
+            Duration::from_millis(500)
+        );
+
+        for (label, summary) in fast_cases {
+            assert_eq!(
+                next_poll_interval(summary, timings, Duration::from_secs(12)),
+                timings.fast_poll_interval,
+                "expected fast poll interval when {label} is true"
+            );
         }
     }
 }

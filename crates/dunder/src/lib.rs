@@ -29,6 +29,7 @@ use crate::channels::ChannelTimings;
 use crate::config::{Config, ConfigError};
 use crate::db::{Db, DbError};
 use crate::lnd::{Lnd, LndError, NodeInfo};
+use crate::payments::PaymentWorkerTimings;
 
 #[derive(Debug)]
 pub enum AppError {
@@ -116,16 +117,22 @@ impl App {
     /// Validates config, initializes logging, opens and migrates SQLite, connects to lnd,
     /// verifies required lnd settings, and starts the daemon lifecycle handle.
     pub async fn start(config: Config) -> Result<AppHandle, AppError> {
-        Self::start_with_timings(config, ChannelTimings::default()).await
+        Self::start_with_timings(
+            config,
+            ChannelTimings::default(),
+            PaymentWorkerTimings::default(),
+        )
+        .await
     }
 
-    /// Starts Dunder with custom channel-opening timings.
+    /// Starts Dunder with custom channel-opening and payment-worker timings.
     ///
-    /// Test-only helper for end-to-end tests that need shorter release delays and backoff
-    /// intervals; production callers should use [`App::start`].
+    /// Test-only helper for end-to-end tests that need custom poll intervals, release
+    /// delays, or backoff intervals; production callers should use [`App::start`].
     pub async fn start_with_timings(
         config: Config,
         channel_timings: ChannelTimings,
+        payment_timings: PaymentWorkerTimings,
     ) -> Result<AppHandle, AppError> {
         config.validate()?;
         logging::init(config.parsed_log_level());
@@ -177,20 +184,21 @@ impl App {
         let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel();
         let (payment_shutdown_tx, payment_shutdown_rx) = oneshot::channel();
         let (channel_shutdown_tx, channel_shutdown_rx) = oneshot::channel();
-        let channel_wake = Arc::new(Notify::new());
+        let channel_worker_wake = Arc::new(Notify::new());
+        let payment_worker_wake = Arc::new(Notify::new());
         let started = Instant::now();
 
         let channel_config = config.clone();
         let channel_db = db.clone();
         let channel_lnd = lnd.clone();
-        let worker_wake = Arc::clone(&channel_wake);
+        let channel_wake_for_channel_worker = Arc::clone(&channel_worker_wake);
         let channel_task = tokio::spawn(async move {
             channels::run_worker(
                 channel_config,
                 channel_db,
                 channel_lnd,
                 channel_timings,
-                worker_wake,
+                channel_wake_for_channel_worker,
                 channel_shutdown_rx,
             )
             .await;
@@ -199,13 +207,16 @@ impl App {
         let payment_config = config.clone();
         let payment_db = db.clone();
         let payment_lnd = lnd.clone();
-        let payment_wake = Arc::clone(&channel_wake);
+        let payment_wake_for_payment_worker = Arc::clone(&payment_worker_wake);
+        let channel_wake_for_payment_worker = Arc::clone(&channel_worker_wake);
         let payment_task = tokio::spawn(async move {
             payments::run_worker(
                 payment_config,
                 payment_db,
                 payment_lnd,
-                payment_wake,
+                payment_timings,
+                payment_wake_for_payment_worker,
+                channel_wake_for_payment_worker,
                 payment_shutdown_rx,
             )
             .await;
@@ -223,7 +234,8 @@ impl App {
                     db: server_db,
                     lnd: server_lnd,
                     channel_timings,
-                    channel_wake,
+                    channel_wake: channel_worker_wake,
+                    payment_wake: payment_worker_wake,
                     started,
                 },
                 http_shutdown_rx,

@@ -3,9 +3,12 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lnd_grpc_rust::invoicesrpc::{AddHoldInvoiceRequest, CancelInvoiceMsg, SettleInvoiceMsg};
+use lnd_grpc_rust::invoicesrpc::{
+    AddHoldInvoiceRequest, CancelInvoiceMsg, SettleInvoiceMsg, SubscribeSingleInvoiceRequest,
+};
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState as ProtoInvoiceState;
 use lnd_grpc_rust::lnrpc::{
     AddressType, ChannelPoint as ProtoChannelPoint, ClosedChannelsRequest, CommitmentType,
@@ -357,6 +360,16 @@ pub struct HtlcFinalResolution {
 #[derive(Clone)]
 pub struct Lnd {
     client: LndClient,
+    /// A second connection, used only for long-lived streams. Each open stream holds one
+    /// of a connection's HTTP/2 stream slots for as long as it lives; keeping them off the
+    /// connection that settles payments and opens channels means they cannot use up its
+    /// slots, whatever limit the endpoint in front of lnd advertises. Behind a pointer: an
+    /// `LndClient` is large, and `Lnd` is carried by value in every call's future.
+    stream_client: Arc<LndClient>,
+    /// Messages received on invoice streams since this client was made. Nothing in Dunder
+    /// acts on it; it lets an end-to-end test wait for a stream to deliver instead of
+    /// guessing from elapsed time.
+    invoice_stream_messages: Arc<AtomicU64>,
     call_timeout: Duration,
     fee_estimate_address: Arc<OnceCell<String>>,
 }
@@ -394,19 +407,32 @@ impl Lnd {
         let macaroon_hex = hex::encode(&macaroon_bytes);
         let call_timeout = Duration::from_secs(config.call_timeout_secs);
 
-        let connect_result = tokio::time::timeout(
-            call_timeout,
-            lnd_grpc_rust::connect(cert_hex, macaroon_hex, config.grpc_address.clone()),
-        )
-        .await
-        .map_err(|_| LndError::Timeout {
-            method: "connect",
-            timeout: call_timeout,
-        })?;
-
-        let client = connect_result.map_err(|err| LndError::Connect(err.to_string()))?;
+        // Each connect is boxed: its future is large, and this one is polled inside the
+        // caller's.
+        let connect = || {
+            Box::pin(async {
+                tokio::time::timeout(
+                    call_timeout,
+                    lnd_grpc_rust::connect(
+                        cert_hex.clone(),
+                        macaroon_hex.clone(),
+                        config.grpc_address.clone(),
+                    ),
+                )
+                .await
+                .map_err(|_| LndError::Timeout {
+                    method: "connect",
+                    timeout: call_timeout,
+                })?
+                .map_err(|err| LndError::Connect(err.to_string()))
+            })
+        };
+        let client = connect().await?;
+        let stream_client = Arc::new(connect().await?);
         Ok(Self {
             client,
+            stream_client,
+            invoice_stream_messages: Arc::new(AtomicU64::new(0)),
             call_timeout,
             fee_estimate_address: Arc::new(OnceCell::new()),
         })
@@ -796,6 +822,55 @@ impl Lnd {
         }
 
         Ok(out)
+    }
+
+    /// Number of messages received on invoice streams so far.
+    pub fn invoice_stream_messages(&self) -> u64 {
+        self.invoice_stream_messages.load(Ordering::Relaxed)
+    }
+
+    /// Subscribes to `invoicesrpc.SubscribeSingleInvoice` for `payment_hash` and runs until
+    /// lnd closes the stream (`Ok(())`) or an RPC/transport error occurs (`Err`).
+    ///
+    /// Opening the stream is bounded by `lnd.callTimeoutSecs`; reading subsequent messages
+    /// has no timeout. Each incoming message invokes `on_message` without inspecting the
+    /// invoice payload.
+    pub async fn subscribe_single_invoice_events<F>(
+        &self,
+        payment_hash: &[u8; 32],
+        mut on_message: F,
+    ) -> Result<(), LndError>
+    where
+        F: FnMut(),
+    {
+        let mut client = LndClient::clone(&self.stream_client);
+        let req = SubscribeSingleInvoiceRequest {
+            r_hash: payment_hash.to_vec(),
+        };
+        let mut stream = self
+            .with_timeout("SubscribeSingleInvoice", async move {
+                client.invoices().subscribe_single_invoice(req).await
+            })
+            .await?
+            .into_inner();
+
+        loop {
+            match stream.message().await {
+                Ok(Some(_invoice)) => {
+                    self.invoice_stream_messages.fetch_add(1, Ordering::Relaxed);
+                    on_message();
+                }
+                Ok(None) => return Ok(()),
+                Err(status) => {
+                    return Err(LndError::Rpc {
+                        method: "SubscribeSingleInvoice",
+                        code: status.code() as i32,
+                        message: status.message().to_string(),
+                        from_lnd: std::error::Error::source(&status).is_none(),
+                    });
+                }
+            }
+        }
     }
 
     /// Settles an accepted hold invoice with its preimage.
