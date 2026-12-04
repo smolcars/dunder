@@ -777,7 +777,7 @@ mod tests {
                         let sql_res = conn.execute(
                             "UPDATE channel_request
                              SET state = ?1,
-                                 amount_paid_msat = COALESCE(amount_paid_msat, ?2),
+                                 amount_paid_msat = CASE WHEN ?1 = 'settled' THEN COALESCE(amount_paid_msat, ?2) ELSE amount_paid_msat END,
                                  channel_point = CASE WHEN ?1 = 'opened' THEN ?3 ELSE channel_point END
                              WHERE id = ?4",
                             params![to.as_str(), sql_req.invoice_amount_msat, sql_cp, sql_id,],
@@ -1006,6 +1006,16 @@ mod tests {
                 .is_err()
             );
 
+            // While the attempt is still reserved: replacing it must hit the no-delete trigger
+            // (this needs recursive_triggers), and it cannot carry a channel point yet.
+            for sql in [
+                "INSERT OR REPLACE INTO channel_open_attempt
+                 SELECT * FROM channel_open_attempt WHERE state = 'reserved'",
+                "UPDATE channel_open_attempt SET channel_point = 'early:0' WHERE state = 'reserved'",
+            ] {
+                assert!(conn.execute(sql, []).is_err(), "must be refused: {sql}");
+            }
+
             // While the attempt is reserved, sent, or unknown, request cannot move to refunded or review.
             for active_state in ["reserved", "sent", "unknown"] {
                 conn.execute(
@@ -1099,7 +1109,8 @@ mod tests {
                 "UPDATE channel_request SET amount_paid_msat = 1 WHERE state = 'opened'",
                 "UPDATE channel_request SET channel_point = 'early:0' WHERE state = 'settled'",
                 "INSERT OR REPLACE INTO channel_request SELECT * FROM channel_request",
-                "INSERT OR REPLACE INTO channel_open_attempt SELECT * FROM channel_open_attempt",
+                "UPDATE channel_request SET rowid = rowid + 1000",
+                "UPDATE channel_request SET amount_paid_msat = 0 WHERE state = 'cancelled'",
             ] {
                 assert!(conn.execute(sql, []).is_err(), "must be refused: {sql}");
             }

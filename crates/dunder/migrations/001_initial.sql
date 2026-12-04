@@ -43,7 +43,8 @@ CREATE TABLE channel_request (
     CHECK (kind != 'receive' OR (push_sat <= invoice_amount_msat / 1000 AND fee_msat <= invoice_amount_msat - push_sat * 1000)),
     CHECK (state != 'opened' OR (channel_point IS NOT NULL AND length(trim(channel_point)) > 0)),
     CHECK (state = 'opened' OR channel_point IS NULL),
-    CHECK (state NOT IN ('settled', 'opened', 'review', 'refunded') OR (amount_paid_msat IS NOT NULL AND amount_paid_msat >= invoice_amount_msat))
+    CHECK (state NOT IN ('settled', 'opened', 'review', 'refunded') OR (amount_paid_msat IS NOT NULL AND amount_paid_msat >= invoice_amount_msat)),
+    CHECK (state IN ('settled', 'opened', 'review', 'refunded') OR amount_paid_msat IS NULL)
 ) STRICT;
 
 CREATE INDEX idx_channel_request_pubkey ON channel_request(pubkey);
@@ -96,7 +97,7 @@ CREATE TABLE channel_open_attempt (
     updated_at INTEGER NOT NULL,
 
     CHECK (state != 'opened' OR (channel_point IS NOT NULL AND length(trim(channel_point)) > 0)),
-    CHECK (state != 'cancelled' OR channel_point IS NULL),
+    CHECK (state = 'opened' OR channel_point IS NULL),
     FOREIGN KEY (request_id, pubkey, capacity_sat, push_sat)
         REFERENCES channel_request (id, pubkey, capacity_sat, push_sat)
 ) STRICT;
@@ -156,10 +157,20 @@ END;
 
 -- The terms of a request are fixed at registration.
 CREATE TRIGGER trg_channel_request_terms_are_fixed
-BEFORE UPDATE OF id, kind, pubkey, payment_hash, preimage, invoice_amount_msat, fee_msat, capacity_sat, push_sat
-ON channel_request
+BEFORE UPDATE ON channel_request
 BEGIN
-    SELECT RAISE(ABORT, 'channel_request terms cannot change after registration');
+    -- Compared on every update rather than with UPDATE OF: SQLite's rowid aliases
+    -- (rowid, oid, _rowid_) would otherwise change `id` without firing the trigger.
+    SELECT RAISE(ABORT, 'channel_request terms cannot change after registration')
+    WHERE NEW.id IS NOT OLD.id
+       OR NEW.kind IS NOT OLD.kind
+       OR NEW.pubkey IS NOT OLD.pubkey
+       OR NEW.payment_hash IS NOT OLD.payment_hash
+       OR NEW.preimage IS NOT OLD.preimage
+       OR NEW.invoice_amount_msat IS NOT OLD.invoice_amount_msat
+       OR NEW.fee_msat IS NOT OLD.fee_msat
+       OR NEW.capacity_sat IS NOT OLD.capacity_sat
+       OR NEW.push_sat IS NOT OLD.push_sat;
 END;
 
 -- What was paid and which channel was opened cannot be rewritten once recorded.
