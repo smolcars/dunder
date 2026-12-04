@@ -400,6 +400,9 @@ function buildDailyStats(now: number, days: number, isEmpty: boolean) {
 
 function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
   let loggedOut = mode === "login";
+  // A session keeps its start for as long as it lives: the page takes an answer with
+  // another start for another session and starts again.
+  const sessionCreatedAt = Math.floor(Date.now() / 1000) - 1200;
 
   return (req, res, next): void => {
     const httpReq = req as { readonly url?: string; readonly method?: string };
@@ -459,9 +462,9 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
           pubkey: ADMIN_PUBKEY,
           name: "Alice",
         },
-        createdAt: now - 1200,
+        createdAt: sessionCreatedAt,
         lastSeenAt: now,
-        expiresAt: now + 42000,
+        expiresAt: sessionCreatedAt + 43200,
         idleExpiresAt: now + 1800,
       });
       return;
