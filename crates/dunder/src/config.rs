@@ -102,6 +102,14 @@ pub struct Config {
     #[serde(default)]
     pub limits: LimitsConfig,
     pub node_policy: NodePolicyConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard: Option<DashboardConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DashboardConfig {
+    pub dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,13 +268,21 @@ impl Config {
         config.validate()?;
 
         // Resolve a relative databasePath against the config file's directory, not cwd.
-        let db_path = Path::new(&config.database_path);
-        if !db_path.is_absolute() {
-            let abs_config = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-            if let Some(config_dir) = abs_config.parent() {
+        let abs_config = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(config_dir) = abs_config.parent() {
+            let db_path = Path::new(&config.database_path);
+            if !db_path.is_absolute() {
                 let joined = config_dir.join(db_path);
                 let resolved = std::path::absolute(&joined).unwrap_or(joined);
                 config.database_path = resolved.to_string_lossy().into_owned();
+            }
+            if let Some(dashboard) = &mut config.dashboard {
+                let dash_path = Path::new(&dashboard.dir);
+                if !dash_path.is_absolute() {
+                    let joined = config_dir.join(dash_path);
+                    let resolved = std::path::absolute(&joined).unwrap_or(joined);
+                    dashboard.dir = resolved.to_string_lossy().into_owned();
+                }
             }
         }
 
@@ -519,6 +535,13 @@ impl Config {
                     "limits.trustedProxies entry must be an IP address or CIDR, got {proxy:?}"
                 ));
             }
+        }
+
+        // dashboard (optional)
+        if let Some(dashboard) = &self.dashboard
+            && dashboard.dir.trim().is_empty()
+        {
+            errors.push("dashboard.dir must not be empty".to_string());
         }
 
         if errors.is_empty() {
@@ -837,10 +860,32 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
-        fs::write(&cfg_path, EXAMPLE_CONFIG).unwrap();
+        // The example config has no dashboard section (the dashboard is opt-in, so that the
+        // quick start works without building it), and that parses as `None`.
+        assert!(
+            Config::parse_json(EXAMPLE_CONFIG)
+                .unwrap()
+                .dashboard
+                .is_none()
+        );
+        let mut with_dash: serde_json::Value = serde_json::from_str(EXAMPLE_CONFIG).unwrap();
+        with_dash["dashboard"] = serde_json::json!({ "dir": "./dashboard/dist" });
+        fs::write(&cfg_path, with_dash.to_string()).unwrap();
 
         let loaded = Config::load_file(&cfg_path).unwrap();
         assert_eq!(Path::new(&loaded.database_path), dir.join("dunder.db"));
+        assert_eq!(
+            loaded.dashboard.as_ref().map(|d| Path::new(&d.dir)),
+            Some(dir.join("dashboard/dist").as_path())
+        );
+
+        let mut bad_dash: serde_json::Value = serde_json::from_str(EXAMPLE_CONFIG).unwrap();
+        bad_dash["dashboard"] = serde_json::json!({ "dir": "   " });
+        assert!(Config::parse_json(&bad_dash.to_string()).is_err());
+
+        let mut extra_dash: serde_json::Value = serde_json::from_str(EXAMPLE_CONFIG).unwrap();
+        extra_dash["dashboard"] = serde_json::json!({ "dir": "./dist", "extra": true });
+        assert!(Config::parse_json(&extra_dash.to_string()).is_err());
 
         // Invalid databasePath values like :memory: are rejected before resolution.
         let mut val: serde_json::Value = serde_json::from_str(EXAMPLE_CONFIG).unwrap();

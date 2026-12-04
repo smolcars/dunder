@@ -22,11 +22,13 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
 use crate::ChannelOpeningSwitch;
+use crate::admin::http::AdminNodeSnapshot;
 use crate::admin::{self, LOGIN_TTL_SECS, LoginApprovalStore, MAX_LOGIN_APPROVALS};
 use crate::cache::SingleFlightCache;
 use crate::channels::{self, ChannelTimings};
 use crate::client_ip::{self, ClientKey, TrustedProxies};
 use crate::config::Config;
+use crate::dashboard::{self, DashboardAssets};
 use crate::db::{
     AdminOverview, Db, InsertRequestOutcome, NewChannelRequest, OpenAttemptState, RequestKind,
     RequestState, WalletRequestSummary,
@@ -85,6 +87,14 @@ pub const PUBLIC_ERROR_CACHE_TTL: Duration = Duration::from_secs(3);
 /// Cache TTL for `GET /admin/api/overview` counts so repeated dashboard loads do not
 /// repeatedly scan `channel_request` on the SQLite connection shared with the payment worker.
 pub const ADMIN_OVERVIEW_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Cache TTL for successful `GET /admin/api/node` responses so a refreshing dashboard
+/// cannot hammer lnd.
+pub const ADMIN_NODE_CACHE_TTL: Duration = Duration::from_secs(10);
+
+/// Shorter cache TTL for failed `GET /admin/api/node` responses so a failing lnd is not
+/// hammered while still recovering quickly.
+pub const ADMIN_NODE_ERROR_CACHE_TTL: Duration = Duration::from_secs(3);
 
 /// Maximum UTF-8 byte length of the optional `description` field on `/api/v1/register`.
 pub const MAX_DESCRIPTION_BYTES: usize = 200;
@@ -172,6 +182,8 @@ pub(crate) struct HttpState {
         SingleFlightCache<(), ServiceStatusResponse, ServiceStatusResponse>,
     estimate_fee_cache: SingleFlightCache<u32, FeeEstimate, CachedError>,
     pub(crate) admin_overview_cache: SingleFlightCache<(), AdminOverview, ()>,
+    pub(crate) admin_node_cache: SingleFlightCache<(), AdminNodeSnapshot, ()>,
+    dashboard: Option<Arc<DashboardAssets>>,
 }
 
 type PeerCounts = Arc<Mutex<HashMap<ClientKey, usize>>>;
@@ -270,6 +282,7 @@ pub struct ServeConfig {
     pub payment_wake: Arc<Notify>,
     pub started: Instant,
     pub login_secret: [u8; 32],
+    pub dashboard: Option<Arc<DashboardAssets>>,
 }
 
 /// Starts the HTTP server on `listener` and runs until `shutdown_rx` fires,
@@ -290,6 +303,7 @@ pub async fn serve(
         payment_wake,
         started,
         login_secret,
+        dashboard,
     } = serve_cfg;
     let expected_domain = config.public_domain_host().unwrap_or_default();
     let expected_origin = config.public_origin().unwrap_or_default();
@@ -322,6 +336,8 @@ pub async fn serve(
         service_status_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
         estimate_fee_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
         admin_overview_cache: SingleFlightCache::new(ADMIN_OVERVIEW_CACHE_TTL, Duration::ZERO),
+        admin_node_cache: SingleFlightCache::new(ADMIN_NODE_CACHE_TTL, ADMIN_NODE_ERROR_CACHE_TTL),
+        dashboard,
         login_approvals: LoginApprovalStore::new(login_secret, MAX_LOGIN_APPROVALS, LOGIN_TTL_SECS),
         config,
         expected_domain,
@@ -477,25 +493,37 @@ impl Route {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestArea {
+    WalletApi,
+    AdminApi,
+    Dashboard,
+    Other,
+}
+
+fn classify_request_area(raw_path: &str, has_dashboard: bool) -> RequestArea {
+    if is_wallet_api_path(raw_path) {
+        RequestArea::WalletApi
+    } else if admin::http::is_admin_api_path(raw_path) {
+        RequestArea::AdminApi
+    } else if has_dashboard && dashboard::is_dashboard_path(raw_path) {
+        RequestArea::Dashboard
+    } else {
+        RequestArea::Other
+    }
+}
+
 async fn handle_request(
     state: Arc<HttpState>,
     peer_addr: SocketAddr,
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     let raw_path = req.uri().path().to_string();
-    let cors = is_wallet_api_path(&raw_path);
-    let is_admin_api = admin::http::is_admin_api_path(&raw_path);
+    let area = classify_request_area(&raw_path, state.dashboard.is_some());
 
     // Boxed, so the handler's state lives on the heap and not in the frames of the
     // connection task that polls it.
-    let dispatch = Box::pin(dispatch_request(
-        state,
-        peer_addr,
-        req,
-        &raw_path,
-        cors,
-        is_admin_api,
-    ));
+    let dispatch = Box::pin(dispatch_request(state, peer_addr, req, &raw_path, area));
     let response = match tokio::time::timeout(REQUEST_TIMEOUT, dispatch).await {
         Ok(resp) => resp,
         Err(_) => {
@@ -509,12 +537,13 @@ async fn handle_request(
         }
     };
 
-    if cors {
-        with_wallet_cors(response)
-    } else if is_admin_api {
-        admin::http::with_no_store(response)
-    } else {
-        response
+    // A `HEAD` answer is built exactly like the `GET` answer: hyper leaves the body out on
+    // the wire and reports its length, so `HEAD` and `GET` cannot drift apart.
+    match area {
+        RequestArea::WalletApi => with_wallet_cors(response),
+        RequestArea::AdminApi => admin::http::with_no_store(response),
+        RequestArea::Dashboard => dashboard::with_security_headers(response),
+        RequestArea::Other => response,
     }
 }
 
@@ -523,12 +552,14 @@ async fn dispatch_request(
     peer_addr: SocketAddr,
     req: Request<Incoming>,
     raw_path: &str,
-    is_wallet_api: bool,
-    is_admin_api: bool,
+    area: RequestArea,
 ) -> Response<Full<Bytes>> {
-    // Per-IP rate limit applies to every `/api/v1/` and `/admin/api/` request before
-    // reading the body, verifying any signature, or calling lnd.
-    if is_wallet_api || is_admin_api {
+    // Per-IP rate limit applies to every `/api/v1/`, `/admin/api/`, and dashboard request
+    // before reading the body, verifying any signature, or calling lnd.
+    if matches!(
+        area,
+        RequestArea::WalletApi | RequestArea::AdminApi | RequestArea::Dashboard
+    ) {
         let xff_values: Vec<&[u8]> = req
             .headers()
             .get_all("x-forwarded-for")
@@ -548,18 +579,24 @@ async fn dispatch_request(
         }
     }
 
-    if is_admin_api {
+    if area == RequestArea::AdminApi {
         return Box::pin(admin::http::dispatch_admin_request(
             &state, peer_addr, req, raw_path,
         ))
         .await;
     }
 
+    if area == RequestArea::Dashboard
+        && let Some(dashboard) = state.dashboard.as_deref()
+    {
+        return dashboard::serve_request(dashboard, req.method(), raw_path);
+    }
+
     let Some(route) = Route::match_exact(raw_path) else {
         return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", None);
     };
 
-    if req.method() == Method::OPTIONS && is_wallet_api {
+    if req.method() == Method::OPTIONS && area == RequestArea::WalletApi {
         return cors_preflight_response(route);
     }
 
@@ -1857,6 +1894,39 @@ mod tests {
         );
         assert_eq!(Route::match_exact("/api/v1/claim"), Some(Route::Claim));
         assert_eq!(Route::match_exact("/api/v1/claim/"), None);
+
+        // Request area classification: /admin/api/ always wins over dashboard, and with no
+        // dashboard configured /admin paths fall through to Other (404).
+        assert_eq!(
+            classify_request_area("/admin/api/node", true),
+            RequestArea::AdminApi
+        );
+        assert_eq!(
+            classify_request_area("/admin/api/overview", true),
+            RequestArea::AdminApi
+        );
+        assert_eq!(
+            classify_request_area("/admin", true),
+            RequestArea::Dashboard
+        );
+        assert_eq!(
+            classify_request_area("/admin/", true),
+            RequestArea::Dashboard
+        );
+        assert_eq!(
+            classify_request_area("/admin/assets/app.js", true),
+            RequestArea::Dashboard
+        );
+        assert_eq!(classify_request_area("/admin", false), RequestArea::Other);
+        assert_eq!(classify_request_area("/admin/", false), RequestArea::Other);
+        assert_eq!(
+            classify_request_area("/admin/assets/app.js", false),
+            RequestArea::Other
+        );
+        assert_eq!(
+            classify_request_area("/admin/api/node", false),
+            RequestArea::AdminApi
+        );
     }
 
     #[test]

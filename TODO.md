@@ -87,9 +87,19 @@ This is where funds move. Port the original's logic with care.
 
 ## M7. Admin dashboard
 
-- [ ] SolidJS and Vite, built to static files and served by Dunder. Confirm SolidJS 2.0 is a stable release before pinning it
-- [ ] Views: owed-payout and review warnings, charts of requests and opens by kind, on-chain balance, the lists from the admin API
-- [ ] CI job for the frontend, run only when its files change
+### M7a. Serving, login, and overview
+
+- [x] Static dashboard serving from memory at startup (`dashboard.dir`, strict path/extension/symlink/size checks, CSP and security headers, per-IP rate limiting)
+- [x] `GET /admin/api/node` endpoint (lnd `GetInfo` + `default`-account `WalletBalance`, cached with `SingleFlightCache`)
+- [x] SolidJS 2 and Vite dashboard project (`dashboard/`), minimal pinned packages (`npm ci --ignore-scripts`), hand-written LNURL-auth QR encoder, login view, shell, overview page (warnings, requests by state, node status and on-chain balance), and idle-safe auto-refresh
+- [x] CI workflow for the dashboard (`.github/workflows/dashboard.yml`), run only when its files change
+
+### M7b. Lists, detail views, actions, charts, and admin management
+
+- [ ] Paged lists and detail pages for requests (with HTLC parts, open attempts, and actions), open attempts (with per-channel lnd judgement and baseline verdict), pending channels, and admin action audit log
+- [ ] Operator actions UI: pause/resume channel opening, record refund, return from review to settled, acknowledge channel, mark attempt opened, cancel settling request
+- [ ] Charts of requests and channel opens by kind, backed by a daily statistics endpoint
+- [ ] Admin management UI (`GET`/`POST`/`DELETE /admin/api/admins`)
 
 ## M8. Operations and cutover
 
@@ -98,6 +108,7 @@ This is where funds move. Port the original's logic with care.
 - [ ] HTTP/2 keepalive on the stream connection to lnd (needs an option in `lnd_grpc_rust`), so a connection that goes quiet without closing is noticed by Dunder; see "Node policy" in docs/design.md
 - [ ] `lnd.conf` notes, reverse proxy notes, Dockerfile
 - [ ] Dependency audit in CI on a schedule, not on every push
+- [ ] Move the end-to-end harness's cluster start-up (`crates/e2e/src/lib.rs`: concurrent node start, time limits, cleanup that waits for Docker creates under way) into `spawn-lnd`, then delete the copy here
 - [ ] Cutover notes: pay out everything owed on the original instance, and ship the Blixt Wallet change, before switching
 
 ## Open questions

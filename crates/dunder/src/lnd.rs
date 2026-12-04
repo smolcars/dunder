@@ -19,7 +19,7 @@ use lnd_grpc_rust::lnrpc::{
     Invoice as ProtoInvoice, InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest,
     ListInvoiceRequest, ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest,
     OpenChannelRequest, PaymentHash, PendingChannelsRequest, VerifyMessageRequest,
-    WalletBalanceRequest,
+    WalletBalanceRequest, WalletBalanceResponse,
 };
 use lnd_grpc_rust::routerrpc::{ForwardHtlcInterceptRequest, ForwardHtlcInterceptResponse};
 use lnd_grpc_rust::{LndClient, LndClientError};
@@ -409,6 +409,36 @@ pub struct WalletBalance {
     pub anchor_reserve_sat: u64,
 }
 
+/// The two balances the funding checks read. Only these are validated here, so that what
+/// the dashboard additionally shows can never make a funding check fail.
+fn confirmed_and_anchor_reserve(resp: &WalletBalanceResponse) -> Result<WalletBalance, LndError> {
+    let confirmed_balance_sat =
+        u64::try_from(resp.confirmed_balance).map_err(|_| LndError::InvalidResponse {
+            method: "WalletBalance",
+            details: format!("negative confirmed_balance {}", resp.confirmed_balance),
+        })?;
+    let anchor_reserve_sat = u64::try_from(resp.reserved_balance_anchor_chan).map_err(|_| {
+        LndError::InvalidResponse {
+            method: "WalletBalance",
+            details: format!(
+                "negative reserved_balance_anchor_chan {}",
+                resp.reserved_balance_anchor_chan
+            ),
+        }
+    })?;
+    Ok(WalletBalance {
+        confirmed_balance_sat,
+        anchor_reserve_sat,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeWalletBalance {
+    pub confirmed_balance_sat: u64,
+    pub unconfirmed_balance_sat: u64,
+    pub anchor_reserve_sat: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoldInvoiceParams {
     pub payment_hash: [u8; 32],
@@ -769,38 +799,42 @@ impl Lnd {
     /// Queries the confirmed balance of lnd's `default` account (the only account
     /// channel funding spends from) along with the wallet's anchor-channel reserve.
     pub async fn wallet_balance(&self) -> Result<WalletBalance, LndError> {
+        let resp = self.wallet_balance_response().await?;
+        confirmed_and_anchor_reserve(&resp)
+    }
+
+    /// Queries the confirmed, unconfirmed, and anchor-channel reserve balances of lnd's
+    /// `default` account (the account channel funding spends from), for display.
+    pub async fn node_wallet_balance(&self) -> Result<NodeWalletBalance, LndError> {
+        let resp = self.wallet_balance_response().await?;
+        let WalletBalance {
+            confirmed_balance_sat,
+            anchor_reserve_sat,
+        } = confirmed_and_anchor_reserve(&resp)?;
+        // lnd works the unconfirmed balance out from two separate wallet reads (everything
+        // minus the confirmed part). A block that arrives between the two can make it
+        // negative for a moment. It is shown as zero then: the value is for display only,
+        // and no funding decision reads it.
+        let unconfirmed_balance_sat = u64::try_from(resp.unconfirmed_balance).unwrap_or(0);
+        Ok(NodeWalletBalance {
+            confirmed_balance_sat,
+            unconfirmed_balance_sat,
+            anchor_reserve_sat,
+        })
+    }
+
+    async fn wallet_balance_response(&self) -> Result<WalletBalanceResponse, LndError> {
         let mut client = self.client.clone();
         let req = WalletBalanceRequest {
             account: "default".to_string(),
             min_confs: 1,
         };
-        let resp = self
+        Ok(self
             .with_timeout("WalletBalance", async move {
                 client.lightning().wallet_balance(req).await
             })
             .await?
-            .into_inner();
-
-        let confirmed_balance_sat =
-            u64::try_from(resp.confirmed_balance).map_err(|_| LndError::InvalidResponse {
-                method: "WalletBalance",
-                details: format!("negative confirmed_balance {}", resp.confirmed_balance),
-            })?;
-        let anchor_reserve_sat =
-            u64::try_from(resp.reserved_balance_anchor_chan).map_err(|_| {
-                LndError::InvalidResponse {
-                    method: "WalletBalance",
-                    details: format!(
-                        "negative reserved_balance_anchor_chan {}",
-                        resp.reserved_balance_anchor_chan
-                    ),
-                }
-            })?;
-
-        Ok(WalletBalance {
-            confirmed_balance_sat,
-            anchor_reserve_sat,
-        })
+            .into_inner())
     }
 
     pub async fn add_hold_invoice(

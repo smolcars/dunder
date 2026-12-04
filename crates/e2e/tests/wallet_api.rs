@@ -15,7 +15,7 @@ use lnd_grpc_rust::LndClient;
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
 use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
 use lnd_grpc_rust::lnrpc::{
-    AddressType, DisconnectPeerRequest, EstimateFeeRequest, ListChannelsRequest,
+    AddressType, DisconnectPeerRequest, EstimateFeeRequest, GetInfoRequest, ListChannelsRequest,
     ListInvoiceRequest, ListPeersRequest, NewAddressRequest, PaymentHash, PendingChannelsRequest,
     WalletBalanceRequest,
 };
@@ -649,6 +649,7 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
             &http,
             &base_url,
             Path::new(&config.database_path),
+            &mut dunder_lnd,
             &reg_payment_hash,
             &opened_channel_point,
         ))
@@ -701,6 +702,7 @@ async fn run_admin_api_scenario(
     http: &Client,
     base_url: &str,
     db_path: &Path,
+    dunder_lnd: &mut LndClient,
     opened_payment_hash: &str,
     opened_channel_point: &str,
 ) -> TestResult<(EcKey<openssl::pkey::Private>, String)> {
@@ -738,6 +740,19 @@ async fn run_admin_api_scenario(
         .send()
         .await?;
     assert_eq!(fake_cookie_resp.status(), 401);
+
+    let unauth_node_resp = http
+        .get(format!("{base_url}/admin/api/node"))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(unauth_node_resp.status(), 401);
+
+    // With no dashboard configured, /admin and /admin/ return 404 as before.
+    let no_dash_root = http.get(format!("{base_url}/admin")).send().await?;
+    assert_eq!(no_dash_root.status(), 404);
+    let no_dash_slash = http.get(format!("{base_url}/admin/")).send().await?;
+    assert_eq!(no_dash_slash.status(), 404);
 
     // Add first admin via CLI helper while Dunder is running and holding the database lock.
     dunder::admin::cli_add_admin(db_path, &admin_pubkey, "Primary Operator")?;
@@ -1081,6 +1096,55 @@ async fn run_admin_api_scenario(
         .await?;
     assert_eq!(pending_json["status"], "OK");
     assert_eq!(pending_json["lndAvailable"], true);
+
+    // GET /admin/api/node matches what lnd itself reports for default account balance and GetInfo.
+    let lnd_info = dunder_lnd
+        .lightning()
+        .get_info(GetInfoRequest {})
+        .await?
+        .into_inner();
+    let lnd_wb = dunder_lnd
+        .lightning()
+        .wallet_balance(WalletBalanceRequest {
+            account: "default".to_string(),
+            min_confs: 1,
+        })
+        .await?
+        .into_inner();
+    let node_resp = http
+        .get(format!("{base_url}/admin/api/node"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?;
+    assert_eq!(node_resp.status(), 200);
+    assert_eq!(
+        node_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let node_json: Value = node_resp.json().await?;
+    assert_eq!(node_json["status"], "OK");
+    assert_eq!(node_json["identityPubkey"], lnd_info.identity_pubkey);
+    assert_eq!(node_json["alias"], lnd_info.alias);
+    assert_eq!(node_json["version"], lnd_info.version);
+    assert_eq!(node_json["syncedToChain"], lnd_info.synced_to_chain);
+    assert_eq!(node_json["blockHeight"], lnd_info.block_height);
+    assert_eq!(
+        node_json["onChainBalance"]["confirmedSat"],
+        lnd_wb.confirmed_balance
+    );
+    assert_eq!(
+        node_json["onChainBalance"]["unconfirmedSat"],
+        lnd_wb.unconfirmed_balance
+    );
+    assert_eq!(
+        node_json["onChainBalance"]["anchorReserveSat"],
+        lnd_wb.reserved_balance_anchor_chan
+    );
 
     // Bad case: POST with another Origin (sibling subdomain) is refused despite valid cookie.
     let bad_origin_resp = http

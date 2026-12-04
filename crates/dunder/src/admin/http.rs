@@ -51,6 +51,7 @@ const PATH_LOGIN_COMPLETE: &str = "/admin/api/login/complete";
 const PATH_LOGOUT: &str = "/admin/api/logout";
 const PATH_SESSION: &str = "/admin/api/session";
 const PATH_OVERVIEW: &str = "/admin/api/overview";
+const PATH_NODE: &str = "/admin/api/node";
 const PATH_REQUESTS: &str = "/admin/api/requests";
 const PATH_REQUESTS_PREFIX: &str = "/admin/api/requests/";
 const PATH_OPEN_ATTEMPTS: &str = "/admin/api/open-attempts";
@@ -106,6 +107,7 @@ enum PublicRoute {
 enum SessionRoute<'a> {
     Session,
     Overview,
+    Node,
     RequestsList,
     RequestDetail(&'a str),
     RequestRefund(&'a str),
@@ -137,6 +139,7 @@ impl<'a> AdminRoute<'a> {
             PATH_LOGOUT => Self::Public(PublicRoute::Logout),
             PATH_SESSION => Self::Session(SessionRoute::Session),
             PATH_OVERVIEW => Self::Session(SessionRoute::Overview),
+            PATH_NODE => Self::Session(SessionRoute::Node),
             PATH_REQUESTS => Self::Session(SessionRoute::RequestsList),
             PATH_OPEN_ATTEMPTS => Self::Session(SessionRoute::OpenAttemptsList),
             PATH_PENDING_CHANNELS => Self::Session(SessionRoute::PendingChannels),
@@ -216,6 +219,7 @@ impl<'a> AdminRoute<'a> {
             | Self::Session(
                 SessionRoute::Session
                 | SessionRoute::Overview
+                | SessionRoute::Node
                 | SessionRoute::RequestsList
                 | SessionRoute::RequestDetail(_)
                 | SessionRoute::OpenAttemptsList
@@ -366,6 +370,7 @@ async fn dispatch_authenticated(
     match route {
         SessionRoute::Session => handle_session(auth.session),
         SessionRoute::Overview => handle_overview(state).await,
+        SessionRoute::Node => handle_node(state).await,
         SessionRoute::RequestsList => handle_list_requests(state, req.uri().query()).await,
         SessionRoute::RequestDetail(id_str) => handle_request_detail(state, id_str).await,
         SessionRoute::RequestRefund(id_str) => {
@@ -1027,6 +1032,97 @@ async fn handle_overview(state: &HttpState) -> Response<Full<Bytes>> {
             },
             review_count: overview.review,
             unknown_open_attempt_count: overview.unknown_open_attempt_count,
+        },
+    )
+}
+
+#[derive(Clone)]
+pub(crate) struct AdminNodeSnapshot {
+    pub(crate) identity_pubkey: String,
+    pub(crate) alias: String,
+    pub(crate) version: String,
+    pub(crate) block_height: u32,
+    pub(crate) synced_to_chain: bool,
+    pub(crate) confirmed_balance_sat: u64,
+    pub(crate) unconfirmed_balance_sat: u64,
+    pub(crate) anchor_reserve_sat: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeOnChainBalanceDto {
+    confirmed_sat: u64,
+    unconfirmed_sat: u64,
+    anchor_reserve_sat: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeResponse {
+    status: &'static str,
+    identity_pubkey: String,
+    alias: String,
+    version: String,
+    block_height: u32,
+    synced_to_chain: bool,
+    on_chain_balance: NodeOnChainBalanceDto,
+}
+
+async fn handle_node(state: &HttpState) -> Response<Full<Bytes>> {
+    let snapshot = match state
+        .admin_node_cache
+        .get_or_load((), || async {
+            let work = async {
+                let (info, balance) =
+                    tokio::try_join!(state.lnd.get_info(), state.lnd.node_wallet_balance())?;
+                Ok::<_, crate::lnd::LndError>(AdminNodeSnapshot {
+                    identity_pubkey: info.identity_pubkey,
+                    alias: info.alias,
+                    version: info.version,
+                    block_height: info.block_height,
+                    synced_to_chain: info.synced_to_chain,
+                    confirmed_balance_sat: balance.confirmed_balance_sat,
+                    unconfirmed_balance_sat: balance.unconfirmed_balance_sat,
+                    anchor_reserve_sat: balance.anchor_reserve_sat,
+                })
+            };
+            match tokio::time::timeout(ADMIN_LND_CHECK_TIMEOUT, work).await {
+                Ok(Ok(snap)) => Ok(snap),
+                Ok(Err(err)) => {
+                    log::warn!("GET /admin/api/node lnd query failed: {err}");
+                    Err(())
+                }
+                Err(_) => {
+                    log::warn!(
+                        "GET /admin/api/node lnd query timed out after {}s",
+                        ADMIN_LND_CHECK_TIMEOUT.as_secs()
+                    );
+                    Err(())
+                }
+            }
+        })
+        .await
+    {
+        Ok(s) => s,
+        Err(()) => {
+            return lnd_unavailable_response("Unable to query node status from lnd.");
+        }
+    };
+
+    json_response(
+        StatusCode::OK,
+        &NodeResponse {
+            status: "OK",
+            identity_pubkey: snapshot.identity_pubkey,
+            alias: snapshot.alias,
+            version: snapshot.version,
+            block_height: snapshot.block_height,
+            synced_to_chain: snapshot.synced_to_chain,
+            on_chain_balance: NodeOnChainBalanceDto {
+                confirmed_sat: snapshot.confirmed_balance_sat,
+                unconfirmed_sat: snapshot.unconfirmed_balance_sat,
+                anchor_reserve_sat: snapshot.anchor_reserve_sat,
+            },
         },
     )
 }
@@ -3957,6 +4053,20 @@ mod tests {
                 action: None,
             })
             .unwrap(),
+            serde_json::to_value(&NodeResponse {
+                status: "OK",
+                identity_pubkey: format!("02{}", "c".repeat(64)),
+                alias: "dunder".to_string(),
+                version: "0.21.8-beta".to_string(),
+                block_height: 850_000,
+                synced_to_chain: true,
+                on_chain_balance: NodeOnChainBalanceDto {
+                    confirmed_sat: 500_000,
+                    unconfirmed_sat: 10_000,
+                    anchor_reserve_sat: 20_000,
+                },
+            })
+            .unwrap(),
             serde_json::to_value(&RefundRequestResponse {
                 status: "OK",
                 request: AdminRequestDto::from(req.clone()),
@@ -4141,6 +4251,13 @@ mod tests {
             AdminRoute::match_exact("/admin/api/login/complete"),
             Some(AdminRoute::Public(PublicRoute::LoginComplete))
         );
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/node"),
+            Some(AdminRoute::Session(SessionRoute::Node))
+        );
+        assert_eq!(AdminRoute::match_exact("/admin/api/node/"), None);
+        assert!(AdminRoute::Session(SessionRoute::Node).allows(&Method::GET));
+        assert!(!AdminRoute::Session(SessionRoute::Node).allows(&Method::POST));
         assert_eq!(
             AdminRoute::match_exact("/admin/api/requests/42"),
             Some(AdminRoute::Session(SessionRoute::RequestDetail("42")))

@@ -3,6 +3,7 @@ pub mod cache;
 pub mod channels;
 pub mod client_ip;
 pub mod config;
+pub mod dashboard;
 pub mod db;
 pub mod eligibility;
 pub mod fees;
@@ -31,6 +32,7 @@ use tokio::task::JoinHandle;
 
 use crate::channels::ChannelTimings;
 use crate::config::{Config, ConfigError};
+use crate::dashboard::{DashboardAssets, DashboardError};
 use crate::db::{Db, DbError};
 use crate::lnd::{Lnd, LndError, NodeInfo};
 use crate::payments::PaymentWorkerTimings;
@@ -38,6 +40,7 @@ use crate::payments::PaymentWorkerTimings;
 #[derive(Debug)]
 pub enum AppError {
     Config(ConfigError),
+    Dashboard(DashboardError),
     Db(DbError),
     Lnd(LndError),
     Http {
@@ -52,6 +55,7 @@ impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config(err) => write!(f, "{err}"),
+            Self::Dashboard(err) => write!(f, "dashboard initialization failed: {err}"),
             Self::Db(err) => write!(f, "database initialization failed: {err}"),
             Self::Lnd(err) => write!(f, "lnd initialization failed: {err}"),
             Self::Http {
@@ -68,6 +72,7 @@ impl std::error::Error for AppError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Config(err) => Some(err),
+            Self::Dashboard(err) => Some(err),
             Self::Db(err) => Some(err),
             Self::Lnd(err) => Some(err),
             Self::Http { source, .. } => Some(source),
@@ -80,6 +85,12 @@ impl std::error::Error for AppError {
 impl From<ConfigError> for AppError {
     fn from(err: ConfigError) -> Self {
         Self::Config(err)
+    }
+}
+
+impl From<DashboardError> for AppError {
+    fn from(err: DashboardError) -> Self {
+        Self::Dashboard(err)
     }
 }
 
@@ -210,6 +221,23 @@ impl App {
         config.validate()?;
         logging::init(config.parsed_log_level());
 
+        let dashboard = match &config.dashboard {
+            Some(dash_cfg) => {
+                let dir = dash_cfg.dir.clone();
+                let assets = tokio::task::spawn_blocking(move || DashboardAssets::load(&dir))
+                    .await
+                    .map_err(AppError::Shutdown)??;
+                log::info!(
+                    "loaded admin dashboard from {} ({} files, {} bytes)",
+                    dash_cfg.dir,
+                    assets.file_count(),
+                    assets.total_bytes()
+                );
+                Some(Arc::new(assets))
+            }
+            None => None,
+        };
+
         log::info!("opening database at {}", config.database_path);
         let db = Db::open(&config.database_path).await?;
         let opening_paused = db.is_channel_opening_paused().await?;
@@ -337,6 +365,7 @@ impl App {
                     payment_wake: payment_worker_wake,
                     started,
                     login_secret,
+                    dashboard,
                 },
                 http_shutdown_rx,
             )
