@@ -1,0 +1,48 @@
+{
+  "listenAddr": "127.0.0.1:8080",
+  "publicDomain": "https://dunder.example.com",
+  "databasePath": "./dunder.db",
+  "logLevel": "info",
+  "lnd": {
+    "grpcAddress": "127.0.0.1:10009",
+    "tlsCertPath": "/path/to/tls.cert",
+    "macaroonPath": "/path/to/admin.macaroon",
+    "callTimeoutSecs": 30,
+    "publicNodeAddress": "127.0.0.1:9735"
+  },
+  "onChainFee": {
+    "maxFeeSat": 40000,
+    "maxFeeRateSatPerVbyte": 200,
+    "userFeePercent": 100
+  },
+  "receive": {
+    "enabled": true,
+    "maxPaymentSat": 1000000,
+    "minPaymentFeeMultiplier": 5,
+    "extraChannelCapacitySat": 10000
+  },
+  "purchase": {
+    "enabled": true,
+    "minChannelCapacitySat": 50000,
+    "maxChannelCapacitySat": 5000000,
+    "baseFeeSat": 1000,
+    "feeRatePpm": 5000
+  },
+  "channel": {
+    "zeroConf": true,
+    "taproot": true
+  },
+  "invoice": {
+    "expirySecs": 600,
+    "finalCltvDelta": 144,
+    "maxHoldSecs": 60,
+    "minHtlcExpiryBlocks": 40
+  },
+  "limits": {
+    "maxUnpaidRequestsPerPubkey": 5,
+    "signedRequestsPerPubkeyPerMinute": 30,
+    "requestsPerIpPerMinute": 120,
+    "trustedProxies": []
+  },
+  "rejectPublicToPublicForwards": false
+}
