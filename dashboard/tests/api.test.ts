@@ -32,6 +32,15 @@ describe("API error mapping", () => {
     assert.equal(withoutRetry.kind, "rate_limited");
   });
 
+  it("draws no conclusion from a status code that carries no Dunder error code", () => {
+    // A reverse proxy can answer 401 or 503 by itself: that says nothing about the session
+    // or about lnd.
+    const proxy401 = classifyApiError(new ApiError(401, "HTTP_401", "Unexpected answer."));
+    assert.equal(proxy401.kind, "other");
+    const proxy503 = classifyApiError(new ApiError(503, "HTTP_503", "Unexpected answer."));
+    assert.equal(proxy503.kind, "other");
+  });
+
   it("maps 503 LND_UNAVAILABLE cleanly", () => {
     const action = classifyApiError(
       new ApiError(503, "LND_UNAVAILABLE", "Unable to query node status from lnd."),

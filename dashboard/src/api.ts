@@ -4,6 +4,11 @@
  * Every request goes through `apiRequest`, which sends JSON with `Content-Type: application/json`
  * on non-GET methods, turns error responses into `ApiError`, and triggers the unauthorized
  * callback on `401 UNAUTHORIZED`.
+ *
+ * An error answer need not come from Dunder: a reverse proxy in front of it can answer `401`,
+ * `502` or `503` by itself. What such an answer says about the session or about lnd is
+ * nothing, so conclusions ("the session is gone", "lnd is unreachable") are drawn only from
+ * the `code` in Dunder's own JSON error body, never from the HTTP status alone.
  */
 
 export interface AdminIdentity {
@@ -147,13 +152,14 @@ export type ApiErrorAction =
  * should present.
  */
 export function classifyApiError(error: ApiError): ApiErrorAction {
-  if (error.httpStatus === 401) {
-    if (error.code === "INVALID_LOGIN_TOKEN") {
-      return {
-        kind: "invalid_login_token",
-        message: "This login challenge expired or Dunder restarted. Start a new login.",
-      };
-    }
+  if (error.code === "INVALID_LOGIN_TOKEN") {
+    return {
+      kind: "invalid_login_token",
+      message: "This login challenge expired or Dunder restarted. Start a new login.",
+    };
+  }
+
+  if (error.code === "UNAUTHORIZED") {
     return {
       kind: "unauthorized",
       message: "Your session has expired or was revoked. Log in again.",
@@ -193,7 +199,7 @@ export function classifyApiError(error: ApiError): ApiErrorAction {
     };
   }
 
-  if (error.httpStatus === 503 || error.code === "LND_UNAVAILABLE") {
+  if (error.code === "LND_UNAVAILABLE") {
     return {
       kind: "lnd_unavailable",
       message: error.reason || "Dunder could not reach lnd.",
@@ -278,10 +284,13 @@ export async function apiRequest<T>(
       isRecord(parsed) && typeof parsed["code"] === "string"
         ? parsed["code"]
         : `HTTP_${response.status}`;
+    const statusLine = response.statusText
+      ? `HTTP ${response.status} ${response.statusText}`
+      : `HTTP ${response.status}`;
     const reason =
       isRecord(parsed) && typeof parsed["reason"] === "string"
         ? parsed["reason"]
-        : response.statusText || `HTTP ${response.status}`;
+        : `Unexpected answer (${statusLine}); it did not come from Dunder.`;
     const error = new ApiError(response.status, code, reason, retryAfterSecs);
     if (
       response.status === 401 &&

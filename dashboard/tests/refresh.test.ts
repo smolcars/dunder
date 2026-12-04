@@ -37,6 +37,13 @@ describe("auto-refresh idle policy", () => {
     );
   });
 
+  it("does not refresh when the last input appears to lie in the future", () => {
+    assert.deepEqual(
+      decideAutoRefresh({ visible: true, nowMs: 1_000_000, lastActivityMs: 4_600_000 }),
+      { shouldRefresh: false, reason: "idle" },
+    );
+  });
+
   it("does not refresh before the first input, however recently the page was opened", () => {
     assert.deepEqual(
       decideAutoRefresh({ visible: true, nowMs: 1_000_000, lastActivityMs: null }),

@@ -7,6 +7,10 @@
  * the tab is visible AND the operator has interacted with the page within the last
  * 5 minutes. Opening the page is not an interaction: a browser that restores a tab with a
  * valid cookie loads the data once and then waits for real input.
+ *
+ * Times here are readings of a clock that only moves forward (`performance.now()`), not of
+ * the wall clock: a wall clock set back an hour would make old input look recent for an
+ * hour. As a second guard, input that appears to lie in the future counts as idle.
  */
 
 export const REFRESH_INTERVAL_MS = 15_000;
@@ -18,6 +22,7 @@ export type RefreshDecision =
 
 export interface RefreshCheckInput {
   readonly visible: boolean;
+  /** Now, on the same forward-only clock as `lastActivityMs`. */
   readonly nowMs: number;
   /** Time of the last pointer, key or touch input on the page; `null` before any. */
   readonly lastActivityMs: number | null;
@@ -36,7 +41,7 @@ export function decideAutoRefresh(input: RefreshCheckInput): RefreshDecision {
   }
   const windowMs = input.activityWindowMs ?? ACTIVITY_WINDOW_MS;
   const elapsed = input.nowMs - input.lastActivityMs;
-  if (elapsed >= windowMs) {
+  if (elapsed < 0 || elapsed >= windowMs) {
     return { shouldRefresh: false, reason: "idle" };
   }
   return { shouldRefresh: true, reason: "active" };

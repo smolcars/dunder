@@ -40,6 +40,17 @@ const REQUEST_STATES: readonly StateRow[] = [
   { key: "refunded", label: "refunded", note: "Manual refund recorded" },
 ];
 
+/** A fulfilled load together with the wall-clock time its answer arrived. */
+interface Stamped<T> {
+  readonly value: T;
+  readonly at: string;
+}
+
+async function stamped<T>(load: Promise<T>): Promise<Stamped<T>> {
+  const value = await load;
+  return { value, at: formatClockTime(new Date()) };
+}
+
 function formatClockTime(date: Date): string {
   const hh = date.getHours().toString().padStart(2, "0");
   const mm = date.getMinutes().toString().padStart(2, "0");
@@ -62,6 +73,7 @@ export function OverviewView(props: OverviewViewProps) {
   const [nodeUpdated, setNodeUpdated] = createSignal<string | null>(null);
   const [copiedPubkey, setCopiedPubkey] = createSignal(false);
 
+  // Readings of `performance.now()`, which only moves forward (see refresh.ts).
   let lastActivityMs: number | null = null;
   let lastLoadStartMs = 0;
   let inFlight = false;
@@ -74,7 +86,7 @@ export function OverviewView(props: OverviewViewProps) {
       return;
     }
     inFlight = true;
-    lastLoadStartMs = Date.now();
+    lastLoadStartMs = performance.now();
     setRefreshing(true);
 
     const controller = new AbortController();
@@ -82,8 +94,8 @@ export function OverviewView(props: OverviewViewProps) {
 
     const [sessionRes, overviewRes, nodeRes] = await Promise.allSettled([
       getSession(controller.signal),
-      getOverview(controller.signal),
-      getNode(controller.signal),
+      stamped(getOverview(controller.signal)),
+      stamped(getNode(controller.signal)),
     ]);
 
     inFlight = false;
@@ -105,13 +117,12 @@ export function OverviewView(props: OverviewViewProps) {
 
     // A failed load removes what the panel showed (old counts or balances must not stand
     // next to the error as if current). A rate-limited load keeps it: the data is only
-    // older, and the panel's own time says how old.
-    const loadedAt = formatClockTime(new Date());
-
+    // older, and the panel's own time says how old. That time is when the panel's own
+    // answer arrived, not when the slower of the two requests ended.
     if (overviewRes.status === "fulfilled") {
-      setOverview(overviewRes.value);
+      setOverview(overviewRes.value.value);
       setOverviewError(null);
-      setOverviewUpdated(loadedAt);
+      setOverviewUpdated(overviewRes.value.at);
     } else if (overviewRes.reason instanceof ApiError) {
       const action = classifyApiError(overviewRes.reason);
       if (action.kind === "rate_limited") {
@@ -128,18 +139,19 @@ export function OverviewView(props: OverviewViewProps) {
     }
 
     if (nodeRes.status === "fulfilled") {
-      setNode(nodeRes.value);
+      setNode(nodeRes.value.value);
       setNodeError(null);
-      setNodeUpdated(loadedAt);
+      setNodeUpdated(nodeRes.value.at);
     } else if (nodeRes.reason instanceof ApiError) {
       const action = classifyApiError(nodeRes.reason);
       if (action.kind === "rate_limited") {
         rateLimitedMsg = action.message;
       } else if (action.kind !== "unauthorized") {
         setNode(null);
-        // Only Dunder's own "lnd could not be asked" answer is reported as lnd being
-        // unreachable. Anything else (Dunder unreachable, a proxy error, a timeout) is a
-        // failure to load, which says nothing about lnd.
+        // Only Dunder's own "lnd could not be asked" answer (its `LND_UNAVAILABLE` code,
+        // not a bare 503) is reported as lnd being unreachable. Anything else (Dunder
+        // unreachable, a proxy error, a timeout) is a failure to load, which says nothing
+        // about lnd.
         setNodeError({ lnd: action.kind === "lnd_unavailable", message: action.message });
       }
     } else if (
@@ -158,11 +170,12 @@ export function OverviewView(props: OverviewViewProps) {
 
     const handleUserInput = (): void => {
       const wasPaused = pausedByIdle();
-      lastActivityMs = Date.now();
+      const now = performance.now();
+      lastActivityMs = now;
       if (wasPaused) {
         setPausedByIdle(false);
         // Catch up at once, unless the data was loaded a moment ago.
-        if (Date.now() - lastLoadStartMs >= REFRESH_INTERVAL_MS) {
+        if (now - lastLoadStartMs >= REFRESH_INTERVAL_MS) {
           void loadAll();
         }
       }
@@ -172,7 +185,7 @@ export function OverviewView(props: OverviewViewProps) {
       if (document.visibilityState === "visible") {
         const decision = decideAutoRefresh({
           visible: true,
-          nowMs: Date.now(),
+          nowMs: performance.now(),
           lastActivityMs,
         });
         if (decision.reason === "idle") {
@@ -184,7 +197,7 @@ export function OverviewView(props: OverviewViewProps) {
     const intervalId = setInterval(() => {
       const decision = decideAutoRefresh({
         visible: document.visibilityState === "visible",
-        nowMs: Date.now(),
+        nowMs: performance.now(),
         lastActivityMs,
       });
       if (decision.shouldRefresh) {
@@ -381,9 +394,10 @@ export function OverviewView(props: OverviewViewProps) {
               <span class="alert-body">
                 <span class="alert-title">Channel opening is disabled in config</span>{" "}
                 (<span class="mono">channel.openingEnabled = false</span>). New requests are
-                refused, payments not yet settled are cancelled, and paid requests wait for
-                their channel, until the setting is changed and Dunder is restarted. A settle
-                or an open that was already under way can still finish.
+                refused, a payment that has arrived in full and is not yet being settled is
+                cancelled, and paid requests wait for their channel, until the setting is
+                changed and Dunder is restarted. A settle or an open that was already under
+                way can still finish.
               </span>
             </div>
           </Show>
@@ -393,9 +407,9 @@ export function OverviewView(props: OverviewViewProps) {
               <span class="badge">Paused</span>
               <span class="alert-body">
                 <span class="alert-title">Channel opening is paused at runtime</span> — new
-                requests are refused, payments not yet settled are cancelled, and paid requests
-                wait for their channel, until it is resumed. A settle or an open that was
-                already under way can still finish.
+                requests are refused, a payment that has arrived in full and is not yet being
+                settled is cancelled, and paid requests wait for their channel, until it is
+                resumed. A settle or an open that was already under way can still finish.
               </span>
             </div>
           </Show>
@@ -564,7 +578,7 @@ export function OverviewView(props: OverviewViewProps) {
                     <div class="stat-value">{formatSat(nd().onChainBalance.unconfirmedSat)}</div>
                   </div>
                   <div class="stat-box">
-                    <div class="stat-label">Anchor reserve (part of confirmed)</div>
+                    <div class="stat-label">Required anchor reserve</div>
                     <div class="stat-value">
                       {formatSat(nd().onChainBalance.anchorReserveSat)}
                     </div>

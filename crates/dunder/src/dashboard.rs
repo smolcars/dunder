@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use http_body_util::Full;
 use hyper::body::Bytes;
@@ -46,6 +46,9 @@ pub enum DashboardError {
         source: std::io::Error,
     },
     SymlinkNotAllowed {
+        path: PathBuf,
+    },
+    RootEndsInParentDir {
         path: PathBuf,
     },
     UnsupportedFileType {
@@ -106,6 +109,13 @@ impl fmt::Display for DashboardError {
                 write!(
                     f,
                     "dashboard path {} is neither a regular file nor a directory",
+                    path.display()
+                )
+            }
+            Self::RootEndsInParentDir { path } => {
+                write!(
+                    f,
+                    "dashboard directory {} must name the directory itself, not end in `..`",
                     path.display()
                 )
             }
@@ -190,7 +200,17 @@ impl DashboardAssets {
     /// Loads every file from `root` into memory, enforcing strict path, symlink, size,
     /// depth, file count, and extension checks.
     pub fn load(root: impl AsRef<Path>) -> Result<Self, DashboardError> {
-        let root = root.as_ref();
+        // The path is rebuilt from its components, which drops a trailing separator and a
+        // trailing `.`: with either, the lookup below would follow a symbolic link and
+        // report the directory behind it. A path ending in `..` is refused for the same
+        // reason: it names whatever lies behind the component before it.
+        let root: PathBuf = root.as_ref().components().collect();
+        let root = root.as_path();
+        if matches!(root.components().next_back(), Some(Component::ParentDir)) {
+            return Err(DashboardError::RootEndsInParentDir {
+                path: root.to_path_buf(),
+            });
+        }
         let meta = fs::symlink_metadata(root).map_err(|source| DashboardError::Io {
             path: root.to_path_buf(),
             source,
@@ -624,6 +644,28 @@ mod tests {
         symlink(&dir.path, &root_link).unwrap();
         let err = DashboardAssets::load(&root_link).err().unwrap();
         assert!(matches!(err, DashboardError::SymlinkNotAllowed { .. }));
+
+        // However the path to it is written: with a trailing separator or `.` the operating
+        // system would follow the link and report the directory behind it.
+        for suffix in ["/", "//", "/.", "/./"] {
+            let written = format!("{}{suffix}", root_link.display());
+            let err = DashboardAssets::load(&written).err().unwrap();
+            assert!(
+                matches!(err, DashboardError::SymlinkNotAllowed { .. }),
+                "{written}: {err}"
+            );
+        }
+        let written = format!("{}/sub/..", root_link.display());
+        let err = DashboardAssets::load(&written).err().unwrap();
+        assert!(matches!(err, DashboardError::RootEndsInParentDir { .. }));
+
+        // The same spellings of a real directory load.
+        for suffix in ["/", "/."] {
+            let real = TempDir::new("real-root");
+            write_file(&real.path, "index.html", b"<html></html>");
+            let written = format!("{}{suffix}", real.path.display());
+            assert_eq!(DashboardAssets::load(&written).unwrap().file_count(), 1);
+        }
     }
 
     #[test]

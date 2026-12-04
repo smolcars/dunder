@@ -63,7 +63,7 @@ jobs:
                 console.error("Inline <script> found in", file);
                 process.exit(1);
               }
-              if (/<style\b/i.test(text) || /\bstyle\s*=/i.test(text)) {
+              if (/<style\b/i.test(text) || /<[a-z][^<>]*\sstyle\s*=/i.test(text)) {
                 console.error("Inline style found in", file);
                 process.exit(1);
               }

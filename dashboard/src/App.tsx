@@ -29,6 +29,7 @@ export function App() {
   const [logoutError, setLogoutError] = createSignal<string | null>(null);
 
   const checkSession = async (): Promise<void> => {
+    setLogoutError(null);
     setAuth({ kind: "checking" });
     try {
       const session = await getSession(undefined, false);
@@ -60,6 +61,7 @@ export function App() {
 
   onSettled(() => {
     setUnauthorizedHandler(() => {
+      setLogoutError(null);
       setAuth({
         kind: "unauthenticated",
         notice: "Your session expired or was revoked. Log in again.",
@@ -80,6 +82,7 @@ export function App() {
   });
 
   const handleAuthenticated = (resp: LoginCompleteAuthenticatedResponse): void => {
+    setLogoutError(null);
     setAuth({
       kind: "authenticated",
       session: {
@@ -97,9 +100,11 @@ export function App() {
     setAuth({ kind: "authenticated", session });
   };
 
-  // "Logged out" is shown only when Dunder has ended the session, or says there is none
-  // (401). Any other failure (rate limit, network, a proxy error) leaves the session alive
-  // on the server, so the page stays signed in and says so.
+  // "Logged out." is shown only when Dunder itself says so: its success answer, or its own
+  // `UNAUTHORIZED` answer (there is no session). After anything else (a rate limit, a
+  // network error, an answer from a proxy) it is not known whether the request reached
+  // Dunder, so the page claims neither: it stays as it is and says the log out is not
+  // confirmed. If the session did end, the next request shows the login view.
   const handleLogout = async (): Promise<void> => {
     setLoggingOut(true);
     setLogoutError(null);
@@ -119,7 +124,7 @@ export function App() {
     if (ended) {
       setAuth({ kind: "unauthenticated", notice: "Logged out." });
     } else {
-      setLogoutError(`Log out failed: you are still signed in. ${failure} Try again.`);
+      setLogoutError(`Log out is not confirmed: you may still be signed in. ${failure}`);
     }
   };
 
