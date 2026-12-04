@@ -40,11 +40,12 @@ Dunder checks what it can at startup and refuses to start with a clear error if 
 Never give Dunder `admin.macaroon`. Bake a restricted macaroon containing only the 19 RPC URIs listed in [deploy/lnd-macaroon-permissions.txt](../deploy/lnd-macaroon-permissions.txt) (the same file verified by the end-to-end test suite). Because every entry is a single RPC URI rather than a broad `entity:action` pair, `lnd` refuses calls Dunder never makes, including `SendCoins`, `SendPaymentV2`, and `CloseChannel`.
 
 ```sh
-(umask 077 && lncli bakemacaroon --save_to=/path/to/dunder.macaroon \
-  $(grep -Ev '^[[:space:]]*(#|$)' deploy/lnd-macaroon-permissions.txt))
+bake_dir="$(mktemp -d)"   # a new directory that only your user can enter
+lncli bakemacaroon --save_to="$bake_dir/dunder.macaroon" \
+  $(grep -Ev '^[[:space:]]*(#|$)' deploy/lnd-macaroon-permissions.txt)
 ```
 
-`lncli` writes the file with the permissions the shell's `umask` leaves, which on most systems makes it readable by every user of the machine; the `umask 077` in front is what keeps it private. If the file already exists, `chmod 0600` it. Bake the whole list, also when `nodePolicy.rejectPublicToPublicForwards` is off: it is the list the end-to-end tests run with.
+Bake into a new private directory, as above, and never straight onto the place Dunder reads it from: `lncli` writes the file with the permissions the shell's `umask` leaves (on most systems readable by every user of the machine), and when the file already exists it keeps that file's old permissions, whatever the `umask`. The directory is what keeps the new file private. From there, `install` puts it in place with the owner and mode you name, replacing an older file instead of writing into it; the commands are in [Running with Docker](#4-running-with-docker) and [Running without Docker](#5-running-without-docker-systemd), and they end by deleting `$bake_dir`. Bake the whole list, also when `nodePolicy.rejectPublicToPublicForwards` is off: it is the list the end-to-end tests run with.
 
 Treat `dunder.macaroon` as a secret: anyone who holds it can settle hold invoices and open channels with pushed amounts from your node. Store it readable only by the Dunder user:
 
@@ -94,7 +95,10 @@ What breaks if proxy settings are wrong:
 - **`X-Forwarded-Proto` missing, duplicated, or not `https`**: every `/admin/api/` request fails with `403 HTTPS_REQUIRED`.
 - **`X-Forwarded-For` missing or malformed from a trusted proxy**: Dunder falls back to the proxy's own IP, putting all users in one rate-limit bucket.
 
-Both examples below are for **one** proxy that takes connections straight from the internet. With a CDN or a second proxy in front, the proxy next to Dunder sees the CDN's address, not the client's, and with these examples every wallet behind the CDN would share one rate limit. In that case: let the proxy accept connections only from the CDN, have it append the address it sees to `X-Forwarded-For` (nginx: `$proxy_add_x_forwarded_for`; Caddy: `trusted_proxies` with the CDN's ranges), and add the CDN's address ranges to `limits.trustedProxies`. Dunder then takes the rightmost address in `X-Forwarded-For` that is not a trusted proxy, which is the one the CDN wrote.
+Both examples below are for **one** proxy that takes connections straight from the internet. With a CDN or a second proxy in front, the proxy next to Dunder sees the CDN's address, not the client's, and with these examples every wallet behind the CDN would share one rate limit. In that case let the proxy accept connections only from the CDN, and then it depends on how the CDN reports the client's address (its documentation says):
+
+- **The CDN writes the address it saw into `X-Forwarded-For` itself**, appending it to whatever the client sent or replacing that. Have the proxy append the address it sees in turn (nginx: `$proxy_add_x_forwarded_for`; Caddy: `trusted_proxies` with the CDN's ranges), and add the CDN's address ranges to `limits.trustedProxies`. Dunder takes the rightmost address in `X-Forwarded-For` that is not a trusted proxy, which is then the one the CDN wrote.
+- **The CDN passes a client's `X-Forwarded-For` through unchanged, or reports the address only in a header of its own.** Do not trust the CDN's ranges then: the rightmost address that is not a trusted proxy would be one the client chose, and a client could pick a new one for every request. Have the proxy set `X-Forwarded-For` to the value of the CDN's own header instead (nginx: `proxy_set_header X-Forwarded-For $http_<header name>;`), and keep only the proxy in `limits.trustedProxies`.
 
 ### Caddy example
 
@@ -157,24 +161,26 @@ server {
 
 ## 4. Running with Docker
 
-Images are published to the GitHub Container Registry as `ghcr.io/smolcars/dunder` (`linux/amd64`). Every commit on `master` is published as `:<full commit hash>`, and `:edge` points at the newest one; a release tag `vX.Y.Z` is published as `:vX.Y.Z`, and `:latest` points at the highest release. A published `:<full commit hash>` or `:vX.Y.Z` is never rebuilt or replaced. If `docker pull` is refused, the package is not public (yet): sign in with `docker login ghcr.io`, or ask the maintainers. The image runs as fixed non-root user `65532:65532` on Debian 13 distroless with no shell, and includes the built admin dashboard at `/usr/share/dunder/dashboard` (owned by `root:root`, not writable by `65532`).
+Images are published to the GitHub Container Registry as `ghcr.io/smolcars/dunder` (`linux/amd64`). Every push to `master` that changes something the image is built from is published as `:<full commit hash>`, and `:edge` points at the newest of them; a release tag `vX.Y.Z` is published as `:vX.Y.Z`, and `:latest` points at the highest published release. A published `:<full commit hash>` or `:vX.Y.Z` is never rebuilt or replaced. If `docker pull` is refused, the package is not public (yet): sign in with `docker login ghcr.io`, or ask the maintainers. The image runs as fixed non-root user `65532:65532` on Debian 13 distroless with no shell, and includes the built admin dashboard at `/usr/share/dunder/dashboard` (owned by `root:root`, not writable by `65532`).
 
 **Always pin a release version tag (`vX.Y.Z`), a commit tag, or a full image digest (`@sha256:...`).** Never run `edge` (unreleased `master` builds) or `latest` (a moving tag) in production: a moving tag can upgrade unexpectedly on recreate and makes rollbacks ambiguous. Until the first release is tagged, the commit tags are the only fixed ones.
 
 ### Passing lnd's files to the container
 
-Never mount `lnd`'s entire data directory or `admin.macaroon` into Dunder. Copy only `tls.cert` (public) and bake `dunder.macaroon` into a dedicated config directory readable by UID `65532`:
+Never mount `lnd`'s entire data directory or `admin.macaroon` into Dunder. Copy only `tls.cert` (public) and the restricted macaroon into a dedicated config directory, readable by UID `65532`:
 
 ```sh
 install -d -m 0700 ./dunder-config
 cp /path/to/lnd/tls.cert ./dunder-config/tls.cert
-(umask 077 && lncli bakemacaroon --save_to=./dunder-config/dunder.macaroon \
-  $(grep -Ev '^[[:space:]]*(#|$)' deploy/lnd-macaroon-permissions.txt))
 cp config.example.json ./dunder-config/config.json
 # Edit ./dunder-config/config.json (see section 2 and below)
 
-sudo chown 65532:65532 ./dunder-config/config.json ./dunder-config/dunder.macaroon ./dunder-config/tls.cert
-sudo chmod 0400 ./dunder-config/config.json ./dunder-config/dunder.macaroon
+# $bake_dir holds the macaroon baked in "Bake a restricted macaroon" (same shell).
+sudo install -o 65532 -g 65532 -m 0400 "$bake_dir/dunder.macaroon" ./dunder-config/dunder.macaroon
+rm -rf "$bake_dir"
+
+sudo chown 65532:65532 ./dunder-config/config.json ./dunder-config/tls.cert
+sudo chmod 0400 ./dunder-config/config.json
 sudo chmod 0444 ./dunder-config/tls.cert
 ```
 
@@ -325,10 +331,9 @@ sudo find /usr/share/dunder/dashboard -type f -exec chmod 0644 {} +
 sudo install -d -o root -g dunder -m 0750 /etc/dunder
 sudo install -o root -g dunder -m 0640 config.example.json /etc/dunder/config.json
 sudo install -o root -g dunder -m 0640 /path/to/lnd/tls.cert /etc/dunder/tls.cert
-(umask 077 && lncli bakemacaroon --save_to=./dunder.macaroon \
-  $(grep -Ev '^[[:space:]]*(#|$)' deploy/lnd-macaroon-permissions.txt))
-sudo install -o root -g dunder -m 0440 ./dunder.macaroon /etc/dunder/dunder.macaroon
-rm -f ./dunder.macaroon
+# $bake_dir holds the macaroon baked in "Bake a restricted macaroon" (same shell).
+sudo install -o root -g dunder -m 0440 "$bake_dir/dunder.macaroon" /etc/dunder/dunder.macaroon
+rm -rf "$bake_dir"
 
 # Database directory (owned exclusively by `dunder`, mode 0700; also enforced by systemd StateDirectory)
 sudo install -d -o dunder -g dunder -m 0700 /var/lib/dunder
@@ -407,29 +412,42 @@ With Docker, the image has no shell and no `sqlite3`, so stop Dunder (SQLite the
 
 ```sh
 sudo install -d -m 0700 /var/backups/dunder
-docker stop dunder        # or: docker compose stop dunder
-docker run --rm --network none \
-  -v dunder-data:/data:ro -v /var/backups/dunder:/backup \
-  busybox:1.37 sh -c 'umask 077 && cp -a /data "/backup/dunder-$(date -u +%Y%m%dT%H%M%SZ)"'
-docker start dunder       # or: docker compose start dunder
+container=dunder          # with Compose: container="$(docker compose ps -aq dunder)"
+volume="$(docker inspect "$container" --format \
+  '{{range .Mounts}}{{if eq .Destination "/var/lib/dunder"}}{{.Name}}{{end}}{{end}}')"
+test -n "$volume" && docker stop "$container" && docker run --rm --network none \
+  -v "$volume:/data:ro" -v /var/backups/dunder:/backup \
+  busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec \
+  sh -c 'test -f /data/dunder.db && umask 077 && cp -a /data "/backup/dunder-$(date -u +%Y%m%dT%H%M%SZ)"' \
+  && echo "backup written" || echo "NO BACKUP WAS WRITTEN"
+docker start "$container"
 ```
 
-With Compose the volume's name carries the project's prefix (`docker volume ls` shows it, for example `dunder_dunder-data`). Wallets cannot buy or receive while Dunder is stopped; payments already held by `lnd` stay held and are handled when Dunder starts.
+The volume's name is read from the container, not typed: with Compose it carries the project's prefix (for example `dunder_dunder-data`), and for a name that does not exist Docker would silently create an empty volume and copy that. The copy is made only if Dunder stopped and the volume holds `dunder.db`; check for `backup written`. Wallets cannot buy or receive while Dunder is stopped; payments already held by `lnd` stay held and are handled when Dunder starts.
 
 ### What restoring an old backup means
 
 Restoring an older copy of `dunder.db` takes Dunder's record back to an earlier point while `lnd` and the chain have moved on. **Dunder has no procedure that brings a restored database back in line with `lnd`, and it can pay twice from one.** In particular:
 
 - A request that was paid before the backup and got its channel after it is `settled` in the restored database, with no record of the channel. With channel opening on, Dunder opens a second channel for it. Its checks before an open (no pending channel to that wallet, no wallet channel it cannot explain) stop this in some cases, not in all: do not rely on them.
-- Requests paid after the backup are missing: Dunder no longer knows it owes those wallets a channel, and `lnd` holds or has settled payments Dunder has no request for.
-- Refunds recorded by an admin and the pause switch set in the dashboard after the backup are lost. The pause switch is stored in the database, so a restore can turn it **off**.
+- A request that an admin refunded after the backup is `settled` or `review` again, with no record of the refund. With channel opening on, Dunder can open a channel for money that was already sent back.
+- Requests made after the backup are missing. `lnd` may have settled their payments (the wallet paid, and Dunder no longer knows it owes a channel) or may still be holding them. A held payment of a missing request can never be settled: its preimage was only in the part of the database that is lost.
+- The pause switch set in the dashboard after the backup is lost. It is stored in the database, so a restore can turn it **off**.
 
-So treat a restore as an emergency in which a person settles the accounts, not as a way back to normal:
+So treat a restore as an emergency in which a person settles the accounts, not as a way back to normal. One rule decides every case: **a wallet is owed a channel only if all four of the following are established.** Whatever you cannot establish counts as not owed for now. A wallet that turns out to be owed can still be paid later; a channel opened twice, or opened for a payment that never arrived, cannot be taken back.
 
-1. Before starting Dunder on the restored file, set `"openingEnabled": false` under `channel` in `config.json`. Use the config file, not the dashboard's switch. With it off Dunder accepts no new requests, settles nothing and opens nothing.
-2. Go through every request the restored database shows as `settling`, `settled` or `review`, and through `lnd`'s invoices and channels (open, pending and closed) since the time of the backup. For each paid request decide whether its wallet already has its channel.
-3. Turn `openingEnabled` back on **only** if every paid request is accounted for and none of them already has its channel, and `lnd` has no payment after the backup that the database lacks. A request you cannot place with confidence counts as not accounted for.
-4. Otherwise leave it off. There is no admin action that marks a `settled` request as already paid out. Pay what is still owed by hand from `lnd`, keep the restored file as a record, and start Dunder again with a new, empty database.
+- **It paid.** `lnd` shows the request's invoice as `SETTLED` (`lncli lookupinvoice <payment hash>`). `ACCEPTED` means `lnd` is holding the payment and has not taken it, and `OPEN` means nothing has arrived: neither is a payment.
+- **It has no channel for it.** No channel to the wallet's node was opened since the payment, whether it is open, pending or closed again (`lncli listchannels`, `lncli pendingchannels`, `lncli closedchannels`). A channel Dunder opened carries a memo that starts with `dunder-payout:` while it is open or pending; `lnd` does not show the memo of a closed one.
+- **No open is under way.** `lnd` has no pending channel to the wallet, and the restored database shows no open attempt for the request in `reserved`, `sent` or `unknown`. An open whose result you do not know counts as made.
+- **It was not refunded.** Dunder never sends a refund itself: an admin records one and pays it by hand. The records made after the backup are gone, so go by the payments: the history of whatever wallet you pay refunds from (for this node, `lncli listpayments` and `lncli listchaintxns`).
+
+The steps:
+
+1. Before starting Dunder on the restored file, set `"openingEnabled": false` under `channel` in `config.json`. Use the config file, not the dashboard's switch. With it off Dunder accepts no new requests, settles nothing and opens nothing, and it cancels the payments `lnd` is holding for the requests it knows, so those payers get their money back.
+2. Start Dunder and give it a few minutes to do that. Then list what is left to decide: every request the database shows as `settling`, `settled` or `review`, and every invoice `lnd` has settled since the time of the backup, including the ones the database has no request for.
+3. Apply the rule above to each of them.
+4. Turn `openingEnabled` back on **only** if every request the database shows as `settling` or `settled` is owed its channel by the rule, and nobody else is: once it is on, Dunder opens a channel for each of those requests and for no other. A request among them that already has its channel, or was refunded, rules this out. There is no admin action that marks a request as already paid out (see [TODO.md](../TODO.md)).
+5. Otherwise leave it off, and retire this database. Stop Dunder. Cancel every invoice of Dunder's that `lnd` still shows as open or held (`lncli listinvoices --pending_only`, then `lncli cancelinvoice <payment hash>` for each): nothing will handle them any more, and a held one cannot be settled without its lost preimage. Give the wallets that are owed by the rule their channels by hand from `lnd`, keep the restored file as a record, and start Dunder again with a new, empty database.
 
 The better protection is not to need this: back up often, keep the database on storage that survives the loss of the machine, and when moving hosts move the live database (stop Dunder, copy, start) instead of restoring an old copy.
 

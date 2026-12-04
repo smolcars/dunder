@@ -5,18 +5,36 @@ name: Container image
 # A package that GitHub creates on the first push is private. A maintainer makes it public
 # once, in the package's settings; until then anonymous pulls fail and pull request builds
 # start without the registry cache.
+#
+# Tags:
+# - `<full commit hash>` for a push to `master` that changes something the image is built
+#   from, and `vX.Y.Z` (or `vX.Y.Z-<pre-release>`) for a version tag. These are fixed: the
+#   job never builds or pushes one that the registry already has.
+# - `edge` points at the newest commit on `master` that has an image, `latest` at the highest
+#   `vX.Y.Z` that has one. A push that changes nothing in the image (documentation, tests)
+#   has no run and no image, so `edge` stays on the commit before it; the same holds for a
+#   commit whose run was skipped or failed, until a later push publishes.
 
 on:
   push:
-    # Every push to `master` builds, with no path filter: `edge` is moved only by the run
-    # for the newest commit on `master`, which works only if that commit always has a run.
-    # A commit that changes nothing in the image is rebuilt from the registry cache.
     branches:
       - master
     # Only `vX.Y.Z` and `vX.Y.Z-<pre-release>` are published; any other `v*` tag fails the
     # job without pushing.
     tags:
       - "v*"
+    # What the image is built from (see `.dockerignore`). GitHub applies path filters to
+    # branch pushes only: a `v*` tag always runs.
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/dunder/**"
+      - "crates/e2e/Cargo.toml"
+      - "dashboard/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/image.yml"
   pull_request:
     # The Dockerfile repeats the Rust and Bun versions and fails the build when they differ
     # from these two files, so a change to either is checked here before it reaches `master`.
@@ -35,13 +53,6 @@ env:
   # is pinned by digest like the base images in the Dockerfile. Update the tag and digest together.
   BUILDKIT_IMAGE: "moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c"
 
-concurrency:
-  # A newer push to a pull request replaces that pull request's older run. Each push to
-  # `master` and each tag has a group of its own: every one is built, and none waits behind
-  # or replaces another (GitHub keeps only one waiting run per group).
-  group: image-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.ref, github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   # Pull requests that touch the image build only verify the build; they never log in,
   # never receive `packages: write`, and never push.
@@ -50,6 +61,10 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # A newer push to a pull request replaces that pull request's older run.
+    concurrency:
+      group: image-pr-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -74,21 +89,25 @@ jobs:
             .
           docker run --rm dunder:pr-check --help
 
-  # Publishes linux/amd64 to ghcr.io/<owner>/<repository>.
-  # linux/arm64 is omitted until a native ARM64 runner is verified for this repository
-  # (emulated Rust release builds are too slow for CI).
-  #
-  # Each run pushes one fixed tag (`<commit>` on `master`, the version on a tag) and then
-  # moves at most one moving tag (`edge`, `latest`) to that image. A fixed tag that already
-  # exists is never rebuilt or overwritten, so running an old run again changes nothing.
+  # Builds linux/amd64 and pushes it under one fixed tag: `<commit>` on `master`, the
+  # version on a tag. linux/arm64 is omitted until a native ARM64 runner is verified for
+  # this repository (emulated Rust release builds are too slow for CI).
   publish:
     name: Build and publish container image
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # One run at a time per fixed tag, so the check "is it published?" and the push that
+    # follows cannot interleave with another run for the same tag.
+    concurrency:
+      group: image-publish-${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      moving_tag: ${{ steps.meta.outputs.moving_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -97,16 +116,20 @@ jobs:
         run: |
           set -euo pipefail
           image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          release='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          prerelease='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$'
+          # SemVer 2.0.0 without build metadata (a registry tag cannot hold `+`), and no
+          # longer than a registry tag may be.
+          num='(0|[1-9][0-9]*)'
+          pre_id="(${num}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          release="^v${num}\.${num}\.${num}$"
+          prerelease="^v${num}\.${num}\.${num}-${pre_id}(\.${pre_id})*$"
 
           if [[ "$GITHUB_REF" == "refs/heads/master" ]]; then
             fixed_tag="$GITHUB_SHA"
             moving_tag="edge"
-          elif [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" =~ $release ]]; then
+          elif [[ "$GITHUB_REF_TYPE" == "tag" && "${#GITHUB_REF_NAME}" -le 128 && "$GITHUB_REF_NAME" =~ $release ]]; then
             fixed_tag="$GITHUB_REF_NAME"
             moving_tag="latest"
-          elif [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" =~ $prerelease ]]; then
+          elif [[ "$GITHUB_REF_TYPE" == "tag" && "${#GITHUB_REF_NAME}" -le 128 && "$GITHUB_REF_NAME" =~ $prerelease ]]; then
             # A pre-release such as `v1.2.0-rc.1`: published under its own tag only.
             fixed_tag="$GITHUB_REF_NAME"
             moving_tag=""
@@ -141,9 +164,34 @@ jobs:
           FIXED_TAG: ${{ steps.meta.outputs.fixed_tag }}
         run: |
           set -euo pipefail
-          if docker buildx imagetools inspect "${IMAGE}:${FIXED_TAG}" > /dev/null 2>&1; then
+
+          # Prints the commit an image was built from (its revision label), or nothing when
+          # the registry answers that the tag does not exist. Any other answer (a registry
+          # fault, a refused login, an image without the label) fails the step: "absent" is
+          # only ever concluded from the registry saying so.
+          published_revision() {
+            local out
+            if out="$(docker buildx imagetools inspect "$1" --format '{{json .Image}}' 2>&1)"; then
+              jq -er '[.. | objects | .config? | objects | .Labels? | objects
+                       | .["org.opencontainers.image.revision"]? | strings] | unique
+                      | if length == 1 then .[0] else error("no single revision label") end' <<<"$out"
+            elif [[ "$out" == "ERROR: $1: not found" ]]; then
+              return 0
+            else
+              printf '%s\n' "$out" >&2
+              echo "::error::could not tell whether $1 is published" >&2
+              return 1
+            fi
+          }
+
+          revision="$(published_revision "${IMAGE}:${FIXED_TAG}")"
+          if [[ "$revision" == "$GITHUB_SHA" ]]; then
             echo "::notice::${IMAGE}:${FIXED_TAG} is already published; it is not rebuilt or overwritten."
             exit 0
+          fi
+          if [[ -n "$revision" ]]; then
+            echo "::error::${IMAGE}:${FIXED_TAG} is already published from commit ${revision}; a published tag is never replaced. Release this commit under a new version."
+            exit 1
           fi
 
           args=(
@@ -163,48 +211,10 @@ jobs:
 
           docker buildx build "${args[@]}" .
 
-      # `edge` follows the newest commit on `master`; `latest` follows the highest release
-      # version. A run for anything older leaves the moving tag where it is, so neither tag
-      # goes backwards when runs finish out of order, are run again, or an older version
-      # gets a patch release.
-      - name: Move the moving tag
-        if: steps.meta.outputs.moving_tag != ''
-        env:
-          IMAGE: ${{ steps.meta.outputs.image }}
-          FIXED_TAG: ${{ steps.meta.outputs.fixed_tag }}
-          MOVING_TAG: ${{ steps.meta.outputs.moving_tag }}
-        run: |
-          set -euo pipefail
-          if [[ "$MOVING_TAG" == "edge" ]]; then
-            newest="$(git ls-remote origin refs/heads/master | cut -f1)"
-            mine="$GITHUB_SHA"
-          else
-            newest="$(
-              git ls-remote --tags --refs origin 'v*' \
-                | sed 's|^.*refs/tags/||' \
-                | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
-                | sort -V \
-                | tail -n 1
-            )"
-            mine="$GITHUB_REF_NAME"
-          fi
-          if [[ -z "$newest" ]]; then
-            echo "::error::could not find out what ${MOVING_TAG} should point at"
-            exit 1
-          fi
-          if [[ "$newest" != "$mine" ]]; then
-            echo "::notice::${MOVING_TAG} is left alone: ${newest} is newer than ${mine}."
-            echo "moved=false" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          docker buildx imagetools create --tag "${IMAGE}:${MOVING_TAG}" "${IMAGE}:${FIXED_TAG}"
-          echo "moved=true" >> "$GITHUB_ENV"
-
       - name: Write job summary
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
           FIXED_TAG: ${{ steps.meta.outputs.fixed_tag }}
-          MOVING_TAG: ${{ steps.meta.outputs.moving_tag }}
         run: |
           set -euo pipefail
           digest="$(
@@ -216,7 +226,96 @@ jobs:
             echo ""
             echo "- **Digest**: \`${IMAGE}@${digest}\`"
             echo "- **Tag**: \`${IMAGE}:${FIXED_TAG}\`"
-            if [[ "${moved:-}" == "true" ]]; then
-              echo "- **Moved**: \`${IMAGE}:${MOVING_TAG}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Points the moving tag (`edge` after a push to `master`, `latest` after a release) at
+  # the image it should name now. It does not use this run's own commit or version: it asks
+  # Git and the registry what the newest published one is. So it does not matter in which
+  # order runs finish, whether an old run is run again, or that GitHub cancels a run still
+  # waiting in this group when a newer one arrives: whichever run comes last sets the tag
+  # right, and runs for one moving tag never overlap.
+  promote:
+    name: Move the edge or latest tag
+    needs: publish
+    if: needs.publish.outputs.moving_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: image-promote-${{ needs.publish.outputs.moving_tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Move the moving tag
+        env:
+          IMAGE: ${{ needs.publish.outputs.image }}
+          MOVING_TAG: ${{ needs.publish.outputs.moving_tag }}
+        run: |
+          set -euo pipefail
+
+          # Prints the digest a tag points at, or nothing when the registry answers that the
+          # tag does not exist. Any other answer fails the step, so a registry fault is
+          # never taken for "absent" (which would move the tag back to something older).
+          published_digest() {
+            local out
+            if out="$(docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2>&1)"; then
+              jq -er '.digest' <<<"$out"
+            elif [[ "$out" == "ERROR: $1: not found" ]]; then
+              return 0
+            else
+              printf '%s\n' "$out" >&2
+              echo "::error::could not tell whether $1 is published" >&2
+              return 1
             fi
+          }
+
+          # Newest first: the last 100 commits of `master`, or every release version.
+          if [[ "$MOVING_TAG" == "edge" ]]; then
+            git fetch --quiet --no-tags --depth=100 origin '+refs/heads/master:refs/remotes/origin/master'
+            candidates="$(git rev-list --first-parent --max-count=100 refs/remotes/origin/master)"
+          else
+            candidates="$(
+              git ls-remote --tags --refs origin 'v*' \
+                | sed 's|^.*refs/tags/||' \
+                | { grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || true; } \
+                | sort -rV
+            )"
+          fi
+
+          target=""
+          digest=""
+          for candidate in $candidates; do
+            digest="$(published_digest "${IMAGE}:${candidate}")"
+            if [[ -n "$digest" ]]; then
+              target="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$target" ]]; then
+            echo "::error::found no published image for ${MOVING_TAG} to point at"
+            exit 1
+          fi
+
+          current="$(published_digest "${IMAGE}:${MOVING_TAG}")"
+          if [[ "$current" == "$digest" ]]; then
+            result="already points at"
+          else
+            docker buildx imagetools create --tag "${IMAGE}:${MOVING_TAG}" "${IMAGE}@${digest}"
+            result="now points at"
+          fi
+          echo "::notice::${IMAGE}:${MOVING_TAG} ${result} ${target}"
+          {
+            echo "### Moving tag"
+            echo ""
+            echo "\`${IMAGE}:${MOVING_TAG}\` ${result} \`${IMAGE}:${target}\` (\`${digest}\`)."
           } >> "$GITHUB_STEP_SUMMARY"
