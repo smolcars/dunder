@@ -51,7 +51,7 @@ Each milestone below is one pull request. Tick items off in the pull request tha
 This is where funds move. Port the original's logic with care.
 
 - [x] Reserve → mark as sent → `OpenChannelSync` → finalize, with a memo that names the attempt
-- [x] Unknown results: never retry blind. Look for the memo, compare against the channel baseline, release only after lnd's funding timeout
+- [x] Unknown results: never retry blind. Look for the memo, compare against the channel baseline, release only after the release delay and once the wallet has been seen disconnected, which is what ends a funding flow in lnd
 - [x] Private channel. Size and pushed amount come from the request
 - [x] Zero-conf and taproot options
 - [x] Guards: on/off switch, fee ceiling, balance minus anchor reserve, no other pending channel to the peer, backoff after failures
