@@ -107,7 +107,8 @@ This is where funds move. Port the original's logic with care.
 ## M8. Operations and cutover
 
 - [ ] Restricted lnd macaroon: list the RPCs Dunder calls
-- [ ] Update the protos in `lnd_grpc_rust` to lnd v0.21 (`outgoing_requested_node_id`), so the node policy can judge forwards addressed to a node
+- [x] Update the protos in `lnd_grpc_rust` to lnd v0.21 (`outgoing_requested_node_id`), so the node policy can judge forwards addressed to a node
+- [ ] End-to-end test for node-addressed (`next_node_id`) blinded forwards once lnd or the test harness can construct them (lnd v0.21.8-beta's `AddInvoice` with `is_blinded` only emits `short_channel_id` hops)
 - [ ] HTTP/2 keepalive on the stream connection to lnd (needs an option in `lnd_grpc_rust`), so a connection that goes quiet without closing is noticed by Dunder; see "Node policy" in docs/design.md
 - [ ] Dockerfile, and a workflow that builds the image and publishes it to the GitHub Container Registry (`ghcr.io`)
 - [ ] Deployment guide: `lnd.conf` notes, reverse proxy notes, and how to run Dunder both with Docker (the published image) and without it (the binary under a service manager)
