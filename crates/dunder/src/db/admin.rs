@@ -332,6 +332,35 @@ pub struct AdminOverview {
     pub unknown_open_attempt_count: u64,
 }
 
+/// Seconds per UTC day (integer arithmetic; no leap seconds in Unix time).
+pub const SECS_PER_DAY: i64 = 86_400;
+
+/// Default window for `GET /admin/api/stats/daily`.
+pub const DEFAULT_DAILY_STATS_DAYS: u32 = 30;
+
+/// Largest window accepted by `GET /admin/api/stats/daily`.
+pub const MAX_DAILY_STATS_DAYS: u32 = 90;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DailyKindCounts {
+    pub receive: u64,
+    pub purchase: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DailyStatsDay {
+    pub day_start_unix: i64,
+    pub requests_created: DailyKindCounts,
+    pub channels_opened: DailyKindCounts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminDailyStats {
+    pub days: u32,
+    pub generated_at: i64,
+    pub daily: Vec<DailyStatsDay>,
+}
+
 /// Returns true iff `pubkey` exists in the `admin` table.
 pub fn is_admin(conn: &Connection, pubkey: &str) -> Result<bool, DbError> {
     let found: Option<i64> = conn
@@ -1105,6 +1134,94 @@ pub fn get_admin_overview(conn: &Connection) -> Result<AdminOverview, DbError> {
     })?;
 
     Ok(overview)
+}
+
+const DAILY_STATS_CREATED_SQL: &str =
+    "SELECT (created_at - ?1) / 86400 AS day_offset, kind, COUNT(*)
+     FROM channel_request
+     WHERE created_at >= ?1 AND created_at < ?2
+     GROUP BY day_offset, kind";
+
+const DAILY_STATS_OPENED_SQL: &str = "SELECT (opened_at - ?1) / 86400 AS day_offset, kind, COUNT(*)
+     FROM channel_request
+     WHERE opened_at IS NOT NULL AND opened_at >= ?1 AND opened_at < ?2
+     GROUP BY day_offset, kind";
+
+/// Counts requests created and channels opened per UTC day over the last `days` UTC days
+/// ending with the UTC day of `now`, oldest first, with zeros for days with no activity.
+///
+/// Uses integer division (`unix_seconds / 86400`) and reads only rows inside the window via
+/// `idx_channel_request_created_at_kind` and `idx_channel_request_opened_at_kind`.
+pub fn get_admin_daily_stats(
+    conn: &Connection,
+    days: u32,
+    now: i64,
+) -> Result<AdminDailyStats, DbError> {
+    if !(1..=MAX_DAILY_STATS_DAYS).contains(&days) {
+        return Err(DbError::CorruptData(format!(
+            "daily stats days out of range: {days}"
+        )));
+    }
+
+    let today_day = now.div_euclid(SECS_PER_DAY);
+    let start_day = today_day - i64::from(days - 1);
+    let window_start = start_day.saturating_mul(SECS_PER_DAY);
+    let window_end = (today_day + 1).saturating_mul(SECS_PER_DAY);
+
+    let mut daily: Vec<DailyStatsDay> = (0..i64::from(days))
+        .map(|offset| DailyStatsDay {
+            day_start_unix: (start_day + offset).saturating_mul(SECS_PER_DAY),
+            requests_created: DailyKindCounts::default(),
+            channels_opened: DailyKindCounts::default(),
+        })
+        .collect();
+
+    let mut load_counts = |sql: &str, opened: bool| -> Result<(), DbError> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params![window_start, window_end], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (day_offset, kind_str, count_i64) = row?;
+            let idx = usize::try_from(day_offset)
+                .ok()
+                .filter(|&i| i < daily.len())
+                .ok_or_else(|| {
+                    DbError::CorruptData(format!(
+                        "daily stats day_offset out of range: {day_offset}"
+                    ))
+                })?;
+            let count = u64::try_from(count_i64).map_err(|_| {
+                DbError::CorruptData(format!("negative daily stats count {count_i64}"))
+            })?;
+            let kind = RequestKind::parse(&kind_str).ok_or_else(|| {
+                DbError::CorruptData(format!("unknown request kind {kind_str:?}"))
+            })?;
+            let target = if opened {
+                &mut daily[idx].channels_opened
+            } else {
+                &mut daily[idx].requests_created
+            };
+            match kind {
+                RequestKind::Receive => target.receive = count,
+                RequestKind::Purchase => target.purchase = count,
+            }
+        }
+        Ok(())
+    };
+
+    load_counts(DAILY_STATS_CREATED_SQL, false)?;
+    load_counts(DAILY_STATS_OPENED_SQL, true)?;
+
+    Ok(AdminDailyStats {
+        days,
+        generated_at: now,
+        daily,
+    })
 }
 
 /// Reads the persisted runtime pause flag from `runtime_setting`.
@@ -4433,6 +4550,245 @@ mod tests {
                 other => panic!("expected Cancelled, got {other:?}"),
             }
             assert_eq!(action_count(conn), 3);
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn daily_stats_buckets_by_utc_day_separates_created_and_opened_and_uses_indexes() {
+        use crate::db::{
+            Db, HtlcResolutionUpdate, NewChannelOpenAttempt, NewChannelRequest, NewRequestHtlc,
+            OpenAttemptState, RequestKind, TransitionDetails, apply_htlc_resolutions,
+            finalize_open_attempt, insert_channel_open_attempt, insert_channel_request,
+            mark_open_attempt_sent, settle_request_with_htlcs, transition_request_state,
+        };
+        use crate::preimage::Preimage;
+
+        let db = Db::open_in_memory().unwrap();
+        // Day D = 2024-11-15 00:00:00 UTC (1731628800 is divisible by 86400).
+        let day0: i64 = 1_731_628_800;
+        assert_eq!(day0 % SECS_PER_DAY, 0);
+        let day_prev = day0 - SECS_PER_DAY;
+        let day_two_ago = day0 - 2 * SECS_PER_DAY;
+        let day_outside_before = day0 - 3 * SECS_PER_DAY;
+        let day_outside_after = day0 + SECS_PER_DAY;
+        let now = day0 + 12 * 3600;
+
+        let insert_req = |conn: &mut Connection,
+                          seed: u8,
+                          kind: RequestKind,
+                          created_at: i64,
+                          opened_at: Option<i64>|
+         -> i64 {
+            let preimage = Preimage::from_bytes([seed; 32]);
+            let pubkey = format!("02{:02x}{}", seed, "a".repeat(62));
+            let (invoice_amount_msat, fee_msat, capacity_sat, push_sat) = match kind {
+                RequestKind::Receive => (100_000_000, 1_200_000, 1_010_000, 98_800),
+                RequestKind::Purchase => (5_000_000, 5_000_000, 200_000, 0),
+            };
+            let id = insert_channel_request(
+                conn,
+                &NewChannelRequest {
+                    kind,
+                    pubkey: pubkey.clone(),
+                    payment_hash: preimage.payment_hash_hex(),
+                    preimage,
+                    invoice: Some(format!("lnbc1seed{seed}")),
+                    lnd_add_index: Some(u64::from(seed) + 1),
+                    invoice_amount_msat,
+                    fee_msat,
+                    capacity_sat,
+                    push_sat,
+                    created_at,
+                    expires_at: created_at + 600,
+                },
+            )
+            .unwrap();
+
+            if let Some(open_ts) = opened_at {
+                assert!(
+                    transition_request_state(
+                        conn,
+                        id,
+                        RequestState::Registered,
+                        RequestState::Settling,
+                        &TransitionDetails {
+                            now: created_at + 1,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                );
+                assert!(
+                    settle_request_with_htlcs(
+                        conn,
+                        id,
+                        &[NewRequestHtlc {
+                            chan_id: u64::from(seed) + 100,
+                            htlc_index: 0,
+                            amount_msat: invoice_amount_msat,
+                            expiry_height: 850_000,
+                        }],
+                        created_at + 2,
+                    )
+                    .unwrap()
+                );
+                apply_htlc_resolutions(
+                    conn,
+                    id,
+                    &[HtlcResolutionUpdate {
+                        chan_id: u64::from(seed) + 100,
+                        htlc_index: 0,
+                        resolution: HtlcResolution::Settled,
+                        offchain: true,
+                    }],
+                    created_at + 3,
+                )
+                .unwrap();
+                let attempt_id = format!("{:02x}{}", seed, "b".repeat(30));
+                insert_channel_open_attempt(
+                    conn,
+                    &NewChannelOpenAttempt {
+                        id: attempt_id.clone(),
+                        request_id: id,
+                        pubkey,
+                        capacity_sat,
+                        push_sat,
+                        zero_conf: false,
+                        taproot: false,
+                        baseline_open_channel_points: "[]".to_string(),
+                        baseline_closed_channel_points: "[]".to_string(),
+                        created_at: open_ts - 1,
+                    },
+                )
+                .unwrap();
+                assert!(mark_open_attempt_sent(conn, &attempt_id, open_ts - 1).unwrap());
+                let cp = format!("{:02x}{}:0", seed, "c".repeat(62));
+                assert!(
+                    finalize_open_attempt(
+                        conn,
+                        &attempt_id,
+                        id,
+                        OpenAttemptState::Sent,
+                        &cp,
+                        open_ts
+                    )
+                    .unwrap()
+                );
+            }
+            id
+        };
+
+        db.with_conn(|conn| {
+            // Outside window (before): created 3 days ago, opened 3 days ago -> neither counted.
+            insert_req(
+                conn,
+                1,
+                RequestKind::Receive,
+                day_outside_before + 100,
+                Some(day_outside_before + 200),
+            );
+            // Created outside window (3 days ago), opened inside window (today) -> only opened counted.
+            insert_req(
+                conn,
+                2,
+                RequestKind::Purchase,
+                day_outside_before + 300,
+                Some(day0 + 50),
+            );
+            // 23:59:59 UTC of yesterday (day_prev): lands on yesterday, opened today -> counts once under each.
+            insert_req(conn, 3, RequestKind::Receive, day0 - 1, Some(day0 + 100));
+            // 00:00:00 UTC of today (day0): lands on today (different day from 23:59:59), not opened.
+            insert_req(conn, 4, RequestKind::Receive, day0, None);
+            // Purchase created today, not opened.
+            insert_req(conn, 5, RequestKind::Purchase, day0 + 3600, None);
+            // Outside window (future timestamp >= tomorrow 00:00:00 UTC) -> not counted.
+            insert_req(
+                conn,
+                6,
+                RequestKind::Receive,
+                day_outside_after,
+                Some(day_outside_after + 10),
+            );
+
+            // 3-day window: day_two_ago (empty), day_prev, day0.
+            let stats = get_admin_daily_stats(conn, 3, now)?;
+            assert_eq!(stats.days, 3);
+            assert_eq!(stats.generated_at, now);
+            assert_eq!(stats.daily.len(), 3);
+
+            // Oldest first, day_two_ago has all zeros.
+            assert_eq!(
+                stats.daily[0],
+                DailyStatsDay {
+                    day_start_unix: day_two_ago,
+                    requests_created: DailyKindCounts {
+                        receive: 0,
+                        purchase: 0,
+                    },
+                    channels_opened: DailyKindCounts {
+                        receive: 0,
+                        purchase: 0,
+                    },
+                }
+            );
+            // Yesterday (day_prev): only the 23:59:59 receive request was created.
+            assert_eq!(
+                stats.daily[1],
+                DailyStatsDay {
+                    day_start_unix: day_prev,
+                    requests_created: DailyKindCounts {
+                        receive: 1,
+                        purchase: 0,
+                    },
+                    channels_opened: DailyKindCounts {
+                        receive: 0,
+                        purchase: 0,
+                    },
+                }
+            );
+            // Today (day0): 1 receive (00:00:00) + 1 purchase created; 1 receive + 1 purchase opened.
+            assert_eq!(
+                stats.daily[2],
+                DailyStatsDay {
+                    day_start_unix: day0,
+                    requests_created: DailyKindCounts {
+                        receive: 1,
+                        purchase: 1,
+                    },
+                    channels_opened: DailyKindCounts {
+                        receive: 1,
+                        purchase: 1,
+                    },
+                }
+            );
+
+            // Verify with EXPLAIN QUERY PLAN that both parts use their dedicated covering indexes.
+            let explain = |sql: &str| -> Vec<String> {
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                stmt.query_map(params![day_two_ago, day_outside_after], |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+            };
+            let created_plan = explain(DAILY_STATS_CREATED_SQL);
+            assert!(
+                created_plan
+                    .iter()
+                    .any(|line| line.contains("idx_channel_request_created_at_kind")),
+                "created query must use idx_channel_request_created_at_kind, got {created_plan:?}"
+            );
+            let opened_plan = explain(DAILY_STATS_OPENED_SQL);
+            assert!(
+                opened_plan
+                    .iter()
+                    .any(|line| line.contains("idx_channel_request_opened_at_kind")),
+                "opened query must use idx_channel_request_opened_at_kind, got {opened_plan:?}"
+            );
 
             Ok(())
         })

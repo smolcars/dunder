@@ -99,6 +99,23 @@ where
         guard.slots.clear();
     }
 
+    /// Drops the finished `Ok` entry for `key` if `is_stale` says so. A load under way for
+    /// `key`, and every other key, is left alone: a caller that found an entry stale can
+    /// call this and load again without cancelling a load another caller has just begun.
+    pub fn evict_if(&self, key: &K, is_stale: impl FnOnce(&T) -> bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|poisoned| {
+            log::warn!("recovering from poisoned single-flight cache mutex");
+            poisoned.into_inner()
+        });
+        if let Some(Slot::Ready {
+            result: Ok(value), ..
+        }) = guard.slots.get(key)
+            && is_stale(value)
+        {
+            guard.slots.remove(key);
+        }
+    }
+
     pub async fn get_or_load<F, Fut>(&self, key: K, loader: F) -> Result<T, E>
     where
         F: FnOnce() -> Fut,
@@ -283,5 +300,50 @@ mod tests {
             .await;
         assert_eq!(after_invalidate, Ok(123));
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn evict_if_removes_only_the_stale_finished_entry() {
+        let cache: SingleFlightCache<u32, u64, ()> =
+            SingleFlightCache::new(Duration::from_secs(60), Duration::ZERO);
+        let load = |key: u32, value: u64| {
+            let cache = cache.clone();
+            async move { cache.get_or_load(key, || async move { Ok(value) }).await }
+        };
+        assert_eq!(load(7, 1).await, Ok(1));
+        assert_eq!(load(30, 1).await, Ok(1));
+
+        // Not stale: kept, so the next caller still gets the cached value.
+        cache.evict_if(&7, |value| *value != 1);
+        assert_eq!(load(7, 2).await, Ok(1));
+
+        // Stale: removed for that key only.
+        cache.evict_if(&7, |value| *value == 1);
+        assert_eq!(load(7, 2).await, Ok(2));
+        assert_eq!(load(30, 2).await, Ok(1));
+
+        // A load under way is not cancelled: the second caller waits for it.
+        cache.evict_if(&7, |_| true);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+        let leader = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_load(7, || async move {
+                        started_tx.send(()).unwrap();
+                        finish_rx.await.unwrap();
+                        Ok(3)
+                    })
+                    .await
+            })
+        };
+        started_rx.await.unwrap();
+        cache.evict_if(&7, |_| true);
+        let follower = tokio::spawn(load(7, 4));
+        tokio::task::yield_now().await;
+        finish_tx.send(()).unwrap();
+        assert_eq!(leader.await.unwrap(), Ok(3));
+        assert_eq!(follower.await.unwrap(), Ok(3));
     }
 }

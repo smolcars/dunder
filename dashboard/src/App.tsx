@@ -1,5 +1,6 @@
 import { Match, Show, Switch, createMemo, createSignal, onSettled } from "solid-js";
 
+import { ActionsView } from "./ActionsView.tsx";
 import {
   ApiError,
   type LoginCompleteAuthenticatedResponse,
@@ -10,9 +11,16 @@ import {
   setUnauthorizedHandler,
 } from "./api.ts";
 import { LoginView } from "./LoginView.tsx";
+import { OpenAttemptDetailView } from "./OpenAttemptDetailView.tsx";
+import { OpenAttemptsView } from "./OpenAttemptsView.tsx";
 import { OverviewView } from "./OverviewView.tsx";
+import { PendingChannelsView } from "./PendingChannelsView.tsx";
+import { RequestDetailView } from "./RequestDetailView.tsx";
+import { RequestsView } from "./RequestsView.tsx";
 import { type DashboardRoute, parseHashRoute } from "./router.ts";
+import { judgeSessionAnswer } from "./session.ts";
 import { Shell } from "./Shell.tsx";
+import { StatisticsView } from "./StatisticsView.tsx";
 
 type AuthState =
   | { readonly kind: "checking" }
@@ -28,13 +36,41 @@ export function App() {
   const [loggingOut, setLoggingOut] = createSignal(false);
   const [logoutError, setLogoutError] = createSignal<string | null>(null);
 
+  // Counts the sessions this page has shown, so an answer about an earlier one is dropped.
+  let sessionEpoch = 0;
+  let deadlinesRequest: AbortController | null = null;
+
+  // Called wherever the session on screen ends or is replaced.
+  const nextSessionEpoch = (): number => {
+    sessionEpoch += 1;
+    deadlinesRequest?.abort();
+    deadlinesRequest = null;
+    return sessionEpoch;
+  };
+
+  const showSessionEnded = (): void => {
+    nextSessionEpoch();
+    setLogoutError(null);
+    setAuth({
+      kind: "unauthenticated",
+      notice: "Your session expired or was revoked. Log in again.",
+    });
+  };
+
   const checkSession = async (): Promise<void> => {
+    const epoch = nextSessionEpoch();
     setLogoutError(null);
     setAuth({ kind: "checking" });
     try {
       const session = await getSession(undefined, false);
+      if (epoch !== sessionEpoch) {
+        return;
+      }
       setAuth({ kind: "authenticated", session });
     } catch (err) {
+      if (epoch !== sessionEpoch) {
+        return;
+      }
       if (err instanceof ApiError) {
         const action = classifyApiError(err);
         if (action.kind === "unauthorized") {
@@ -60,13 +96,7 @@ export function App() {
   };
 
   onSettled(() => {
-    setUnauthorizedHandler(() => {
-      setLogoutError(null);
-      setAuth({
-        kind: "unauthenticated",
-        notice: "Your session expired or was revoked. Log in again.",
-      });
-    });
+    setUnauthorizedHandler(showSessionEnded);
 
     const onHashChange = (): void => {
       setRoute(parseHashRoute(window.location.hash));
@@ -82,6 +112,7 @@ export function App() {
   });
 
   const handleAuthenticated = (resp: LoginCompleteAuthenticatedResponse): void => {
+    nextSessionEpoch();
     setLogoutError(null);
     setAuth({
       kind: "authenticated",
@@ -96,8 +127,65 @@ export function App() {
     });
   };
 
-  const handleSessionUpdated = (session: SessionResponse): void => {
-    setAuth({ kind: "authenticated", session });
+  // The one place where an answer about the session reaches a signed-in page. Answers can
+  // cross (the overview asks on every refresh, the other pages once after a load), and the
+  // cookie is shared by every tab of the browser.
+  const adoptSession = (session: SessionResponse): void => {
+    const a = auth();
+    if (a.kind !== "authenticated") {
+      return;
+    }
+    switch (judgeSessionAnswer(a.session, session)) {
+      case "current":
+        setAuth({ kind: "authenticated", session });
+        return;
+      case "older":
+        // Read before what is shown: it would move the idle deadline back.
+        return;
+      case "different":
+        // Another tab signed in. What is on screen was loaded under the earlier session:
+        // drop it and start again under the one the browser has now.
+        void checkSession();
+        return;
+    }
+  };
+
+  // Every load of a page counts as activity on the server and moves the idle deadline, but
+  // only the overview asks for the session itself. After any other page has loaded, ask
+  // once, so the countdown in the header shows the server's deadline and not an old one.
+  // This runs only after a load the admin started (opening a page, a filter, "Refresh"),
+  // never on a timer, so it cannot keep an unattended session alive.
+  const refreshSessionDeadlines = (): void => {
+    if (auth().kind !== "authenticated") {
+      return;
+    }
+    deadlinesRequest?.abort();
+    const controller = new AbortController();
+    deadlinesRequest = controller;
+    const epoch = sessionEpoch;
+    // This request can outlive the session it was sent under (the views' own requests are
+    // aborted when the signed-in view goes; this one belongs to no view). So its answers,
+    // Dunder's "no session" answer included, count only while that session is on screen:
+    // a late one must not sign a new login out.
+    const stillCurrent = (): boolean => epoch === sessionEpoch && !controller.signal.aborted;
+    getSession(controller.signal, false).then(
+      (session) => {
+        if (stillCurrent()) {
+          adoptSession(session);
+        }
+      },
+      (err: unknown) => {
+        // After any failure other than "no session" the countdown stays as it was; the
+        // next load asks again.
+        if (
+          stillCurrent() &&
+          err instanceof ApiError &&
+          classifyApiError(err).kind === "unauthorized"
+        ) {
+          showSessionEnded();
+        }
+      },
+    );
   };
 
   // "Logged out." is shown only when Dunder itself says so: its success answer, or its own
@@ -106,6 +194,9 @@ export function App() {
   // Dunder, so the page claims neither: it stays as it is and says the log out is not
   // confirmed. If the session did end, the next request shows the login view.
   const handleLogout = async (): Promise<void> => {
+    // An answer about the session that arrives from here on is about one being ended.
+    deadlinesRequest?.abort();
+    deadlinesRequest = null;
     setLoggingOut(true);
     setLogoutError(null);
     let ended = false;
@@ -122,6 +213,7 @@ export function App() {
     }
     setLoggingOut(false);
     if (ended) {
+      nextSessionEpoch();
       setAuth({ kind: "unauthenticated", notice: "Logged out." });
     } else {
       setLogoutError(`Log out is not confirmed: you may still be signed in. ${failure}`);
@@ -141,6 +233,41 @@ export function App() {
   const authSession = createMemo(() => {
     const a = auth();
     return a.kind === "authenticated" ? a.session : null;
+  });
+
+  const requestsRoute = createMemo(() => {
+    const r = route();
+    return r.view === "requests" ? r : null;
+  });
+
+  const requestDetailRoute = createMemo(() => {
+    const r = route();
+    return r.view === "request-detail" ? r : null;
+  });
+
+  const openAttemptsRoute = createMemo(() => {
+    const r = route();
+    return r.view === "open-attempts" ? r : null;
+  });
+
+  const openAttemptDetailRoute = createMemo(() => {
+    const r = route();
+    return r.view === "open-attempt-detail" ? r : null;
+  });
+
+  const actionsRoute = createMemo(() => {
+    const r = route();
+    return r.view === "actions" ? r : null;
+  });
+
+  const statisticsRoute = createMemo(() => {
+    const r = route();
+    return r.view === "statistics" ? r : null;
+  });
+
+  const notFoundRoute = createMemo(() => {
+    const r = route();
+    return r.view === "not-found" ? r : null;
   });
 
   return (
@@ -207,20 +334,60 @@ export function App() {
                 </div>
               )}
             </Show>
-            <Show
-              when={route().view === "overview"}
-              fallback={
-                <section class="panel">
-                  <h2 class="page-title">Page not available</h2>
-                  <p class="muted">
-                    That section is not available in this build.{" "}
-                    <a href="#/">Return to Overview</a>.
-                  </p>
-                </section>
-              }
-            >
-              <OverviewView onSessionUpdated={handleSessionUpdated} />
-            </Show>
+
+            <Switch>
+              <Match when={route().view === "overview"}>
+                <OverviewView onSessionUpdated={adoptSession} />
+              </Match>
+              <Match when={requestsRoute()}>
+                {(r) => (
+                  <RequestsView
+                    state={r().state}
+                    pubkey={r().pubkey}
+                    beforeId={r().beforeId}
+                    onLoaded={refreshSessionDeadlines}
+                  />
+                )}
+              </Match>
+              <Match when={requestDetailRoute()}>
+                {(r) => <RequestDetailView id={r().id} onLoaded={refreshSessionDeadlines} />}
+              </Match>
+              <Match when={openAttemptsRoute()}>
+                {(r) => (
+                  <OpenAttemptsView
+                    state={r().state}
+                    cursor={r().cursor}
+                    onLoaded={refreshSessionDeadlines}
+                  />
+                )}
+              </Match>
+              <Match when={openAttemptDetailRoute()}>
+                {(r) => <OpenAttemptDetailView id={r().id} onLoaded={refreshSessionDeadlines} />}
+              </Match>
+              <Match when={route().view === "pending-channels"}>
+                <PendingChannelsView onLoaded={refreshSessionDeadlines} />
+              </Match>
+              <Match when={actionsRoute()}>
+                {(r) => <ActionsView beforeId={r().beforeId} onLoaded={refreshSessionDeadlines} />}
+              </Match>
+              <Match when={statisticsRoute()}>
+                {(r) => <StatisticsView days={r().days} onLoaded={refreshSessionDeadlines} />}
+              </Match>
+              <Match when={notFoundRoute()}>
+                {(nf) => (
+                  <section class="panel" role="alert">
+                    <h2 class="page-title">Page not found</h2>
+                    <p class="muted">{nf().reason}</p>
+                    <p class="panel-meta mono">Route: {nf().rawPath || "/"}</p>
+                    <p>
+                      <a href="#/">Return to Overview</a> ·{" "}
+                      <a href="#/requests">Requests</a> ·{" "}
+                      <a href="#/open-attempts">Open attempts</a>
+                    </p>
+                  </section>
+                )}
+              </Match>
+            </Switch>
           </Shell>
         )}
       </Match>

@@ -13,7 +13,89 @@
  * answer is reported as not having come from Dunder. A success answer is handed to the page
  * only if it has the fields its endpoint returns (`responseShapes`): the views read those
  * fields without checking again.
+ *
+ * Unknown enumeration values are refused as `INVALID_RESPONSE` ("not understood") everywhere,
+ * rather than rendered as raw strings, so an operator never makes a money-affecting decision
+ * from a state, judgement, or verdict that this dashboard build does not understand.
  */
+
+export const REQUEST_KINDS = ["receive", "purchase"] as const;
+export type RequestKind = (typeof REQUEST_KINDS)[number];
+
+export const REQUEST_STATES = [
+  "registered",
+  "settling",
+  "settled",
+  "opened",
+  "cancelled",
+  "review",
+  "refunded",
+] as const;
+export type RequestState = (typeof REQUEST_STATES)[number];
+
+export const HTLC_RESOLUTIONS = ["pending", "settled", "failed"] as const;
+export type HtlcResolution = (typeof HTLC_RESOLUTIONS)[number];
+
+export const OPEN_ATTEMPT_STATES = [
+  "reserved",
+  "sent",
+  "unknown",
+  "opened",
+  "cancelled",
+] as const;
+export type OpenAttemptState = (typeof OPEN_ATTEMPT_STATES)[number];
+
+export const FAILURE_KINDS = ["rejected", "ambiguous"] as const;
+export type FailureKind = (typeof FAILURE_KINDS)[number];
+
+export const OBSERVED_CHANNEL_LISTS = [
+  "open",
+  "pendingOpen",
+  "closing",
+  "closed",
+] as const;
+export type ObservedChannelList = (typeof OBSERVED_CHANNEL_LISTS)[number];
+
+export const CHANNEL_INITIATORS = ["dunder", "wallet", "unknown"] as const;
+export type ChannelInitiator = (typeof CHANNEL_INITIATORS)[number];
+
+export const CHANNEL_JUDGEMENTS = [
+  "attemptMemo",
+  "otherAttemptMemo",
+  "baseline",
+  "acknowledged",
+  "recordedElsewhere",
+  "unexplained",
+] as const;
+export type ChannelJudgement = (typeof CHANNEL_JUDGEMENTS)[number];
+
+export const VERDICT_STATUSES = [
+  "clean",
+  "matchingMemo",
+  "matchingMemoInClosingChannel",
+  "corruptBaseline",
+  "unidentifiedPeerChannel",
+  "unexpectedOpenChannel",
+  "unexpectedClosedChannel",
+] as const;
+export type VerdictStatus = (typeof VERDICT_STATUSES)[number];
+
+export const ADMIN_ACTION_KINDS = [
+  "pause_channel_opening",
+  "resume_channel_opening",
+  "refund_request",
+  "return_to_settled",
+  "acknowledge_channel",
+  "mark_attempt_opened",
+  "cancel_settling_request",
+] as const;
+export type AdminActionKind = (typeof ADMIN_ACTION_KINDS)[number];
+
+export type BaselinePoints = readonly string[] | string;
+
+export function isRawBaseline(value: BaselinePoints): value is string {
+  return typeof value === "string";
+}
 
 export interface AdminIdentity {
   readonly pubkey: string;
@@ -95,6 +177,207 @@ export interface NodeResponse {
   readonly blockHeight: number;
   readonly syncedToChain: boolean;
   readonly onChainBalance: NodeOnChainBalance;
+}
+
+export interface AdminRequest {
+  readonly id: number;
+  readonly kind: RequestKind;
+  readonly pubkey: string;
+  readonly paymentHash: string;
+  readonly invoice: string | null;
+  readonly lndAddIndex: number | null;
+  readonly invoiceAmountMsat: number;
+  readonly feeMsat: number;
+  readonly capacitySat: number;
+  readonly pushSat: number;
+  readonly state: RequestState;
+  readonly amountPaidMsat: number | null;
+  readonly channelPoint: string | null;
+  readonly note: string | null;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly updatedAt: number;
+  readonly settledAt: number | null;
+  readonly openedAt: number | null;
+}
+
+export interface AdminHtlc {
+  /** Unsigned 64-bit decimal string (never converted to a JS number). */
+  readonly chanId: string;
+  /** Unsigned 64-bit decimal string (never converted to a JS number). */
+  readonly htlcIndex: string;
+  readonly amountMsat: number;
+  readonly expiryHeight: number;
+  readonly resolution: HtlcResolution;
+  /** `null` while pending, `true` in channel, `false` on-chain. */
+  readonly offchain: boolean | null;
+}
+
+export interface AdminOpenAttempt {
+  readonly id: string;
+  readonly requestId: number;
+  readonly pubkey: string;
+  readonly state: OpenAttemptState;
+  readonly capacitySat: number;
+  readonly pushSat: number;
+  readonly zeroConf: boolean;
+  readonly taproot: boolean;
+  readonly baselineOpenChannelPoints: BaselinePoints;
+  readonly baselineClosedChannelPoints: BaselinePoints;
+  readonly channelPoint: string | null;
+  readonly failureKind: FailureKind | null;
+  readonly error: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface AdminAction {
+  readonly id: number;
+  readonly adminPubkey: string;
+  readonly adminName: string;
+  readonly action: AdminActionKind;
+  readonly requestId: number | null;
+  readonly attemptId: string | null;
+  readonly channelPoint: string | null;
+  readonly amountMsat: number | null;
+  readonly note: string | null;
+  readonly createdAt: number;
+}
+
+export interface RequestsListResponse {
+  readonly status: "OK";
+  readonly requests: readonly AdminRequest[];
+  readonly nextBeforeId: number | null;
+}
+
+export interface RequestDetailResponse {
+  readonly status: "OK";
+  readonly request: AdminRequest;
+  readonly receivedMsat: number;
+  readonly htlcs: readonly AdminHtlc[];
+  readonly htlcsTruncated: boolean;
+  readonly openAttempts: readonly AdminOpenAttempt[];
+  readonly openAttemptsTruncated: boolean;
+  readonly actions: readonly AdminAction[];
+  readonly actionsTruncated: boolean;
+}
+
+export interface OpenAttemptsListResponse {
+  readonly status: "OK";
+  readonly openAttempts: readonly AdminOpenAttempt[];
+  readonly nextCursor: string | null;
+}
+
+export interface AcknowledgedChannel {
+  readonly channelPoint: string;
+  readonly adminPubkey: string;
+  readonly adminName: string;
+  readonly note: string;
+  readonly createdAt: number;
+}
+
+export interface ChannelListVerdict {
+  readonly status: VerdictStatus;
+  readonly channelPoint: string | null;
+  readonly reason: string | null;
+}
+
+export interface ObservedChannelJudgement {
+  readonly channelPoint: string | null;
+  readonly list: ObservedChannelList;
+  readonly capacitySat: number;
+  readonly initiator: ChannelInitiator;
+  readonly judgement: ChannelJudgement;
+  readonly otherAttemptId: string | null;
+  readonly recordedRequestId: number | null;
+}
+
+export interface OpenAttemptDetailResponse {
+  readonly status: "OK";
+  readonly openAttempt: AdminOpenAttempt;
+  readonly requestId: number;
+  readonly requestState: RequestState;
+  readonly baselinesParse: boolean;
+  readonly acknowledgedChannels: readonly AcknowledgedChannel[];
+  readonly lndAvailable: boolean;
+  readonly error: string | null;
+  readonly verdict: ChannelListVerdict | null;
+  readonly channels: readonly ObservedChannelJudgement[];
+}
+
+export interface PendingOpenChannel {
+  readonly remoteNodePub: string;
+  readonly channelPoint: string;
+  readonly capacitySat: number;
+  readonly localBalanceSat: number;
+  readonly remoteBalanceSat: number;
+  readonly private: boolean;
+  readonly memo: string;
+  readonly commitFeeSat: number;
+  readonly confirmationsUntilActive: number;
+  readonly confirmationHeight: number;
+  readonly fundingExpiryBlocks: number;
+}
+
+export interface WaitingCloseChannel {
+  readonly remoteNodePub: string;
+  readonly channelPoint: string;
+  readonly capacitySat: number;
+  readonly localBalanceSat: number;
+  readonly remoteBalanceSat: number;
+  readonly private: boolean;
+  readonly memo: string;
+  readonly limboBalanceSat: number;
+  readonly closingTxid: string;
+}
+
+export interface PendingForceClosingChannel {
+  readonly remoteNodePub: string;
+  readonly channelPoint: string;
+  readonly capacitySat: number;
+  readonly localBalanceSat: number;
+  readonly remoteBalanceSat: number;
+  readonly private: boolean;
+  readonly memo: string;
+  readonly limboBalanceSat: number;
+  readonly closingTxid: string;
+  readonly maturityHeight: number;
+  readonly blocksTilMaturity: number;
+  readonly recoveredBalanceSat: number;
+}
+
+export interface PendingChannelsResponse {
+  readonly status: "OK";
+  readonly lndAvailable: boolean;
+  readonly error: string | null;
+  readonly totalLimboBalanceSat: number | null;
+  readonly pendingOpenChannels: readonly PendingOpenChannel[];
+  readonly waitingCloseChannels: readonly WaitingCloseChannel[];
+  readonly pendingForceClosingChannels: readonly PendingForceClosingChannel[];
+}
+
+export interface ActionsListResponse {
+  readonly status: "OK";
+  readonly actions: readonly AdminAction[];
+  readonly nextBeforeId: number | null;
+}
+
+export interface DailyKindCounts {
+  readonly receive: number;
+  readonly purchase: number;
+}
+
+export interface DailyStatsDay {
+  readonly dayStartUnix: number;
+  readonly requestsCreated: DailyKindCounts;
+  readonly channelsOpened: DailyKindCounts;
+}
+
+export interface DailyStatsResponse {
+  readonly status: "OK";
+  readonly days: number;
+  readonly generatedAt: number;
+  readonly daily: readonly DailyStatsDay[];
 }
 
 export interface OkResponse {
@@ -262,20 +545,248 @@ export const REQUEST_TIMEOUT_MS = 30_000;
 
 type Body = Record<string, unknown>;
 
-function isStr(value: unknown): boolean {
+function isStr(value: unknown): value is string {
   return typeof value === "string";
 }
 
-function isNum(value: unknown): boolean {
+function isOptStr(value: unknown): boolean {
+  return value === null || typeof value === "string";
+}
+
+function isNum(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function isBool(value: unknown): boolean {
+function isInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value);
+}
+
+function isNonNegInt(value: unknown): value is number {
+  return isInt(value) && value >= 0;
+}
+
+function isOptInt(value: unknown): boolean {
+  return value === null || isInt(value);
+}
+
+function isBool(value: unknown): value is boolean {
   return typeof value === "boolean";
+}
+
+function isOptBool(value: unknown): boolean {
+  return value === null || typeof value === "boolean";
+}
+
+function isUnsignedDecimalString(value: unknown): boolean {
+  return typeof value === "string" && /^\d+$/.test(value);
+}
+
+function isOneOf<T extends string>(allowed: readonly T[], value: unknown): value is T {
+  return typeof value === "string" && (allowed as readonly string[]).includes(value);
+}
+
+function isArrayOf(value: unknown, check: (item: unknown) => boolean): boolean {
+  return Array.isArray(value) && value.every(check);
 }
 
 function isAdminIdentity(value: unknown): boolean {
   return isRecord(value) && isStr(value["pubkey"]) && isStr(value["name"]);
+}
+
+function isBaselinePoints(value: unknown): boolean {
+  return isStr(value) || isArrayOf(value, isStr);
+}
+
+function isAdminRequest(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isInt(value["id"]) &&
+    value["id"] >= 1 &&
+    isOneOf(REQUEST_KINDS, value["kind"]) &&
+    isStr(value["pubkey"]) &&
+    isStr(value["paymentHash"]) &&
+    isOptStr(value["invoice"]) &&
+    isOptInt(value["lndAddIndex"]) &&
+    isInt(value["invoiceAmountMsat"]) &&
+    isInt(value["feeMsat"]) &&
+    isInt(value["capacitySat"]) &&
+    isInt(value["pushSat"]) &&
+    isOneOf(REQUEST_STATES, value["state"]) &&
+    isOptInt(value["amountPaidMsat"]) &&
+    isOptStr(value["channelPoint"]) &&
+    isOptStr(value["note"]) &&
+    isInt(value["createdAt"]) &&
+    isInt(value["expiresAt"]) &&
+    isInt(value["updatedAt"]) &&
+    isOptInt(value["settledAt"]) &&
+    isOptInt(value["openedAt"])
+  );
+}
+
+function isAdminHtlc(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isUnsignedDecimalString(value["chanId"]) &&
+    isUnsignedDecimalString(value["htlcIndex"]) &&
+    isInt(value["amountMsat"]) &&
+    isNonNegInt(value["expiryHeight"]) &&
+    isOneOf(HTLC_RESOLUTIONS, value["resolution"]) &&
+    isOptBool(value["offchain"])
+  );
+}
+
+function isAdminOpenAttempt(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isStr(value["id"]) &&
+    isInt(value["requestId"]) &&
+    value["requestId"] >= 1 &&
+    isStr(value["pubkey"]) &&
+    isOneOf(OPEN_ATTEMPT_STATES, value["state"]) &&
+    isInt(value["capacitySat"]) &&
+    isInt(value["pushSat"]) &&
+    isBool(value["zeroConf"]) &&
+    isBool(value["taproot"]) &&
+    isBaselinePoints(value["baselineOpenChannelPoints"]) &&
+    isBaselinePoints(value["baselineClosedChannelPoints"]) &&
+    isOptStr(value["channelPoint"]) &&
+    (value["failureKind"] === null || isOneOf(FAILURE_KINDS, value["failureKind"])) &&
+    isOptStr(value["error"]) &&
+    isInt(value["createdAt"]) &&
+    isInt(value["updatedAt"])
+  );
+}
+
+function isAdminAction(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isInt(value["id"]) &&
+    value["id"] >= 1 &&
+    isStr(value["adminPubkey"]) &&
+    isStr(value["adminName"]) &&
+    isOneOf(ADMIN_ACTION_KINDS, value["action"]) &&
+    isOptInt(value["requestId"]) &&
+    isOptStr(value["attemptId"]) &&
+    isOptStr(value["channelPoint"]) &&
+    isOptInt(value["amountMsat"]) &&
+    isOptStr(value["note"]) &&
+    isInt(value["createdAt"])
+  );
+}
+
+function isAcknowledgedChannel(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isStr(value["channelPoint"]) &&
+    isStr(value["adminPubkey"]) &&
+    isStr(value["adminName"]) &&
+    isStr(value["note"]) &&
+    isInt(value["createdAt"])
+  );
+}
+
+function isChannelListVerdict(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isOneOf(VERDICT_STATUSES, value["status"]) &&
+    isOptStr(value["channelPoint"]) &&
+    isOptStr(value["reason"])
+  );
+}
+
+function isObservedChannelJudgement(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isOptStr(value["channelPoint"]) &&
+    isOneOf(OBSERVED_CHANNEL_LISTS, value["list"]) &&
+    isInt(value["capacitySat"]) &&
+    isOneOf(CHANNEL_INITIATORS, value["initiator"]) &&
+    isOneOf(CHANNEL_JUDGEMENTS, value["judgement"]) &&
+    isOptStr(value["otherAttemptId"]) &&
+    isOptInt(value["recordedRequestId"])
+  );
+}
+
+function isPendingChannelBase(value: Record<string, unknown>): boolean {
+  return (
+    isStr(value["remoteNodePub"]) &&
+    isStr(value["channelPoint"]) &&
+    isInt(value["capacitySat"]) &&
+    isInt(value["localBalanceSat"]) &&
+    isInt(value["remoteBalanceSat"]) &&
+    isBool(value["private"]) &&
+    isStr(value["memo"])
+  );
+}
+
+function isPendingOpenChannel(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isPendingChannelBase(value) &&
+    isInt(value["commitFeeSat"]) &&
+    isInt(value["confirmationsUntilActive"]) &&
+    isInt(value["confirmationHeight"]) &&
+    isInt(value["fundingExpiryBlocks"])
+  );
+}
+
+function isWaitingCloseChannel(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isPendingChannelBase(value) &&
+    isInt(value["limboBalanceSat"]) &&
+    isStr(value["closingTxid"])
+  );
+}
+
+function isPendingForceClosingChannel(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isPendingChannelBase(value) &&
+    isInt(value["limboBalanceSat"]) &&
+    isStr(value["closingTxid"]) &&
+    isInt(value["maturityHeight"]) &&
+    isInt(value["blocksTilMaturity"]) &&
+    isInt(value["recoveredBalanceSat"])
+  );
+}
+
+function isDailyKindCounts(value: unknown): boolean {
+  return isRecord(value) && isNonNegInt(value["receive"]) && isNonNegInt(value["purchase"]);
+}
+
+/**
+ * The statistics page marks the last day as the one in progress and draws the days side by
+ * side: that is only true of `days` consecutive UTC days, oldest first, the last of which
+ * holds the moment the numbers were read.
+ */
+function isConsecutiveUtcDaysEndingAt(
+  daily: readonly { readonly dayStartUnix: number }[],
+  days: number,
+  generatedAt: number,
+): boolean {
+  const first = daily[0];
+  const last = daily[daily.length - 1];
+  return (
+    daily.length === days &&
+    first !== undefined &&
+    last !== undefined &&
+    daily.every(
+      (day, index) =>
+        day.dayStartUnix % 86_400 === 0 && day.dayStartUnix === first.dayStartUnix + index * 86_400,
+    ) &&
+    generatedAt >= last.dayStartUnix &&
+    generatedAt < last.dayStartUnix + 86_400
+  );
+}
+
+function isDailyStatsDay(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isInt(value["dayStartUnix"]) &&
+    isDailyKindCounts(value["requestsCreated"]) &&
+    isDailyKindCounts(value["channelsOpened"])
+  );
 }
 
 /**
@@ -312,9 +823,7 @@ export const responseShapes = {
       isBool(body["channelOpeningConfigEnabled"]) &&
       isBool(body["channelOpeningPaused"]) &&
       isRecord(states) &&
-      ["registered", "settling", "settled", "opened", "cancelled", "review", "refunded"].every(
-        (state) => isNum(states[state]),
-      ) &&
+      REQUEST_STATES.every((state) => isNum(states[state])) &&
       isRecord(owed) &&
       isNum(owed["count"]) &&
       isNum(owed["receivePushSat"]) &&
@@ -336,6 +845,54 @@ export const responseShapes = {
       isNum(balance["anchorReserveSat"])
     );
   },
+  requestsList: (body: Body): boolean =>
+    isArrayOf(body["requests"], isAdminRequest) &&
+    (body["nextBeforeId"] === null || (isInt(body["nextBeforeId"]) && body["nextBeforeId"] >= 1)),
+  requestDetail: (body: Body): boolean =>
+    isAdminRequest(body["request"]) &&
+    isInt(body["receivedMsat"]) &&
+    isArrayOf(body["htlcs"], isAdminHtlc) &&
+    isBool(body["htlcsTruncated"]) &&
+    isArrayOf(body["openAttempts"], isAdminOpenAttempt) &&
+    isBool(body["openAttemptsTruncated"]) &&
+    isArrayOf(body["actions"], isAdminAction) &&
+    isBool(body["actionsTruncated"]),
+  openAttemptsList: (body: Body): boolean =>
+    isArrayOf(body["openAttempts"], isAdminOpenAttempt) && isOptStr(body["nextCursor"]),
+  openAttemptDetail: (body: Body): boolean =>
+    isAdminOpenAttempt(body["openAttempt"]) &&
+    isInt(body["requestId"]) &&
+    body["requestId"] >= 1 &&
+    isOneOf(REQUEST_STATES, body["requestState"]) &&
+    isBool(body["baselinesParse"]) &&
+    isArrayOf(body["acknowledgedChannels"], isAcknowledgedChannel) &&
+    isBool(body["lndAvailable"]) &&
+    isOptStr(body["error"]) &&
+    (body["verdict"] === null || isChannelListVerdict(body["verdict"])) &&
+    isArrayOf(body["channels"], isObservedChannelJudgement),
+  pendingChannels: (body: Body): boolean =>
+    isBool(body["lndAvailable"]) &&
+    isOptStr(body["error"]) &&
+    (body["lndAvailable"]
+      ? isInt(body["totalLimboBalanceSat"])
+      : body["totalLimboBalanceSat"] === null) &&
+    isArrayOf(body["pendingOpenChannels"], isPendingOpenChannel) &&
+    isArrayOf(body["waitingCloseChannels"], isWaitingCloseChannel) &&
+    isArrayOf(body["pendingForceClosingChannels"], isPendingForceClosingChannel),
+  actionsList: (body: Body): boolean =>
+    isArrayOf(body["actions"], isAdminAction) &&
+    (body["nextBeforeId"] === null || (isInt(body["nextBeforeId"]) && body["nextBeforeId"] >= 1)),
+  dailyStats: (body: Body): boolean =>
+    isInt(body["days"]) &&
+    body["days"] >= 1 &&
+    body["days"] <= 90 &&
+    isInt(body["generatedAt"]) &&
+    isArrayOf(body["daily"], isDailyStatsDay) &&
+    isConsecutiveUtcDaysEndingAt(
+      body["daily"] as readonly { readonly dayStartUnix: number }[],
+      body["days"],
+      body["generatedAt"],
+    ),
 } as const;
 
 function isAbort(err: unknown): boolean {
@@ -479,12 +1036,16 @@ export function completeLogin(
   k1: string,
   signal?: AbortSignal,
 ): Promise<LoginCompleteResponse> {
-  return apiRequest<LoginCompleteResponse>("/admin/api/login/complete", responseShapes.loginComplete, {
-    method: "POST",
-    body: { token, k1 },
-    signal,
-    notifyUnauthorized: false,
-  });
+  return apiRequest<LoginCompleteResponse>(
+    "/admin/api/login/complete",
+    responseShapes.loginComplete,
+    {
+      method: "POST",
+      body: { token, k1 },
+      signal,
+      notifyUnauthorized: false,
+    },
+  );
 }
 
 export function logout(signal?: AbortSignal): Promise<OkResponse> {
@@ -519,4 +1080,175 @@ export function getNode(signal?: AbortSignal): Promise<NodeResponse> {
     method: "GET",
     signal,
   });
+}
+
+export interface RequestsQueryParams {
+  readonly state?: RequestState | null;
+  readonly pubkey?: string | null;
+  readonly beforeId?: number | null;
+  readonly limit?: number;
+}
+
+export function getRequests(
+  params: RequestsQueryParams,
+  signal?: AbortSignal,
+): Promise<RequestsListResponse> {
+  const parts: string[] = [];
+  if (params.state !== undefined && params.state !== null) {
+    parts.push(`state=${params.state}`);
+  }
+  if (params.pubkey !== undefined && params.pubkey !== null) {
+    if (!/^[0-9a-f]{66}$/.test(params.pubkey)) {
+      return Promise.reject(
+        new ApiError(400, "INVALID_REQUEST", "Invalid wallet public key filter."),
+      );
+    }
+    parts.push(`pubkey=${params.pubkey}`);
+  }
+  if (params.beforeId !== undefined && params.beforeId !== null) {
+    if (!Number.isSafeInteger(params.beforeId) || params.beforeId < 1) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid beforeId cursor."));
+    }
+    parts.push(`beforeId=${params.beforeId}`);
+  }
+  if (params.limit !== undefined) {
+    if (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 100) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid page limit."));
+    }
+    parts.push(`limit=${params.limit}`);
+  }
+  const path = parts.length > 0 ? `/admin/api/requests?${parts.join("&")}` : "/admin/api/requests";
+  return apiRequest<RequestsListResponse>(path, responseShapes.requestsList, {
+    method: "GET",
+    signal,
+  });
+}
+
+export function getRequestDetail(
+  id: number,
+  signal?: AbortSignal,
+): Promise<RequestDetailResponse> {
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid request id."));
+  }
+  return apiRequest<RequestDetailResponse>(
+    `/admin/api/requests/${id}`,
+    responseShapes.requestDetail,
+    {
+      method: "GET",
+      signal,
+    },
+  );
+}
+
+export interface OpenAttemptsQueryParams {
+  readonly state?: OpenAttemptState | null;
+  readonly cursor?: string | null;
+  readonly limit?: number;
+}
+
+export function getOpenAttempts(
+  params: OpenAttemptsQueryParams,
+  signal?: AbortSignal,
+): Promise<OpenAttemptsListResponse> {
+  const parts: string[] = [];
+  if (params.state !== undefined && params.state !== null) {
+    parts.push(`state=${params.state}`);
+  }
+  if (params.cursor !== undefined && params.cursor !== null) {
+    if (!/^-?\d+:[0-9a-f]{32}$/.test(params.cursor)) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid open-attempts cursor."));
+    }
+    parts.push(`cursor=${params.cursor}`);
+  }
+  if (params.limit !== undefined) {
+    if (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 100) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid page limit."));
+    }
+    parts.push(`limit=${params.limit}`);
+  }
+  const path =
+    parts.length > 0
+      ? `/admin/api/open-attempts?${parts.join("&")}`
+      : "/admin/api/open-attempts";
+  return apiRequest<OpenAttemptsListResponse>(path, responseShapes.openAttemptsList, {
+    method: "GET",
+    signal,
+  });
+}
+
+export function getOpenAttemptDetail(
+  id: string,
+  signal?: AbortSignal,
+): Promise<OpenAttemptDetailResponse> {
+  if (!/^[0-9a-f]{32}$/.test(id)) {
+    return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid open attempt id."));
+  }
+  return apiRequest<OpenAttemptDetailResponse>(
+    `/admin/api/open-attempts/${id}`,
+    responseShapes.openAttemptDetail,
+    {
+      method: "GET",
+      signal,
+    },
+  );
+}
+
+export function getPendingChannels(signal?: AbortSignal): Promise<PendingChannelsResponse> {
+  return apiRequest<PendingChannelsResponse>(
+    "/admin/api/pending-channels",
+    responseShapes.pendingChannels,
+    {
+      method: "GET",
+      signal,
+    },
+  );
+}
+
+export interface ActionsQueryParams {
+  readonly beforeId?: number | null;
+  readonly limit?: number;
+}
+
+export function getActions(
+  params: ActionsQueryParams,
+  signal?: AbortSignal,
+): Promise<ActionsListResponse> {
+  const parts: string[] = [];
+  if (params.beforeId !== undefined && params.beforeId !== null) {
+    if (!Number.isSafeInteger(params.beforeId) || params.beforeId < 1) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid beforeId cursor."));
+    }
+    parts.push(`beforeId=${params.beforeId}`);
+  }
+  if (params.limit !== undefined) {
+    if (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 100) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid page limit."));
+    }
+    parts.push(`limit=${params.limit}`);
+  }
+  const path = parts.length > 0 ? `/admin/api/actions?${parts.join("&")}` : "/admin/api/actions";
+  return apiRequest<ActionsListResponse>(path, responseShapes.actionsList, {
+    method: "GET",
+    signal,
+  });
+}
+
+export function getDailyStats(
+  days: number,
+  signal?: AbortSignal,
+): Promise<DailyStatsResponse> {
+  if (!Number.isSafeInteger(days) || days < 1 || days > 90) {
+    return Promise.reject(
+      new ApiError(400, "INVALID_REQUEST", "days must be an integer between 1 and 90."),
+    );
+  }
+  return apiRequest<DailyStatsResponse>(
+    `/admin/api/stats/daily?days=${days}`,
+    responseShapes.dailyStats,
+    {
+      method: "GET",
+      signal,
+    },
+  );
 }
