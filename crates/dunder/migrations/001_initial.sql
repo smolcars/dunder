@@ -61,6 +61,7 @@ CREATE INDEX idx_channel_request_pubkey_state ON channel_request(pubkey, state);
 CREATE UNIQUE INDEX idx_channel_request_one_paid_per_wallet ON channel_request(pubkey)
     WHERE state IN ('settling', 'settled', 'review');
 CREATE INDEX idx_channel_request_pubkey_created_at ON channel_request(pubkey, created_at DESC, id DESC);
+CREATE INDEX idx_channel_request_pubkey_id ON channel_request(pubkey, id DESC);
 CREATE INDEX idx_channel_request_state ON channel_request(state);
 
 CREATE TABLE request_htlc (
@@ -132,6 +133,14 @@ CREATE UNIQUE INDEX idx_channel_open_attempt_active_or_opened_request
 -- Supports per-wallet backoff queries over recently failed (cancelled) attempts.
 CREATE INDEX idx_channel_open_attempt_pubkey_state_updated
     ON channel_open_attempt(pubkey, state, updated_at DESC);
+
+-- Supports admin lookups of all attempts for a request (including cancelled) and paged attempt lists.
+CREATE INDEX idx_channel_open_attempt_request_id
+    ON channel_open_attempt(request_id, created_at DESC, id DESC);
+CREATE INDEX idx_channel_open_attempt_created_at
+    ON channel_open_attempt(created_at DESC, id DESC);
+CREATE INDEX idx_channel_open_attempt_state_created_at
+    ON channel_open_attempt(state, created_at DESC, id DESC);
 
 CREATE TRIGGER trg_channel_open_attempt_before_insert
 BEFORE INSERT ON channel_open_attempt
@@ -321,3 +330,5 @@ CREATE TABLE admin_session (
     last_seen_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
 ) STRICT;
+
+CREATE INDEX idx_admin_session_pubkey ON admin_session(pubkey);

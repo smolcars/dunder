@@ -11,6 +11,7 @@ workspace = true
 dunder = { path = "../dunder" }
 futures-core = { workspace = true }
 lnd_grpc_rust = { workspace = true }
+openssl = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 serde_json = { workspace = true }
 spawn-lnd = "0.2.0"

@@ -1,12 +1,27 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use dunder::App;
+use dunder::admin;
 use dunder::config::Config;
 
+#[derive(Debug, PartialEq, Eq)]
+enum AdminCommand {
+    Add { pubkey: String, name: String },
+    Remove { pubkey: String },
+    List,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum CliAction {
-    Run { config_path: PathBuf },
+    Run {
+        config_path: PathBuf,
+    },
+    Admin {
+        config_path: PathBuf,
+        command: AdminCommand,
+    },
     Help,
 }
 
@@ -17,6 +32,7 @@ where
 {
     let mut iter = args.into_iter().skip(1);
     let mut config_path: Option<PathBuf> = None;
+    let mut positionals: Vec<String> = Vec::new();
 
     while let Some(arg) = iter.next() {
         let arg = arg.as_ref();
@@ -43,7 +59,12 @@ where
                     return Err("duplicate --config argument".to_string());
                 }
             }
-            other => return Err(format!("unknown argument: {other}")),
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown argument: {arg}"));
+            }
+            positional => {
+                positionals.push(positional.to_string());
+            }
         }
     }
 
@@ -51,20 +72,108 @@ where
         return Err("missing required argument: --config <path>".to_string());
     };
 
-    Ok(CliAction::Run { config_path })
+    if positionals.is_empty() {
+        return Ok(CliAction::Run { config_path });
+    }
+
+    if positionals[0] != "admin" {
+        return Err(format!("unknown command: {}", positionals[0]));
+    }
+
+    let command = match positionals.get(1).map(String::as_str) {
+        Some("add") => {
+            if positionals.len() != 4 {
+                return Err("usage: dunder --config <path> admin add <pubkey> <name>".to_string());
+            }
+            AdminCommand::Add {
+                pubkey: positionals[2].clone(),
+                name: positionals[3].clone(),
+            }
+        }
+        Some("remove") => {
+            if positionals.len() != 3 {
+                return Err("usage: dunder --config <path> admin remove <pubkey>".to_string());
+            }
+            AdminCommand::Remove {
+                pubkey: positionals[2].clone(),
+            }
+        }
+        Some("list") => {
+            if positionals.len() != 2 {
+                return Err("usage: dunder --config <path> admin list".to_string());
+            }
+            AdminCommand::List
+        }
+        Some(other) => return Err(format!("unknown admin subcommand: {other}")),
+        None => return Err("missing admin subcommand (add, remove, list)".to_string()),
+    };
+
+    Ok(CliAction::Admin {
+        config_path,
+        command,
+    })
 }
 
 fn print_usage() {
-    eprintln!("Usage: dunder --config <path>");
+    eprintln!("Usage:");
+    eprintln!("  dunder --config <path>");
+    eprintln!("  dunder --config <path> admin add <pubkey> <name>");
+    eprintln!("  dunder --config <path> admin remove <pubkey>");
+    eprintln!("  dunder --config <path> admin list");
+}
+
+fn run_admin_command(config: &Config, command: AdminCommand) -> ExitCode {
+    let db_path = Path::new(&config.database_path);
+    match command {
+        AdminCommand::Add { pubkey, name } => match admin::cli_add_admin(db_path, &pubkey, &name) {
+            Ok(added) => {
+                println!(
+                    "Added admin {} ({}) at {}",
+                    added.pubkey, added.name, added.created_at
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        AdminCommand::Remove { pubkey } => match admin::cli_remove_admin(db_path, &pubkey) {
+            Ok(()) => {
+                println!("Removed admin {pubkey}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        AdminCommand::List => match admin::cli_list_admins(db_path) {
+            Ok(admins) => {
+                if admins.is_empty() {
+                    println!("No admins configured.");
+                } else {
+                    for a in admins {
+                        println!("{}\t{}\t{}", a.pubkey, a.created_at, a.name);
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+    }
 }
 
 fn main() -> ExitCode {
-    let config_path = match parse_args(env::args()) {
+    let action = match parse_args(env::args()) {
         Ok(CliAction::Help) => {
             print_usage();
             return ExitCode::SUCCESS;
         }
-        Ok(CliAction::Run { config_path }) => config_path,
+        Ok(action) => action,
         Err(err) => {
             eprintln!("error: {err}");
             print_usage();
@@ -72,13 +181,22 @@ fn main() -> ExitCode {
         }
     };
 
-    let config = match Config::load_file(&config_path) {
+    let config_path = match &action {
+        CliAction::Run { config_path } | CliAction::Admin { config_path, .. } => config_path,
+        CliAction::Help => return ExitCode::SUCCESS,
+    };
+
+    let config = match Config::load_file(config_path) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
         }
     };
+
+    if let CliAction::Admin { command, .. } = action {
+        return run_admin_command(&config, command);
+    }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -140,16 +258,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_config_flag_forms() {
-        assert!(matches!(
+    fn parses_config_flag_and_admin_subcommands() {
+        assert_eq!(
             parse_args(["dunder", "--config", "/tmp/c.json"]),
-            Ok(CliAction::Run { config_path }) if config_path == std::path::Path::new("/tmp/c.json")
-        ));
-        assert!(matches!(
+            Ok(CliAction::Run {
+                config_path: PathBuf::from("/tmp/c.json")
+            })
+        );
+        assert_eq!(
             parse_args(["dunder", "--config=/tmp/c.json"]),
-            Ok(CliAction::Run { config_path }) if config_path == std::path::Path::new("/tmp/c.json")
-        ));
+            Ok(CliAction::Run {
+                config_path: PathBuf::from("/tmp/c.json")
+            })
+        );
+        assert_eq!(
+            parse_args([
+                "dunder",
+                "--config",
+                "/tmp/c.json",
+                "admin",
+                "add",
+                "02abc",
+                "Alice Admin"
+            ]),
+            Ok(CliAction::Admin {
+                config_path: PathBuf::from("/tmp/c.json"),
+                command: AdminCommand::Add {
+                    pubkey: "02abc".to_string(),
+                    name: "Alice Admin".to_string(),
+                }
+            })
+        );
+        assert_eq!(
+            parse_args(["dunder", "-c", "/tmp/c.json", "admin", "remove", "02abc"]),
+            Ok(CliAction::Admin {
+                config_path: PathBuf::from("/tmp/c.json"),
+                command: AdminCommand::Remove {
+                    pubkey: "02abc".to_string(),
+                }
+            })
+        );
+        assert_eq!(
+            parse_args(["dunder", "--config=/tmp/c.json", "admin", "list"]),
+            Ok(CliAction::Admin {
+                config_path: PathBuf::from("/tmp/c.json"),
+                command: AdminCommand::List
+            })
+        );
         assert!(parse_args(["dunder"]).is_err());
         assert!(parse_args(["dunder", "--bogus"]).is_err());
+        assert!(parse_args(["dunder", "--config", "/tmp/c.json", "admin"]).is_err());
+        assert!(
+            parse_args(["dunder", "--config", "/tmp/c.json", "admin", "add", "02abc"]).is_err()
+        );
+        assert!(
+            parse_args([
+                "dunder",
+                "--config",
+                "/tmp/c.json",
+                "admin",
+                "list",
+                "extra"
+            ])
+            .is_err()
+        );
     }
 }

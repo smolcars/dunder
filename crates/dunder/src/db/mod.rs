@@ -1,3 +1,4 @@
+mod admin;
 mod migrations;
 mod state;
 
@@ -12,6 +13,14 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::preimage::Preimage;
 
+pub use admin::{
+    Admin, AdminChannelRequest, AdminOpenAttemptsPage, AdminOverview, AdminRequestDetail,
+    AdminRequestHtlc, AdminRequestsPage, AdminSession, InsertAdminOutcome, OpenAttemptCursor,
+    RemoveAdminOutcome, SESSION_ABSOLUTE_TIMEOUT_SECS, SESSION_IDLE_TIMEOUT_SECS,
+    SESSION_TOUCH_INTERVAL_SECS, authenticate_admin_session, create_admin_session,
+    delete_admin_session, get_admin_overview, get_admin_request_detail, insert_admin, is_admin,
+    list_admin_open_attempts, list_admin_requests, list_admins, remove_admin,
+};
 pub use migrations::LATEST_SCHEMA_VERSION;
 pub use state::{FailureKind, HtlcResolution, OpenAttemptState, RequestKind, RequestState};
 
@@ -157,6 +166,31 @@ impl Db {
             gate: Arc::new(tokio::sync::RwLock::new(false)),
             lock: Arc::new(Mutex::new(Some(lock))),
         })
+    }
+
+    /// Opens (or creates) a SQLite connection for short-lived `dunder admin` CLI commands
+    /// without acquiring the daemon's `.lock` file.
+    ///
+    /// These commands only touch the `admin` table (and cascade to `admin_session`), so
+    /// SQLite's own WAL locking and `busy_timeout` serialize them safely alongside a
+    /// running Dunder process.
+    pub fn open_for_admin_cli(path: &Path, create_if_missing: bool) -> Result<Connection, DbError> {
+        if !create_if_missing && !path.exists() {
+            return Err(DbError::Io {
+                path: path.to_path_buf(),
+                source: io::Error::new(io::ErrorKind::NotFound, "database file does not exist"),
+            });
+        }
+        prepare_database_file(path)?;
+        let canonical = fs::canonicalize(path).map_err(|source| DbError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        prepare_database_file(&canonical)?;
+        let mut conn = Connection::open(&canonical)?;
+        configure_and_migrate(&mut conn)?;
+        migrations::verify_schema(&conn)?;
+        Ok(conn)
     }
 
     /// Opens an in-memory SQLite database, applies pragmas, and runs migrations.
@@ -482,6 +516,116 @@ impl Db {
         self.call(move |conn| get_wallet_owed_state(conn, &pubkey, failed_since_secs))
             .await
     }
+
+    /// Returns true iff `pubkey` is a configured admin.
+    pub async fn is_admin(&self, pubkey: String) -> Result<bool, DbError> {
+        self.call(move |conn| is_admin(conn, &pubkey)).await
+    }
+
+    /// Lists configured admins ordered by creation time, bounded by `limit`.
+    pub async fn list_admins(&self, limit: usize) -> Result<Vec<Admin>, DbError> {
+        self.call(move |conn| list_admins(conn, limit)).await
+    }
+
+    /// Inserts a new admin into the `admin` table.
+    pub async fn insert_admin(
+        &self,
+        pubkey: String,
+        name: String,
+        now: i64,
+    ) -> Result<InsertAdminOutcome, DbError> {
+        self.call(move |conn| insert_admin(conn, &pubkey, &name, now))
+            .await
+    }
+
+    /// Removes an admin from the `admin` table (cascading to `admin_session`).
+    pub async fn remove_admin(
+        &self,
+        pubkey: String,
+        keep_at_least_one: bool,
+    ) -> Result<RemoveAdminOutcome, DbError> {
+        self.call(move |conn| remove_admin(conn, &pubkey, keep_at_least_one))
+            .await
+    }
+
+    /// Creates a new admin session for `pubkey` (if still an admin) and sweeps expired sessions.
+    pub async fn create_admin_session(
+        &self,
+        token_hash: String,
+        pubkey: String,
+        now: i64,
+    ) -> Result<Option<AdminSession>, DbError> {
+        self.call(move |conn| create_admin_session(conn, &token_hash, &pubkey, now))
+            .await
+    }
+
+    /// Authenticates an admin session by SHA-256 `token_hash` at `now`.
+    pub async fn authenticate_admin_session(
+        &self,
+        token_hash: String,
+        now: i64,
+    ) -> Result<Option<AdminSession>, DbError> {
+        self.call(move |conn| authenticate_admin_session(conn, &token_hash, now))
+            .await
+    }
+
+    /// Deletes an admin session by SHA-256 `token_hash` and sweeps expired sessions.
+    pub async fn delete_admin_session(
+        &self,
+        token_hash: String,
+        now: i64,
+    ) -> Result<bool, DbError> {
+        self.call(move |conn| delete_admin_session(conn, &token_hash, now))
+            .await
+    }
+
+    /// Lists channel requests newest first for the admin API (without preimages).
+    pub async fn list_admin_requests(
+        &self,
+        state: Option<RequestState>,
+        pubkey: Option<String>,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<AdminRequestsPage, DbError> {
+        self.call(move |conn| list_admin_requests(conn, state, pubkey.as_deref(), before_id, limit))
+            .await
+    }
+
+    /// Loads one request by id with its HTLC parts and open attempts (without preimage).
+    pub async fn get_admin_request_detail(
+        &self,
+        request_id: i64,
+        max_htlcs: usize,
+        max_attempts: usize,
+    ) -> Result<Option<AdminRequestDetail>, DbError> {
+        self.call(move |conn| get_admin_request_detail(conn, request_id, max_htlcs, max_attempts))
+            .await
+    }
+
+    /// Lists channel open attempts newest first for the admin API.
+    pub async fn list_admin_open_attempts(
+        &self,
+        state: Option<OpenAttemptState>,
+        cursor: Option<OpenAttemptCursor>,
+        limit: usize,
+    ) -> Result<AdminOpenAttemptsPage, DbError> {
+        self.call(move |conn| list_admin_open_attempts(conn, state, cursor.as_ref(), limit))
+            .await
+    }
+
+    /// Loads one open attempt by id.
+    pub async fn get_channel_open_attempt(
+        &self,
+        attempt_id: String,
+    ) -> Result<Option<ChannelOpenAttempt>, DbError> {
+        self.call(move |conn| get_channel_open_attempt(conn, &attempt_id))
+            .await
+    }
+
+    /// Computes overview counts and owed receive-push totals for the admin dashboard.
+    pub async fn get_admin_overview(&self) -> Result<AdminOverview, DbError> {
+        self.call(|conn| get_admin_overview(conn)).await
+    }
 }
 
 /// Takes an exclusive lock on `<path>.lock`, held until the database is closed.
@@ -597,11 +741,14 @@ fn tighten_file_permissions(
 
 fn configure_and_migrate(conn: &mut Connection) -> Result<(), DbError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    }
     conn.execute_batch(
         // recursive_triggers: without it, the row deletions done by `INSERT OR REPLACE`
         // would bypass the triggers that forbid deleting money records.
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = FULL;
+        "PRAGMA synchronous = FULL;
          PRAGMA foreign_keys = ON;
          PRAGMA recursive_triggers = ON;",
     )?;

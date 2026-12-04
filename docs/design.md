@@ -226,6 +226,47 @@ Known limits. None touches funds. Most only let a forward through that the rule 
 - **Can refuse a payment that should pass.** The map can be up to 30 seconds old, and a forward whose two ids are both in it as public causes no reload. Two things can make that stale answer wrong. (1) A peer that had only public channels with Dunder gets its first private channel (it buys one, or opens one): for up to 30 seconds a forward naming its public channel is still refused, as it was before, although lnd could now carry it over the private channel. A payment that names the new private channel, as a wallet's invoice does, is not affected: that id is new to the map, and a forward naming an id the map does not have is let through, after a reload when the once-per-second limit allows one. (2) An operator moves an alias from a public channel to a private one with lnd's alias RPCs: until the next load a forward naming that alias is judged by the old channel; restart Dunder or wait 30 seconds. Closing this window needs lnd's channel event stream; it was left out because a peer that is both a public routing peer and a wallet is not a case Dunder is built for.
 - **Can delay a payment that should pass.** If the connection to lnd goes quiet without closing (a network fault between Dunder and lnd, not something a peer can cause), lnd keeps offering forwards to an interceptor that no longer answers until its own keepalive notices, about 80 seconds with lnd's defaults; Dunder does not notice at all until the connection is closed. Run Dunder and lnd on the same host. A keepalive on Dunder's side needs a change in `lnd_grpc_rust` (see TODO.md).
 
+## Admin API and authentication
+
+The admin API lives under `/admin/api/` and is documented in [docs/admin-api.md](admin-api.md). Because admin sessions will eventually authorize money-adjacent actions (resolving stuck opens, recording refunds, switching channel opening on/off), authentication and cross-site isolation fail closed by default.
+
+### Login flow (LNURL-auth without a WebSocket)
+
+Login uses LUD-04 over three HTTP endpoints without a WebSocket:
+
+1. `POST /admin/api/login/start` creates an in-memory pending login with **two independent 32-byte random secrets**: `k1` (embedded in the Bech32 LNURL QR code) and a browser `token` (returned only in this JSON response). Pending logins expire after 5 minutes and are capped at 100 globally and 5 per client IP bucket (`ClientKey`, IPv6 `/64`); expired entries are swept on demand.
+2. `GET /admin/api/login?tag=login&k1=…&sig=…&key=…` is called by the admin's Lightning wallet (no cookie, no `Origin`). After the per-IP rate limit and strict shape checks, Dunder looks up an active, unapproved `k1`, verifies the DER-encoded secp256k1 ECDSA signature directly over the 32 bytes of `k1` with OpenSSL, checks that `key` is in the `admin` table, and atomically marks the pending login approved while retiring `k1` so it can never be reused. When the signature is valid for a key that is not an admin, Dunder logs the key at `info` level and names it in the LUD-04 error reason so an operator can discover which key to add as the first admin.
+3. `POST /admin/api/login/complete` is polled by the browser with `{"token":"…"}`. Until the wallet approves `k1`, it returns `"state": "pending"`. Once approved, it verifies that the request arrived over HTTPS through a configured trusted proxy (`X-Forwarded-Proto: https`), consumes the pending login, checks again that the key is still an admin, mints a fresh 32-byte random session token (never promoting any cookie the browser already sent), stores only its SHA-256 hash in `admin_session`, and sets the session cookie.
+
+Why two tokens instead of a cookie or `k1` alone:
+
+- A page on a sibling subdomain (or a plain-HTTP response on the same registrable domain) can plant a non-`__Host-` cookie in the victim's browser; if a cookie linked the login start and completion, an attacker could pre-plant a cookie and hijack the approved login. Returning the browser `token` only in the same-origin JSON response (with no CORS on `/admin/api/`) prevents any other origin from reading it.
+- Separating `token` from `k1` means someone who can see the login QR code learns only `k1` and cannot call `login/complete` to steal the session even after the admin approves `k1` with their wallet.
+
+### Sessions
+
+- The session cookie is `__Host-dunder_session` with `Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=43200` and no `Domain` attribute. `Secure` is always on with no switch to disable it.
+- SQLite stores only `SHA-256(token)` (`admin_session.token_hash`), so a stolen copy of the database does not contain usable session cookies.
+- Two timeouts are enforced on every authenticated request: **30 minutes** idle (`last_seen_at`) and **12 hours** absolute (`expires_at`). `last_seen_at` is written at most once every 60 seconds so reads within that window perform no database writes. Expired rows are swept whenever sessions are created, touched, expired, or deleted on `POST /admin/api/logout`.
+- Every authenticated request joins `admin_session` with `admin`, and `PRAGMA foreign_keys = ON` cascades admin removal (`ON DELETE CASCADE`) to `admin_session`, so removing an admin revokes their sessions immediately.
+
+### Cross-site rules
+
+- CORS is never enabled on `/admin/api/`, and every `/admin/api/` response carries `Cache-Control: no-store`.
+- Every non-`GET` admin endpoint (`POST`, `DELETE`) requires an exact `Origin` header matching the configured `publicDomain` origin and `Content-Type: application/json`, checked before reading the body or looking up any session. `SameSite=Strict` alone does not block requests from sibling subdomains of the same registrable site; the exact `Origin` check does.
+- `GET` admin endpoints never mutate application state, with the single unauthenticated exception of `GET /admin/api/login` (which is authenticated by the wallet's secp256k1 signature rather than a cookie).
+- All `/admin/api/` endpoints share the per-IP rate limiter, enforced before reading the body or verifying signatures.
+
+### Bootstrapping the first admin
+
+The first admin can only be created from the command line on the host running Dunder: `dunder --config <path> admin add <pubkey> <name>` (alongside `admin remove <pubkey>` and `admin list`). These commands operate only on the `admin` table (and cascade to `admin_session`) and do **not** take Dunder's `.lock` file; SQLite WAL mode and `busy_timeout` serialize them safely alongside a running Dunder process so an operator can inspect the logged pubkey from a first login attempt and add or revoke admins without stopping live payment handling.
+
+Via the HTTP API (`POST /admin/api/admins`, `DELETE /admin/api/admins/<pubkey>`), every change is logged at `info` level with the acting admin's key, and removing the last remaining admin is refused (`409 LAST_ADMIN`).
+
+### What the admin API cannot do yet (M6a)
+
+In M6a the admin API is strictly authentication, admin management, and read-only inspection (session info, dashboard overview, paged requests with HTLC parts and open attempts, paged open attempts with baselines and error details, and lnd `PendingChannels`). No endpoint in M6a mutates a `channel_request`, a `channel_open_attempt`, `channel.openingEnabled`, or anything in lnd, and no endpoint ever returns a payment preimage. Operator actions (resolving `unknown` open attempts or stuck `settling`/`settled` requests, recording refunds, returning `review` requests to `settled`, and toggling channel opening) belong to M6b.
+
 ## Consequences for the wallet
 
 - The invoice names Dunder's node as the payee, not the wallet's node.

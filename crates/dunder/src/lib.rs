@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod cache;
 pub mod channels;
 pub mod client_ip;
@@ -8,6 +9,7 @@ pub mod fees;
 pub mod hex;
 pub mod http;
 pub mod lnd;
+pub mod lnurl;
 pub mod logging;
 pub mod node_policy;
 pub mod payments;

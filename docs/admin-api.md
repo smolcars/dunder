@@ -1,0 +1,440 @@
+# Admin API
+
+All admin endpoints live under `/admin/api/`.
+
+Dunder serves plain HTTP and must run behind a TLS-terminating reverse proxy listed in `limits.trustedProxies`.
+
+- Routing matches the exact raw path and HTTP method. Trailing slashes and percent-encoded paths return `404`.
+- All responses are JSON (`Content-Type: application/json`) and carry `Cache-Control: no-store`.
+- CORS is never enabled under `/admin/api/` (and `OPTIONS` is not allowed).
+- Every non-`GET` endpoint requires:
+  - Exactly one `Origin` header equal to the configured `publicDomain` origin (`<scheme>://<host>[:<port>]`, lower-case, no trailing slash).
+  - Exactly one `Content-Type` header with media type `application/json` (optionally `; charset=utf-8`).
+  - Missing or mismatched headers are refused (`403` / `415`) before checking sessions or reading the request body.
+- All endpoints under `/admin/api/` are covered by the per-IP rate limit (`limits.requestsPerIpPerMinute`, IPv6 bucketed by `/64`), applied before reading the body or verifying any signature.
+- Except for `GET /admin/api/login` (which follows LUD-04), success responses include `"status": "OK"` and error responses include `"status": "ERROR"`, a machine `"code"`, and a `"reason"`.
+- Monetary amounts are integers with unit-suffixed names (`Sat` / `Msat`). Timestamps are Unix seconds in UTC.
+- Payment preimages are **never** returned by any admin endpoint.
+- Errors never reveal whether a session cookie, a login token, or a `k1` challenge exists, with one deliberate exception: `GET /admin/api/login` names the caller's verified public key when the signature is valid but the key is not a configured admin, so an operator can bootstrap the first admin.
+
+## Reverse proxy requirement
+
+`POST /admin/api/login/complete` refuses to issue a session cookie unless the direct TCP peer is in `limits.trustedProxies` and sends a single `X-Forwarded-Proto: https` header. The reverse proxy **must** overwrite `X-Forwarded-Proto` with the real client scheme and must never pass a client-supplied value through.
+
+## Sessions
+
+- Cookie name: `__Host-dunder_session`
+- Attributes: `Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=43200` (no `Domain` attribute; `Secure` is always on and cannot be disabled).
+- Only the SHA-256 hash of the 32-byte random token is stored in SQLite (`admin_session.token_hash`).
+- Idle timeout: **30 minutes** since `last_seen_at` (`last_seen_at` is written at most once per minute so ordinary reads do not write to SQLite on every request).
+- Absolute timeout: **12 hours** since `created_at` (`expires_at`).
+- Every authenticated request verifies that the session's admin still exists in the `admin` table. Removing an admin deletes their sessions immediately (`ON DELETE CASCADE`).
+- Expired session rows are swept whenever sessions are created, touched, expired, or logged out.
+
+## Login endpoints
+
+Pending logins are held in memory only, capped at **100** globally and **5** per client IP bucket (`ClientKey`, IPv6 `/64`), with a **5-minute** lifetime.
+
+### `POST /admin/api/login/start`
+
+Starts a new LNURL-auth (LUD-04) login challenge. Requires `Origin` and `Content-Type: application/json`.
+
+Request body: `{}` (or empty body).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "lnurl": "lnurl1...",
+  "k1": "64-char-lowercase-hex",
+  "token": "64-char-lowercase-hex",
+  "expiresInSecs": 300
+}
+```
+
+- `lnurl` encodes `https://<publicDomain host>/admin/api/login?tag=login&k1=<k1>&action=login` using Bech32 (LUD-01).
+- `token` is a separate 32-byte random secret returned only here; the browser uses it to poll `POST /admin/api/login/complete`.
+
+### `GET /admin/api/login`
+
+LUD-04 callback invoked by the admin's Lightning wallet (no cookie, no `Origin`).
+
+Query parameters:
+
+- `tag`: must be `login`.
+- `k1`: 64 hex characters.
+- `sig`: DER-encoded secp256k1 ECDSA signature in hex (16 to 146 hex characters, even length).
+- `key`: 66 hex characters (compressed secp256k1 public key).
+- `action` (optional): if present, must be `login`.
+
+Each `k1` approves at most one login and cannot be used again.
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK"
+}
+```
+
+Error response (`400 Bad Request`):
+
+```json
+{
+  "status": "ERROR",
+  "reason": "Public key 02... is not an admin."
+}
+```
+
+When the signature is valid but `key` is not in the `admin` table, Dunder logs the key at `info` level and returns it in `reason`.
+
+### `POST /admin/api/login/complete`
+
+Polled by the browser after `POST /admin/api/login/start`. Requires `Origin`, `Content-Type: application/json`, and `X-Forwarded-Proto: https` from a peer in `limits.trustedProxies`.
+
+Request body:
+
+```json
+{
+  "token": "64-char-lowercase-hex"
+}
+```
+
+Response (`200 OK`) while awaiting wallet approval:
+
+```json
+{
+  "status": "OK",
+  "state": "pending"
+}
+```
+
+Response (`200 OK`) once approved (sets the `__Host-dunder_session` cookie with a fresh random token and consumes the pending login):
+
+```json
+{
+  "status": "OK",
+  "state": "authenticated",
+  "admin": {
+    "pubkey": "66-char-lowercase-hex",
+    "name": "Alice"
+  },
+  "createdAt": 1731628800,
+  "expiresAt": 1731672000,
+  "idleExpiresAt": 1731630600
+}
+```
+
+Unknown or expired tokens return `401` (`INVALID_LOGIN_TOKEN`). Missing HTTPS via a trusted proxy returns `403` (`HTTPS_REQUIRED`) without consuming the token.
+
+### `POST /admin/api/logout`
+
+Deletes the current session (if any) and clears the `__Host-dunder_session` cookie (`Max-Age=0`). Requires `Origin` and `Content-Type: application/json`.
+
+Request body: `{}` (or empty body).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK"
+}
+```
+
+## Authenticated read-only endpoints
+
+All endpoints below require a valid `__Host-dunder_session` cookie. Unauthenticated requests return `401` (`UNAUTHORIZED`).
+
+### `GET /admin/api/session`
+
+Returns the authenticated admin identity and session deadlines.
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "admin": {
+    "pubkey": "66-char-lowercase-hex",
+    "name": "Alice"
+  },
+  "createdAt": 1731628800,
+  "lastSeenAt": 1731628860,
+  "expiresAt": 1731672000,
+  "idleExpiresAt": 1731630660
+}
+```
+
+### `GET /admin/api/overview`
+
+Summary counts for the dashboard front page. Reads SQLite and config only (no lnd calls).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "channelOpeningEnabled": true,
+  "requestsByState": {
+    "registered": 2,
+    "settling": 0,
+    "settled": 1,
+    "opened": 15,
+    "cancelled": 4,
+    "review": 1,
+    "refunded": 0
+  },
+  "owed": {
+    "count": 1,
+    "receivePushSat": 98800
+  },
+  "reviewCount": 1,
+  "unknownOpenAttemptCount": 0
+}
+```
+
+`owed.count` is the number of requests in `settled`; `owed.receivePushSat` is the sum of `pushSat` across `settled` `receive` requests.
+
+### `GET /admin/api/requests`
+
+Lists channel requests newest first (`id DESC`).
+
+Query parameters (all optional):
+
+- `state`: one of `registered`, `settling`, `settled`, `opened`, `cancelled`, `review`, `refunded`.
+- `pubkey`: 66 lower-case hex characters.
+- `beforeId`: positive integer cursor; returns rows with `id < beforeId`.
+- `limit`: integer `1` to `100` (default `50`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "requests": [
+    {
+      "id": 42,
+      "kind": "receive",
+      "pubkey": "02...",
+      "paymentHash": "64-char-lowercase-hex",
+      "invoice": "lnbc1...",
+      "lndAddIndex": 12,
+      "invoiceAmountMsat": 100000000,
+      "feeMsat": 1200000,
+      "capacitySat": 1010000,
+      "pushSat": 98800,
+      "state": "opened",
+      "amountPaidMsat": 100000000,
+      "channelPoint": "abcd...:0",
+      "note": null,
+      "createdAt": 1731628800,
+      "expiresAt": 1731629400,
+      "updatedAt": 1731628810,
+      "settledAt": 1731628805,
+      "openedAt": 1731628810
+    }
+  ],
+  "nextBeforeId": null
+}
+```
+
+### `GET /admin/api/requests/<id>`
+
+Returns one channel request by positive integer `<id>`, together with its recorded payment parts (`request_htlc`) and open attempts (`channel_open_attempt`, newest first).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "request": { "...": "same shape as GET /admin/api/requests" },
+  "htlcs": [
+    {
+      "chanId": "17592186044416000001",
+      "htlcIndex": "0",
+      "amountMsat": 100000000,
+      "expiryHeight": 850144,
+      "resolution": "settled",
+      "offchain": true
+    }
+  ],
+  "openAttempts": [
+    { "...": "same shape as GET /admin/api/open-attempts" }
+  ]
+}
+```
+
+`chanId` and `htlcIndex` are encoded as unsigned decimal strings because lnd alias short channel IDs exceed JavaScript's `Number.MAX_SAFE_INTEGER`. `offchain` is `null` while `resolution` is `"pending"`, `true` when resolved in the channel, and `false` when resolved on-chain.
+
+### `GET /admin/api/open-attempts`
+
+Lists channel open attempts newest first (`createdAt DESC, id DESC`).
+
+Query parameters (all optional):
+
+- `state`: one of `reserved`, `sent`, `unknown`, `opened`, `cancelled`.
+- `cursor`: opaque `<createdAt>:<32-char-lowercase-hex-id>` from a previous response's `nextCursor`.
+- `limit`: integer `1` to `100` (default `50`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "openAttempts": [
+    {
+      "id": "32-char-lowercase-hex",
+      "requestId": 42,
+      "pubkey": "02...",
+      "state": "unknown",
+      "capacitySat": 1010000,
+      "pushSat": 98800,
+      "zeroConf": true,
+      "taproot": true,
+      "baselineOpenChannelPoints": ["txid:0"],
+      "baselineClosedChannelPoints": [],
+      "channelPoint": null,
+      "failureKind": "ambiguous",
+      "error": "lnd RPC OpenChannelSync timed out after 120s",
+      "createdAt": 1731628805,
+      "updatedAt": 1731628925
+    }
+  ],
+  "nextCursor": null
+}
+```
+
+`baselineOpenChannelPoints` and `baselineClosedChannelPoints` are returned as string arrays when the stored JSON parses cleanly, or as the raw stored string if corrupt so an operator can still inspect a stuck attempt.
+
+### `GET /admin/api/open-attempts/<id>`
+
+Returns one open attempt by its 32-character lower-case hex `<id>`.
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "openAttempt": { "...": "same shape as GET /admin/api/open-attempts" }
+}
+```
+
+### `GET /admin/api/pending-channels`
+
+Returns pending channels reported by lnd's `PendingChannels` RPC.
+
+Response (`200 OK`) when lnd responds:
+
+```json
+{
+  "status": "OK",
+  "lndAvailable": true,
+  "error": null,
+  "totalLimboBalanceSat": 0,
+  "pendingOpenChannels": [
+    {
+      "remoteNodePub": "02...",
+      "channelPoint": "txid:0",
+      "capacitySat": 1010000,
+      "localBalanceSat": 910000,
+      "remoteBalanceSat": 98800,
+      "private": true,
+      "memo": "dunder-payout:...",
+      "commitFeeSat": 1200,
+      "confirmationsUntilActive": 1,
+      "confirmationHeight": 0,
+      "fundingExpiryBlocks": 2016
+    }
+  ],
+  "waitingCloseChannels": [],
+  "pendingForceClosingChannels": []
+}
+```
+
+If lnd is unreachable or times out, the endpoint still returns `200 OK` with `"lndAvailable": false`, a generic `"error"` message, `"totalLimboBalanceSat": null`, and empty channel lists so the rest of the dashboard remains usable.
+
+## Admin management endpoints
+
+All endpoints below require a valid session. Non-`GET` endpoints also require `Origin` and `Content-Type: application/json`. Changes are logged at `info` level with the acting admin's public key.
+
+### `GET /admin/api/admins`
+
+Lists configured admins ordered by creation time.
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "admins": [
+    {
+      "pubkey": "66-char-lowercase-hex",
+      "name": "Alice",
+      "createdAt": 1731628800
+    }
+  ]
+}
+```
+
+### `POST /admin/api/admins`
+
+Adds a new admin.
+
+Request body:
+
+```json
+{
+  "pubkey": "66-char-lowercase-hex compressed secp256k1 key",
+  "name": "Bob"
+}
+```
+
+`name` is trimmed and must be 1 to 100 UTF-8 bytes with no control characters. Returns `409` (`ADMIN_ALREADY_EXISTS`) if the key is already registered.
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "admin": {
+    "pubkey": "66-char-lowercase-hex",
+    "name": "Bob",
+    "createdAt": 1731628900
+  }
+}
+```
+
+### `DELETE /admin/api/admins/<pubkey>`
+
+Removes an admin by 66-character lower-case hex `<pubkey>`, immediately deleting all of their active sessions. Refuses with `409` (`LAST_ADMIN`) if removing `<pubkey>` would leave zero admins.
+
+Request body: `{}` (or empty body).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "pubkey": "66-char-lowercase-hex"
+}
+```
+
+## Error codes
+
+| HTTP status | `code` | Meaning |
+| --- | --- | --- |
+| `400` | `INVALID_REQUEST` | Malformed JSON, unknown or duplicate fields, invalid query parameter, invalid pubkey/name/id. |
+| `401` | `UNAUTHORIZED` | Missing, invalid, expired, or revoked admin session cookie. |
+| `401` | `INVALID_LOGIN_TOKEN` | Unknown or expired browser login token on `/admin/api/login/complete`. |
+| `403` | `FORBIDDEN` | Missing or mismatched `Origin` header on a non-`GET` admin endpoint. |
+| `403` | `HTTPS_REQUIRED` | `/admin/api/login/complete` did not arrive from a trusted proxy with `X-Forwarded-Proto: https`. |
+| `404` | `NOT_FOUND` | Unknown path, request id, open attempt id, or admin pubkey. |
+| `405` | `METHOD_NOT_ALLOWED` | Known path called with a disallowed HTTP method. |
+| `409` | `ADMIN_ALREADY_EXISTS` | `POST /admin/api/admins` for a pubkey that is already an admin. |
+| `409` | `LAST_ADMIN` | `DELETE /admin/api/admins/<pubkey>` would remove the last remaining admin. |
+| `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds 16 KiB. |
+| `415` | `UNSUPPORTED_MEDIA_TYPE` | Missing or non-JSON `Content-Type` on a non-`GET` admin endpoint. |
+| `429` | `RATE_LIMITED` | Per-IP rate limit or pending-login cap exceeded (`Retry-After` header set). |
+| `500` | `INTERNAL_ERROR` | Unexpected internal error. |
+| `504` | `REQUEST_TIMEOUT` | Overall request timeout exceeded. |

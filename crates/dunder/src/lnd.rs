@@ -250,6 +250,59 @@ pub struct ObservedChannel {
     pub memo: Option<String>,
 }
 
+/// Snapshot of pending channels reported by lnd's `PendingChannels` RPC, for the admin API.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingChannelsSummary {
+    pub total_limbo_balance_sat: i64,
+    pub pending_open_channels: Vec<PendingOpenChannelInfo>,
+    pub waiting_close_channels: Vec<WaitingCloseChannelInfo>,
+    pub pending_force_closing_channels: Vec<PendingForceClosingChannelInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOpenChannelInfo {
+    pub remote_node_pub: String,
+    pub channel_point: String,
+    pub capacity_sat: i64,
+    pub local_balance_sat: i64,
+    pub remote_balance_sat: i64,
+    pub private: bool,
+    pub memo: String,
+    pub commit_fee_sat: i64,
+    pub confirmations_until_active: u32,
+    pub confirmation_height: u32,
+    pub funding_expiry_blocks: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingCloseChannelInfo {
+    pub remote_node_pub: String,
+    pub channel_point: String,
+    pub capacity_sat: i64,
+    pub local_balance_sat: i64,
+    pub remote_balance_sat: i64,
+    pub private: bool,
+    pub memo: String,
+    pub limbo_balance_sat: i64,
+    pub closing_txid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingForceClosingChannelInfo {
+    pub remote_node_pub: String,
+    pub channel_point: String,
+    pub capacity_sat: i64,
+    pub local_balance_sat: i64,
+    pub remote_balance_sat: i64,
+    pub private: bool,
+    pub memo: String,
+    pub limbo_balance_sat: i64,
+    pub closing_txid: String,
+    pub maturity_height: u32,
+    pub blocks_til_maturity: i32,
+    pub recovered_balance_sat: i64,
+}
+
 /// Snapshot of all channels lnd reports for a single peer across `PendingChannels`,
 /// `ListChannels` (including private and inactive), and `ClosedChannels`.
 ///
@@ -1228,6 +1281,80 @@ impl Lnd {
             open_channels,
             closed_channels,
             pending_open_count: pending_open_points.len(),
+        })
+    }
+
+    /// Queries `PendingChannels` and returns a structured summary for the admin dashboard.
+    pub async fn pending_channels_summary(&self) -> Result<PendingChannelsSummary, LndError> {
+        let resp = self.pending_channels().await?;
+
+        let pending_open_channels = resp
+            .pending_open_channels
+            .into_iter()
+            .filter_map(|entry| {
+                let ch = entry.channel?;
+                Some(PendingOpenChannelInfo {
+                    remote_node_pub: ch.remote_node_pub,
+                    channel_point: ch.channel_point,
+                    capacity_sat: ch.capacity,
+                    local_balance_sat: ch.local_balance,
+                    remote_balance_sat: ch.remote_balance,
+                    private: ch.private,
+                    memo: ch.memo,
+                    commit_fee_sat: entry.commit_fee,
+                    confirmations_until_active: entry.confirmations_until_active,
+                    confirmation_height: entry.confirmation_height,
+                    funding_expiry_blocks: entry.funding_expiry_blocks,
+                })
+            })
+            .collect();
+
+        let waiting_close_channels = resp
+            .waiting_close_channels
+            .into_iter()
+            .filter_map(|entry| {
+                let ch = entry.channel?;
+                Some(WaitingCloseChannelInfo {
+                    remote_node_pub: ch.remote_node_pub,
+                    channel_point: ch.channel_point,
+                    capacity_sat: ch.capacity,
+                    local_balance_sat: ch.local_balance,
+                    remote_balance_sat: ch.remote_balance,
+                    private: ch.private,
+                    memo: ch.memo,
+                    limbo_balance_sat: entry.limbo_balance,
+                    closing_txid: entry.closing_txid,
+                })
+            })
+            .collect();
+
+        let pending_force_closing_channels = resp
+            .pending_force_closing_channels
+            .into_iter()
+            .filter_map(|entry| {
+                let ch = entry.channel?;
+                Some(PendingForceClosingChannelInfo {
+                    remote_node_pub: ch.remote_node_pub,
+                    channel_point: ch.channel_point,
+                    capacity_sat: ch.capacity,
+                    local_balance_sat: ch.local_balance,
+                    remote_balance_sat: ch.remote_balance,
+                    private: ch.private,
+                    memo: ch.memo,
+                    limbo_balance_sat: entry.limbo_balance,
+                    closing_txid: entry.closing_txid,
+                    maturity_height: entry.maturity_height,
+                    blocks_til_maturity: entry.blocks_til_maturity,
+                    recovered_balance_sat: entry.recovered_balance,
+                })
+            })
+            .collect();
+
+        Ok(PendingChannelsSummary {
+            total_limbo_balance_sat: resp.total_limbo_balance,
+            pending_open_channels,
+            waiting_close_channels,
+            pending_force_closing_channels,
         })
     }
 

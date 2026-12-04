@@ -74,13 +74,14 @@ This is where funds move. Port the original's logic with care.
 
 ## M6. Admin API
 
-- [ ] Login with LNURL-auth; sessions with idle and absolute timeouts; same-origin checks; Secure cookie
-- [ ] Command to create the first admin
-- [ ] API: requests, open attempts (with a safe cancel for stuck ones), pending channels, owed payouts, requests in review, admins, on/off switch state
+- [x] Login with LNURL-auth; sessions with idle and absolute timeouts; same-origin checks; Secure cookie
+- [x] Command to create the first admin (`admin add`, `admin remove`, `admin list`)
+- [x] Read-only API: session, overview (request counts by state, owed payouts, requests in review, unknown open attempts, on/off switch state), paged requests with HTLC parts and open attempts, paged open attempts, pending channels from lnd, and admin management (`GET`/`POST`/`DELETE /admin/api/admins`)
+- [ ] Safe cancel for stuck open attempts
 - [ ] Resolve an `unknown` open attempt by hand, and a `settled` request held back because a channel carries the memo of one of its cancelled attempts
 - [ ] Switch channel opening on and off from the dashboard
 - [ ] B: an admin can mark an owed request as refunded
-- [ ] Requests in review: show each part's outcome and whether it was resolved on-chain; returning a request to `settled` is an admin action only
+- [ ] Requests in review: show each part's outcome and whether it was resolved on-chain (read part done in M6a); returning a request to `settled` is an admin action only
 - [ ] A `settling` request whose invoice lnd no longer has (lnd deleted it after a cancel), or whose invoice is too large to read, stays `settling` and is logged; give the admin a way to resolve it
 
 ## M7. Admin dashboard
