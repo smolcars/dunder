@@ -1,0 +1,135 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  actionsHash,
+  openAttemptDetailHash,
+  openAttemptsHash,
+  parseHashRoute,
+  requestDetailHash,
+  requestsHash,
+  statisticsHash,
+} from "../src/router.ts";
+
+const VALID_PUBKEY = "02" + "a".repeat(64);
+const VALID_ATTEMPT_ID = "0123456789abcdef0123456789abcdef";
+
+describe("hash route parser", () => {
+  it("parses every valid route and round-trips hash builders", () => {
+    assert.deepEqual(parseHashRoute(""), { view: "overview" });
+    assert.deepEqual(parseHashRoute("#"), { view: "overview" });
+    assert.deepEqual(parseHashRoute("#/"), { view: "overview" });
+    assert.deepEqual(parseHashRoute("#/overview"), { view: "overview" });
+
+    assert.deepEqual(parseHashRoute("#/requests"), {
+      view: "requests",
+      state: null,
+      pubkey: null,
+      beforeId: null,
+    });
+    const reqUrl = requestsHash({ state: "review", pubkey: VALID_PUBKEY, beforeId: 42 });
+    assert.deepEqual(parseHashRoute(reqUrl), {
+      view: "requests",
+      state: "review",
+      pubkey: VALID_PUBKEY,
+      beforeId: 42,
+    });
+
+    assert.deepEqual(parseHashRoute(requestDetailHash(99)), {
+      view: "request-detail",
+      id: 99,
+    });
+
+    assert.deepEqual(parseHashRoute("#/open-attempts"), {
+      view: "open-attempts",
+      state: null,
+      cursor: null,
+    });
+    const attUrl = openAttemptsHash({
+      state: "unknown",
+      cursor: `1731628805:${VALID_ATTEMPT_ID}`,
+    });
+    assert.deepEqual(parseHashRoute(attUrl), {
+      view: "open-attempts",
+      state: "unknown",
+      cursor: `1731628805:${VALID_ATTEMPT_ID}`,
+    });
+
+    assert.deepEqual(parseHashRoute(openAttemptDetailHash(VALID_ATTEMPT_ID)), {
+      view: "open-attempt-detail",
+      id: VALID_ATTEMPT_ID,
+    });
+
+    assert.deepEqual(parseHashRoute("#/pending-channels"), { view: "pending-channels" });
+
+    assert.deepEqual(parseHashRoute("#/actions"), { view: "actions", beforeId: null });
+    assert.deepEqual(parseHashRoute(actionsHash(15)), { view: "actions", beforeId: 15 });
+
+    assert.deepEqual(parseHashRoute("#/statistics"), { view: "statistics", days: 30 });
+    assert.deepEqual(parseHashRoute(statisticsHash(7)), { view: "statistics", days: 7 });
+    assert.deepEqual(parseHashRoute(statisticsHash(30)), { view: "statistics", days: 30 });
+    assert.deepEqual(parseHashRoute(statisticsHash(90)), { view: "statistics", days: 90 });
+  });
+
+  it("refuses malformed ids, unknown filters, bad hex, duplicates, and unexpected queries", () => {
+    const refused = [
+      // Unknown paths & trailing slashes
+      "#/admins",
+      "#/requests/",
+      "#/open-attempts/",
+      "#/pending-channels/",
+      "#/actions/",
+      "#/statistics/",
+      // Percent-encoding in path or query
+      "#/requests/4%32",
+      "#/requests?state=re%76iew",
+      // Invalid request detail ids
+      "#/requests/0",
+      "#/requests/-1",
+      "#/requests/01",
+      "#/requests/abc",
+      "#/requests/42/extra",
+      "#/requests/9007199254740993",
+      "#/requests/42?state=opened",
+      // Invalid request list query params
+      "#/requests?state=bogus",
+      "#/requests?state=",
+      "#/requests?state=review&state=opened",
+      "#/requests?pubkey=02abc",
+      `#/requests?pubkey=${VALID_PUBKEY.toUpperCase()}`,
+      "#/requests?beforeId=0",
+      "#/requests?beforeId=-5",
+      "#/requests?beforeId=abc",
+      "#/requests?unknown=1",
+      // Invalid open-attempts list query params
+      "#/open-attempts?state=bogus",
+      "#/open-attempts?cursor=bad",
+      `#/open-attempts?cursor=123:${VALID_ATTEMPT_ID.toUpperCase()}`,
+      "#/open-attempts?cursor=123:short",
+      "#/open-attempts?state=unknown&state=sent",
+      "#/open-attempts?foo=bar",
+      // Invalid open-attempt detail ids
+      "#/open-attempts/abc",
+      `#/open-attempts/${VALID_ATTEMPT_ID.toUpperCase()}`,
+      `#/open-attempts/${VALID_ATTEMPT_ID}0`,
+      `#/open-attempts/${VALID_ATTEMPT_ID}/extra`,
+      `#/open-attempts/${VALID_ATTEMPT_ID}?x=1`,
+      // Invalid actions / pending-channels / overview / statistics queries
+      "#/overview?foo=1",
+      "#/pending-channels?foo=1",
+      "#/actions?beforeId=0",
+      "#/actions?foo=1",
+      "#/statistics?days=0",
+      "#/statistics?days=14",
+      "#/statistics?days=91",
+      "#/statistics?days=abc",
+      "#/statistics?days=7&days=30",
+      "#/statistics?foo=1",
+    ];
+
+    for (const hash of refused) {
+      const route = parseHashRoute(hash);
+      assert.equal(route.view, "not-found", `expected ${hash} to be refused`);
+    }
+  });
+});
