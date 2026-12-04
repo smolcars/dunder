@@ -576,7 +576,7 @@ Response (`200 OK`):
 
 Records that an admin has confirmed a channel with the attempt's wallet was **not** opened by open attempt `<id>` (for example, the wallet opened a channel to Dunder itself while the attempt was unresolved). Stored as an append-only `acknowledge_channel` `admin_action` row carrying `requestId`, `attemptId`, and `channelPoint`; once stored it is never removed.
 
-**This action does not cancel the attempt.** Everywhere a channel point is checked against an attempt's baselines (worker reconciliation and the pre-refund check), acknowledged channel points count as explained. Every other rule (memo checks, both release-delay clocks, seeing the wallet disconnected, corrupt-baseline and missing-channel-point rules) still applies, and the channel worker still decides when to release the attempt. After commit, Dunder invalidates the overview cache and wakes the channel worker.
+**This action does not cancel the attempt.** Everywhere a channel point is checked against an attempt's baselines (worker reconciliation, the worker's check before it opens again for a request with a released attempt, and the pre-refund check), acknowledged channel points count as explained. An acknowledgement counts for the attempt it was made on and for no other: a channel that several released attempts of a request do not explain is acknowledged on each. Every other rule (memo checks, both release-delay clocks, seeing the wallet disconnected, corrupt-baseline and missing-channel-point rules) still applies, and the channel worker still decides when to release the attempt. After commit, Dunder invalidates the overview cache and wakes the channel worker.
 
 Request body:
 
@@ -615,7 +615,7 @@ Response (`200 OK`):
 
 ### `POST /admin/api/open-attempts/<id>/mark-opened`
 
-Marks open attempt `<id>` as `opened` with `channelPoint` and moves its `settled` request to `opened`, inserting a `mark_attempt_opened` `admin_action` row in the same transaction. Used when the attempt did open a channel that lnd can no longer match automatically by memo (the channel closed before reconciliation saw it, or the attempt was cancelled before the channel showed up—including resolving a `settled` request held back by guard 4 because a channel carries the memo of an earlier cancelled attempt). Dunder pays nothing; this closes the payout. After commit, Dunder invalidates the overview cache.
+Marks open attempt `<id>` as `opened` with `channelPoint` and moves its `settled` request to `opened`, inserting a `mark_attempt_opened` `admin_action` row in the same transaction. Used when the attempt did open a channel that lnd can no longer match automatically by memo (the channel closed before reconciliation saw it, or the attempt was cancelled before the channel showed up—including resolving a `settled` request held back by guard 4 because a channel carries the memo of an earlier cancelled attempt, or because a channel that has closed, and so shows no memo, is not explained for that attempt). Dunder pays nothing; this closes the payout. After commit, Dunder invalidates the overview cache.
 
 Request body:
 

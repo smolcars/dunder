@@ -637,9 +637,9 @@ pub fn is_channel_in_attempt_baselines(
 /// Checks a peer's channel snapshot against one open attempt's memo, stored baselines,
 /// and admin-acknowledged channel points.
 ///
-/// This is the single comparison used by reconciliation (`decide_reconcile`), the pre-refund
-/// channel check (`check_sent_attempts_against_channels`), and the admin open-attempt
-/// inspection endpoint. An acknowledgement never makes a channel carrying the attempt's memo
+/// This is the single comparison used by reconciliation (`decide_reconcile`), by guard 4 and
+/// the pre-refund check (both through `check_sent_attempts_against_channels`), and by the
+/// admin open-attempt inspection endpoint. An acknowledgement never makes a channel carrying the attempt's memo
 /// acceptable.
 pub fn check_snapshot_against_attempt_baselines(
     snapshot: &PeerChannelsSnapshot,
