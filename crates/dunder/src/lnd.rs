@@ -27,12 +27,27 @@ const GRPC_CODE_NOT_FOUND: i32 = 5;
 /// Largest `LookupInvoice` response Dunder accepts, a bound of its own choosing.
 ///
 /// The client library's default for every call is 4 MiB. An invoice carries every HTLC
-/// ever sent to it, with the sender's custom records, so a payer can grow one past that
-/// (about 6 MiB per channel they have with Dunder over an invoice's life). A request
-/// whose invoice cannot be read cannot be advanced, so single lookups get more room.
+/// ever sent to it, with the sender's custom records, so whoever holds the invoice can
+/// grow it without limit. Single lookups get more room than the default; an invoice
+/// larger than this is reported as [`InvoiceLookup::TooLarge`] and handled as such.
 /// `ListInvoices` keeps the default: when a page is too large the pass falls back to
 /// single lookups, and a page of other people's invoices is not worth the memory.
 const MAX_INVOICE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Largest invoice, as lnd encodes it, that Dunder will settle.
+///
+/// Once an invoice is `ACCEPTED` no HTLC is added to it, and settling adds only a few
+/// bytes per HTLC, so an invoice within this size when Dunder decides to settle is at
+/// most twice it afterwards and can always be read back. Without this, an invoice just
+/// under the read limit could be settled and then never read again, with the payer's
+/// money taken and the request stuck. A normal invoice is a few kilobytes.
+pub const MAX_SETTLE_INVOICE_BYTES: usize = 1024 * 1024;
+const _: () = assert!(MAX_SETTLE_INVOICE_BYTES * 2 <= MAX_INVOICE_MESSAGE_BYTES);
+
+// gRPC status code tonic gives a response larger than the decode limit
+// (`tonic::Code::OutOfRange`), with this text.
+const GRPC_CODE_OUT_OF_RANGE: i32 = 11;
+const TONIC_MESSAGE_TOO_LARGE: &str = "decoded message length too large";
 
 /// Page size used when paginating `ListInvoices`.
 const LIST_INVOICES_PAGE_SIZE: u64 = 100;
@@ -174,6 +189,18 @@ pub struct LndInvoice {
     pub add_index: u64,
     pub payment_request: String,
     pub htlcs: Vec<LndInvoiceHtlc>,
+    /// Size of the invoice as lnd encoded it.
+    pub encoded_bytes: usize,
+}
+
+/// What `LookupInvoice` found for a payment hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvoiceLookup {
+    Found(LndInvoice),
+    /// lnd has no invoice with this payment hash.
+    NotFound,
+    /// lnd has the invoice, but it is larger than Dunder accepts in one response.
+    TooLarge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -515,12 +542,9 @@ impl Lnd {
 
     /// Looks up a single invoice by 32-byte payment hash.
     ///
-    /// Returns `Ok(None)` when lnd reports gRPC `NotFound` (`ErrInvoiceNotFound` /
-    /// `ErrNoInvoicesCreated`). Any other RPC or timeout error is returned as `Err`.
-    pub async fn lookup_invoice(
-        &self,
-        payment_hash: &[u8; 32],
-    ) -> Result<Option<LndInvoice>, LndError> {
+    /// `NotFound` is lnd's gRPC `NotFound` (`ErrInvoiceNotFound` / `ErrNoInvoicesCreated`).
+    /// Any other RPC or timeout error is returned as `Err`.
+    pub async fn lookup_invoice(&self, payment_hash: &[u8; 32]) -> Result<InvoiceLookup, LndError> {
         let mut client = self.client.clone();
         let req = PaymentHash {
             r_hash: payment_hash.to_vec(),
@@ -537,11 +561,19 @@ impl Lnd {
             })
             .await
         {
-            Ok(resp) => Ok(Some(parse_invoice("LookupInvoice", resp.into_inner())?)),
+            Ok(resp) => Ok(InvoiceLookup::Found(parse_invoice(
+                "LookupInvoice",
+                resp.into_inner(),
+            )?)),
             Err(LndError::Rpc {
                 code: GRPC_CODE_NOT_FOUND,
                 ..
-            }) => Ok(None),
+            }) => Ok(InvoiceLookup::NotFound),
+            Err(LndError::Rpc {
+                code: GRPC_CODE_OUT_OF_RANGE,
+                message,
+                ..
+            }) if message.contains(TONIC_MESSAGE_TOO_LARGE) => Ok(InvoiceLookup::TooLarge),
             Err(err) => Err(err),
         }
     }
@@ -693,6 +725,7 @@ impl Lnd {
 }
 
 fn parse_invoice(method: &'static str, inv: ProtoInvoice) -> Result<LndInvoice, LndError> {
+    let encoded_bytes = lnd_grpc_rust::prost::Message::encoded_len(&inv);
     if inv.r_hash.len() != 32 {
         return Err(LndError::InvalidResponse {
             method,
@@ -764,5 +797,6 @@ fn parse_invoice(method: &'static str, inv: ProtoInvoice) -> Result<LndInvoice, 
         add_index: inv.add_index,
         payment_request: inv.payment_request,
         htlcs,
+        encoded_bytes,
     })
 }

@@ -11,7 +11,10 @@ use crate::db::{
 };
 use crate::eligibility::{self, HeldCheckFailure, HeldCheckOutcome};
 use crate::hex;
-use crate::lnd::{Lnd, LndError, LndHtlcState, LndInvoice, LndInvoiceHtlc, LndInvoiceState};
+use crate::lnd::{
+    InvoiceLookup, Lnd, LndError, LndHtlcState, LndInvoice, LndInvoiceHtlc, LndInvoiceState,
+    MAX_SETTLE_INVOICE_BYTES,
+};
 use crate::time;
 
 /// Interval between payment-handling passes.
@@ -49,6 +52,8 @@ pub enum LndInvoiceStatus {
     NotFound,
     /// lnd returned the invoice.
     Found(LndInvoice),
+    /// lnd has the invoice but it is too large to read.
+    TooLarge,
 }
 
 /// Reason a hold invoice on lnd should be cancelled.
@@ -91,6 +96,9 @@ pub enum PaymentStep {
     CancelInvoice {
         reason: CancelReason,
     },
+    /// Cancel an invoice that cannot be read, and record `cancelled` when lnd confirms
+    /// the cancel. Only for a `registered` request.
+    CancelUnreadableInvoice,
     RecordAndSettle,
     RetrySettle,
     RecordUnexpectedSettle {
@@ -132,6 +140,13 @@ pub fn verify_accepted_invoice_matches_row<'a>(
         return Err(format!(
             "amount_paid_msat {} is less than expected invoice_amount_msat {}",
             inv.amount_paid_msat, row.invoice_amount_msat
+        ));
+    }
+    // See `MAX_SETTLE_INVOICE_BYTES`: a larger invoice might not be readable once settled.
+    if inv.encoded_bytes > MAX_SETTLE_INVOICE_BYTES {
+        return Err(format!(
+            "invoice is {} bytes, more than the {MAX_SETTLE_INVOICE_BYTES} Dunder settles",
+            inv.encoded_bytes
         ));
     }
 
@@ -232,6 +247,10 @@ pub fn decide_step(
         RequestState::Registered => match lnd_status {
             LndInvoiceStatus::NotAsked => PaymentStep::Noop,
 
+            // Nothing was settled for a `registered` request, so an invoice that cannot
+            // be read is cancelled unseen; whatever is held on it goes back to the payer.
+            LndInvoiceStatus::TooLarge => PaymentStep::CancelUnreadableInvoice,
+
             LndInvoiceStatus::NotFound => {
                 let grace_i64 = i64::try_from(timings.not_found_grace_secs).unwrap_or(i64::MAX);
                 let cancel_after = row.expires_at.saturating_add(grace_i64);
@@ -313,6 +332,12 @@ pub fn decide_step(
 
             LndInvoiceStatus::NotFound => {
                 PaymentStep::LogError("invoice not found on lnd for settling request")
+            }
+
+            // Cannot happen while Dunder settles only invoices small enough to be read
+            // back. Never cancel here: the settle may already have gone through.
+            LndInvoiceStatus::TooLarge => {
+                PaymentStep::LogError("invoice of a settling request is too large to read")
             }
 
             LndInvoiceStatus::Found(inv) => match inv.state {
@@ -509,8 +534,9 @@ async fn advance(
     } else {
         let hash_bytes = decode_payment_hash(&row)?;
         match lnd.lookup_invoice(&hash_bytes).await? {
-            Some(inv) => LndInvoiceStatus::Found(inv),
-            None => LndInvoiceStatus::NotFound,
+            InvoiceLookup::Found(inv) => LndInvoiceStatus::Found(inv),
+            InvoiceLookup::NotFound => LndInvoiceStatus::NotFound,
+            InvoiceLookup::TooLarge => LndInvoiceStatus::TooLarge,
         }
     };
 
@@ -646,6 +672,38 @@ async fn execute_step(
             let hash_bytes = decode_payment_hash(row)?;
             // Do not mark cancelled from the RPC result; the next pass reads lnd's state.
             lnd.cancel_invoice(&hash_bytes).await?;
+            Ok(())
+        }
+
+        PaymentStep::CancelUnreadableInvoice => {
+            if row.state != RequestState::Registered {
+                return Ok(());
+            }
+            let hash_bytes = decode_payment_hash(row)?;
+            // lnd answers OK only if the invoice is now cancelled (or already was); for a
+            // settled or missing invoice it answers with an error. The state cannot be
+            // read back, so this answer is what `cancelled` is recorded from.
+            lnd.cancel_invoice(&hash_bytes).await?;
+            let reason = "invoice too large to read; cancelled on lnd";
+            let moved = db
+                .transition_request_state(
+                    row.id,
+                    RequestState::Registered,
+                    RequestState::Cancelled,
+                    TransitionDetails {
+                        note: Some(reason.to_string()),
+                        now: now_secs,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if moved {
+                log::warn!(
+                    "request_id={} payment_hash={} state registered -> cancelled ({reason})",
+                    row.id,
+                    row.payment_hash
+                );
+            }
             Ok(())
         }
 
@@ -915,6 +973,7 @@ mod tests {
             value_msat: 100_000_000,
             amount_paid_msat,
             add_index: 10,
+            encoded_bytes: 400,
             payment_request: "lnbc1test".to_string(),
             htlcs,
         }
@@ -1072,6 +1131,39 @@ mod tests {
                 }
             );
         }
+
+        // An invoice too large to be sure of reading back once settled is cancelled, not
+        // settled; one byte under the limit is settled. An invoice that cannot be read at
+        // all is cancelled unseen.
+        let mut huge = inv.clone();
+        huge.encoded_bytes = MAX_SETTLE_INVOICE_BYTES + 1;
+        assert!(matches!(
+            decide_step(
+                &row,
+                &LndInvoiceStatus::Found(huge.clone()),
+                Some(&HeldCheckOutcome::Passed),
+                NOW,
+                TIMINGS
+            ),
+            PaymentStep::CancelInvoice {
+                reason: CancelReason::InvoiceMismatch(_),
+            }
+        ));
+        huge.encoded_bytes = MAX_SETTLE_INVOICE_BYTES;
+        assert_eq!(
+            decide_step(
+                &row,
+                &LndInvoiceStatus::Found(huge),
+                Some(&HeldCheckOutcome::Passed),
+                NOW,
+                TIMINGS
+            ),
+            PaymentStep::RecordAndSettle
+        );
+        assert_eq!(
+            decide_step(&row, &LndInvoiceStatus::TooLarge, None, NOW, TIMINGS),
+            PaymentStep::CancelUnreadableInvoice
+        );
 
         // Overpayment is accepted (terms remain fixed at registration).
         let mut overpaid = inv.clone();
@@ -1391,11 +1483,13 @@ mod tests {
             }
         );
 
-        // settling + not found -> log error, do not cancel or settle.
-        assert!(matches!(
-            decide_step(&row, &LndInvoiceStatus::NotFound, None, NOW, TIMINGS),
-            PaymentStep::LogError(_)
-        ));
+        // settling + not found or unreadable -> log error, do not cancel or settle.
+        for status in [LndInvoiceStatus::NotFound, LndInvoiceStatus::TooLarge] {
+            assert!(matches!(
+                decide_step(&row, &status, None, NOW, TIMINGS),
+                PaymentStep::LogError(_)
+            ));
+        }
     }
 
     #[test]
@@ -1403,6 +1497,7 @@ mod tests {
         let all_lnd_states = [
             LndInvoiceStatus::NotAsked,
             LndInvoiceStatus::NotFound,
+            LndInvoiceStatus::TooLarge,
             LndInvoiceStatus::Found(sample_invoice(LndInvoiceState::Open)),
             LndInvoiceStatus::Found(sample_invoice(LndInvoiceState::Accepted)),
             LndInvoiceStatus::Found(sample_invoice(LndInvoiceState::Settled)),
@@ -1442,6 +1537,7 @@ mod tests {
         let all_lnd_states = [
             LndInvoiceStatus::NotAsked,
             LndInvoiceStatus::NotFound,
+            LndInvoiceStatus::TooLarge,
             LndInvoiceStatus::Found(sample_invoice(LndInvoiceState::Open)),
             LndInvoiceStatus::Found(sample_invoice(LndInvoiceState::Accepted)),
             LndInvoiceStatus::Found(sample_invoice(LndInvoiceState::Settled)),
@@ -1471,6 +1567,9 @@ mod tests {
                             }
                             PaymentStep::RetrySettle => {
                                 assert_eq!(row_state, RequestState::Settling);
+                            }
+                            PaymentStep::CancelUnreadableInvoice => {
+                                assert_eq!(row_state, RequestState::Registered);
                             }
                             PaymentStep::CancelInvoice { .. } => {
                                 assert!(

@@ -23,7 +23,7 @@ pub const LATEST_SCHEMA_VERSION: i64 = match MIGRATIONS.last() {
 fn schema_objects(conn: &Connection) -> Result<Vec<(String, String, Option<String>)>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT type, name, sql FROM sqlite_schema
-         WHERE name NOT LIKE 'sqlite_%'
+         WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
          ORDER BY type, name",
     )?;
     let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;

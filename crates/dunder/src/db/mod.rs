@@ -146,6 +146,9 @@ impl Db {
             source,
         })?;
         let lock = lock_database(path)?;
+        // Again for the real path: SQLite keeps its `-wal` and `-shm` files beside the
+        // real file, and they hold the same secrets as the database.
+        prepare_database_file(path)?;
         let mut conn = Connection::open(path)?;
         configure_and_migrate(&mut conn)?;
         migrations::verify_schema(&conn)?;
@@ -2896,14 +2899,34 @@ mod tests {
             .build()
             .unwrap();
         let first = Db::open_sync(&path).unwrap();
-        std::os::unix::fs::symlink(&path, &alias).unwrap();
         assert!(matches!(Db::open_sync(&path), Err(DbError::InUse { .. })));
-        assert!(matches!(Db::open_sync(&alias), Err(DbError::InUse { .. })));
-        runtime.block_on(first.close());
-        drop(first);
-        let second = Db::open_sync(&alias).unwrap();
-        runtime.block_on(second.close());
-        drop(second);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            assert!(matches!(Db::open_sync(&alias), Err(DbError::InUse { .. })));
+            runtime.block_on(first.close());
+            drop(first);
+
+            // Opened through the symlink, the real file's WAL (it holds preimages) is
+            // still made owner-only.
+            let wal = dir.join("dunder.sqlite-wal");
+            fs::write(&wal, b"").unwrap();
+            fs::set_permissions(&wal, fs::Permissions::from_mode(0o644)).unwrap();
+            let second = Db::open_sync(&alias).unwrap();
+            assert_eq!(
+                fs::metadata(&wal).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            runtime.block_on(second.close());
+            drop(second);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &alias;
+            runtime.block_on(first.close());
+            drop(first);
+        }
 
         // A database whose layout is not what this binary creates is refused at startup,
         // even though its version number is current (the initial migration is edited in

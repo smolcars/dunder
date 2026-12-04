@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use dunder::db::HtlcResolution;
-use dunder::lnd::{Lnd, LndHtlcState, LndInvoiceState};
+use dunder::lnd::{InvoiceLookup, Lnd, LndHtlcState, LndInvoiceState};
 use dunder::{App, AppHandle};
 use dunder_e2e::{
     TempDir, dunder_lnd_node, sign_wallet_request, with_cluster, write_dunder_config,
@@ -573,8 +573,8 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
                 .lookup_invoice(&[0xee; 32])
                 .await
                 .expect("LookupInvoice unknown hash"),
-            None,
-            "LookupInvoice must map unknown hash to None"
+            InvoiceLookup::NotFound,
+            "LookupInvoice must map unknown hash to NotFound"
         );
         assert_eq!(
             probe_lnd
