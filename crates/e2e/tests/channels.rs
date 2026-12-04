@@ -2246,7 +2246,7 @@ async fn setup_test_ctx(cluster: TestCluster, temp_dir: &TempDir) -> DynResult<(
     let wallet4_pub = pubkey_of("wallet4")?;
     let router_pub = pubkey_of("router")?;
 
-    let (mut config, _) = write_dunder_config(&cluster, "dunder", temp_dir.path())?;
+    let (mut config, _) = write_dunder_config(&cluster, "dunder", temp_dir.path()).await?;
     config.on_chain_fee.user_fee_percent = 0;
     config.receive.max_payment_sat = 200_000;
     config.receive.extra_channel_capacity_sat = 10_000;
