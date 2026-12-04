@@ -28,7 +28,7 @@ In both cases Dunder creates the invoice and holds the payment until it has chec
 
 ## Run it
 
-Copy [config.example.json](config.example.json), adjust the lnd paths and policy values for your node, and ensure lnd is started with `store-final-htlc-resolutions=true`. A relative `databasePath` is resolved against the config file's directory (the database file is created with mode `0600`):
+Copy [config.example.json](config.example.json), adjust the lnd paths and policy values for your node, and ensure lnd is started with `store-final-htlc-resolutions=true`. A relative `databasePath` is resolved against the config file's directory (the database file is created with mode `0600`). Dunder serves plain HTTP and must run behind a TLS-terminating reverse proxy listed in `limits.trustedProxies`:
 
 ```sh
 cargo build --release

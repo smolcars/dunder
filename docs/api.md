@@ -2,6 +2,8 @@
 
 All wallet endpoints live under `/api/v1/`.
 
+Dunder serves plain HTTP and must run behind a TLS-terminating reverse proxy listed in `limits.trustedProxies`.
+
 - Routing matches the exact raw path and HTTP method. Trailing slashes and percent-encoded paths return `404`.
 - All responses are JSON (`Content-Type: application/json`).
 - Success responses include `"status": "OK"`.
@@ -20,6 +22,7 @@ All wallet endpoints live under `/api/v1/`.
 | Signed `nonce` length | 16 to 128 printable ASCII characters (`0x20`–`0x7E`) |
 | Replay protection window | Until `timestamp + 32` seconds per `(pubkey, message)` |
 | Max `description` length (`/register`) | 200 UTF-8 bytes |
+| Concurrent connections per peer | 16 per non-proxy peer (IPv6 bucketed by `/64`; peers in `limits.trustedProxies` are exempt) |
 | Per-IP rate limit | Configured `limits.requestsPerIpPerMinute` per 60 s window (default 120). IPv6 is bucketed by `/64`; IPv4-mapped IPv6 counts as IPv4. Applies to every `/api/v1/` request. |
 | Per-wallet signed rate limit | Configured `limits.signedRequestsPerPubkeyPerMinute` per 60 s window (default 30) |
 | Unpaid requests per wallet | Configured `limits.maxUnpaidRequestsPerPubkey` active `registered` requests (default 5) |

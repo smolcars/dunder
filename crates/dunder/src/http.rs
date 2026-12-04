@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
@@ -18,6 +19,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
+use tokio::task::JoinSet;
 
 use crate::cache::SingleFlightCache;
 use crate::client_ip::{self, ClientKey, TrustedProxies};
@@ -56,6 +58,11 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 /// Maximum number of concurrent TCP connections served at once.
 /// Prevents socket and task exhaustion under connection floods.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+
+/// Maximum number of concurrent TCP connections accepted from a single non-proxy peer
+/// (keyed by [`ClientKey`], so IPv6 is bucketed by `/64`). Prevents one host from holding
+/// all [`MAX_CONCURRENT_CONNECTIONS`] slots with half-sent requests before headers arrive.
+pub const MAX_CONCURRENT_CONNECTIONS_PER_PEER: usize = 16;
 
 /// Maximum time to wait for active HTTP connections to drain on shutdown.
 pub const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -107,8 +114,74 @@ struct HttpState {
     estimate_fee_cache: SingleFlightCache<u32, FeeEstimate, CachedError>,
 }
 
+type PeerCounts = Arc<Mutex<HashMap<ClientKey, usize>>>;
+
+struct PeerConnectionLimiter {
+    max_per_peer: usize,
+    counts: PeerCounts,
+}
+
+impl PeerConnectionLimiter {
+    fn new(max_per_peer: usize) -> Self {
+        Self {
+            max_per_peer,
+            counts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Acquires a per-peer connection slot, or returns `None` if the peer is at its cap.
+    /// Peers in `trusted_proxies` are exempt because all proxied client traffic arrives from them.
+    fn try_acquire(
+        &self,
+        peer_ip: IpAddr,
+        trusted_proxies: &TrustedProxies,
+    ) -> Option<PeerConnectionGuard> {
+        if trusted_proxies.contains(peer_ip) {
+            return Some(PeerConnectionGuard { inner: None });
+        }
+
+        let key = ClientKey::from_ip(peer_ip);
+        let mut counts = self.counts.lock().unwrap_or_else(|poisoned| {
+            log::warn!("recovering from poisoned peer-connection mutex");
+            poisoned.into_inner()
+        });
+
+        let current = counts.get(&key).copied().unwrap_or(0);
+        if current >= self.max_per_peer {
+            return None;
+        }
+        counts.insert(key, current + 1);
+        Some(PeerConnectionGuard {
+            inner: Some((key, Arc::clone(&self.counts))),
+        })
+    }
+}
+
+struct PeerConnectionGuard {
+    inner: Option<(ClientKey, PeerCounts)>,
+}
+
+impl Drop for PeerConnectionGuard {
+    fn drop(&mut self) {
+        let Some((key, counts)) = self.inner.take() else {
+            return;
+        };
+        let mut map = counts.lock().unwrap_or_else(|poisoned| {
+            log::warn!("recovering from poisoned peer-connection mutex");
+            poisoned.into_inner()
+        });
+        if let Some(count) = map.get_mut(&key) {
+            if *count <= 1 {
+                map.remove(&key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 /// Starts the HTTP server on `listener` and runs until `shutdown_rx` fires,
-/// then drains active connections gracefully.
+/// then drains active connections gracefully and aborts/joins any stragglers.
 pub async fn serve(
     listener: TcpListener,
     config: Config,
@@ -150,23 +223,35 @@ pub async fn serve(
     });
 
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let peer_conn_limiter = PeerConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS_PER_PEER);
     let graceful = GracefulShutdown::new();
+    let mut conn_tasks: JoinSet<()> = JoinSet::new();
 
     loop {
-        let permit = tokio::select! {
-            _ = &mut shutdown_rx => break,
-            permit = Arc::clone(&conn_semaphore).acquire_owned() => match permit {
-                Ok(p) => p,
-                Err(_) => break,
+        let permit = loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break None,
+                Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
+                permit = Arc::clone(&conn_semaphore).acquire_owned() => match permit {
+                    Ok(p) => break Some(p),
+                    Err(_) => break None,
+                }
             }
         };
+        let Some(permit) = permit else {
+            break;
+        };
 
-        let accepted = tokio::select! {
-            _ = &mut shutdown_rx => {
-                drop(permit);
-                break;
+        let accepted = loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break None,
+                Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
+                res = listener.accept() => break Some(res),
             }
-            res = listener.accept() => res,
+        };
+        let Some(accepted) = accepted else {
+            drop(permit);
+            break;
         };
 
         let (stream, peer_addr) = match accepted {
@@ -178,11 +263,21 @@ pub async fn serve(
             }
         };
 
+        let Some(peer_guard) =
+            peer_conn_limiter.try_acquire(peer_addr.ip(), &state.trusted_proxies)
+        else {
+            log::debug!("closing connection from {peer_addr}: per-peer connection cap reached");
+            drop(stream);
+            drop(permit);
+            continue;
+        };
+
         let state = Arc::clone(&state);
         let watcher = graceful.watcher();
 
-        tokio::spawn(async move {
+        conn_tasks.spawn(async move {
             let _permit = permit;
+            let _peer_guard = peer_guard;
             let io = TokioIo::new(stream);
             let service = service_fn(move |req| {
                 let state = Arc::clone(&state);
@@ -200,14 +295,21 @@ pub async fn serve(
         });
     }
 
-    if tokio::time::timeout(SHUTDOWN_GRACE_TIMEOUT, graceful.shutdown())
+    let drain = async {
+        graceful.shutdown().await;
+        while conn_tasks.join_next().await.is_some() {}
+    };
+    if tokio::time::timeout(SHUTDOWN_GRACE_TIMEOUT, drain)
         .await
         .is_err()
     {
         log::warn!(
-            "timed out waiting {}s for active HTTP connections to close",
-            SHUTDOWN_GRACE_TIMEOUT.as_secs()
+            "timed out waiting {}s for {} active HTTP connection(s) to close; aborting remaining tasks",
+            SHUTDOWN_GRACE_TIMEOUT.as_secs(),
+            conn_tasks.len()
         );
+        conn_tasks.abort_all();
+        while conn_tasks.join_next().await.is_some() {}
     }
     log::info!("http server stopped cleanly");
 }
@@ -1533,5 +1635,52 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn peer_connection_limiter_caps_releases_and_exempts_trusted_proxies() {
+        let proxies =
+            TrustedProxies::from_config(&["127.0.0.1".to_string(), "10.0.0.0/8".to_string()])
+                .unwrap();
+        let limiter = PeerConnectionLimiter::new(2);
+
+        let peer_a: IpAddr = "198.51.100.10".parse().unwrap();
+        let peer_b: IpAddr = "198.51.100.11".parse().unwrap();
+        let v6_a: IpAddr = "2001:db8:abcd:0012::1".parse().unwrap();
+        let v6_same_64: IpAddr = "2001:db8:abcd:0012::9999".parse().unwrap();
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // Non-proxy peer can hold up to max_per_peer concurrent connections; further ones are refused.
+        let g1 = limiter.try_acquire(peer_a, &proxies).unwrap();
+        let g2 = limiter.try_acquire(peer_a, &proxies).unwrap();
+        assert!(limiter.try_acquire(peer_a, &proxies).is_none());
+
+        // Another peer has its own independent cap.
+        let gb = limiter.try_acquire(peer_b, &proxies).unwrap();
+
+        // IPv6 peers in the same /64 share one bucket.
+        let gv6_1 = limiter.try_acquire(v6_a, &proxies).unwrap();
+        let gv6_2 = limiter.try_acquire(v6_same_64, &proxies).unwrap();
+        assert!(limiter.try_acquire(v6_same_64, &proxies).is_none());
+
+        // Dropping a guard releases the slot immediately.
+        drop(g1);
+        let g3 = limiter.try_acquire(peer_a, &proxies).unwrap();
+        assert!(limiter.try_acquire(peer_a, &proxies).is_none());
+
+        // Dropping all guards cleans up map entries.
+        drop(g2);
+        drop(g3);
+        drop(gb);
+        drop(gv6_1);
+        drop(gv6_2);
+        assert!(limiter.counts.lock().unwrap().is_empty());
+
+        // Trusted proxies are exempt from the per-peer cap.
+        let proxy_guards: Vec<_> = (0..10)
+            .map(|_| limiter.try_acquire(proxy, &proxies).unwrap())
+            .collect();
+        assert!(limiter.counts.lock().unwrap().is_empty());
+        drop(proxy_guards);
     }
 }
