@@ -139,10 +139,9 @@ mod tests {
         // Creating a session on the live DB, then removing the admin via CLI, immediately
         // terminates the session via ON DELETE CASCADE.
         let tok_hash = auth::hash_session_token(&"ab".repeat(32));
-        let now = time::unix_now_secs();
         assert!(
             live_db
-                .create_admin_session(tok_hash.clone(), pk.clone(), now)
+                .create_admin_session(tok_hash.clone(), pk.clone())
                 .await
                 .unwrap()
                 .is_some()
@@ -150,7 +149,7 @@ mod tests {
         cli_remove_admin(&db_path, &pk).unwrap();
         assert!(
             live_db
-                .authenticate_admin_session(tok_hash, now + 1, true)
+                .authenticate_admin_session(tok_hash, true)
                 .await
                 .unwrap()
                 .is_none()

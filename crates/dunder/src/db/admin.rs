@@ -344,14 +344,16 @@ fn delete_expired_sessions(conn: &Connection, now: i64) -> Result<(), DbError> {
 }
 
 /// Creates a new `admin_session` for `pubkey` if `pubkey` still exists in `admin`,
-/// sweeping expired sessions in the same transaction.
+/// sweeping expired sessions in the same transaction. The session starts at the time
+/// `clock` gives once the write lock is held.
 pub fn create_admin_session(
     conn: &mut Connection,
     token_hash: &str,
     pubkey: &str,
-    now: i64,
+    clock: &dyn Fn() -> i64,
 ) -> Result<Option<AdminSession>, DbError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock();
     delete_expired_sessions(&tx, now)?;
 
     let name: Option<String> = tx
@@ -382,7 +384,13 @@ pub fn create_admin_session(
     }))
 }
 
-/// Authenticates an admin session by its SHA-256 `token_hash` at time `now`.
+/// Authenticates an admin session by its SHA-256 `token_hash`.
+///
+/// `clock` is read here, with the connection already in hand, and not by the caller: a
+/// request that arrived before a timeout and waited for the database past it is refused.
+/// The write that refreshes `last_seen_at` reads `clock` again once it holds the write
+/// lock, and judges the session by that time, so a session cannot be renewed after it
+/// has expired.
 ///
 /// Enforces:
 /// - The owning admin still exists (`INNER JOIN admin`).
@@ -396,14 +404,14 @@ pub fn create_admin_session(
 pub fn authenticate_admin_session(
     conn: &mut Connection,
     token_hash: &str,
-    now: i64,
+    clock: &dyn Fn() -> i64,
     refresh_last_seen: bool,
 ) -> Result<Option<AdminSession>, DbError> {
+    let now = clock();
     let Some(mut session) = load_admin_session(conn, token_hash)? else {
         return Ok(None);
     };
 
-    let idle_cutoff = now.saturating_sub(SESSION_IDLE_TIMEOUT_SECS);
     if !session_is_active_at(&session, now) {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         delete_expired_sessions(&tx, now)?;
@@ -418,6 +426,8 @@ pub fn authenticate_admin_session(
                 .saturating_add(SESSION_TOUCH_INTERVAL_SECS)
     {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = clock();
+        let idle_cutoff = now.saturating_sub(SESSION_IDLE_TIMEOUT_SECS);
         let updated = tx.execute(
             "UPDATE admin_session
              SET last_seen_at = ?1
@@ -441,9 +451,10 @@ pub fn authenticate_admin_session(
 pub fn delete_admin_session(
     conn: &mut Connection,
     token_hash: &str,
-    now: i64,
+    clock: &dyn Fn() -> i64,
 ) -> Result<bool, DbError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock();
     let deleted = tx.execute(
         "DELETE FROM admin_session WHERE token_hash = ?1",
         params![token_hash],
@@ -926,7 +937,7 @@ mod tests {
 
         db.with_conn(|conn| {
             // Cannot create session for non-existent admin.
-            assert_eq!(create_admin_session(conn, &tok1, &admin_pk, t0)?, None);
+            assert_eq!(create_admin_session(conn, &tok1, &admin_pk, &|| t0)?, None);
 
             assert!(matches!(
                 insert_admin(conn, &admin_pk, "Alice", t0)?,
@@ -943,7 +954,7 @@ mod tests {
                 RemoveAdminOutcome::LastAdmin
             );
 
-            let created = create_admin_session(conn, &tok1, &admin_pk, t0)?.unwrap();
+            let created = create_admin_session(conn, &tok1, &admin_pk, &|| t0)?.unwrap();
             assert_eq!(created.pubkey, admin_pk);
             assert_eq!(created.name, "Alice");
             assert_eq!(created.created_at, t0);
@@ -955,7 +966,7 @@ mod tests {
             let within_min = authenticate_admin_session(
                 conn,
                 &tok1,
-                t0 + SESSION_TOUCH_INTERVAL_SECS - 1,
+                &|| t0 + SESSION_TOUCH_INTERVAL_SECS - 1,
                 true,
             )?
             .unwrap();
@@ -969,7 +980,7 @@ mod tests {
 
             // At +60 s: valid, and last_seen_at IS updated when refresh_last_seen = true.
             let t_touch = t0 + SESSION_TOUCH_INTERVAL_SECS;
-            let touched = authenticate_admin_session(conn, &tok1, t_touch, true)?.unwrap();
+            let touched = authenticate_admin_session(conn, &tok1, &|| t_touch, true)?.unwrap();
             assert_eq!(touched.last_seen_at, t_touch);
             let stored_last_seen: i64 = conn.query_row(
                 "SELECT last_seen_at FROM admin_session WHERE token_hash = ?1",
@@ -981,13 +992,13 @@ mod tests {
             // At t_touch + idle_timeout - 1: still valid.
             let just_before_idle = t_touch + SESSION_IDLE_TIMEOUT_SECS - 1;
             let still_ok =
-                authenticate_admin_session(conn, &tok1, just_before_idle, true)?.unwrap();
+                authenticate_admin_session(conn, &tok1, &|| just_before_idle, true)?.unwrap();
             assert_eq!(still_ok.last_seen_at, just_before_idle);
 
             // At idle_timeout after last_seen_at: expired and swept from DB.
             let at_idle_expiry = just_before_idle + SESSION_IDLE_TIMEOUT_SECS;
             assert_eq!(
-                authenticate_admin_session(conn, &tok1, at_idle_expiry, true)?,
+                authenticate_admin_session(conn, &tok1, &|| at_idle_expiry, true)?,
                 None
             );
             let remaining: i64 =
@@ -995,22 +1006,28 @@ mod tests {
             assert_eq!(remaining, 0);
 
             // Absolute timeout: even if touched repeatedly, expires at created_at + 12h.
-            let _ = create_admin_session(conn, &tok1, &admin_pk, t0)?.unwrap();
+            let _ = create_admin_session(conn, &tok1, &admin_pk, &|| t0)?.unwrap();
             let near_abs = t0 + SESSION_ABSOLUTE_TIMEOUT_SECS - 10;
             // Keep session alive in 20-minute steps up to near_abs.
             let mut cursor_t = t0 + 1_200;
             while cursor_t <= near_abs {
-                assert!(authenticate_admin_session(conn, &tok1, cursor_t, true)?.is_some());
+                assert!(authenticate_admin_session(conn, &tok1, &|| cursor_t, true)?.is_some());
                 cursor_t += 1_200;
             }
-            let just_before_abs = authenticate_admin_session(conn, &tok1, near_abs, true)?.unwrap();
+            let just_before_abs =
+                authenticate_admin_session(conn, &tok1, &|| near_abs, true)?.unwrap();
             assert_eq!(
                 just_before_abs.idle_expires_at(),
                 just_before_abs.expires_at
             );
             // At exact absolute expiry, rejected even though last_seen_at was only 10 s ago.
             assert_eq!(
-                authenticate_admin_session(conn, &tok1, t0 + SESSION_ABSOLUTE_TIMEOUT_SECS, true,)?,
+                authenticate_admin_session(
+                    conn,
+                    &tok1,
+                    &|| t0 + SESSION_ABSOLUTE_TIMEOUT_SECS,
+                    true,
+                )?,
                 None
             );
 
@@ -1020,12 +1037,15 @@ mod tests {
                 insert_admin(conn, &other_pk, "Bob", t0)?,
                 InsertAdminOutcome::Inserted(_)
             ));
-            assert!(create_admin_session(conn, &tok2, &other_pk, t0)?.is_some());
+            assert!(create_admin_session(conn, &tok2, &other_pk, &|| t0)?.is_some());
             assert_eq!(
                 remove_admin(conn, &other_pk, true)?,
                 RemoveAdminOutcome::Removed
             );
-            assert_eq!(authenticate_admin_session(conn, &tok2, t0 + 5, true)?, None);
+            assert_eq!(
+                authenticate_admin_session(conn, &tok2, &|| t0 + 5, true)?,
+                None
+            );
             let session_rows: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM admin_session WHERE pubkey = ?1",
                 params![&other_pk],
@@ -1036,7 +1056,10 @@ mod tests {
                 insert_admin(conn, &other_pk, "Bob Re-added", t0 + 6)?,
                 InsertAdminOutcome::Inserted(_)
             ));
-            assert_eq!(authenticate_admin_session(conn, &tok2, t0 + 7, true)?, None);
+            assert_eq!(
+                authenticate_admin_session(conn, &tok2, &|| t0 + 7, true)?,
+                None
+            );
             let session_rows_after_readd: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM admin_session WHERE pubkey = ?1",
                 params![&other_pk],
@@ -1061,7 +1084,7 @@ mod tests {
                 insert_admin(conn, &admin_pk, "Alice", t0)?,
                 InsertAdminOutcome::Inserted(_)
             ));
-            assert!(create_admin_session(conn, &tok, &admin_pk, t0)?.is_some());
+            assert!(create_admin_session(conn, &tok, &admin_pk, &|| t0)?.is_some());
 
             // Non-refreshing reads at +60 s, +600 s, +1200 s, and +1799 s all succeed
             // while leaving last_seen_at pinned at t0.
@@ -1071,7 +1094,7 @@ mod tests {
                 1_200,
                 SESSION_IDLE_TIMEOUT_SECS - 1,
             ] {
-                let s = authenticate_admin_session(conn, &tok, t0 + offset, false)?.unwrap();
+                let s = authenticate_admin_session(conn, &tok, &|| t0 + offset, false)?.unwrap();
                 assert_eq!(s.last_seen_at, t0);
                 let stored: i64 = conn.query_row(
                     "SELECT last_seen_at FROM admin_session WHERE token_hash = ?1",
@@ -1084,7 +1107,7 @@ mod tests {
             // At idle timeout, the session expires and is swept despite the non-refreshing
             // requests that kept arriving.
             assert_eq!(
-                authenticate_admin_session(conn, &tok, t0 + SESSION_IDLE_TIMEOUT_SECS, false)?,
+                authenticate_admin_session(conn, &tok, &|| t0 + SESSION_IDLE_TIMEOUT_SECS, false)?,
                 None
             );
             let remaining: i64 = conn.query_row(
@@ -1115,7 +1138,7 @@ mod tests {
                 insert_admin(conn, &admin_a, "Alice", t0)?,
                 InsertAdminOutcome::Inserted(_)
             ));
-            assert!(create_admin_session(conn, &tok_a, &admin_a, t0)?.is_some());
+            assert!(create_admin_session(conn, &tok_a, &admin_a, &|| t0)?.is_some());
 
             // 1. Valid session commits the write.
             let ok = with_authenticated_admin_tx(conn, &tok_a, &|| t0 + 5, |tx, session, now| {
@@ -1130,7 +1153,7 @@ mod tests {
             assert!(is_admin(conn, &admin_b)?);
 
             // 2. Session deleted between early check and write -> refused, nothing written.
-            assert!(delete_admin_session(conn, &tok_a, t0 + 6)?);
+            assert!(delete_admin_session(conn, &tok_a, &|| t0 + 6)?);
             let mut ran = false;
             let after_logout =
                 with_authenticated_admin_tx(conn, &tok_a, &|| t0 + 7, |tx, _, now| {
@@ -1142,7 +1165,7 @@ mod tests {
             assert!(!is_admin(conn, &admin_c)?);
 
             // 3. Admin removed between early check and write -> refused, nothing written.
-            assert!(create_admin_session(conn, &tok_b, &admin_b, t0 + 10)?.is_some());
+            assert!(create_admin_session(conn, &tok_b, &admin_b, &|| t0 + 10)?.is_some());
             assert_eq!(
                 remove_admin(conn, &admin_b, true)?,
                 RemoveAdminOutcome::Removed
@@ -1158,7 +1181,7 @@ mod tests {
 
             // 4. Session expired (idle and absolute) between early check and write ->
             // refused, nothing written.
-            assert!(create_admin_session(conn, &tok_a, &admin_a, t0 + 20)?.is_some());
+            assert!(create_admin_session(conn, &tok_a, &admin_a, &|| t0 + 20)?.is_some());
             let idle_expired = with_authenticated_admin_tx(
                 conn,
                 &tok_a,
@@ -1176,7 +1199,7 @@ mod tests {
             let near_abs = t0 + 20 + SESSION_ABSOLUTE_TIMEOUT_SECS - 10;
             let mut cursor_t = t0 + 20 + 1_200;
             while cursor_t <= near_abs {
-                assert!(authenticate_admin_session(conn, &tok_a, cursor_t, true)?.is_some());
+                assert!(authenticate_admin_session(conn, &tok_a, &|| cursor_t, true)?.is_some());
                 cursor_t += 1_200;
             }
             let abs_expired = with_authenticated_admin_tx(
@@ -1217,7 +1240,7 @@ mod tests {
 
         db.with_conn(|conn| {
             insert_admin(conn, &admin_a, "Alice", t0)?;
-            assert!(create_admin_session(conn, &tok, &admin_a, t0)?.is_some());
+            assert!(create_admin_session(conn, &tok, &admin_a, &|| t0)?.is_some());
 
             // The clock is asked while no other connection can start a write, and the time
             // it gives then (the idle timeout has just passed) is the one that decides.
@@ -1241,6 +1264,62 @@ mod tests {
             assert!(!ran);
             assert_eq!(clock_calls.get(), 1);
             assert!(!is_admin(conn, &admin_b)?);
+            Ok(())
+        })
+        .unwrap();
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request that arrived just before the idle timeout and got the write lock just
+    /// after it must not renew the session: the refresh judges the session by the time it
+    /// reads once it holds the lock.
+    #[test]
+    fn session_refresh_judges_the_session_once_it_holds_the_write_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "dunder-db-session-clock-{}",
+            crate::random::random_hex::<8>().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("dunder.db");
+        let db = Db::open_sync(&db_path).unwrap();
+
+        let admin_a = sample_pk('a');
+        let tok = sample_hash('1');
+        let t0: i64 = 1_731_628_800;
+        let clock_calls = std::cell::Cell::new(0u32);
+
+        db.with_conn(|conn| {
+            insert_admin(conn, &admin_a, "Alice", t0)?;
+            assert!(create_admin_session(conn, &tok, &admin_a, &|| t0)?.is_some());
+
+            // First reading: one second before the idle timeout. Second reading, taken
+            // while no other connection can start a write: the timeout has passed.
+            let clock = || {
+                clock_calls.set(clock_calls.get() + 1);
+                if clock_calls.get() == 1 {
+                    return t0 + SESSION_IDLE_TIMEOUT_SECS - 1;
+                }
+                let other = Connection::open(&db_path).unwrap();
+                other.busy_timeout(std::time::Duration::ZERO).unwrap();
+                let err = other.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+                assert_eq!(
+                    err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+                t0 + SESSION_IDLE_TIMEOUT_SECS
+            };
+            assert_eq!(authenticate_admin_session(conn, &tok, &clock, true)?, None);
+            assert_eq!(clock_calls.get(), 2);
+
+            // The session was not renewed; it is gone.
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM admin_session WHERE token_hash = ?1",
+                params![&tok],
+                |r| r.get(0),
+            )?;
+            assert_eq!(remaining, 0);
             Ok(())
         })
         .unwrap();

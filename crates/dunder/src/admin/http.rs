@@ -25,7 +25,7 @@ use crate::lnd::{
     PendingChannelsSummary, PendingForceClosingChannelInfo, PendingOpenChannelInfo,
     WaitingCloseChannelInfo,
 };
-use crate::{hex, lnurl, random, time};
+use crate::{hex, lnurl, random};
 
 pub const ADMIN_API_PREFIX: &str = "/admin/api/";
 
@@ -364,7 +364,7 @@ async fn require_admin_session(
     let token_hash = hash_session_token(token_hex);
     match state
         .db
-        .authenticate_admin_session(token_hash.clone(), time::unix_now_secs(), refresh_last_seen)
+        .authenticate_admin_session(token_hash.clone(), refresh_last_seen)
         .await
     {
         Ok(Some(session)) => Ok(AuthenticatedAdmin {
@@ -728,11 +728,10 @@ async fn handle_login_complete(state: &HttpState, req: Request<Incoming>) -> Res
         }
     };
     let token_hash = hash_session_token(&session_token);
-    let now = time::unix_now_secs();
 
     let session = match state
         .db
-        .create_admin_session(token_hash, approved_pubkey, now)
+        .create_admin_session(token_hash, approved_pubkey)
         .await
     {
         Ok(Some(session)) => session,
@@ -790,11 +789,7 @@ async fn handle_logout(state: &HttpState, req: Request<Incoming>) -> Response<Fu
 
     if let Some(token_hex) = cookie_token {
         let token_hash = hash_session_token(&token_hex);
-        if let Err(err) = state
-            .db
-            .delete_admin_session(token_hash, time::unix_now_secs())
-            .await
-        {
+        if let Err(err) = state.db.delete_admin_session(token_hash).await {
             log::error!("failed to delete admin session during logout: {err}");
             return internal_error_response();
         }

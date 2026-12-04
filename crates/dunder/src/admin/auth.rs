@@ -365,7 +365,12 @@ struct K1Entry {
 ///
 /// Times here are seconds since the store was created, read from a monotonic clock. The
 /// secret does not outlive the process, so nothing needs wall-clock time, and setting the
-/// system clock cannot bring an expired login back.
+/// system clock cannot bring an expired login back. (On Linux this clock stands still while
+/// the host is suspended, so a login can outlive its lifetime by the length of a suspend.)
+///
+/// Whatever changes the map reads the clock after it holds the map's lock. The times that
+/// the changes act on are then in the same order as the changes themselves, which is what
+/// lets an entry be dropped at its expiry: no later change can still believe it is earlier.
 pub struct LoginApprovalStore {
     secret: [u8; 32],
     max_entries: usize,
@@ -434,23 +439,24 @@ impl LoginApprovalStore {
         k1: &[u8; 32],
         pubkey: String,
     ) -> Result<RecordApprovalOutcome, openssl::error::ErrorStack> {
-        self.record_approval_at(k1, pubkey, self.now())
+        self.record_approval_at(k1, pubkey, &|| self.now())
     }
 
     fn record_approval_at(
         &self,
         k1: &[u8; 32],
         pubkey: String,
-        now: u64,
+        clock: &dyn Fn() -> u64,
     ) -> Result<RecordApprovalOutcome, openssl::error::ErrorStack> {
         let Some(expires_at) = issued_k1_expiry(&self.secret, k1)? else {
             return Ok(RecordApprovalOutcome::NotIssuedOrExpired);
         };
+
+        let mut entries = self.lock();
+        let now = clock();
         if now >= expires_at {
             return Ok(RecordApprovalOutcome::NotIssuedOrExpired);
         }
-
-        let mut entries = self.lock();
         sweep_entries(&mut entries, now);
 
         if entries.contains_key(k1) {
@@ -482,27 +488,28 @@ impl LoginApprovalStore {
         token: &[u8; 32],
         k1: &[u8; 32],
     ) -> Result<CompleteLoginOutcome, openssl::error::ErrorStack> {
-        self.complete_at(token, k1, self.now())
+        self.complete_at(token, k1, &|| self.now())
     }
 
     fn complete_at(
         &self,
         token: &[u8; 32],
         k1: &[u8; 32],
-        now: u64,
+        clock: &dyn Fn() -> u64,
     ) -> Result<CompleteLoginOutcome, openssl::error::ErrorStack> {
         let Some(expires_at) = issued_k1_expiry(&self.secret, k1)? else {
             return Ok(CompleteLoginOutcome::InvalidOrExpired);
         };
-        if now >= expires_at {
-            return Ok(CompleteLoginOutcome::InvalidOrExpired);
-        }
         let expected_token = login_token_for_k1(&self.secret, k1)?;
         if !openssl::memcmp::eq(&expected_token, token) {
             return Ok(CompleteLoginOutcome::InvalidOrExpired);
         }
 
         let mut entries = self.lock();
+        let now = clock();
+        if now >= expires_at {
+            return Ok(CompleteLoginOutcome::InvalidOrExpired);
+        }
         sweep_entries(&mut entries, now);
 
         let Some(entry) = entries.get_mut(k1) else {
@@ -788,7 +795,7 @@ mod tests {
 
         // Before the wallet approves, the login is pending.
         assert_eq!(
-            store.complete_at(&a.token, &a.k1, t0 + 5).unwrap(),
+            store.complete_at(&a.token, &a.k1, &|| t0 + 5).unwrap(),
             CompleteLoginOutcome::Pending
         );
 
@@ -803,11 +810,13 @@ mod tests {
         for foreign in [[0x99; 32], changed_expiry, changed_nonce, changed_tag] {
             assert!(!store.is_live_challenge_at(&foreign, t0 + 5).unwrap());
             assert_eq!(
-                store.record_approval_at(&foreign, admin(), t0 + 5).unwrap(),
+                store
+                    .record_approval_at(&foreign, admin(), &|| t0 + 5)
+                    .unwrap(),
                 RecordApprovalOutcome::NotIssuedOrExpired
             );
             assert_eq!(
-                store.complete_at(&a.token, &foreign, t0 + 5).unwrap(),
+                store.complete_at(&a.token, &foreign, &|| t0 + 5).unwrap(),
                 CompleteLoginOutcome::InvalidOrExpired
             );
         }
@@ -816,47 +825,73 @@ mod tests {
         // The admin's wallet approves login A, once.
         assert!(store.is_live_challenge_at(&a.k1, t0 + 10).unwrap());
         assert_eq!(
-            store.record_approval_at(&a.k1, admin(), t0 + 10).unwrap(),
+            store
+                .record_approval_at(&a.k1, admin(), &|| t0 + 10)
+                .unwrap(),
             RecordApprovalOutcome::Recorded
         );
         assert_eq!(
-            store.record_approval_at(&a.k1, admin(), t0 + 11).unwrap(),
+            store
+                .record_approval_at(&a.k1, admin(), &|| t0 + 11)
+                .unwrap(),
             RecordApprovalOutcome::AlreadyUsedOrApproved
         );
 
         // Knowing k1 (the QR code) is not enough: a made-up token and another login's
         // token are refused and leave the approval in place. Login B stays pending.
         assert_eq!(
-            store.complete_at(&[0xcc; 32], &a.k1, t0 + 12).unwrap(),
+            store.complete_at(&[0xcc; 32], &a.k1, &|| t0 + 12).unwrap(),
             CompleteLoginOutcome::InvalidOrExpired
         );
         assert_eq!(
-            store.complete_at(&b.token, &a.k1, t0 + 12).unwrap(),
+            store.complete_at(&b.token, &a.k1, &|| t0 + 12).unwrap(),
             CompleteLoginOutcome::InvalidOrExpired
         );
         assert_eq!(
-            store.complete_at(&b.token, &b.k1, t0 + 12).unwrap(),
+            store.complete_at(&b.token, &b.k1, &|| t0 + 12).unwrap(),
             CompleteLoginOutcome::Pending
+        );
+
+        // The clock is read while the map is locked, so no other change to the map can
+        // come between reading the time and acting on it.
+        let entries = &store.entries;
+        let locked_clock = |now: u64| {
+            move || {
+                assert!(entries.try_lock().is_err());
+                now
+            }
+        };
+        assert_eq!(
+            store
+                .record_approval_at(&b.k1, admin(), &locked_clock(expiry))
+                .unwrap(),
+            RecordApprovalOutcome::NotIssuedOrExpired
+        );
+        assert_eq!(
+            store
+                .complete_at(&b.token, &b.k1, &locked_clock(expiry))
+                .unwrap(),
+            CompleteLoginOutcome::InvalidOrExpired
         );
 
         // Completing succeeds once. A second complete and a replayed callback are refused
         // up to the last second before the expiry.
         assert_eq!(
-            store.complete_at(&a.token, &a.k1, t0 + 15).unwrap(),
+            store.complete_at(&a.token, &a.k1, &|| t0 + 15).unwrap(),
             approved("pk-admin")
         );
         assert_eq!(
-            store.complete_at(&a.token, &a.k1, t0 + 16).unwrap(),
+            store.complete_at(&a.token, &a.k1, &|| t0 + 16).unwrap(),
             CompleteLoginOutcome::InvalidOrExpired
         );
         assert_eq!(
             store
-                .record_approval_at(&a.k1, admin(), expiry - 1)
+                .record_approval_at(&a.k1, admin(), &|| expiry - 1)
                 .unwrap(),
             RecordApprovalOutcome::AlreadyUsedOrApproved
         );
         assert_eq!(
-            store.complete_at(&a.token, &a.k1, expiry - 1).unwrap(),
+            store.complete_at(&a.token, &a.k1, &|| expiry - 1).unwrap(),
             CompleteLoginOutcome::InvalidOrExpired
         );
 
@@ -865,11 +900,11 @@ mod tests {
         for now in [expiry, expiry + 10, expiry + 10 * LOGIN_TTL_SECS] {
             assert!(!store.is_live_challenge_at(&a.k1, now).unwrap());
             assert_eq!(
-                store.record_approval_at(&a.k1, admin(), now).unwrap(),
+                store.record_approval_at(&a.k1, admin(), &|| now).unwrap(),
                 RecordApprovalOutcome::NotIssuedOrExpired
             );
             assert_eq!(
-                store.complete_at(&a.token, &a.k1, now).unwrap(),
+                store.complete_at(&a.token, &a.k1, &|| now).unwrap(),
                 CompleteLoginOutcome::InvalidOrExpired
             );
         }
@@ -878,12 +913,12 @@ mod tests {
         let c = store.start_challenge_at(&[0xcc; 8], t0).unwrap();
         assert_eq!(
             store
-                .record_approval_at(&c.k1, admin(), expiry - 1)
+                .record_approval_at(&c.k1, admin(), &|| expiry - 1)
                 .unwrap(),
             RecordApprovalOutcome::Recorded
         );
         assert_eq!(
-            store.complete_at(&c.token, &c.k1, expiry).unwrap(),
+            store.complete_at(&c.token, &c.k1, &|| expiry).unwrap(),
             CompleteLoginOutcome::InvalidOrExpired
         );
 
@@ -892,11 +927,11 @@ mod tests {
         let restarted = LoginApprovalStore::new([0x22; 32], 10, LOGIN_TTL_SECS);
         assert!(!restarted.is_live_challenge_at(&b.k1, 1).unwrap());
         assert_eq!(
-            restarted.record_approval_at(&b.k1, admin(), 1).unwrap(),
+            restarted.record_approval_at(&b.k1, admin(), &|| 1).unwrap(),
             RecordApprovalOutcome::NotIssuedOrExpired
         );
         assert_eq!(
-            restarted.complete_at(&b.token, &b.k1, 1).unwrap(),
+            restarted.complete_at(&b.token, &b.k1, &|| 1).unwrap(),
             CompleteLoginOutcome::InvalidOrExpired
         );
     }
@@ -913,31 +948,33 @@ mod tests {
 
         assert_eq!(
             store
-                .record_approval_at(&first.k1, admin(), t0 + 20)
+                .record_approval_at(&first.k1, admin(), &|| t0 + 20)
                 .unwrap(),
             RecordApprovalOutcome::Recorded
         );
         assert_eq!(
             store
-                .record_approval_at(&second.k1, admin(), t0 + 20)
+                .record_approval_at(&second.k1, admin(), &|| t0 + 20)
                 .unwrap(),
             RecordApprovalOutcome::Recorded
         );
         assert_eq!(
             store
-                .record_approval_at(&third.k1, admin(), t0 + 20)
+                .record_approval_at(&third.k1, admin(), &|| t0 + 20)
                 .unwrap(),
             RecordApprovalOutcome::CapacityReached
         );
 
         // A completed login keeps its slot (as a used mark) until its expiry.
         assert_eq!(
-            store.complete_at(&first.token, &first.k1, t0 + 21).unwrap(),
+            store
+                .complete_at(&first.token, &first.k1, &|| t0 + 21)
+                .unwrap(),
             approved("pk-admin")
         );
         assert_eq!(
             store
-                .record_approval_at(&third.k1, admin(), t0 + LOGIN_TTL_SECS - 1)
+                .record_approval_at(&third.k1, admin(), &|| t0 + LOGIN_TTL_SECS - 1)
                 .unwrap(),
             RecordApprovalOutcome::CapacityReached
         );
@@ -945,14 +982,14 @@ mod tests {
         // At the first login's expiry its slot is free; the second one is still held.
         assert_eq!(
             store
-                .record_approval_at(&third.k1, admin(), t0 + LOGIN_TTL_SECS)
+                .record_approval_at(&third.k1, admin(), &|| t0 + LOGIN_TTL_SECS)
                 .unwrap(),
             RecordApprovalOutcome::Recorded
         );
         assert_eq!(store.lock().len(), 2);
         assert_eq!(
             store
-                .complete_at(&second.token, &second.k1, t0 + LOGIN_TTL_SECS + 9)
+                .complete_at(&second.token, &second.k1, &|| t0 + LOGIN_TTL_SECS + 9)
                 .unwrap(),
             approved("pk-admin")
         );

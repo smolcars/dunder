@@ -557,33 +557,38 @@ impl Db {
         &self,
         token_hash: String,
         pubkey: String,
-        now: i64,
     ) -> Result<Option<AdminSession>, DbError> {
-        self.call(move |conn| create_admin_session(conn, &token_hash, &pubkey, now))
-            .await
+        self.call(move |conn| {
+            create_admin_session(conn, &token_hash, &pubkey, &crate::time::unix_now_secs)
+        })
+        .await
     }
 
-    /// Authenticates an admin session by SHA-256 `token_hash` at `now`.
+    /// Authenticates an admin session by SHA-256 `token_hash`. The time is read when the
+    /// job runs, not when the request arrived, so waiting for the database counts against
+    /// the session.
     ///
     /// Updates `last_seen_at` only when `refresh_last_seen` is true (and at most once per
     /// minute).
     pub async fn authenticate_admin_session(
         &self,
         token_hash: String,
-        now: i64,
         refresh_last_seen: bool,
     ) -> Result<Option<AdminSession>, DbError> {
-        self.call(move |conn| authenticate_admin_session(conn, &token_hash, now, refresh_last_seen))
-            .await
+        self.call(move |conn| {
+            authenticate_admin_session(
+                conn,
+                &token_hash,
+                &crate::time::unix_now_secs,
+                refresh_last_seen,
+            )
+        })
+        .await
     }
 
     /// Deletes an admin session by SHA-256 `token_hash` and sweeps expired sessions.
-    pub async fn delete_admin_session(
-        &self,
-        token_hash: String,
-        now: i64,
-    ) -> Result<bool, DbError> {
-        self.call(move |conn| delete_admin_session(conn, &token_hash, now))
+    pub async fn delete_admin_session(&self, token_hash: String) -> Result<bool, DbError> {
+        self.call(move |conn| delete_admin_session(conn, &token_hash, &crate::time::unix_now_secs))
             .await
     }
 

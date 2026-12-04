@@ -31,6 +31,7 @@ Dunder serves plain HTTP and must run behind a TLS-terminating reverse proxy lis
 - Only the SHA-256 hash of the 32-byte random token is stored in SQLite (`admin_session.token_hash`).
 - Idle timeout: **30 minutes** since `last_seen_at`. `last_seen_at` is refreshed only by requests known to come from Dunder's own origin: a non-`GET` request (which passed the `Origin` check) or a `GET` request with `Sec-Fetch-Site: same-origin` (written at most once per minute so ordinary reads do not write to SQLite on every request). Authenticated `GET` requests with `Sec-Fetch-Site: none` or without `Sec-Fetch-Site` are served while the session is valid, but do not count as activity — a non-browser client must send `Sec-Fetch-Site: same-origin` on `GET` requests or it will be logged out after the 30-minute idle timeout.
 - Absolute timeout: **12 hours** since `created_at` (`expires_at`).
+- Both timeouts are judged at the moment Dunder handles the request in the database, not at the moment it arrived.
 - Every authenticated request verifies that the session's admin still exists in the `admin` table, and every admin write re-verifies the session inside the same `BEGIN IMMEDIATE` write transaction, with the time read after the write lock is held, so a session that was revoked or timed out while the request was in flight commits nothing. Removing an admin deletes their sessions immediately (`ON DELETE CASCADE`).
 - Expired session rows are swept whenever sessions are created, touched, expired, or logged out.
 
@@ -60,7 +61,7 @@ Response (`200 OK`):
 
 - `lnurl` encodes `https://<publicDomain host>/admin/api/login?tag=login&k1=<k1>&action=login` using Bech32 (LUD-01).
 - `token` is a 32-byte secret returned only here. The browser sends `token` and `k1` to `POST /admin/api/login/complete`.
-- `expiresInSecs` is how long the challenge lives, for a countdown. The expiry inside `k1` is on Dunder's own clock and means nothing to a client.
+- `expiresInSecs` is how long the challenge lives, for a countdown. The expiry inside `k1` is on Dunder's own clock and means nothing to a client. That clock does not run while a Linux host is suspended, so the countdown is approximate: after a suspend a challenge can live longer than the countdown shows.
 
 ### `GET /admin/api/login`
 
