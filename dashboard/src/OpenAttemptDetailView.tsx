@@ -475,11 +475,11 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                           <table class="data-table data-table-dense">
                             <thead>
                               <tr>
+                                <th>Dunder judgement</th>
                                 <th>Channel point</th>
                                 <th>List</th>
                                 <th class="num">Capacity</th>
                                 <th>Opened by</th>
-                                <th>Dunder judgement</th>
                               </tr>
                             </thead>
                             <tbody>
@@ -491,26 +491,6 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                                         ch.judgement === "unexplained" || ch.channelPoint === null,
                                     }}
                                   >
-                                    <td>
-                                      <Show
-                                        when={ch.channelPoint}
-                                        fallback={
-                                          <span class="status-pill status-danger">
-                                            Missing channel point
-                                          </span>
-                                        }
-                                      >
-                                        {(cp) => (
-                                          <div class="copy-row">
-                                            <span class="mono-wrap">{cp()}</span>
-                                            <CopyButton value={cp()} label="Copy channel point" />
-                                          </div>
-                                        )}
-                                      </Show>
-                                    </td>
-                                    <td class="mono nowrap">{ch.list}</td>
-                                    <td class="num">{formatSat(ch.capacitySat)}</td>
-                                    <td class="mono nowrap">{ch.initiator}</td>
                                     <td>
                                       <div class="judgement-cell">
                                         <span
@@ -546,6 +526,26 @@ export function OpenAttemptDetailView(props: OpenAttemptDetailViewProps) {
                                         </Show>
                                       </div>
                                     </td>
+                                    <td>
+                                      <Show
+                                        when={ch.channelPoint}
+                                        fallback={
+                                          <span class="status-pill status-danger">
+                                            Missing channel point
+                                          </span>
+                                        }
+                                      >
+                                        {(cp) => (
+                                          <div class="copy-row">
+                                            <span class="mono-wrap">{cp()}</span>
+                                            <CopyButton value={cp()} label="Copy channel point" />
+                                          </div>
+                                        )}
+                                      </Show>
+                                    </td>
+                                    <td class="mono nowrap">{ch.list}</td>
+                                    <td class="num">{formatSat(ch.capacitySat)}</td>
+                                    <td class="mono nowrap">{ch.initiator}</td>
                                   </tr>
                                 )}
                               </For>
