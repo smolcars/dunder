@@ -193,7 +193,7 @@ jobs:
             if out="$(docker buildx imagetools inspect "$1" --format '{{json .Image}}' 2>&1)"; then
               jq -er '[.. | objects | .config? | objects | .Labels? | objects
                        | .["org.opencontainers.image.revision"]? | strings] | unique
-                      | if length == 1 and (.[0] | test("^([0-9a-f]{40}|[0-9a-f]{64})$")) then .[0]
+                      | if length == 1 and (.[0] | test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z")) then .[0]
                         else error("the image has no single commit hash as its revision label") end' <<<"$out"
             elif [[ "$out" == "ERROR: $1: not found" ]]; then
               return 0
@@ -311,7 +311,8 @@ jobs:
           else
             candidates="$(
               git ls-remote --tags --refs origin 'v*' \
-                | sed 's|^.*refs/tags/||' \
+                | cut -f2 \
+                | sed 's|^refs/tags/||' \
                 | { grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || true; } \
                 | awk 'length($0) <= 128' \
                 | sort -rV

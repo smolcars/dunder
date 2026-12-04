@@ -428,7 +428,7 @@ The volume's name is read from the container, not typed: with Compose it carries
 
 ### What restoring an old backup means
 
-A copy of `dunder.db` taken after Dunder was stopped for the last time is not an old backup: nothing happened after it, and Dunder can be started on it as it is. This section is about every other copy.
+A copy is current, and Dunder can simply be started on it, only if it was made after Dunder stopped for the last time **and** holds everything Dunder wrote: a copy made in one of the two ways above (the `.backup` command, or the whole data directory with `dunder.db-wal` in it). A bare copy of `dunder.db` is not enough: after a stop that was not clean, writes Dunder had committed can still be only in `dunder.db-wal`. This section is about every other copy.
 
 Restoring an older copy of `dunder.db` takes Dunder's record back to an earlier point while `lnd` and the chain have moved on. **Dunder has no procedure that brings a restored database back in line with `lnd`, and it can pay twice from one.** In particular:
 
@@ -437,27 +437,30 @@ Restoring an older copy of `dunder.db` takes Dunder's record back to an earlier 
 - Requests made after the backup are missing. `lnd` may have settled their payments (the wallet paid, and Dunder no longer knows it owes a channel) or may still be holding them. A held payment of a missing request can never be settled: its preimage was only in the part of the database that is lost.
 - The pause switch set in the dashboard after the backup is lost. It is stored in the database, so a restore can turn it **off**.
 
-**So never turn channel opening on with a restored database. Retire it:** a person settles the accounts from `lnd`'s own records, and Dunder starts again with a new, empty database. The steps below are the least that has to be established, not a procedure that rules out a mistake (a tool for this is an open item in [TODO.md](../TODO.md)). Wherever something is unclear, do not pay: a wallet that turns out to be owed can still be paid later, but a payout made twice, or made for a payment that never became final, cannot be taken back.
+**So never turn channel opening on with a restored database. Retire it:**
 
-1. **Freeze.** Keep an untouched copy of the restored file. Set `"openingEnabled": false` under `channel` in `config.json` (the config file, not the dashboard's switch) and leave it off for as long as this database is in use: with it off Dunder accepts no new requests, settles nothing and opens nothing. From now until step 4 nobody sends a refund or opens a channel by hand. You may start Dunder on the restored file to read it in the dashboard; it then cancels the payments `lnd` is holding for the requests it knows, and it rewrites the open attempts it finds unfinished (a `reserved` one becomes `cancelled`, a `sent` one `unknown`), which is why the untouched copy is kept.
-2. **Cancel what was not paid.** Stop Dunder. Cancel every invoice of Dunder's that `lnd` still shows as open or held: `lncli listinvoices --pending_only` lists them, 100 at a time (raise `--max_invoices`, or go on with `--index_offset`, until you have them all), `lncli cancelinvoice <payment hash>` cancels one, and a last listing shows that none is left. The payers of the held ones get their money back, and none of these invoices can be paid any more. This assumes that Dunder is the only software that creates invoices on this node; if it is not, cancel only the ones you can show to be Dunder's.
-3. **Work out who is owed.** A wallet is owed only if all three of the following are established, for a request in the untouched copy or for a payment `lnd` took after the backup:
-   - **It paid in full, and the payment is final.** `lncli lookupinvoice <payment hash>` shows the state `SETTLED`, an `amt_paid_msat` that covers the invoice, and every HTLC of the invoice as `SETTLED`. `ACCEPTED` means `lnd` was only holding the payment, and `OPEN` that nothing arrived: neither is a payment. If a channel that one of those HTLCs came in on has been force-closed since, the payment is final only once this node's claim of that HTLC has confirmed on chain. A request the copy shows as `review` is there because a part of its payment failed or went to the chain: look at each part.
-   - **No channel was opened for it, and none is being opened.** Look no sooner than 15 minutes after the last Dunder that could open channels stopped (a channel still being negotiated is in none of `lnd`'s lists), and in this order, because a channel moves from each list to the next: `lncli pendingchannels`, `lncli listchannels`, `lncli closedchannels`. None of them may show a channel to the wallet's node that was opened since the payment. A channel Dunder opened carries a memo that starts with `dunder-payout:` while it is pending or open; `lnd` does not show the memo of a closed one. An open attempt for the request that the untouched copy shows as `reserved`, `sent`, `unknown` or `opened` counts as a channel that was opened, whatever Dunder recorded about it after step 1.
-   - **It was not refunded, and no refund is on its way.** Dunder never sends a refund itself: an admin records one and pays it by hand, and the records made after the backup are gone. So go by the payments, in the history of whatever wallet refunds are paid from; for this node, `lncli listpayments --include_incomplete` (paged like the invoices, with `--max_payments`) and `lncli listchaintxns`. A payment that is still in flight counts as made.
-4. **Pay what is owed by hand** from `lnd`, with a channel or by sending the payment back, and note each one. For a payment `lnd` took for a request the copy does not have, `lnd` does not know which wallet paid: nothing can be done for it until the wallet's owner comes forward.
-5. **Start again.** Keep the restored file and the untouched copy as records, and start Dunder with a new, empty database and `openingEnabled` as it was.
+1. **Freeze.** Keep an untouched copy of the restored file. Set `"openingEnabled": false` under `channel` in `config.json` (the config file, not the dashboard's switch) and leave it off for as long as this database is in use: with it off Dunder accepts no new requests, settles nothing and opens nothing. You may start Dunder on the restored file to read it in the dashboard; it then cancels the payments `lnd` is holding for the requests it knows, and it rewrites the open attempts it finds unfinished (a `reserved` one becomes `cancelled`, a `sent` one `unknown`), which is why the untouched copy is kept.
+2. **Cancel what was not paid.** Stop Dunder. Cancel every invoice of Dunder's that `lnd` still shows as open or held: `lncli listinvoices --pending_only` lists up to 100 of them, `lncli cancelinvoice <payment hash>` cancels one; repeat until the listing comes back empty. Whatever `lnd` was holding for them, parts of an unfinished payment included, goes back to the payers, and none of these invoices can be paid any more. This assumes that Dunder is the only software that creates invoices on this node; if it is not, cancel only the ones you can show to be Dunder's.
+3. **Start again.** Keep the restored file and the untouched copy as records, and start Dunder with a new, empty database and `openingEnabled` as it was.
+
+**Who is still owed a channel or a refund is not something this guide tells you how to decide.** No procedure that uses `lncli` alone is safe, and Dunder has no tool for it yet (an open item in [TODO.md](../TODO.md)). Until it has one, each wallet's case has to be settled on its own, slowly, by someone who knows `lnd`, and with these traps in mind:
+
+- An invoice that `lnd` shows as `SETTLED`, with every part of the payment `SETTLED`, is not yet a final payment. Before it opens a channel, Dunder asks `lnd` for the final resolution of each part (`LookupHtlcResolution`); `lncli` has no command for that.
+- `lnd`'s channel listings are separate calls, and a channel can be missing from all of them when they are read one after another: it goes from `pendingchannels` to `listchannels`, back to `pendingchannels` when it starts to close, and into `closedchannels` only when the close has confirmed. A channel that is still being negotiated is in none of them, and `lnd` gives a negotiation up only after ten minutes without progress.
+- The untouched copy knows nothing of what happened after the backup: a channel, an open attempt, a refund or a whole request can be missing from it. An open attempt it shows as `reserved`, `sent`, `unknown` or `opened` may have produced a channel, whatever Dunder records about that attempt once it has been started on the restored file.
+- A refund is paid by an admin by hand, outside Dunder. Of the refunds made after the backup, the payments themselves are the only record left, and one can still be in flight (`lncli listpayments` leaves those out unless it is given `--include_incomplete`).
+- For a payment `lnd` took for a request the copy does not have, `lnd` does not know which wallet paid.
+
+A wallet that is owed can still be paid later. A payout made twice, or made for a payment that never became final, cannot be taken back. When in doubt, wait.
 
 To read the untouched copy without starting Dunder on it (`sqlite3` as in [Backing up while Dunder runs](#backing-up-while-dunder-runs)):
 
 ```sh
-sqlite3 -readonly copy.db "SELECT id, kind, state, pubkey, payment_hash FROM channel_request
-  WHERE state IN ('settling', 'settled', 'review') ORDER BY id;"
-sqlite3 -readonly copy.db "SELECT request_id, id, state, channel_point FROM channel_open_attempt
-  WHERE state != 'cancelled' ORDER BY request_id;"
+sqlite3 -readonly copy.db "SELECT id, kind, state, pubkey, payment_hash FROM channel_request ORDER BY id;"
+sqlite3 -readonly copy.db "SELECT request_id, id, state, channel_point FROM channel_open_attempt ORDER BY request_id;"
 ```
 
-The better protection is not to need this: back up often, keep the database on storage that survives the loss of the machine, and when moving hosts move the live database (stop Dunder, copy, start) instead of restoring an old copy.
+The better protection is not to need this: back up often, keep the database on storage that survives the loss of the machine, and when moving hosts move the live database (stop Dunder, copy the whole data directory, start) instead of restoring an old copy.
 
 ## 7. Checking it works
 
