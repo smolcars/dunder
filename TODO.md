@@ -60,6 +60,12 @@ This is where funds move. Port the original's logic with care.
 - [x] End-to-end: A with a single payment at the maximum amount (the least Dunder can have left in the channel) and with a multi-part payment; B; the wallet rejects the channel; Dunder restarts mid-flow
 - [x] End-to-end: Dunder's balance never drops without a matching settled, final payment
 
+## M4.1. Invoice subscription
+
+- [ ] One `SubscribeSingleInvoice` stream per unpaid sale invoice (`registered` or `settling`): opened when the invoice is created and at startup, closed when the request ends. An event only wakes the payment pass; the pass still reads lnd and decides
+- [ ] The one-second poll becomes a slow fallback timer; a dropped stream is re-opened
+- [ ] End-to-end: a held payment is handled without waiting for the timer; handling still works after the streams drop
+
 ## M5. Node policy
 
 - [ ] Reject public-to-public forwards with a small interceptor: no state, no money, lets a forward through when it cannot tell

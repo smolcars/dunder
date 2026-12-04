@@ -114,7 +114,11 @@ pub enum LndError {
 impl LndError {
     /// True when lnd answered the call and said no, or answered with something unusable:
     /// the failure is about this one call, and lnd itself is reachable. False for a
-    /// timeout, a broken connection, and a status that says lnd is not ready.
+    /// timeout and a broken connection.
+    ///
+    /// lnd's "not ready" answers (wallet locked, RPC server starting) also arrive with code
+    /// `UNKNOWN` and count as a refusal here. The callers ask lnd something else first in
+    /// the same pass, and that call failing is what ends the pass.
     pub const fn is_refusal(&self) -> bool {
         matches!(
             self,

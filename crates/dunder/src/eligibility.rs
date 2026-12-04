@@ -67,8 +67,10 @@ impl std::error::Error for EligibilityError {
 ///    `purchase`) are switched on in config.
 /// 2. The wallet has no other paid-but-unopened request (`settling`, `settled`, or `review`).
 /// 3. The wallet is connected to Dunder's node as a peer.
-/// 4. An on-chain fee estimate for `capacity_sat` (`target_conf = 1`) succeeds.
-/// 5. The fee estimate is within `onChainFee.maxFeeSat` and `onChainFee.maxFeeRateSatPerVbyte`.
+/// 4. An on-chain fee estimate for opening a channel of `capacity_sat` succeeds
+///    (`Lnd::estimate_open_fee`: the next block, at one sat/vbyte above what lnd reports,
+///    which is the rate the open is sent with).
+/// 5. That estimate is within `onChainFee.maxFeeSat` and `onChainFee.maxFeeRateSatPerVbyte`.
 /// 6. Confirmed on-chain balance in lnd's `default` account, minus lnd's anchor reserve and
 ///    minus funds committed to other `settling`/`settled`/`review` requests (each budgeting
 ///    `capacity_sat + onChainFee.maxFeeSat + NEW_CHANNEL_ANCHOR_RESERVE_SAT`), covers
