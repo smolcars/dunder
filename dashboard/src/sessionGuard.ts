@@ -9,22 +9,27 @@
  *    refresh, overview refresh) is recorded but does not replace the self-removal's outcome.
  * 3. When that self-removal DELETE settles:
  *    - `done` -> login view with the self-removal notice.
- *    - `unauthorized` (`401` on the DELETE itself) -> ordinary session-ended notice.
+ *    - `unauthorized` (`401` on the DELETE itself) -> session-ended notice (or
+ *      `SELF_REMOVAL_UNKNOWN_AFTER_401_NOTICE` if an earlier self-removal in this epoch
+ *      already ended `unknown`).
  *    - `refused` together with a `401` seen meanwhile -> session has ended; go to the login
- *      view with the session-ended notice instead of staying on the admins page.
+ *      view with the session-ended notice (or `SELF_REMOVAL_UNKNOWN_AFTER_401_NOTICE` if an
+ *      earlier self-removal in this epoch already ended `unknown`) instead of staying on the
+ *      admins page.
  *    - `refused` without a `401` -> stay on the admins view (`null`).
- *    - `unknown` together with a `401` seen meanwhile -> session-ended notice plus one
- *      sentence stating that the removal of the own key may have been recorded.
+ *    - `unknown` together with a `401` seen meanwhile -> login view with
+ *      `SELF_REMOVAL_UNKNOWN_AFTER_401_NOTICE`.
  *    - `unknown` without a `401` seen meanwhile -> stay on the admins view (`null`) and
- *      remember the uncertain self-removal for the current session epoch until the next
- *      authenticated read succeeds. A `401` arriving while remembered transitions to the
+ *      remember the uncertain self-removal for the rest of the current session epoch (never
+ *      cleared by later reads, because a removal Dunder had begun can still commit after
+ *      successful reads). Any `401` arriving before the epoch advances transitions to the
  *      login view with `SELF_REMOVAL_UNKNOWN_AFTER_401_NOTICE`.
  */
 
 export const SESSION_ENDED_NOTICE = "Your session expired or was revoked. Log in again.";
 export const SELF_REMOVED_NOTICE = "You removed your own admin key and have been signed out.";
 export const SELF_REMOVAL_UNKNOWN_AFTER_401_NOTICE =
-  "Your session expired or was revoked. Log in again. The removal of your own admin key may have been recorded.";
+  "Your session expired or was revoked. Earlier in this session, a removal of your own admin key ended without a known outcome and may have been recorded; if you cannot log in again, that is why.";
 
 export type SelfRemovalOutcomeKind = "done" | "refused" | "unknown" | "unauthorized";
 
@@ -58,16 +63,6 @@ export class SessionAuthGuard {
     const epoch = this.epoch;
     this.selfRemoval = { epoch, sawOtherUnauthorized: false };
     return epoch;
-  }
-
-  /**
-   * Records that an authenticated read succeeded under `requestEpoch`. Proves the session
-   * is still active, clearing any remembered uncertain self-removal for this epoch.
-   */
-  noteAuthenticatedRead(requestEpoch: number): void {
-    if (requestEpoch === this.epoch && this.pendingUnknownSelfRemovalEpoch === this.epoch) {
-      this.pendingUnknownSelfRemovalEpoch = null;
-    }
   }
 
   /**
@@ -105,6 +100,10 @@ export class SessionAuthGuard {
       this.selfRemoval !== null &&
       this.selfRemoval.epoch === this.epoch &&
       this.selfRemoval.sawOtherUnauthorized;
+    const hadPendingUnknown = this.pendingUnknownSelfRemovalEpoch === this.epoch;
+    const sessionEndedNotice = hadPendingUnknown
+      ? SELF_REMOVAL_UNKNOWN_AFTER_401_NOTICE
+      : SESSION_ENDED_NOTICE;
     this.selfRemoval = null;
 
     if (outcomeKind === "done") {
@@ -113,7 +112,7 @@ export class SessionAuthGuard {
     }
     if (outcomeKind === "unauthorized") {
       this.advanceEpoch();
-      return SESSION_ENDED_NOTICE;
+      return sessionEndedNotice;
     }
     if (outcomeKind === "unknown") {
       if (sawOther401) {
@@ -125,7 +124,7 @@ export class SessionAuthGuard {
     }
     if (outcomeKind === "refused" && sawOther401) {
       this.advanceEpoch();
-      return SESSION_ENDED_NOTICE;
+      return sessionEndedNotice;
     }
     return null;
   }

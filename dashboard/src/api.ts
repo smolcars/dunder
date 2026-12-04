@@ -607,14 +607,6 @@ export function setUnauthorizedHandler(handler: ((requestEpoch: number) => void)
   unauthorizedHandler = handler;
 }
 
-let authenticatedReadHandler: ((requestEpoch: number) => void) | null = null;
-
-export function setAuthenticatedReadHandler(
-  handler: ((requestEpoch: number) => void) | null,
-): void {
-  authenticatedReadHandler = handler;
-}
-
 const inFlightWritesByEpoch = new Map<number, number>();
 type InFlightWriteListener = () => void;
 const inFlightWriteListeners = new Set<InFlightWriteListener>();
@@ -1196,9 +1188,6 @@ export async function apiRequest<T>(
     if (mismatchReason !== null) {
       throw new ApiError(response.status, "INVALID_RESPONSE", mismatchReason);
     }
-  }
-  if (method === "GET" && authenticatedReadHandler !== null) {
-    authenticatedReadHandler(requestEpoch);
   }
 
   return typed;

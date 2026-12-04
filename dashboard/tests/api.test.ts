@@ -19,7 +19,6 @@ import {
   refundRequest,
   removeAdmin,
   responseShapes,
-  setAuthenticatedReadHandler,
   setChannelOpening,
   setSessionEpochProvider,
   setUnauthorizedHandler,
@@ -784,7 +783,6 @@ describe("apiWrite outcome classification", () => {
     } finally {
       globalThis.fetch = orig;
       setUnauthorizedHandler(null);
-      setAuthenticatedReadHandler(null);
       setSessionEpochProvider(null);
     }
   }
@@ -1091,7 +1089,6 @@ describe("apiWrite outcome classification", () => {
 
   it("refuses detail GET answers whose record id differs from what was asked for", async () => {
     const otherAttempt = "9".repeat(32);
-    const readSuccessEpochs: number[] = [];
 
     async function expectInvalidResponse(fn: () => Promise<unknown>): Promise<void> {
       let caught: unknown = null;
@@ -1119,10 +1116,7 @@ describe("apiWrite outcome classification", () => {
           actionsTruncated: false,
         })) as typeof fetch,
       async () => {
-        setSessionEpochProvider(() => 5);
-        setAuthenticatedReadHandler((ep) => readSuccessEpochs.push(ep));
         await expectInvalidResponse(() => getRequestDetail(42));
-        assert.deepEqual(readSuccessEpochs, []);
       },
     );
 
@@ -1142,10 +1136,7 @@ describe("apiWrite outcome classification", () => {
           channels: [],
         })) as typeof fetch,
       async () => {
-        setSessionEpochProvider(() => 5);
-        setAuthenticatedReadHandler((ep) => readSuccessEpochs.push(ep));
         await expectInvalidResponse(() => getOpenAttemptDetail(ATTEMPT_ID));
-        assert.deepEqual(readSuccessEpochs, []);
       },
     );
 
@@ -1169,7 +1160,7 @@ describe("apiWrite outcome classification", () => {
       },
     );
 
-    // Matching detail answers succeed and report the authenticated read epoch.
+    // Matching detail answers succeed.
     await withMockFetch(
       (async () =>
         jsonResponse(200, {
@@ -1184,11 +1175,8 @@ describe("apiWrite outcome classification", () => {
           actionsTruncated: false,
         })) as typeof fetch,
       async () => {
-        setSessionEpochProvider(() => 5);
-        setAuthenticatedReadHandler((ep) => readSuccessEpochs.push(ep));
         const detail = await getRequestDetail(42);
         assert.equal(detail.request.id, 42);
-        assert.deepEqual(readSuccessEpochs, [5]);
       },
     );
   });

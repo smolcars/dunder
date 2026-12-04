@@ -10,7 +10,6 @@ import {
   getSession,
   hasInFlightWriteForEpoch,
   logout,
-  setAuthenticatedReadHandler,
   setSessionEpochProvider,
   setUnauthorizedHandler,
   subscribeInFlightWrites,
@@ -191,7 +190,6 @@ export function App() {
   onSettled(() => {
     setSessionEpochProvider(() => sessionGuard.currentEpoch());
     setUnauthorizedHandler(handleUnauthorizedForEpoch);
-    setAuthenticatedReadHandler((requestEpoch) => sessionGuard.noteAuthenticatedRead(requestEpoch));
     const unsubscribeInFlight = subscribeInFlightWrites(syncInFlightWriteState);
 
     const onHashChange = (): void => {
@@ -225,7 +223,6 @@ export function App() {
       }
       setSessionEpochProvider(null);
       setUnauthorizedHandler(null);
-      setAuthenticatedReadHandler(null);
       window.removeEventListener("hashchange", onHashChange);
     };
   });
