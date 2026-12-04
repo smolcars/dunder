@@ -8,6 +8,7 @@ pub mod hex;
 pub mod http;
 pub mod lnd;
 pub mod logging;
+pub mod payments;
 pub mod preimage;
 pub mod random;
 pub mod rate_limit;
@@ -91,8 +92,10 @@ pub struct AppHandle {
     lnd: Lnd,
     node_info: NodeInfo,
     listen_addr: SocketAddr,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
+    http_shutdown_tx: Option<oneshot::Sender<()>>,
+    payment_shutdown_tx: Option<oneshot::Sender<()>>,
+    http_task: JoinHandle<()>,
+    payment_task: JoinHandle<()>,
 }
 
 impl fmt::Debug for AppHandle {
@@ -147,12 +150,21 @@ impl App {
         })?;
         log::info!("HTTP server listening on {listen_addr}");
 
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel();
+        let (payment_shutdown_tx, payment_shutdown_rx) = oneshot::channel();
         let started = Instant::now();
+        let payment_config = config.clone();
+        let payment_db = db.clone();
+        let payment_lnd = lnd.clone();
+        let payment_task = tokio::spawn(async move {
+            payments::run_worker(payment_config, payment_db, payment_lnd, payment_shutdown_rx)
+                .await;
+        });
+
         let server_db = db.clone();
         let server_lnd = lnd.clone();
         let server_node_info = node_info.clone();
-        let task = tokio::spawn(async move {
+        let http_task = tokio::spawn(async move {
             http::serve(
                 listener,
                 config,
@@ -160,7 +172,7 @@ impl App {
                 server_db,
                 server_lnd,
                 started,
-                shutdown_rx,
+                http_shutdown_rx,
             )
             .await;
             log::info!("dunder stopped cleanly");
@@ -171,8 +183,10 @@ impl App {
             lnd,
             node_info,
             listen_addr,
-            shutdown_tx: Some(shutdown_tx),
-            task,
+            http_shutdown_tx: Some(http_shutdown_tx),
+            payment_shutdown_tx: Some(payment_shutdown_tx),
+            http_task,
+            payment_task,
         })
     }
 }
@@ -195,12 +209,16 @@ impl AppHandle {
     }
 
     pub async fn shutdown(mut self) -> Result<(), AppError> {
-        if let Some(tx) = self.shutdown_tx.take() {
+        if let Some(tx) = self.http_shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let stopped = self.task.await.map_err(AppError::Shutdown);
-        // The HTTP tasks are gone, but a database write one of them submitted may still be
-        // queued or running. Wait for it, so nothing is written after this returns.
+        if let Some(tx) = self.payment_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let (http_res, payment_res) = tokio::join!(self.http_task, self.payment_task);
+        let stopped = http_res.and(payment_res).map_err(AppError::Shutdown);
+        // The HTTP and payment tasks are gone, but a database write one of them submitted may
+        // still be queued or running. Wait for it, so nothing is written after this returns.
         self.db.close().await;
         stopped
     }

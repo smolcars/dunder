@@ -55,7 +55,7 @@ Every request has one state.
 | `settling` | The checks passed and the decision to settle is stored. The settle call may or may not have reached lnd. | Not known until lnd is asked |
 | `settled` | lnd reports the invoice settled. Waiting for the payment to become final, then for the channel to open. | Yes |
 | `opened` | The channel exists and its channel point is stored. | No |
-| `cancelled` | lnd reports the invoice cancelled (a check failed, it expired, or it was never paid), or lnd has no invoice for a `registered` request once its expiry plus the lnd call timeout has passed. | No |
+| `cancelled` | lnd reports the invoice cancelled (a check failed, it expired, or it was never paid), or lnd has no invoice for a `registered` request once its expiry plus the lnd call timeout and a 5 second margin has passed. | No |
 | `review` | The payment was settled but did not arrive in full. An admin decides. | Held |
 | `refunded` | An admin recorded that the money was returned by hand (B from `settled`; either product from `review`). | No |
 
@@ -69,8 +69,8 @@ Allowed moves between states:
 
 Rules that every change to this code must keep:
 
-1. **lnd's invoice state is the truth.** A request becomes `settled` only when lnd reports the invoice settled, and `cancelled` only when lnd reports it cancelled. Dunder never infers either from its own actions or from an error. The one exception is a `registered` request whose invoice creation failed or was interrupted (see rule 3): if lnd has no invoice for a `registered` request once its expiry plus the lnd call timeout has passed, the request is `cancelled`. By then lnd would have the invoice if it had been created, and an invoice lnd does not have cannot be paid.
-2. **One function advances a request.** It reads the stored state and lnd's state and takes the next step. It is safe to call at any time and any number of times: on an invoice event, on a timer, at startup. There is no separate recovery code.
+1. **lnd's invoice state is the truth.** A request becomes `settled` only when lnd reports the invoice settled, and `cancelled` only when lnd reports it cancelled. Dunder never infers either from its own actions or from an error. The one exception is a `registered` request whose invoice creation failed or was interrupted (see rule 3): if lnd has no invoice for a `registered` request once its expiry plus the lnd call timeout and a 5 second margin has passed, the request is `cancelled`. By then lnd would have the invoice if it had been created, and an invoice lnd does not have cannot be paid.
+2. **One function advances a request.** It reads the stored state and lnd's state and takes the next step. It is safe to call at any time and any number of times: at startup and on a one-second poll, processing active requests one at a time. A pass learns open and accepted invoice states in bulk from `ListInvoices` with `pending_only = true` starting from the smallest active lnd add index, and looks up rows absent from that list one by one with `LookupInvoice`. There is no invoice subscription and no separate recovery code.
 3. **Store first, then act.** The request row is stored before the invoice is created. The decision to settle is stored before the settle call. The open attempt is stored, and marked as sent, before the open call.
 4. **The terms are fixed at registration.** Fee, channel size and pushed amount are stored with the request and never recomputed. Paying more than the invoice amount does not raise the pushed amount.
 5. **A channel is opened only for a `settled` request whose payment is final,** and at most once per request.
@@ -107,7 +107,8 @@ The rules above are checked in Rust and again by the database, so a bug in one p
 - One attempt per request that is not `cancelled`, and one active attempt per wallet.
 - Every request has a positive invoice amount (`invoice_amount_msat > 0`), and the fee/push split is exact: `push_sat = 0` and `fee_msat = invoice_amount_msat` for `purchase`; `push_sat > 0` and `fee_msat = invoice_amount_msat - push_sat * 1000` for `receive`.
 - A request's terms, and an attempt's request and terms, cannot change after they are stored.
-- The created invoice, the paid amount, and the channel point cannot change once recorded. The invoice cannot be blank, and a channel point is stored only on an `opened` row.
+- The created invoice, its lnd add index (stored together with the invoice and strictly positive), the paid amount, and the channel point cannot change once recorded. The invoice cannot be blank, and a channel point is stored only on an `opened` row.
+- A payment part (`request_htlc`) can only be recorded for a `settled` request, starts in `pending`, keeps its request, channel, HTLC index, amount and expiry, and its resolution only moves from `pending` to `settled` or `failed`.
 - A request becomes `opened` only if it has an `opened` attempt with the same channel point.
 - Request, payment-part and open-attempt rows cannot be deleted.
 
