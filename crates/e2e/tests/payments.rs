@@ -822,9 +822,9 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
 
         // --- Scenario 5: Dropped stream reconnects and still handles a later payment ---
         // `open_hash` (40,000 sat) is still registered and unpaid, with a live stream and
-        // the worker sleeping on the 1-hour slow timer. Sever Dunder's TCP connection to
-        // lnd so the stream fails, wait for the stream to reconnect and return to live,
-        // then pay the invoice and confirm it still completes promptly.
+        // the worker on the slow timer (capped at half of `maxHoldSecs`). Sever Dunder's
+        // TCP connections to lnd so the stream fails, wait for a new stream to deliver,
+        // then pay the invoice and check that the stream's message wakes the worker.
         tokio::time::sleep(Duration::from_millis(200)).await;
         let messages_before_drop = app.lnd().invoice_stream_messages();
         let dropped = lnd_proxy.drop_connections().await;
