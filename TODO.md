@@ -108,6 +108,7 @@ This is where funds move. Port the original's logic with care.
 - [ ] HTTP/2 keepalive on the stream connection to lnd (needs an option in `lnd_grpc_rust`), so a connection that goes quiet without closing is noticed by Dunder; see "Node policy" in docs/design.md
 - [ ] `lnd.conf` notes, reverse proxy notes, Dockerfile
 - [ ] Dependency audit in CI on a schedule, not on every push
+- [ ] Move the end-to-end harness's cluster start-up (`crates/e2e/src/lib.rs`: concurrent node start, time limits, cleanup that waits for Docker creates under way) into `spawn-lnd`, then delete the copy here
 - [ ] Cutover notes: pay out everything owed on the original instance, and ship the Blixt Wallet change, before switching
 
 ## Open questions

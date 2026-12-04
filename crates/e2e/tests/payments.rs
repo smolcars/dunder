@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use dunder::channels::ChannelTimings;
 use dunder::db::HtlcResolution;
 use dunder::lnd::{InvoiceLookup, Lnd, LndHtlcState, LndInvoiceState};
-use dunder::payments::{DEFAULT_FAST_POLL_INTERVAL, PaymentWorkerTimings};
+use dunder::payments::PaymentWorkerTimings;
 use dunder::{App, AppHandle};
 use dunder_e2e::{
     AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, dunder_lnd_node,
@@ -103,11 +103,18 @@ impl TcpProxy {
 
 fn stream_driven_payment_timings() -> PaymentWorkerTimings {
     PaymentWorkerTimings {
-        fast_poll_interval: DEFAULT_FAST_POLL_INTERVAL,
+        fast_poll_interval: Duration::from_millis(100),
         // Set very long so that no scenario can pass by leaning on the slow timer. (Dunder
         // caps it at half of `invoice.maxHoldSecs`, which is still longer than any wait in
         // this test.)
         slow_poll_interval: Duration::from_secs(3600),
+    }
+}
+
+fn fast_channel_timings() -> ChannelTimings {
+    ChannelTimings {
+        poll_interval: Duration::from_millis(100),
+        ..ChannelTimings::default()
     }
 }
 
@@ -285,13 +292,9 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             .await
             .expect("open confirmed payer -> dunder channel");
         cluster
-            .connect_peer("wallet1", "dunder")
+            .connect_peers(&[("wallet1", "dunder"), ("wallet2", "dunder")])
             .await
-            .expect("connect wallet1 peer");
-        cluster
-            .connect_peer("wallet2", "dunder")
-            .await
-            .expect("connect wallet2 peer");
+            .expect("connect wallet1 and wallet2 peers");
 
         let wallet1_pubkey = cluster
             .node("wallet1")
@@ -320,13 +323,10 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         config.lnd.grpc_address = lnd_proxy.addr().to_string();
 
         let payment_timings = stream_driven_payment_timings();
-        let app = App::start_with_timings(
-            config.clone(),
-            ChannelTimings::default(),
-            payment_timings,
-        )
-        .await
-        .expect("start dunder");
+        let channel_timings = fast_channel_timings();
+        let app = App::start_with_timings(config.clone(), channel_timings, payment_timings)
+            .await
+            .expect("start dunder");
         let base_url = format!("http://{}", app.listen_addr());
 
         let clients = cluster.connect_nodes().await.expect("connect lnd clients");
@@ -753,13 +753,9 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         assert_eq!(balance_while_held, balance_after_3);
 
         // Start Dunder again on the same database -> startup pass settles the held payment.
-        let app = App::start_with_timings(
-            config.clone(),
-            ChannelTimings::default(),
-            payment_timings,
-        )
-        .await
-        .expect("restart dunder on same database");
+        let app = App::start_with_timings(config.clone(), channel_timings, payment_timings)
+            .await
+            .expect("restart dunder on same database");
         let restarted_url = format!("http://{}", app.listen_addr());
 
         let pay4_status = tokio::time::timeout(Duration::from_secs(20), payer_task)
@@ -844,7 +840,9 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         .expect("no invoice stream message after the connection was dropped");
         // The stream is live again. Whether or not its message woke the worker, within one
         // fast interval a pass has seen that and gone back to the slow timer: this request
-        // is the only active one, and it is waiting on a live stream.
+        // is the only active one, and it is waiting on a live stream. The extra second covers
+        // the gap between passes and the time a pass takes, which do not shrink with the
+        // fast interval.
         tokio::time::sleep(payment_timings.fast_poll_interval + Duration::from_secs(1)).await;
         let slow_timer = payment_timings
             .bounded_by_hold_limit(config.invoice.max_hold_secs)

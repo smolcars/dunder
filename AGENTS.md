@@ -10,7 +10,7 @@ Dunder is a Lightning Service Provider for Blixt Wallet, built on lnd. This repo
 - Unit tests (does not compile `dunder-e2e`): `cargo test`
 - End-to-end lint: `cargo clippy -p dunder-e2e --all-targets -- -D warnings`
 - End-to-end tests (requires Docker): `cargo test -p dunder-e2e`
-- Check for leftover e2e containers: `docker ps -a --filter label=spawn-lnd=true`
+- Check for leftover e2e containers and networks: `docker ps -a --filter label=spawn-lnd=true` and `docker network ls --filter label=spawn-lnd=true`
 - Dashboard install (in `dashboard/`): `npm ci --ignore-scripts`
 - Dashboard typecheck (in `dashboard/`): `npm run typecheck`
 - Dashboard unit tests (in `dashboard/`): `npm test`
