@@ -98,19 +98,23 @@ impl fmt::Debug for Lnd {
 impl Lnd {
     pub async fn connect(config: &LndConfig) -> Result<Self, LndError> {
         let cert_path = PathBuf::from(&config.tls_cert_path);
-        let cert_bytes = fs::read(&cert_path).map_err(|source| LndError::ReadCredential {
-            kind: "TLS certificate",
-            path: cert_path,
-            source,
-        })?;
-
         let macaroon_path = PathBuf::from(&config.macaroon_path);
-        let macaroon_bytes =
-            fs::read(&macaroon_path).map_err(|source| LndError::ReadCredential {
-                kind: "macaroon",
-                path: macaroon_path,
+        let (cert_bytes, macaroon_bytes) = tokio::task::spawn_blocking(move || {
+            let cert_bytes = fs::read(&cert_path).map_err(|source| LndError::ReadCredential {
+                kind: "TLS certificate",
+                path: cert_path,
                 source,
             })?;
+            let macaroon_bytes =
+                fs::read(&macaroon_path).map_err(|source| LndError::ReadCredential {
+                    kind: "macaroon",
+                    path: macaroon_path,
+                    source,
+                })?;
+            Ok::<_, LndError>((cert_bytes, macaroon_bytes))
+        })
+        .await
+        .map_err(|err| LndError::Connect(format!("credential reader task failed: {err}")))??;
 
         let cert_hex = hex::encode(&cert_bytes);
         let macaroon_hex = hex::encode(&macaroon_bytes);

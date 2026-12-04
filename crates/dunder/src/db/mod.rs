@@ -2,7 +2,9 @@ mod migrations;
 mod state;
 
 use std::fmt;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,6 +17,10 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub enum DbError {
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
     Sqlite(rusqlite::Error),
     UnsupportedSchemaVersion {
         found: i64,
@@ -36,6 +42,9 @@ pub enum DbError {
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Io { path, source } => {
+                write!(f, "database file error at {}: {source}", path.display())
+            }
             Self::Sqlite(err) => write!(f, "sqlite error: {err}"),
             Self::UnsupportedSchemaVersion { found, supported } => write!(
                 f,
@@ -66,6 +75,7 @@ impl fmt::Display for DbError {
 impl std::error::Error for DbError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Io { source, .. } => Some(source),
             Self::Sqlite(err) => Some(err),
             Self::TaskJoin(err) => Some(err),
             _ => None,
@@ -92,8 +102,17 @@ impl fmt::Debug for Db {
 }
 
 impl Db {
-    /// Opens (or creates) a SQLite database at `path`, applies pragmas, and runs migrations.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
+    /// Opens (or creates) a SQLite database at `path` on the blocking pool,
+    /// ensures owner-only file permissions, applies pragmas, and runs migrations.
+    pub async fn open(path: impl Into<PathBuf>) -> Result<Self, DbError> {
+        let path = path.into();
+        tokio::task::spawn_blocking(move || Self::open_sync(&path))
+            .await
+            .map_err(DbError::TaskJoin)?
+    }
+
+    fn open_sync(path: &Path) -> Result<Self, DbError> {
+        prepare_database_file(path)?;
         let mut conn = Connection::open(path)?;
         configure_and_migrate(&mut conn)?;
         Ok(Self {
@@ -140,6 +159,84 @@ impl Db {
         });
         f(&mut guard)
     }
+}
+
+fn prepare_database_file(path: &Path) -> Result<(), DbError> {
+    let abs_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    match opts.open(path) {
+        Ok(_file) => {
+            log::warn!("created new database file at {}", abs_path.display());
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            #[cfg(unix)]
+            {
+                let meta = fs::metadata(path).map_err(|source| DbError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                tighten_file_permissions(path, &abs_path, &meta)?;
+                for suffix in ["-wal", "-shm"] {
+                    let mut sidecar = path.as_os_str().to_os_string();
+                    sidecar.push(suffix);
+                    let sidecar_path = PathBuf::from(sidecar);
+                    match fs::metadata(&sidecar_path) {
+                        Ok(sidecar_meta) => {
+                            let abs_sidecar = std::path::absolute(&sidecar_path)
+                                .unwrap_or_else(|_| sidecar_path.clone());
+                            tighten_file_permissions(&sidecar_path, &abs_sidecar, &sidecar_meta)?;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(source) => {
+                            return Err(DbError::Io {
+                                path: sidecar_path,
+                                source,
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(source) => Err(DbError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn tighten_file_permissions(
+    path: &Path,
+    display_path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<(), DbError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        log::warn!(
+            "database file {} had permissions {:04o}; tightening to 0600",
+            display_path.display(),
+            mode
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+            DbError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+    Ok(())
 }
 
 fn configure_and_migrate(conn: &mut Connection) -> Result<(), DbError> {
@@ -998,5 +1095,33 @@ mod tests {
 
         let version = db.with_conn(|conn| schema_version(conn)).unwrap();
         assert_eq!(version, LATEST_SCHEMA_VERSION);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_file_is_created_with_0600_and_tightened_if_loose() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "dunder-db-perms-{}",
+            crate::random::random_hex::<8>().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("dunder.db");
+
+        // Newly created database file has mode 0600.
+        let db = Db::open_sync(&db_path).unwrap();
+        drop(db);
+        let created_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(created_mode, 0o600);
+
+        // Existing database file with group/other permissions is tightened to 0600 on reopen.
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let db = Db::open_sync(&db_path).unwrap();
+        drop(db);
+        let tightened_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(tightened_mode, 0o600);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -90,7 +90,7 @@ impl App {
         logging::init(config.parsed_log_level());
 
         log::info!("opening database at {}", config.database_path);
-        let db = Db::open(&config.database_path)?;
+        let db = Db::open(&config.database_path).await?;
 
         log::info!("connecting to lnd at {}", config.lnd.grpc_address);
         let lnd = Lnd::connect(&config.lnd).await?;

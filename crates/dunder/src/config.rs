@@ -228,11 +228,24 @@ impl Config {
             path: path.to_path_buf(),
             source,
         })?;
-        let config: Self = serde_json::from_str(&raw).map_err(|source| ConfigError::ParseJson {
-            path: Some(path.to_path_buf()),
-            source,
-        })?;
+        let mut config: Self =
+            serde_json::from_str(&raw).map_err(|source| ConfigError::ParseJson {
+                path: Some(path.to_path_buf()),
+                source,
+            })?;
         config.validate()?;
+
+        // Resolve a relative databasePath against the config file's directory, not cwd.
+        let db_path = Path::new(&config.database_path);
+        if !db_path.is_absolute() {
+            let abs_config = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            if let Some(config_dir) = abs_config.parent() {
+                let joined = config_dir.join(db_path);
+                let resolved = std::path::absolute(&joined).unwrap_or(joined);
+                config.database_path = resolved.to_string_lossy().into_owned();
+            }
+        }
+
         Ok(config)
     }
 
@@ -265,8 +278,14 @@ impl Config {
             ));
         }
 
-        if self.database_path.trim().is_empty() {
+        let db_path = self.database_path.trim();
+        if db_path.is_empty() {
             errors.push("databasePath must not be empty".to_string());
+        } else if db_path == ":memory:" || db_path.starts_with("file:") {
+            errors.push(format!(
+                "databasePath must be a filesystem path, not a SQLite URI or in-memory database, got {:?}",
+                self.database_path
+            ));
         }
 
         if logging::parse_level(&self.log_level).is_none() {
@@ -384,6 +403,12 @@ impl Config {
                 self.purchase.fee_rate_ppm
             ));
         }
+        if max_purchase_invoice_msat(&self.purchase, &self.on_chain_fee).is_none() {
+            errors.push(
+                "maximum purchase invoice amount (baseFeeSat + maxChannelCapacitySat * feeRatePpm / 1_000_000 + onChainFee.maxFeeSat) overflows millisatoshi representation"
+                    .to_string(),
+            );
+        }
 
         // invoice
         if self.invoice.expiry_secs == 0 {
@@ -443,6 +468,21 @@ impl Config {
 
 fn sat_to_msat_i64(sat: u64) -> Option<i64> {
     sat.checked_mul(1_000).and_then(|v| i64::try_from(v).ok())
+}
+
+fn max_purchase_invoice_msat(
+    purchase: &PurchaseConfig,
+    on_chain_fee: &OnChainFeeConfig,
+) -> Option<i64> {
+    let rate_fee_sat = purchase
+        .max_channel_capacity_sat
+        .checked_mul(purchase.fee_rate_ppm)?
+        / 1_000_000;
+    let total_sat = purchase
+        .base_fee_sat
+        .checked_add(rate_fee_sat)?
+        .checked_add(on_chain_fee.max_fee_sat)?;
+    sat_to_msat_i64(total_sat)
 }
 
 fn is_valid_host_port(value: &str) -> bool {
@@ -582,11 +622,13 @@ mod tests {
     fn collects_multiple_money_and_safety_violations() {
         let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
         cfg.public_domain = "ftp://example.com".to_string();
+        cfg.database_path = ":memory:".to_string();
         cfg.on_chain_fee.user_fee_percent = 101;
         cfg.receive.min_payment_fee_multiplier = 1;
         cfg.receive.extra_channel_capacity_sat = 0;
         cfg.purchase.min_channel_capacity_sat = 10_000;
         cfg.purchase.max_channel_capacity_sat = 5_000;
+        cfg.purchase.base_fee_sat = (i64::MAX as u64) / 1_000;
         cfg.purchase.fee_rate_ppm = 1_000_001;
         cfg.invoice.min_htlc_expiry_blocks = cfg.invoice.final_cltv_delta + 1;
         cfg.invoice.max_hold_secs = cfg.invoice.expiry_secs + 1;
@@ -598,10 +640,11 @@ mod tests {
         };
         // Every violation is reported together in one pass.
         assert!(
-            problems.len() >= 9,
+            problems.len() >= 11,
             "expected all violations, got {problems:#?}"
         );
         assert!(problems.iter().any(|p| p.contains("publicDomain")));
+        assert!(problems.iter().any(|p| p.contains("databasePath")));
         assert!(problems.iter().any(|p| p.contains("userFeePercent")));
         assert!(
             problems
@@ -616,9 +659,48 @@ mod tests {
         assert!(problems.iter().any(|p| p.contains("minChannelCapacitySat")));
         assert!(problems.iter().any(|p| p.contains("maxChannelCapacitySat")));
         assert!(problems.iter().any(|p| p.contains("feeRatePpm")));
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("maximum purchase invoice amount"))
+        );
         assert!(problems.iter().any(|p| p.contains("minHtlcExpiryBlocks")));
         assert!(problems.iter().any(|p| p.contains("maxHoldSecs")));
         assert!(problems.iter().any(|p| p.contains("callTimeoutSecs")));
+
+        // SQLite URI and empty databasePath are also rejected.
+        for bad_db in ["", "   ", ":memory:", "file:dunder.db?mode=memory"] {
+            let mut db_cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+            db_cfg.database_path = bad_db.to_string();
+            assert!(
+                db_cfg.validate().is_err(),
+                "expected databasePath {bad_db:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn load_file_resolves_relative_database_path_against_config_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "dunder-cfg-path-{}",
+            crate::random::random_hex::<8>().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        fs::write(&cfg_path, EXAMPLE_CONFIG).unwrap();
+
+        let loaded = Config::load_file(&cfg_path).unwrap();
+        assert_eq!(Path::new(&loaded.database_path), dir.join("dunder.db"));
+
+        // Invalid databasePath values like :memory: are rejected before resolution.
+        let mut val: serde_json::Value = serde_json::from_str(EXAMPLE_CONFIG).unwrap();
+        val.as_object_mut()
+            .unwrap()
+            .insert("databasePath".to_string(), serde_json::json!(":memory:"));
+        fs::write(&cfg_path, val.to_string()).unwrap();
+        assert!(Config::load_file(&cfg_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
