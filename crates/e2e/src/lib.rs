@@ -7,7 +7,13 @@ use dunder::config::{
     PurchaseConfig, ReceiveConfig,
 };
 use dunder::{App, AppError, AppHandle};
+use lnd_grpc_rust::LndClient;
+use lnd_grpc_rust::lnrpc::SignMessageRequest;
+use serde_json::{Value, json};
 use spawn_lnd::{DEFAULT_BITCOIND_IMAGE, NodeConfig, SpawnError, SpawnLnd, SpawnedCluster};
+
+/// Public domain configured by [`write_dunder_config`] for e2e tests.
+pub const TEST_DOMAIN: &str = "dunder.test";
 
 /// Pinned LND Docker image used across all end-to-end tests.
 pub const LND_IMAGE: &str = "lightninglabs/lnd:v0.21.8-beta";
@@ -50,10 +56,12 @@ where
     F: FnOnce(SpawnedCluster) -> Fut + Send + 'static,
     Fut: Future<Output = SpawnedCluster> + Send + 'static,
 {
+    let node_list: Vec<NodeConfig> = nodes.into_iter().collect();
     let mut builder = SpawnLnd::builder()
         .bitcoind_image(BITCOIND_IMAGE)
-        .lnd_image(LND_IMAGE);
-    for node in nodes {
+        .lnd_image(LND_IMAGE)
+        .nodes_per_bitcoind(node_list.len().max(1));
+    for node in node_list {
         builder = builder.node_config(node);
     }
 
@@ -169,6 +177,40 @@ pub async fn start_dunder_for_node(
 /// Helper to create an LND `NodeConfig` with `store-final-htlc-resolutions` enabled.
 pub fn dunder_lnd_node(alias: &str) -> NodeConfig {
     NodeConfig::new(alias).with_lnd_arg(STORE_FINAL_HTLC_RESOLUTIONS_ARG)
+}
+
+/// Builds and signs a Wallet API `POST` request body with `signer`.
+pub async fn sign_wallet_request(
+    signer: &mut LndClient,
+    claimed_pubkey: &str,
+    endpoint: &str,
+    data: Value,
+) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    let nonce = dunder::random::random_hex::<16>()?;
+    let message = json!({
+        "endpoint": endpoint,
+        "domain": TEST_DOMAIN,
+        "timestamp": dunder::time::unix_now_secs(),
+        "nonce": nonce,
+        "data": data,
+    })
+    .to_string();
+
+    let signature = signer
+        .lightning()
+        .sign_message(SignMessageRequest {
+            msg: message.as_bytes().to_vec(),
+            single_hash: false,
+        })
+        .await?
+        .into_inner()
+        .signature;
+
+    Ok(json!({
+        "message": message,
+        "signature": signature,
+        "pubkey": claimed_pubkey,
+    }))
 }
 
 /// Re-export so test files do not need direct `spawn-lnd` imports for error handling.

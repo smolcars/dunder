@@ -1,0 +1,613 @@
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use dunder::db::HtlcResolution;
+use dunder::lnd::{Lnd, LndHtlcState, LndInvoiceState};
+use dunder::{App, AppHandle};
+use dunder_e2e::{
+    TempDir, dunder_lnd_node, sign_wallet_request, with_cluster, write_dunder_config,
+};
+use lnd_grpc_rust::LndClient;
+use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
+use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
+use lnd_grpc_rust::lnrpc::{
+    DisconnectPeerRequest, ListChannelsRequest, ListPeersRequest, PaymentHash,
+};
+use lnd_grpc_rust::routerrpc::SendPaymentRequest;
+use reqwest::Client;
+use serde_json::{Value, json};
+use spawn_lnd::NodeConfig;
+
+async fn channel_local_balance_with_peer_sat(
+    client: &mut LndClient,
+    peer_pubkey: &str,
+) -> Result<i64, lnd_grpc_rust::LndClientError> {
+    let resp = client
+        .lightning()
+        .list_channels(ListChannelsRequest {
+            active_only: false,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let total = resp
+        .channels
+        .into_iter()
+        .filter(|ch| ch.remote_pubkey == peer_pubkey)
+        .map(|ch| ch.local_balance)
+        .sum();
+    Ok(total)
+}
+
+async fn send_payment_to_completion(
+    mut payer_lnd: LndClient,
+    payment_request: String,
+) -> Result<Option<i32>, lnd_grpc_rust::LndClientError> {
+    let mut stream = payer_lnd
+        .router()
+        .send_payment_v2(SendPaymentRequest {
+            payment_request,
+            timeout_seconds: 60,
+            fee_limit_sat: 10_000,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+
+    while let Some(update) = stream.message().await? {
+        if update.status == PaymentStatus::Succeeded as i32
+            || update.status == PaymentStatus::Failed as i32
+        {
+            return Ok(Some(update.status));
+        }
+    }
+    Ok(None)
+}
+
+async fn wait_for_settled_and_final(
+    app: &AppHandle,
+    payment_hash: &str,
+    expected_amount_msat: i64,
+) -> Result<Vec<(u64, u64, i64, HtlcResolution)>, Box<dyn std::error::Error + Send + Sync>> {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let hash = payment_hash.to_string();
+            let snapshot = app
+                .db()
+                .call(move |conn| {
+                    let (id, state, amount_paid_msat): (i64, String, Option<i64>) = conn.query_row(
+                        "SELECT id, state, amount_paid_msat FROM channel_request WHERE payment_hash = ?1",
+                        [hash],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )?;
+                    let htlcs = dunder::db::list_request_htlcs(conn, id)?;
+                    Ok((state, amount_paid_msat, htlcs))
+                })
+                .await?;
+
+            let (state, amount_paid_msat, htlcs) = snapshot;
+            if state == "settled"
+                && amount_paid_msat == Some(expected_amount_msat)
+                && !htlcs.is_empty()
+                && htlcs
+                    .iter()
+                    .all(|h| h.resolution == HtlcResolution::Settled)
+            {
+                return Ok(htlcs
+                    .into_iter()
+                    .map(|h| (h.chan_id, h.htlc_index, h.amount_msat, h.resolution))
+                    .collect());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?
+}
+
+async fn wait_for_cancelled(
+    app: &AppHandle,
+    payment_hash: &str,
+) -> Result<(Option<i64>, i64), Box<dyn std::error::Error + Send + Sync>> {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let hash = payment_hash.to_string();
+            let (state, amount_paid_msat, htlc_count): (String, Option<i64>, i64) = app
+                .db()
+                .call(move |conn| {
+                    let (id, state, paid): (i64, String, Option<i64>) = conn.query_row(
+                        "SELECT id, state, amount_paid_msat FROM channel_request WHERE payment_hash = ?1",
+                        [hash],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )?;
+                    let count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM request_htlc WHERE request_id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )?;
+                    Ok((state, paid, count))
+                })
+                .await?;
+
+            if state == "cancelled" {
+                return Ok((amount_paid_msat, htlc_count));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?
+}
+
+/// Runs the M3 payment-handling end-to-end scenarios on one 4-node regtest cluster:
+/// - `dunder`: Dunder's lnd node (`--store-final-htlc-resolutions`), funded on-chain.
+/// - `wallet1`, `wallet2`: Blixt-like wallets connected as peers without channels.
+/// - `payer`: Lightning payer node with a confirmed channel to `dunder`.
+///
+/// Scenarios:
+/// 1. Paid and settled (with finality verified via `LookupHtlcResolution`).
+/// 2. Second payment for the same wallet is refused (409) while an earlier request is `settled`.
+/// 3. Wallet offline -> held invoice cancelled, payer refunded, no `request_htlc` rows.
+/// 4. Dunder shuts down and restarts while a payment is held -> advances to `settled` and final.
+#[tokio::test]
+async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
+    let nodes = [
+        dunder_lnd_node("dunder"),
+        NodeConfig::new("wallet1"),
+        NodeConfig::new("wallet2"),
+        NodeConfig::new("payer"),
+    ];
+
+    with_cluster(nodes, |cluster| async move {
+        let temp_dir = TempDir::new("payments").expect("create temp dir");
+
+        cluster
+            .fund_nodes(["dunder", "payer"])
+            .await
+            .expect("fund dunder and payer");
+        cluster
+            .open_channel_with_amount("payer", "dunder", 500_000)
+            .await
+            .expect("open confirmed payer -> dunder channel");
+        cluster
+            .connect_peer("wallet1", "dunder")
+            .await
+            .expect("connect wallet1 peer");
+        cluster
+            .connect_peer("wallet2", "dunder")
+            .await
+            .expect("connect wallet2 peer");
+
+        let wallet1_pubkey = cluster
+            .node("wallet1")
+            .expect("wallet1 node")
+            .lnd()
+            .public_key
+            .clone();
+        let wallet2_pubkey = cluster
+            .node("wallet2")
+            .expect("wallet2 node")
+            .lnd()
+            .public_key
+            .clone();
+        let payer_pubkey = cluster
+            .node("payer")
+            .expect("payer node")
+            .lnd()
+            .public_key
+            .clone();
+
+        let (config, _config_path) =
+            write_dunder_config(&cluster, "dunder", temp_dir.path()).expect("write dunder config");
+        let app = App::start(config.clone()).await.expect("start dunder");
+        let base_url = format!("http://{}", app.listen_addr());
+
+        let clients = cluster.connect_nodes().await.expect("connect lnd clients");
+        let mut dunder_lnd = clients.get_cloned("dunder").expect("dunder client");
+        let mut wallet1_lnd = clients.get_cloned("wallet1").expect("wallet1 client");
+        let mut wallet2_lnd = clients.get_cloned("wallet2").expect("wallet2 client");
+        let payer_lnd = clients.get_cloned("payer").expect("payer client");
+
+        let http = Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("build reqwest client");
+
+        let initial_balance_sat =
+            channel_local_balance_with_peer_sat(&mut dunder_lnd, &payer_pubkey)
+                .await
+                .expect("read initial dunder balance");
+
+        // --- Scenario 1: Paid and settled ---
+        let amount1_sat = 100_000u64;
+        let amount1_msat = (amount1_sat * 1000) as i64;
+        let reg1_body = sign_wallet_request(
+            &mut wallet1_lnd,
+            &wallet1_pubkey,
+            "/api/v1/register",
+            json!({ "amountSat": amount1_sat, "description": "scenario 1" }),
+        )
+        .await
+        .expect("sign wallet1 register");
+        let reg1_resp = http
+            .post(format!("{base_url}/api/v1/register"))
+            .json(&reg1_body)
+            .send()
+            .await
+            .expect("POST /api/v1/register wallet1");
+        assert_eq!(reg1_resp.status(), 200);
+        let reg1_json: Value = reg1_resp.json().await.expect("parse reg1 JSON");
+        let reg1_payreq = reg1_json["paymentRequest"]
+            .as_str()
+            .expect("paymentRequest")
+            .to_string();
+        let reg1_hash = reg1_json["paymentHash"]
+            .as_str()
+            .expect("paymentHash")
+            .to_string();
+
+        let pay1_started = Instant::now();
+        let pay1_status = tokio::time::timeout(
+            Duration::from_secs(20),
+            send_payment_to_completion(payer_lnd.clone(), reg1_payreq),
+        )
+        .await
+        .expect("scenario 1 payment timed out")
+        .expect("scenario 1 SendPaymentV2");
+        assert_eq!(pay1_status, Some(PaymentStatus::Succeeded as i32));
+        let pay1_settled_elapsed = pay1_started.elapsed();
+
+        let htlcs1 = wait_for_settled_and_final(&app, &reg1_hash, amount1_msat)
+            .await
+            .expect("scenario 1 settled and final");
+        let pay1_final_elapsed = pay1_started.elapsed();
+        eprintln!(
+            "scenario 1: payment succeeded in {:?}, settled+final in {:?}, parts={:?}",
+            pay1_settled_elapsed, pay1_final_elapsed, htlcs1
+        );
+        let htlc1_sum: i64 = htlcs1.iter().map(|(_, _, amt, _)| *amt).sum();
+        assert_eq!(htlc1_sum, amount1_msat);
+
+        let balance_after_1 = channel_local_balance_with_peer_sat(&mut dunder_lnd, &payer_pubkey)
+            .await
+            .expect("read balance after scenario 1");
+        assert_eq!(
+            balance_after_1,
+            initial_balance_sat + amount1_sat as i64,
+            "dunder channel balance must rise by the exact settled invoice amount"
+        );
+
+        let status1_body = sign_wallet_request(
+            &mut wallet1_lnd,
+            &wallet1_pubkey,
+            "/api/v1/check-status",
+            json!({}),
+        )
+        .await
+        .expect("sign wallet1 check-status");
+        let status1_resp = http
+            .post(format!("{base_url}/api/v1/check-status"))
+            .json(&status1_body)
+            .send()
+            .await
+            .expect("POST /api/v1/check-status wallet1");
+        assert_eq!(status1_resp.status(), 200);
+        let status1_json: Value = status1_resp.json().await.expect("parse status1");
+        let reqs1 = status1_json["requests"].as_array().expect("requests array");
+        assert_eq!(reqs1.len(), 1);
+        assert_eq!(reqs1[0]["paymentHash"], reg1_hash);
+        assert_eq!(reqs1[0]["state"], "settled");
+        assert_eq!(reqs1[0]["invoiceAmountMsat"], amount1_msat);
+
+        // --- Scenario 2: Second payment for the same wallet is refused (409) ---
+        let second_body = sign_wallet_request(
+            &mut wallet1_lnd,
+            &wallet1_pubkey,
+            "/api/v1/register",
+            json!({ "amountSat": 50_000 }),
+        )
+        .await
+        .expect("sign wallet1 second register");
+        let second_resp = http
+            .post(format!("{base_url}/api/v1/register"))
+            .json(&second_body)
+            .send()
+            .await
+            .expect("POST second register for wallet1");
+        assert_eq!(second_resp.status(), 409);
+        let second_json: Value = second_resp.json().await.expect("parse 409 JSON");
+        assert_eq!(second_json["code"], "INCOMPLETE_PAID_REQUEST");
+
+        let balance_after_2 = channel_local_balance_with_peer_sat(&mut dunder_lnd, &payer_pubkey)
+            .await
+            .expect("read balance after scenario 2");
+        assert_eq!(balance_after_2, balance_after_1);
+
+        // --- Scenario 3: Wallet offline, payer refunded ---
+        let amount3_sat = 50_000u64;
+        let reg3_body = sign_wallet_request(
+            &mut wallet2_lnd,
+            &wallet2_pubkey,
+            "/api/v1/register",
+            json!({ "amountSat": amount3_sat, "description": "scenario 3 offline" }),
+        )
+        .await
+        .expect("sign wallet2 register");
+        let reg3_resp = http
+            .post(format!("{base_url}/api/v1/register"))
+            .json(&reg3_body)
+            .send()
+            .await
+            .expect("POST /api/v1/register wallet2");
+        assert_eq!(reg3_resp.status(), 200);
+        let reg3_json: Value = reg3_resp.json().await.expect("parse reg3 JSON");
+        let reg3_payreq = reg3_json["paymentRequest"]
+            .as_str()
+            .expect("paymentRequest")
+            .to_string();
+        let reg3_hash = reg3_json["paymentHash"]
+            .as_str()
+            .expect("paymentHash")
+            .to_string();
+
+        // Disconnect wallet2 from Dunder and confirm lnd sees it disconnected.
+        dunder_lnd
+            .lightning()
+            .disconnect_peer(DisconnectPeerRequest {
+                pub_key: wallet2_pubkey.clone(),
+            })
+            .await
+            .expect("disconnect wallet2");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let peers = dunder_lnd
+                    .lightning()
+                    .list_peers(ListPeersRequest { latest_error: true })
+                    .await
+                    .expect("ListPeers")
+                    .into_inner()
+                    .peers;
+                if !peers.iter().any(|p| p.pub_key == wallet2_pubkey) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for wallet2 disconnect");
+
+        // Payer pays -> Dunder sees wallet2 offline, cancels invoice -> payer payment fails.
+        let pay3_status = tokio::time::timeout(
+            Duration::from_secs(20),
+            send_payment_to_completion(payer_lnd.clone(), reg3_payreq),
+        )
+        .await
+        .expect("scenario 3 payment timed out")
+        .expect("scenario 3 SendPaymentV2");
+        assert_eq!(pay3_status, Some(PaymentStatus::Failed as i32));
+
+        let (paid3, htlc_count3) = wait_for_cancelled(&app, &reg3_hash)
+            .await
+            .expect("scenario 3 cancelled");
+        assert_eq!(paid3, None);
+        assert_eq!(
+            htlc_count3, 0,
+            "cancelled request must have no request_htlc rows"
+        );
+
+        let balance_after_3 = channel_local_balance_with_peer_sat(&mut dunder_lnd, &payer_pubkey)
+            .await
+            .expect("read balance after scenario 3");
+        assert_eq!(
+            balance_after_3, balance_after_1,
+            "dunder balance must be unchanged after cancelled payment"
+        );
+
+        // --- Scenario 4: Restart while a payment is held ---
+        cluster
+            .connect_peer("wallet2", "dunder")
+            .await
+            .expect("reconnect wallet2 peer");
+
+        // Register one invoice that stays open and one that the payer will pay while Dunder is down,
+        // so we can also verify ListInvoices(pending_only=true) returns both OPEN and ACCEPTED with HTLCs.
+        let open_body = sign_wallet_request(
+            &mut wallet2_lnd,
+            &wallet2_pubkey,
+            "/api/v1/register",
+            json!({ "amountSat": 40_000, "description": "scenario 4 stays open" }),
+        )
+        .await
+        .expect("sign wallet2 open register");
+        let open_resp = http
+            .post(format!("{base_url}/api/v1/register"))
+            .json(&open_body)
+            .send()
+            .await
+            .expect("POST /api/v1/register wallet2 open");
+        assert_eq!(open_resp.status(), 200);
+        let open_json: Value = open_resp.json().await.expect("parse open JSON");
+        let open_hash = open_json["paymentHash"]
+            .as_str()
+            .expect("open paymentHash")
+            .to_string();
+
+        let amount4_sat = 80_000u64;
+        let amount4_msat = (amount4_sat * 1000) as i64;
+        let reg4_body = sign_wallet_request(
+            &mut wallet2_lnd,
+            &wallet2_pubkey,
+            "/api/v1/register",
+            json!({ "amountSat": amount4_sat, "description": "scenario 4 restart held" }),
+        )
+        .await
+        .expect("sign wallet2 restart register");
+        let reg4_resp = http
+            .post(format!("{base_url}/api/v1/register"))
+            .json(&reg4_body)
+            .send()
+            .await
+            .expect("POST /api/v1/register wallet2 restart");
+        assert_eq!(reg4_resp.status(), 200);
+        let reg4_json: Value = reg4_resp.json().await.expect("parse reg4 JSON");
+        let reg4_payreq = reg4_json["paymentRequest"]
+            .as_str()
+            .expect("paymentRequest")
+            .to_string();
+        let reg4_hash = reg4_json["paymentHash"]
+            .as_str()
+            .expect("paymentHash")
+            .to_string();
+
+        // Shut down Dunder before the payer sends the payment.
+        app.shutdown()
+            .await
+            .expect("shutdown dunder before held payment");
+
+        let payer_task = tokio::spawn(send_payment_to_completion(payer_lnd.clone(), reg4_payreq));
+
+        // Wait for lnd to hold the payment in ACCEPTED state.
+        let reg4_hash_bytes = dunder::hex::decode(&reg4_hash).expect("decode reg4 hash");
+        let held_inv = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let inv = dunder_lnd
+                    .lightning()
+                    .lookup_invoice(PaymentHash {
+                        r_hash: reg4_hash_bytes.clone(),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("LookupInvoice while held")
+                    .into_inner();
+                if inv.state == InvoiceState::Accepted as i32 {
+                    return inv;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for payment to be held while Dunder is down");
+        assert_eq!(held_inv.state, InvoiceState::Accepted as i32);
+
+        // Verify live lnd wrapper behaviour against real lnd v0.21.8-beta while held:
+        // 1. ListInvoices(pending_only=true) returns BOTH open and accepted invoices with populated HTLCs & accept_time > 0.
+        // 2. LookupInvoice on an unknown hash returns Ok(None) (gRPC NotFound).
+        // 3. LookupHtlcResolution on a held (non-final) HTLC returns Ok(None) (gRPC NotFound).
+        let probe_lnd = Lnd::connect(&config.lnd)
+            .await
+            .expect("connect probe Lnd wrapper");
+        let wanted: HashSet<String> = [open_hash.clone(), reg4_hash.clone()].into_iter().collect();
+        let pending = probe_lnd
+            .list_pending_invoices(1, &wanted)
+            .await
+            .expect("list_pending_invoices while held");
+        let listed_open = pending
+            .get(&open_hash)
+            .expect("open invoice must appear in ListInvoices(pending_only=true)");
+        assert_eq!(listed_open.state, LndInvoiceState::Open);
+        let listed_accepted = pending
+            .get(&reg4_hash)
+            .expect("accepted invoice must appear in ListInvoices(pending_only=true)");
+        assert_eq!(listed_accepted.state, LndInvoiceState::Accepted);
+        assert!(
+            !listed_accepted.htlcs.is_empty(),
+            "ListInvoices(pending_only=true) must populate HTLCs on accepted invoices"
+        );
+        let accepted_htlc = listed_accepted
+            .htlcs
+            .iter()
+            .find(|h| h.state == LndHtlcState::Accepted)
+            .expect("at least one ACCEPTED HTLC");
+        assert!(
+            accepted_htlc.accept_time_secs > 0,
+            "accepted hold-invoice HTLC must carry a positive Unix accept_time"
+        );
+        assert_eq!(
+            probe_lnd
+                .lookup_invoice(&[0xee; 32])
+                .await
+                .expect("LookupInvoice unknown hash"),
+            None,
+            "LookupInvoice must map unknown hash to None"
+        );
+        assert_eq!(
+            probe_lnd
+                .lookup_htlc_resolution(accepted_htlc.chan_id, accepted_htlc.htlc_index)
+                .await
+                .expect("LookupHtlcResolution before final"),
+            None,
+            "LookupHtlcResolution must map non-final HTLC to None"
+        );
+
+        // Balance must still be unchanged while held (not settled yet).
+        let balance_while_held =
+            channel_local_balance_with_peer_sat(&mut dunder_lnd, &payer_pubkey)
+                .await
+                .expect("read balance while held");
+        assert_eq!(balance_while_held, balance_after_3);
+
+        // Start Dunder again on the same database -> startup pass settles the held payment.
+        let app = App::start(config.clone())
+            .await
+            .expect("restart dunder on same database");
+        let restarted_url = format!("http://{}", app.listen_addr());
+
+        let pay4_status = tokio::time::timeout(Duration::from_secs(20), payer_task)
+            .await
+            .expect("scenario 4 payment timed out after restart")
+            .expect("payer task join")
+            .expect("scenario 4 SendPaymentV2");
+        assert_eq!(pay4_status, Some(PaymentStatus::Succeeded as i32));
+
+        let htlcs4 = wait_for_settled_and_final(&app, &reg4_hash, amount4_msat)
+            .await
+            .expect("scenario 4 settled and final");
+        let htlc4_sum: i64 = htlcs4.iter().map(|(_, _, amt, _)| *amt).sum();
+        assert_eq!(htlc4_sum, amount4_msat);
+
+        let balance_after_4 = channel_local_balance_with_peer_sat(&mut dunder_lnd, &payer_pubkey)
+            .await
+            .expect("read balance after scenario 4");
+        assert_eq!(
+            balance_after_4,
+            initial_balance_sat + amount1_sat as i64 + amount4_sat as i64,
+            "dunder channel balance must rise by exactly the two settled invoice amounts"
+        );
+
+        // Confirm check-status for wallet2 reflects settled (reg4), registered (open), and cancelled (reg3).
+        let status2_body = sign_wallet_request(
+            &mut wallet2_lnd,
+            &wallet2_pubkey,
+            "/api/v1/check-status",
+            json!({}),
+        )
+        .await
+        .expect("sign wallet2 check-status");
+        let status2_resp = http
+            .post(format!("{restarted_url}/api/v1/check-status"))
+            .json(&status2_body)
+            .send()
+            .await
+            .expect("POST /api/v1/check-status wallet2");
+        assert_eq!(status2_resp.status(), 200);
+        let status2_json: Value = status2_resp.json().await.expect("parse status2");
+        let reqs2 = status2_json["requests"]
+            .as_array()
+            .expect("wallet2 requests");
+        assert_eq!(reqs2.len(), 3);
+        let state_of = |hash: &str| {
+            reqs2
+                .iter()
+                .find(|r| r["paymentHash"] == hash)
+                .expect("request present")["state"]
+                .as_str()
+                .expect("state string")
+                .to_string()
+        };
+        assert_eq!(state_of(&reg4_hash), "settled");
+        assert_eq!(state_of(&open_hash), "registered");
+        assert_eq!(state_of(&reg3_hash), "cancelled");
+
+        app.shutdown().await.expect("clean final shutdown");
+        cluster
+    })
+    .await;
+}
