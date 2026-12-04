@@ -414,37 +414,41 @@ pub fn authenticate_admin_session(
 
     if !session_is_active_at(&session, now) {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        delete_expired_sessions(&tx, now)?;
+        delete_expired_sessions(&tx, clock())?;
         tx.commit()?;
         return Ok(None);
     }
 
-    if refresh_last_seen
-        && now
-            >= session
-                .last_seen_at
-                .saturating_add(SESSION_TOUCH_INTERVAL_SECS)
-    {
+    if refresh_last_seen && refresh_is_due(&session, now) {
+        // Everything is judged again with the write lock held: by the time read now, and
+        // on the row as it is now.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = clock();
-        let idle_cutoff = now.saturating_sub(SESSION_IDLE_TIMEOUT_SECS);
-        let updated = tx.execute(
-            "UPDATE admin_session
-             SET last_seen_at = ?1
-             WHERE token_hash = ?2
-               AND expires_at > ?1
-               AND last_seen_at > ?3",
-            params![now, token_hash, idle_cutoff],
-        )?;
         delete_expired_sessions(&tx, now)?;
-        tx.commit()?;
-        if updated != 1 {
+        let Some(mut current) = load_admin_session(&tx, token_hash)? else {
+            tx.commit()?;
             return Ok(None);
+        };
+        if refresh_is_due(&current, now) {
+            tx.execute(
+                "UPDATE admin_session SET last_seen_at = ?1 WHERE token_hash = ?2",
+                params![now, token_hash],
+            )?;
+            current.last_seen_at = now;
         }
-        session.last_seen_at = now;
+        tx.commit()?;
+        session = current;
     }
 
     Ok(Some(session))
+}
+
+/// Whether `last_seen_at` should be written at `now`: at most once every
+/// [`SESSION_TOUCH_INTERVAL_SECS`], and never to an earlier time.
+fn refresh_is_due(session: &AdminSession, now: i64) -> bool {
+    now >= session
+        .last_seen_at
+        .saturating_add(SESSION_TOUCH_INTERVAL_SECS)
 }
 
 /// Deletes a session by `token_hash` and sweeps expired sessions.
@@ -1293,6 +1297,27 @@ mod tests {
         db.with_conn(|conn| {
             insert_admin(conn, &admin_a, "Alice", t0)?;
             assert!(create_admin_session(conn, &tok, &admin_a, &|| t0)?.is_some());
+
+            // The system clock is set back between the two readings: the session stays
+            // valid and `last_seen_at` does not move backwards.
+            let stepped_back = || {
+                clock_calls.set(clock_calls.get() + 1);
+                if clock_calls.get() == 1 {
+                    t0 + SESSION_TOUCH_INTERVAL_SECS
+                } else {
+                    t0 - 60
+                }
+            };
+            let session = authenticate_admin_session(conn, &tok, &stepped_back, true)?.unwrap();
+            assert_eq!(clock_calls.get(), 2);
+            assert_eq!(session.last_seen_at, t0);
+            let stored: i64 = conn.query_row(
+                "SELECT last_seen_at FROM admin_session WHERE token_hash = ?1",
+                params![&tok],
+                |r| r.get(0),
+            )?;
+            assert_eq!(stored, t0);
+            clock_calls.set(0);
 
             // First reading: one second before the idle timeout. Second reading, taken
             // while no other connection can start a write: the timeout has passed.
