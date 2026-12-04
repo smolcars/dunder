@@ -67,19 +67,6 @@ const ADMIN_PENDING_CHANNELS_TIMEOUT: Duration = Duration::from_secs(10);
 /// request timeout, so the admin gets an answer that says nothing was recorded.
 const ADMIN_REFUND_LND_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// How long a request to `raw_path` may take beyond the usual limit.
-///
-/// A change of the pause switch waits for a settle call that is under way, which can last
-/// one lnd call timeout (see `set_channel_opening`). Its limit is raised by that much so
-/// the admin normally gets the real answer; the change is carried out either way.
-pub fn extra_request_time(raw_path: &str, lnd_call_timeout_secs: u64) -> Duration {
-    if raw_path == PATH_CHANNEL_OPENING {
-        Duration::from_secs(lnd_call_timeout_secs)
-    } else {
-        Duration::ZERO
-    }
-}
-
 /// Returns true for paths under `/admin/api/`.
 pub fn is_admin_api_path(raw_path: &str) -> bool {
     raw_path.starts_with(ADMIN_API_PREFIX)
@@ -2061,37 +2048,12 @@ struct ChannelOpeningResponse {
 ///
 /// The settle gate is held across the commit (see
 /// [`crate::ChannelOpeningSwitch::lock_settle_gate`]): the payment worker holds it while it
-/// reads a preimage and settles, so the change waits for a settle that is on its way and
-/// stops every later one. The guard moves into the database job, which keeps it until the
-/// write has committed or been refused.
-///
-/// The wait for the gate can last as long as one call to lnd, which may be longer than
-/// the request that asked for the change lives. So the wait and the write run in a task
-/// of their own: a pause that an admin has sent is carried out even if the request times
-/// out or its connection goes away first.
+/// reads a preimage and starts its settle call, so no settle call is started once a pause
+/// has committed. The worker does not hold it while lnd answers, so the wait here is
+/// short. The guard moves into the database job, which keeps it until the write has
+/// committed or been refused even if this request goes away meanwhile.
 async fn set_channel_opening(
     db: &crate::db::Db,
-    handles: AdminActionHandles,
-    token_hash: String,
-    admin_pubkey: String,
-    paused: bool,
-    note: Option<String>,
-) -> Result<AdminWriteOutcome<SetChannelOpeningOutcome>, DbError> {
-    let db = db.clone();
-    tokio::spawn(set_channel_opening_under_gate(
-        db,
-        handles,
-        token_hash,
-        admin_pubkey,
-        paused,
-        note,
-    ))
-    .await
-    .map_err(DbError::TaskJoin)?
-}
-
-async fn set_channel_opening_under_gate(
-    db: crate::db::Db,
     handles: AdminActionHandles,
     token_hash: String,
     admin_pubkey: String,
@@ -2101,7 +2063,7 @@ async fn set_channel_opening_under_gate(
     let config_enabled = handles.opening_switch.config_enabled();
     let settle_gate = handles.opening_switch.lock_settle_gate().await;
     run_admin_action_with_handles(
-        &db,
+        db,
         handles,
         token_hash,
         move |tx, session, now| {
@@ -3220,11 +3182,11 @@ mod tests {
         );
     }
 
-    /// A pause must not commit while a settle is on its way, and no settle may be sent
-    /// after it has committed. Without the gate the pause in the middle would commit at
-    /// once, with the settle call still under way.
+    /// A pause and the start of a settle call exclude each other: no settle call is started
+    /// once a pause has committed, whichever of the two comes first, and a pause does not
+    /// wait for lnd to answer a call that was started before it.
     #[tokio::test]
-    async fn pause_waits_for_a_settle_under_way_and_stops_every_later_one() {
+    async fn no_settle_call_starts_after_a_pause_and_a_pause_never_waits_for_lnd() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use crate::ChannelOpeningSwitch;
@@ -3285,77 +3247,106 @@ mod tests {
             .unwrap();
 
         let opening_switch = ChannelOpeningSwitch::new(true, false);
-        let handles = AdminActionHandles {
+        let service_status_cache =
+            SingleFlightCache::new(Duration::from_secs(30), Duration::from_secs(3));
+        let admin_overview_cache = SingleFlightCache::new(Duration::from_secs(5), Duration::ZERO);
+        let handles = || AdminActionHandles {
             opening_switch: opening_switch.clone(),
-            service_status_cache: SingleFlightCache::new(
-                Duration::from_secs(30),
-                Duration::from_secs(3),
-            ),
-            admin_overview_cache: SingleFlightCache::new(Duration::from_secs(5), Duration::ZERO),
+            service_status_cache: service_status_cache.clone(),
+            admin_overview_cache: admin_overview_cache.clone(),
             channel_wake: Arc::new(tokio::sync::Notify::new()),
             payment_wake: Arc::new(tokio::sync::Notify::new()),
         };
-
-        // The payment worker's settle: the preimage is read and the call to lnd is under way.
+        let set_opening = |paused: bool| {
+            let db = db.clone();
+            let handles = handles();
+            let token_hash = token_hash.clone();
+            let admin_pk = admin_pk.clone();
+            tokio::spawn(async move {
+                set_channel_opening(&db, handles, token_hash, admin_pk, paused, None).await
+            })
+        };
         let sent = Arc::new(AtomicUsize::new(0));
-        let (under_way_tx, under_way_rx) = tokio::sync::oneshot::channel::<()>();
-        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel::<()>();
-        let settle = {
+        let short = Duration::from_millis(100);
+
+        // 1. Both sides wait for the gate. While the test holds it, a pause does not commit
+        // and the payment worker neither reads the preimage nor starts a call.
+        let held = opening_switch.lock_settle_gate().await;
+        let mut pause = set_opening(true);
+        assert!(tokio::time::timeout(short, &mut pause).await.is_err());
+        assert!(!db.is_channel_opening_paused().await.unwrap());
+        let mut settle = {
             let db = db.clone();
             let opening_switch = opening_switch.clone();
             let sent = Arc::clone(&sent);
             tokio::spawn(async move {
                 settle_unless_paused(&db, &opening_switch, request_id, |_preimage| async move {
                     sent.fetch_add(1, Ordering::SeqCst);
-                    under_way_tx.send(()).ok();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        assert!(tokio::time::timeout(short, &mut settle).await.is_err());
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+
+        // The pause was first in line: it commits, and the settle that follows it reads no
+        // preimage and starts no call.
+        drop(held);
+        assert!(matches!(
+            pause.await.unwrap().unwrap(),
+            AdminWriteOutcome::Done(ref done) if done.changed && done.paused
+        ));
+        assert!(settle.await.unwrap().is_ok());
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        assert!(opening_switch.is_paused());
+
+        // 2. Opening is resumed. A settle call is started under the gate, and the gate is
+        // free again while lnd has not answered.
+        assert!(matches!(
+            set_opening(false).await.unwrap().unwrap(),
+            AdminWriteOutcome::Done(ref done) if done.changed && !done.paused
+        ));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel::<()>();
+        let settle = {
+            let db = db.clone();
+            let opening_switch = opening_switch.clone();
+            let sent = Arc::clone(&sent);
+            tokio::spawn(async move {
+                let gate = opening_switch.clone();
+                settle_unless_paused(&db, &opening_switch, request_id, |_preimage| async move {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send(gate.settle_gate_is_held()).ok();
                     answer_rx.await.ok();
                     Ok(())
                 })
                 .await
             })
         };
-        under_way_rx.await.unwrap();
-
-        // The pause arrives now. It must wait.
-        let mut pause = {
-            let db = db.clone();
-            let admin_pk = admin_pk.clone();
-            let token_hash = token_hash.clone();
-            tokio::spawn(async move {
-                set_channel_opening(&db, handles, token_hash, admin_pk, true, None).await
-            })
-        };
         assert!(
-            tokio::time::timeout(Duration::from_millis(200), &mut pause)
-                .await
-                .is_err(),
-            "the pause must not be answered while a settle call is under way"
+            started_rx.await.unwrap(),
+            "the settle call must be started while the gate is held"
         );
-        assert!(!db.is_channel_opening_paused().await.unwrap());
-        assert!(!opening_switch.is_paused());
+        assert!(!opening_switch.settle_gate_is_held());
 
-        // The request that asked for the pause gives up (its time limit, or its connection).
-        // The pause is not lost with it.
-        pause.abort();
-        let _ = pause.await;
-
-        // lnd answers the settle; only then does the pause commit.
+        // A pause now commits at once; it does not wait for lnd's answer to that call.
+        let outcome = tokio::time::timeout(Duration::from_secs(5), set_opening(true))
+            .await
+            .expect("a pause must not wait for a settle call that is under way")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            AdminWriteOutcome::Done(ref done) if done.changed && done.paused
+        ));
+        assert!(db.is_channel_opening_paused().await.unwrap());
         answer_tx.send(()).unwrap();
         assert!(settle.await.unwrap().is_ok());
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !db.is_channel_opening_paused().await.unwrap() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the pause must commit once the settle call has ended");
-        assert!(opening_switch.is_paused());
-        let actions = db.list_admin_actions(None, 10).await.unwrap().actions;
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].admin_pubkey, admin_pk);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
 
-        // After the pause no settle is sent, and that does not depend on the in-memory copy
-        // of the flag: the read of the preimage itself returns nothing.
+        // 3. After the pause no settle call is started, and that does not depend on the
+        // in-memory copy of the flag: the read of the preimage itself returns nothing.
         for in_memory_paused in [true, false] {
             opening_switch.set_paused(in_memory_paused);
             let sent_later = Arc::clone(&sent);

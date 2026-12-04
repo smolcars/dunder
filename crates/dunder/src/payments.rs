@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, oneshot};
@@ -1202,11 +1204,14 @@ async fn settle_if_settling(
 /// Reads the preimage of a `settling` request and hands it to `send`, unless channel
 /// opening is paused.
 ///
-/// The settle gate is held from before the read until `send` has returned (see
-/// [`ChannelOpeningSwitch::lock_settle_gate`]); a pause holds the same gate across its
-/// commit. The read returns nothing unless the row is `settling` and the stored pause flag
-/// is off, so a pause that committed first stops the settle here: the request stays
-/// `settling`, and the next pass sees the switch off and cancels the held payment.
+/// The settle gate is held from before the read until the call that `send` returns has
+/// been started (see [`ChannelOpeningSwitch::lock_settle_gate`]); a pause holds the same
+/// gate across its commit. The read returns nothing unless the row is `settling` and the
+/// stored pause flag is off, so a pause that committed first stops the settle here: the
+/// request stays `settling`, and the next pass sees the switch off and cancels the held
+/// payment. A pause that commits later finds the call already started; such a call cannot
+/// be taken back, and the gate is not held while lnd answers, so a pause never waits for
+/// lnd.
 pub(crate) async fn settle_unless_paused<F, Fut>(
     db: &Db,
     opening_switch: &ChannelOpeningSwitch,
@@ -1217,14 +1222,21 @@ where
     F: FnOnce(Preimage) -> Fut,
     Fut: Future<Output = Result<(), LndError>>,
 {
-    let _settle_gate = opening_switch.lock_settle_gate().await;
+    let settle_gate = opening_switch.lock_settle_gate().await;
     if !opening_switch.is_enabled() {
         return Ok(());
     }
     let Some(preimage) = db.get_settling_preimage(request_id).await? else {
         return Ok(());
     };
-    send(preimage).await?;
+    // Start the call under the gate: its first poll hands the request to the gRPC client.
+    let mut call = pin!(send(preimage));
+    let first_poll = poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+    drop(settle_gate);
+    match first_poll {
+        Poll::Ready(result) => result?,
+        Poll::Pending => call.await?,
+    }
     Ok(())
 }
 

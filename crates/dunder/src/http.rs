@@ -485,7 +485,6 @@ async fn handle_request(
     let raw_path = req.uri().path().to_string();
     let cors = is_wallet_api_path(&raw_path);
     let is_admin_api = admin::http::is_admin_api_path(&raw_path);
-    let call_timeout_secs = state.config.lnd.call_timeout_secs;
 
     // Boxed, so the handler's state lives on the heap and not in the frames of the
     // connection task that polls it.
@@ -497,11 +496,7 @@ async fn handle_request(
         cors,
         is_admin_api,
     ));
-    let time_limit = REQUEST_TIMEOUT.saturating_add(admin::http::extra_request_time(
-        &raw_path,
-        call_timeout_secs,
-    ));
-    let response = match tokio::time::timeout(time_limit, dispatch).await {
+    let response = match tokio::time::timeout(REQUEST_TIMEOUT, dispatch).await {
         Ok(resp) => resp,
         Err(_) => {
             log::warn!("HTTP request timed out on {raw_path}");
