@@ -216,16 +216,38 @@ fn main() -> ExitCode {
     };
 
     runtime.block_on(async move {
-        let app = match App::start(config).await {
-            Ok(app) => app,
-            Err(err) => {
-                eprintln!("error: {err}");
-                return ExitCode::FAILURE;
+        // The signal handlers are installed before start-up, not after it. A process that
+        // runs as PID 1 in a container ignores a signal it has no handler for, so a stop
+        // request during a slow start (lnd not answering) would otherwise be ignored until
+        // the container runtime gives up and kills the process. Start-up has no await after
+        // it spawns the workers, so dropping it here never abandons a running worker.
+        let shutdown_signal = wait_for_shutdown_signal();
+        tokio::pin!(shutdown_signal);
+
+        let app = tokio::select! {
+            started = App::start(config) => match started {
+                Ok(app) => app,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            signal = &mut shutdown_signal => {
+                return match signal {
+                    Ok(()) => {
+                        log::info!("shutdown signal received during start-up, stopping");
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("error: signal handler failed: {err}");
+                        ExitCode::FAILURE
+                    }
+                };
             }
         };
 
         let mut exit_code = ExitCode::SUCCESS;
-        if let Err(err) = wait_for_shutdown_signal().await {
+        if let Err(err) = shutdown_signal.await {
             log::error!("signal handler failed: {err}");
             eprintln!("error: signal handler failed: {err}");
             exit_code = ExitCode::FAILURE;

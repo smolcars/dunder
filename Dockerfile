@@ -8,14 +8,19 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /src
-
-# Fail if rust-toolchain.toml and this base image disagree.
-COPY rust-toolchain.toml ./
-RUN expected="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" \
-    && actual="$(rustc --version | awk '{print $2}')" \
+# Fail if rust-toolchain.toml and this base image disagree. The file is compared with the
+# compiler the image ships (RUST_VERSION is set by the image) and is kept out of /src: with
+# the file in the build directory, rustup would download whatever toolchain it names and
+# the build would use that one, not the pinned image's.
+COPY rust-toolchain.toml /tmp/toolchain-check/rust-toolchain.toml
+RUN expected="$(sed -n 's/^channel = "\(.*\)"$/\1/p' /tmp/toolchain-check/rust-toolchain.toml)" \
+    && actual="$(cd / && rustc --version | awk '{print $2}')" \
     && test -n "$expected" \
-    && test "$actual" = "$expected"
+    && test "$expected" = "$RUST_VERSION" \
+    && test "$actual" = "$expected" \
+    && rm -rf /tmp/toolchain-check
+
+WORKDIR /src
 
 # Dependency layer: build third-party crates before copying application source
 # so source-only edits reuse this layer.

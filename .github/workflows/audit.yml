@@ -66,7 +66,9 @@ jobs:
       - name: Audit dashboard/bun.lock
         run: bun audit
 
+      # Runs even when the audit above found something, so one run reports both.
       - name: Check dashboard/.bun-version against latest stable Bun release
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

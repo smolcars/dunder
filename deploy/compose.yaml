@@ -36,6 +36,8 @@ services:
     # Lets Dunder reach an lnd daemon listening on the host's Docker bridge IP
     # via `host.docker.internal:10009`. If lnd runs in Docker instead, attach
     # `dunder` to lnd's Docker network and use lnd's service name.
+    # lnd's certificate needs no extra name for this: Dunder trusts the certificate
+    # file itself and does not check the name in it.
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
@@ -43,8 +45,9 @@ services:
         ipv4_address: 172.30.0.3
 
   caddy:
-    # Use the current Caddy release.
-    image: caddy:2.11.9-alpine
+    # Caddy holds the TLS keys and sees every request, so it is pinned by digest like
+    # Dunder's own image. When you move to a newer Caddy, change the tag and digest together.
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
     depends_on:
       - dunder

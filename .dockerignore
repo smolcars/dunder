@@ -9,10 +9,18 @@
 !crates/dunder/migrations/**
 !crates/dunder/src/**
 !crates/e2e/Cargo.toml
-!dashboard/**
+# The dashboard's build inputs, one by one: anything else under dashboard/ (a local
+# config, an editor file, a `public/` directory Vite would copy into the result) stays out.
+!dashboard/.bun-version
+!dashboard/package.json
+!dashboard/bun.lock
+!dashboard/bunfig.toml
+!dashboard/index.html
+!dashboard/tsconfig.json
+!dashboard/vite.config.ts
+!dashboard/src/**
+!dashboard/types/**
 
-dashboard/node_modules
-dashboard/dist
 **/*.db
 **/*.db-wal
 **/*.db-shm

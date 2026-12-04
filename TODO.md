@@ -114,6 +114,7 @@ This is where funds move. Port the original's logic with care.
 - [x] Dependency audit in CI on a schedule, not on every push; the same job reports when `dashboard/.bun-version` is behind the latest Bun release
 - [ ] Move the end-to-end harness's cluster start-up (`crates/e2e/src/lib.rs`: concurrent node start, time limits, cleanup that waits for Docker creates under way) into `spawn-lnd`, then delete the copy here
 - [x] Cutover notes: pay out everything owed on the original instance, and ship the Blixt Wallet change, before switching
+- [ ] Recovery after restoring an old database: today a person must compare the restored database with lnd by hand, and there is no admin action that marks a `settled` request as already paid out (see "What restoring an old backup means" in docs/deployment.md). Decide what Dunder should offer: at least a start-up mode that reports where lnd and the database disagree
 
 ## Open questions
 
