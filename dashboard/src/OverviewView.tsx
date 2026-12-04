@@ -357,8 +357,8 @@ export function OverviewView(props: OverviewViewProps) {
           badge: "Already so",
           subject: "Channel opening",
           summary: data.channelOpeningPaused
-            ? "The runtime pause was already on; nothing was recorded."
-            : "The runtime pause was already off; nothing was recorded.",
+            ? "The runtime pause was already on; this request changed nothing."
+            : "The runtime pause was already off; this request changed nothing.",
           detail: !data.channelOpeningConfigEnabled
             ? data.channelOpeningPaused
               ? "Channel opening is also disabled in the config file (channel.openingEnabled = false)."

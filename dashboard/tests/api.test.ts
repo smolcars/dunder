@@ -1266,11 +1266,12 @@ describe("apiWrite outcome classification", () => {
   });
 
   it("flags 409/404/ADMIN_ALREADY_EXISTS refusals as possibly following a recorded copy, and never 400/403/413/415/429/503/ACTING_ADMIN_MISMATCH", () => {
-    assert.match(POSSIBLE_DUPLICATE_SEND_NOTE, /earlier copy of this request was recorded/i);
+    assert.match(POSSIBLE_DUPLICATE_SEND_NOTE, /by an earlier copy of this request, or by another admin/i);
     assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 409, code: "REQUEST_NOT_REFUNDABLE" }), true);
     assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 409, code: "ADMIN_ALREADY_EXISTS" }), true);
     assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 404, code: "NOT_FOUND" }), true);
     assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 409, code: "ACTING_ADMIN_MISMATCH" }), false);
+    assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 409, code: "LAST_ADMIN" }), false);
     assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 400, code: "INVALID_REQUEST" }), false);
     assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 400, code: "ACTING_ADMIN_REQUIRED" }), false);
     assert.equal(refusalMayFollowRecordedCopy({ httpStatus: 403, code: "FORBIDDEN" }), false);

@@ -28,6 +28,13 @@ export function judgeSessionAnswer(
   return answer.lastSeenAt < shown.lastSeenAt ? "older" : "current";
 }
 
+/**
+ * Where an admin can see whether a write was recorded. Adding and removing an admin are not
+ * in the audit log (`GET /admin/api/actions`), only in the list of admins and the server log.
+ */
+const WHERE_TO_CHECK =
+  "on the Admin actions page, or on the Admins page for an admin that was added or removed";
+
 export interface SessionRestartNoticeInput {
   /** Why the signed-in view is restarting. */
   readonly cause: "session-answer" | "acting-admin-mismatch";
@@ -73,8 +80,8 @@ export function describeSessionRestartNotice(input: SessionRestartNoticeInput): 
   if (input.droppedUnknownCount > 0) {
     parts.push(
       input.droppedUnknownCount === 1
-        ? "1 action had an unknown outcome and is no longer marked on its page; check the Admin actions page before repeating anything."
-        : `${input.droppedUnknownCount} actions had unknown outcomes and are no longer marked on their pages; check the Admin actions page before repeating anything.`,
+        ? `1 action had an unknown outcome and is no longer marked on its page; before repeating anything, check whether it was recorded: ${WHERE_TO_CHECK}.`
+        : `${input.droppedUnknownCount} actions had unknown outcomes and are no longer marked on their pages; before repeating anything, check whether they were recorded: ${WHERE_TO_CHECK}.`,
     );
   }
 
@@ -90,5 +97,16 @@ export function describeLogoutNotice(writeInFlight: boolean): string {
   if (!writeInFlight) {
     return "Logged out.";
   }
-  return "Logged out. An action was being sent; after logging in again, check whether it was recorded (Admin actions page).";
+  return `Logged out. An action was being sent; after logging in again, check whether it was recorded: ${WHERE_TO_CHECK}.`;
+}
+
+/**
+ * Login notice after the session ended (`401`) while a write other than the request that
+ * got the `401` was still waiting for its answer: that answer will reach nobody.
+ */
+export function describeSessionEndedNotice(base: string, otherWriteInFlight: boolean): string {
+  if (!otherWriteInFlight) {
+    return base;
+  }
+  return `${base} An action was being sent when the session ended; after logging in again, check whether it was recorded: ${WHERE_TO_CHECK}.`;
 }

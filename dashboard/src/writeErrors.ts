@@ -100,13 +100,15 @@ export const WRITE_ERROR_SENTENCES: Readonly<Record<string, string>> = {
 };
 
 export const POSSIBLE_DUPLICATE_SEND_NOTE =
-  "If the page now shows the action as done, an earlier copy of this request was recorded.";
+  "If the page now shows the action as done, it was recorded before this request arrived: by an earlier copy of this request, or by another admin. Check who recorded it, and with what amount and note, before doing anything else.";
 
 /**
- * True for refusals (`409`, `404`, or `ADMIN_ALREADY_EXISTS`) that can happen if a browser
- * transparently resent a write whose earlier copy already committed before the connection
- * dropped. False for refusals where that cannot be the cause (`400`, `403`, `413`, `415`,
- * `429`, `503 LND_UNAVAILABLE`, or `ACTING_ADMIN_MISMATCH`).
+ * True for refusals (`409`, `404`, or `ADMIN_ALREADY_EXISTS`) that are what Dunder answers
+ * when the action has already been recorded: by another admin, or by an earlier copy of the
+ * same request that a browser sent again by itself after its connection dropped. False for
+ * the refusals that say nothing about that (`400`, `403`, `413`, `415`, `429`,
+ * `503 LND_UNAVAILABLE`, `ACTING_ADMIN_MISMATCH`), and for `LAST_ADMIN`: removing an admin
+ * that is already gone is answered `404` (or `401` for one's own key), never `LAST_ADMIN`.
  */
 export function refusalMayFollowRecordedCopy(refusal: {
   readonly httpStatus: number;
@@ -114,6 +116,7 @@ export function refusalMayFollowRecordedCopy(refusal: {
 }): boolean {
   return (
     refusal.code !== "ACTING_ADMIN_MISMATCH" &&
+    refusal.code !== "LAST_ADMIN" &&
     (refusal.httpStatus === 409 ||
       refusal.httpStatus === 404 ||
       refusal.code === "ADMIN_ALREADY_EXISTS")

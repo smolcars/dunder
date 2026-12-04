@@ -9,6 +9,7 @@ import {
 } from "../src/api.ts";
 import {
   SELF_REMOVAL_UNKNOWN_AFTER_401_NOTICE,
+  SELF_REMOVAL_UNAUTHORIZED_NOTICE,
   SELF_REMOVED_NOTICE,
   SESSION_ENDED_NOTICE,
   SessionAuthGuard,
@@ -44,12 +45,15 @@ describe("SessionAuthGuard (epoch and self-removal ordering)", () => {
     assert.equal(guard.currentEpoch(), epoch + 1);
   });
 
-  it("shows the ordinary session-ended notice when the self-removal DELETE itself gets 401", () => {
+  it("says the removal may have been recorded when the self-removal DELETE itself gets 401", () => {
     const guard = new SessionAuthGuard();
     const epoch = guard.advanceEpoch();
     const selfEpoch = guard.beginSelfRemoval();
 
-    assert.equal(guard.finishSelfRemoval(selfEpoch, "unauthorized"), SESSION_ENDED_NOTICE);
+    assert.equal(
+      guard.finishSelfRemoval(selfEpoch, "unauthorized"),
+      SELF_REMOVAL_UNAUTHORIZED_NOTICE,
+    );
     assert.equal(guard.currentEpoch(), epoch + 1);
   });
 
@@ -87,7 +91,7 @@ describe("SessionAuthGuard (epoch and self-removal ordering)", () => {
     assert.match(notice!, /expired or was revoked/i);
     assert.match(notice!, /earlier in this session/i);
     assert.match(notice!, /removal of your own admin key/i);
-    assert.match(notice!, /if you cannot log in/i);
+    assert.match(notice!, /cannot log in until an admin adds it again/i);
     assert.equal(guard.currentEpoch(), epoch + 1);
   });
 

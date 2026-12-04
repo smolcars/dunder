@@ -9,9 +9,9 @@
  *    refresh, overview refresh) is recorded but does not replace the self-removal's outcome.
  * 3. When that self-removal DELETE settles:
  *    - `done` -> login view with the self-removal notice.
- *    - `unauthorized` (`401` on the DELETE itself) -> session-ended notice (or
- *      `SELF_REMOVAL_UNKNOWN_AFTER_401_NOTICE` if an earlier self-removal in this epoch
- *      already ended `unknown`).
+ *    - `unauthorized` (`401` on the DELETE itself) -> `SELF_REMOVAL_UNAUTHORIZED_NOTICE`:
+ *      the removal may have been recorded by a first copy of the request that the browser
+ *      then sent again by itself.
  *    - `refused` together with a `401` seen meanwhile -> session has ended; go to the login
  *      view with the session-ended notice (or `SELF_REMOVAL_UNKNOWN_AFTER_401_NOTICE` if an
  *      earlier self-removal in this epoch already ended `unknown`) instead of staying on the
@@ -29,7 +29,14 @@
 export const SESSION_ENDED_NOTICE = "Your session expired or was revoked. Log in again.";
 export const SELF_REMOVED_NOTICE = "You removed your own admin key and have been signed out.";
 export const SELF_REMOVAL_UNKNOWN_AFTER_401_NOTICE =
-  "Your session expired or was revoked. Earlier in this session, a removal of your own admin key ended without a known outcome and may have been recorded; if you cannot log in again, that is why.";
+  "Your session expired or was revoked. Earlier in this session, a removal of your own admin key ended without a known outcome and may have been recorded; if it was, this key cannot log in until an admin adds it again.";
+/**
+ * The `DELETE` of the admin's own key was itself answered `401`. Either the session had
+ * ended before it arrived (nothing recorded), or a first copy was recorded, which ends the
+ * session, and the browser sent the request again by itself after its connection dropped.
+ */
+export const SELF_REMOVAL_UNAUTHORIZED_NOTICE =
+  "Your session expired or was revoked while the removal of your own admin key was being sent. The removal may have been recorded; if it was, this key cannot log in until an admin adds it again.";
 
 export type SelfRemovalOutcomeKind = "done" | "refused" | "unknown" | "unauthorized";
 
@@ -112,7 +119,7 @@ export class SessionAuthGuard {
     }
     if (outcomeKind === "unauthorized") {
       this.advanceEpoch();
-      return sessionEndedNotice;
+      return SELF_REMOVAL_UNAUTHORIZED_NOTICE;
     }
     if (outcomeKind === "unknown") {
       if (sawOther401) {

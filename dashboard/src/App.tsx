@@ -9,6 +9,7 @@ import {
   classifyApiError,
   getSession,
   hasInFlightWriteForEpoch,
+  inFlightWriteCountForEpoch,
   logout,
   setSessionEpochProvider,
   setUnauthorizedHandler,
@@ -24,6 +25,7 @@ import { RequestsView } from "./RequestsView.tsx";
 import { type DashboardRoute, parseHashRoute, routeToHash, routesEqual } from "./router.ts";
 import {
   describeLogoutNotice,
+  describeSessionEndedNotice,
   describeSessionRestartNotice,
   judgeSessionAnswer,
 } from "./session.ts";
@@ -105,10 +107,14 @@ export function App() {
     setAuth({ kind: "unauthenticated", notice });
   };
 
-  const handleUnauthorizedForEpoch = (requestEpoch: number): void => {
+  // `answeredWrite`: the request that got the `401` is itself a write in flight (it is
+  // answered now, and refused). Any other write still in flight under that session will
+  // get its answer after the view that sent it has gone, so the login notice says so.
+  const handleUnauthorizedForEpoch = (requestEpoch: number, answeredWrite = false): void => {
+    const otherWrites = inFlightWriteCountForEpoch(requestEpoch) - (answeredWrite ? 1 : 0);
     const notice = sessionGuard.handleUnauthorized(requestEpoch);
     if (notice !== null) {
-      showUnauthenticated(notice);
+      showUnauthenticated(describeSessionEndedNotice(notice, otherWrites > 0));
     }
   };
 
@@ -269,7 +275,10 @@ export function App() {
           writeInFlight: hasInFlightWriteForEpoch(sessionGuard.currentEpoch()),
           droppedUnknownCount: unknownOutcomes.size(),
         });
-        setSessionNotice(notice);
+        // Nothing to say about this restart: leave a notice from an earlier one in place.
+        if (notice !== null) {
+          setSessionNotice(notice);
+        }
         void checkSession();
         return;
       }

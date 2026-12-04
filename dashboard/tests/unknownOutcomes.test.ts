@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 
 import {
   describeLogoutNotice,
+  describeSessionEndedNotice,
   describeSessionRestartNotice,
 } from "../src/session.ts";
 import {
@@ -125,14 +126,14 @@ describe("describeSessionRestartNotice (all restart combinations)", () => {
             } else if (droppedUnknownCount === 1) {
               assert.match(
                 msg,
-                /1 action had an unknown outcome and is no longer marked on its page; check the Admin actions page before repeating anything\./,
+                /1 action had an unknown outcome and is no longer marked on its page; before repeating anything, check whether it was recorded: on the Admin actions page, or on the Admins page for an admin that was added or removed\./,
                 label,
               );
             } else {
               assert.match(
                 msg,
                 new RegExp(
-                  `${droppedUnknownCount} actions had unknown outcomes and are no longer marked on their pages; check the Admin actions page before repeating anything\\.`,
+                  `${droppedUnknownCount} actions had unknown outcomes and are no longer marked on their pages; before repeating anything, check whether they were recorded: on the Admin actions page, or on the Admins page for an admin that was added or removed\\.`,
                 ),
                 label,
               );
@@ -150,5 +151,15 @@ describe("describeSessionRestartNotice (all restart combinations)", () => {
     assert.match(withWrite, /action was being sent/i);
     assert.match(withWrite, /after logging in again/i);
     assert.match(withWrite, /Admin actions page/);
+    // Adding and removing an admin are not in the audit log.
+    assert.match(withWrite, /Admins page for an admin that was added or removed/);
+  });
+
+  it("adds the in-flight warning to a session-ended notice only when another write was in flight", () => {
+    assert.equal(describeSessionEndedNotice("Session ended.", false), "Session ended.");
+    const withWrite = describeSessionEndedNotice("Session ended.", true);
+    assert.ok(withWrite.startsWith("Session ended. "));
+    assert.match(withWrite, /action was being sent when the session ended/i);
+    assert.match(withWrite, /Admins page for an admin that was added or removed/);
   });
 });

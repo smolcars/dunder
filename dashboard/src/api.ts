@@ -601,9 +601,15 @@ export function setSessionEpochProvider(provider: (() => number) | null): void {
   sessionEpochProvider = provider ?? (() => 0);
 }
 
-let unauthorizedHandler: ((requestEpoch: number) => void) | null = null;
+/**
+ * Called with the epoch of the request that was answered `401`, and whether that request
+ * is itself counted among the writes in flight (it went through `apiWrite`).
+ */
+export type UnauthorizedHandler = (requestEpoch: number, answeredWrite: boolean) => void;
 
-export function setUnauthorizedHandler(handler: ((requestEpoch: number) => void) | null): void {
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
   unauthorizedHandler = handler;
 }
 
@@ -628,6 +634,10 @@ export function hasInFlightWriteForEpoch(epoch: number): boolean {
   return (inFlightWritesByEpoch.get(epoch) ?? 0) > 0;
 }
 
+export function inFlightWriteCountForEpoch(epoch: number): number {
+  return inFlightWritesByEpoch.get(epoch) ?? 0;
+}
+
 export interface ApiRequestOptions<T = unknown> {
   readonly method?: "GET" | "POST" | "DELETE";
   readonly body?: Record<string, unknown>;
@@ -637,6 +647,8 @@ export interface ApiRequestOptions<T = unknown> {
   readonly timeoutMs?: number;
   /** When true, only HTTP 200 is accepted as success; any other 2xx throws `INVALID_RESPONSE`. */
   readonly requireHttp200?: boolean;
+  /** Set by `apiWrite` only: this request is counted among the writes in flight. */
+  readonly countedWrite?: boolean;
   /** Set false when probing session state on startup so it doesn't recursively notify. */
   readonly notifyUnauthorized?: boolean;
   /** Optional post-shape check (e.g. matching requested record id); returns an error reason if invalid. */
@@ -1163,7 +1175,7 @@ export async function apiRequest<T>(
       options.notifyUnauthorized !== false &&
       unauthorizedHandler !== null
     ) {
-      unauthorizedHandler(requestEpoch);
+      unauthorizedHandler(requestEpoch, options.countedWrite === true);
     }
     throw error;
   }
@@ -1522,6 +1534,7 @@ export async function apiWrite<T>(
       headers: { [ACTING_ADMIN_HEADER]: options.actingAdmin },
       timeoutMs: WRITE_REQUEST_TIMEOUT_MS,
       requireHttp200: true,
+      countedWrite: true,
       notifyUnauthorized: options.notifyUnauthorized ?? true,
     });
     if (options.matchesExpected !== undefined && !options.matchesExpected(data)) {
