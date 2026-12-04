@@ -2,7 +2,15 @@
 
 Dunder is a Lightning Service Provider for Blixt Wallet, built on lnd. This repository is a Rust rewrite of [hsjoberg/dunder-lsp](https://github.com/hsjoberg/dunder-lsp) (TypeScript). It is not a drop-in replacement.
 
-There is no code yet. When the Cargo workspace is created, add the build, test and lint commands to this file.
+## Commands
+
+- Build: `cargo build`
+- Format check: `cargo fmt --all --check`
+- Lint (default crate `dunder`): `cargo clippy --all-targets -- -D warnings`
+- Unit tests (does not compile `dunder-e2e`): `cargo test`
+- End-to-end lint: `cargo clippy -p dunder-e2e --all-targets -- -D warnings`
+- End-to-end tests (requires Docker): `cargo test -p dunder-e2e`
+- Check for leftover e2e containers: `docker ps -a --filter label=spawn-lnd=true`
 
 ## Read first
 
@@ -20,7 +28,7 @@ There is no code yet. When the Cargo workspace is created, add the build, test a
 - Order of operations is fixed: check while the invoice is held, record the decision in the database, settle, then open the channel. See docs/design.md.
 - Write the decision to the database before the lnd call that acts on it, so a crash at any point can be recovered from.
 - Never retry a channel open whose result is unknown. Find out from lnd what happened first.
-- Amounts are integers in millisatoshi. No floating point for money.
+- Amounts are integers: millisatoshi for Lightning payment amounts, satoshi for on-chain values, channel sizes and pushed amounts; every column and field name carries its unit (`_msat`, `_sat`). No floating point for money.
 - Each money-handling change needs a test, and an end-to-end test where it involves lnd.
 
 ## Decided stack
@@ -30,7 +38,7 @@ There is no code yet. When the Cargo workspace is created, add the build, test a
 - SQLite for storage, with a new schema.
 - Admin dashboard in SolidJS, built to static files.
 
-Storage uses `rusqlite` with bundled SQLite. Config is one JSON file. For anything else, first check whether a crate already in the dependency tree does the job.
+Storage uses `rusqlite` with bundled SQLite (`STRICT` tables, embedded migrations tracked with `PRAGMA user_version`). Config is one JSON file parsed with `serde`/`serde_json` (`deny_unknown_fields`, camelCase). Logging uses `log` with a hand-written stderr logger; hex, RFC 3339/Unix time, OS random bytes (`/dev/urandom`), CLI parsing, and error enums are written by hand. `lnd_grpc_rust` bundles `protoc` via `protoc-bin-vendored`. For anything else, first check whether a crate already in the dependency tree does the job.
 
 ## Testing
 

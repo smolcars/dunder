@@ -6,20 +6,20 @@ Each milestone below is one pull request. Tick items off in the pull request tha
 
 ## M1. Foundations
 
-- [ ] Cargo workspace: `dunder` (library and binary) and a separate `e2e` crate, so `spawn-lnd`'s Docker and HTTP dependencies never compile in the normal test job
-- [ ] Pin the Rust toolchain
-- [ ] Use one version of `lnd_grpc_rust` everywhere
-- [ ] Minimal stack: tokio, `rusqlite` with bundled SQLite, serde and serde_json. Hex, logging, errors and time handling written by hand
-- [ ] Config: one JSON file, validated at startup, unknown keys rejected. Covers fee ceilings, fee subsidy, minimum payment multiplier, maximum payment, zero-conf, taproot, rate limits, trusted proxy, B's size limits and pricing, an on/off switch each for A and B
-- [ ] lnd client wrapper: connect, timeouts on every call
-- [ ] At startup, check that lnd has `store-final-htlc-resolutions` turned on
-- [ ] Database: `channel_request`, `request_htlc` (the parts of a payment), `channel_open_attempt`, `admin`, `admin_session`
-- [ ] Amounts as integers in millisatoshi
-- [ ] One active open attempt per wallet, enforced by a unique index
-- [ ] Request states and the allowed moves between them, enforced in one place (see docs/design.md)
-- [ ] Migrations embedded in the binary, with a test
-- [ ] CI: format, lint and unit tests in one job; end-to-end tests in another; cache keyed on `Cargo.lock`; trimmed debug info; jobs run only when relevant files change
-- [ ] End-to-end crate with one smoke test: Dunder starts against a `spawn-lnd` node
+- [x] Cargo workspace: `dunder` (library and binary) and a separate `e2e` crate, so `spawn-lnd`'s Docker and HTTP dependencies never compile in the normal test job
+- [x] Pin the Rust toolchain
+- [x] Use one version of `lnd_grpc_rust` everywhere
+- [x] Minimal stack: tokio, `rusqlite` with bundled SQLite, serde and serde_json. Hex, logging, errors and time handling written by hand
+- [x] Config: one JSON file, validated at startup, unknown keys rejected. Covers fee ceilings, fee subsidy, minimum payment multiplier, maximum payment, zero-conf, taproot, rate limits, trusted proxy, B's size limits and pricing, an on/off switch each for A and B
+- [x] lnd client wrapper: connect, timeouts on every call
+- [x] At startup, check that lnd has `store-final-htlc-resolutions` turned on
+- [x] Database: `channel_request`, `request_htlc` (the parts of a payment), `channel_open_attempt`, `admin`, `admin_session`
+- [x] Amounts as integers: millisatoshi for Lightning payment amounts, satoshi for on-chain values, channel sizes and pushed amounts, with unit-suffixed names
+- [x] One active open attempt per wallet, enforced by a unique index
+- [x] Request states and the allowed moves between them, enforced in one place (see docs/design.md)
+- [x] Migrations embedded in the binary, with a test
+- [x] CI: format, lint and unit tests in one job; end-to-end tests in another; cache keyed on `Cargo.lock`; trimmed debug info; jobs run only when relevant files change
+- [x] End-to-end crate with one smoke test: Dunder starts against a `spawn-lnd` node
 
 ## M2. Wallet API
 
