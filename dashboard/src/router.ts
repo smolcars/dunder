@@ -35,6 +35,7 @@ export type DashboardRoute =
   | { readonly view: "pending-channels" }
   | { readonly view: "actions"; readonly beforeId: number | null }
   | { readonly view: "statistics"; readonly days: StatsWindowDays }
+  | { readonly view: "admins" }
   | { readonly view: "not-found"; readonly rawPath: string; readonly reason: string };
 
 const PUBKEY_RE = /^[0-9a-f]{66}$/;
@@ -276,6 +277,14 @@ export function parseHashRoute(hash: string): DashboardRoute {
       }
     }
     return { view: "statistics", days };
+  }
+
+  // Admins
+  if (pathname === "/admins") {
+    if (queryStr !== null && queryStr.length > 0) {
+      return notFound(cleaned, "Admins does not accept query parameters.");
+    }
+    return { view: "admins" };
   }
 
   return notFound(cleaned, "That section is not available in this build.");

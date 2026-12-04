@@ -1,6 +1,7 @@
 import { Match, Show, Switch, createMemo, createSignal, onSettled } from "solid-js";
 
 import { ActionsView } from "./ActionsView.tsx";
+import { AdminsView } from "./AdminsView.tsx";
 import {
   ApiError,
   type LoginCompleteAuthenticatedResponse,
@@ -54,6 +55,15 @@ export function App() {
     setAuth({
       kind: "unauthenticated",
       notice: "Your session expired or was revoked. Log in again.",
+    });
+  };
+
+  const showSelfRemoved = (): void => {
+    nextSessionEpoch();
+    setLogoutError(null);
+    setAuth({
+      kind: "unauthenticated",
+      notice: "You removed your own admin key and have been signed out.",
     });
   };
 
@@ -387,6 +397,13 @@ export function App() {
               </Match>
               <Match when={statisticsRoute()}>
                 {(r) => <StatisticsView days={r().days} onLoaded={refreshSessionDeadlines} />}
+              </Match>
+              <Match when={route().view === "admins"}>
+                <AdminsView
+                  actingAdmin={session().admin}
+                  onLoaded={refreshSessionDeadlines}
+                  onSelfRemoved={showSelfRemoved}
+                />
               </Match>
               <Match when={notFoundRoute()}>
                 {(nf) => (

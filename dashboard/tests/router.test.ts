@@ -69,12 +69,15 @@ describe("hash route parser", () => {
     assert.deepEqual(parseHashRoute(statisticsHash(7)), { view: "statistics", days: 7 });
     assert.deepEqual(parseHashRoute(statisticsHash(30)), { view: "statistics", days: 30 });
     assert.deepEqual(parseHashRoute(statisticsHash(90)), { view: "statistics", days: 90 });
+
+    assert.deepEqual(parseHashRoute("#/admins"), { view: "admins" });
   });
 
   it("refuses malformed ids, unknown filters, bad hex, duplicates, and unexpected queries", () => {
     const refused = [
       // Unknown paths & trailing slashes
-      "#/admins",
+      "#/admins/",
+      "#/admins/extra",
       "#/requests/",
       "#/open-attempts/",
       "#/pending-channels/",
@@ -114,8 +117,10 @@ describe("hash route parser", () => {
       `#/open-attempts/${VALID_ATTEMPT_ID}0`,
       `#/open-attempts/${VALID_ATTEMPT_ID}/extra`,
       `#/open-attempts/${VALID_ATTEMPT_ID}?x=1`,
-      // Invalid actions / pending-channels / overview / statistics queries
+      // Invalid actions / pending-channels / overview / statistics / admins queries
+      // Also confirms no route can open a form, pre-fill a field, or pick a channel via URL.
       "#/overview?foo=1",
+      "#/overview?pause=true",
       "#/pending-channels?foo=1",
       "#/actions?beforeId=0",
       "#/actions?foo=1",
@@ -125,6 +130,10 @@ describe("hash route parser", () => {
       "#/statistics?days=abc",
       "#/statistics?days=7&days=30",
       "#/statistics?foo=1",
+      "#/admins?add=1",
+      `#/admins?pubkey=${VALID_PUBKEY}`,
+      "#/requests/42?action=refund&amount=5000",
+      `#/open-attempts/${VALID_ATTEMPT_ID}?channel=${"a".repeat(64)}:0`,
     ];
 
     for (const hash of refused) {
