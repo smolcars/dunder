@@ -105,6 +105,7 @@ The rules above are checked in Rust and again by the database, so a bug in one p
 
 - The allowed moves for requests and for open attempts.
 - One attempt per request that is not `cancelled`, and one active attempt per wallet.
+- Every request has a positive invoice amount (`invoice_amount_msat > 0`), and the fee/push split is exact: `push_sat = 0` and `fee_msat = invoice_amount_msat` for `purchase`; `push_sat > 0` and `fee_msat = invoice_amount_msat - push_sat * 1000` for `receive`.
 - A request's terms, and an attempt's request and terms, cannot change after they are stored.
 - The created invoice, the paid amount, and the channel point cannot change once recorded. The invoice cannot be blank, and a channel point is stored only on an `opened` row.
 - A request becomes `opened` only if it has an `opened` attempt with the same channel point.

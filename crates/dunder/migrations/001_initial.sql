@@ -17,7 +17,7 @@ CREATE TABLE channel_request (
     invoice TEXT NULL
         CHECK (invoice IS NULL OR length(trim(invoice)) > 0),
     invoice_amount_msat INTEGER NOT NULL
-        CHECK (invoice_amount_msat >= 0),
+        CHECK (invoice_amount_msat > 0),
     fee_msat INTEGER NOT NULL
         CHECK (fee_msat >= 0),
     capacity_sat INTEGER NOT NULL
@@ -43,7 +43,8 @@ CREATE TABLE channel_request (
     UNIQUE (id, pubkey, capacity_sat, push_sat),
     CHECK (push_sat < capacity_sat),
     CHECK (kind != 'purchase' OR (push_sat = 0 AND fee_msat = invoice_amount_msat)),
-    CHECK (kind != 'receive' OR (push_sat <= invoice_amount_msat / 1000 AND fee_msat <= invoice_amount_msat - push_sat * 1000)),
+    CHECK (kind != 'receive' OR push_sat > 0),
+    CHECK (kind != 'receive' OR (push_sat <= invoice_amount_msat / 1000 AND fee_msat = invoice_amount_msat - push_sat * 1000)),
     CHECK (state != 'opened' OR (channel_point IS NOT NULL AND length(trim(channel_point)) > 0)),
     CHECK (state = 'opened' OR channel_point IS NULL),
     CHECK (state NOT IN ('settled', 'opened', 'review', 'refunded') OR (amount_paid_msat IS NOT NULL AND amount_paid_msat >= invoice_amount_msat)),

@@ -1186,6 +1186,58 @@ mod tests {
             overpush_receive.push_sat = 95_001; // 95_001_000 + 5_000_000 > 100_000_000
             assert!(insert_channel_request(conn, &overpush_receive).is_err());
 
+            // Raw SQL CHECK assertions, each isolating a single new constraint:
+            // 1. invoice_amount_msat = 0 is refused (purchase with 0 fee/push passes every other CHECK).
+            let zero_invoice_err = conn
+                .execute(
+                    "INSERT INTO channel_request (
+                        kind, pubkey, payment_hash, preimage, invoice,
+                        invoice_amount_msat, fee_msat, capacity_sat, push_sat,
+                        state, created_at, expires_at, updated_at
+                    ) VALUES ('purchase', ?1, ?2, ?3, NULL, 0, 0, 200000, 0, 'registered', 1, 601, 1)",
+                    params![sample_pubkey('9'), format!("{:064x}", 9001), format!("{:064x}", 9002)],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                zero_invoice_err.contains("invoice_amount_msat > 0"),
+                "expected invoice_amount_msat > 0 CHECK failure, got: {zero_invoice_err}"
+            );
+
+            // 2. receive with push_sat = 0 is refused (fee_msat = invoice_amount_msat satisfies the split CHECK).
+            let zero_push_err = conn
+                .execute(
+                    "INSERT INTO channel_request (
+                        kind, pubkey, payment_hash, preimage, invoice,
+                        invoice_amount_msat, fee_msat, capacity_sat, push_sat,
+                        state, created_at, expires_at, updated_at
+                    ) VALUES ('receive', ?1, ?2, ?3, NULL, 100000000, 100000000, 200000, 0, 'registered', 1, 601, 1)",
+                    params![sample_pubkey('9'), format!("{:064x}", 9003), format!("{:064x}", 9004)],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                zero_push_err.contains("push_sat > 0"),
+                "expected receive push_sat > 0 CHECK failure, got: {zero_push_err}"
+            );
+
+            // 3. receive with inexact fee/push split (fee_msat < invoice_amount_msat - push_sat * 1000) is refused.
+            let inexact_split_err = conn
+                .execute(
+                    "INSERT INTO channel_request (
+                        kind, pubkey, payment_hash, preimage, invoice,
+                        invoice_amount_msat, fee_msat, capacity_sat, push_sat,
+                        state, created_at, expires_at, updated_at
+                    ) VALUES ('receive', ?1, ?2, ?3, NULL, 100000000, 4000000, 200000, 95000, 'registered', 1, 601, 1)",
+                    params![sample_pubkey('9'), format!("{:064x}", 9005), format!("{:064x}", 9006)],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                inexact_split_err.contains("fee_msat = invoice_amount_msat - push_sat * 1000"),
+                "expected exact receive split CHECK failure, got: {inexact_split_err}"
+            );
+
             // Attempt for any non-settled request is refused.
             for (i, &state) in [
                 RequestState::Registered,
