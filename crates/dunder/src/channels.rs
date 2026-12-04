@@ -63,6 +63,11 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Minimum cadence for re-checking `unknown` open attempts against lnd.
 pub const DEFAULT_UNKNOWN_RECHECK_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How long a request waits after one of the guards that asks lnd (pending channel, fee
+/// estimate, balance, baseline) held it back, before those guards are asked again. Keeps a
+/// long fee spike or a low balance from costing several lnd calls per owed request per second.
+pub const DEFAULT_GUARD_RECHECK_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Timing parameters for the channel-opening worker (not exposed in the config file).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelTimings {
@@ -74,6 +79,7 @@ pub struct ChannelTimings {
     pub open_call_deadline: Duration,
     pub poll_interval: Duration,
     pub unknown_recheck_interval: Duration,
+    pub guard_recheck_interval: Duration,
 }
 
 impl Default for ChannelTimings {
@@ -87,6 +93,7 @@ impl Default for ChannelTimings {
             open_call_deadline: DEFAULT_OPEN_CALL_DEADLINE,
             poll_interval: DEFAULT_POLL_INTERVAL,
             unknown_recheck_interval: DEFAULT_UNKNOWN_RECHECK_INTERVAL,
+            guard_recheck_interval: DEFAULT_GUARD_RECHECK_INTERVAL,
         }
     }
 }
@@ -125,18 +132,27 @@ pub fn parse_channel_point(cp: &ProtoChannelPoint) -> Option<String> {
     Some(format!("{txid_hex}:{}", cp.output_index))
 }
 
-/// Classifies an lnd gRPC status code from `OpenChannelSync`.
+/// Classifies a gRPC error from `OpenChannelSync`.
 ///
-/// `CANCELLED` (1), `DEADLINE_EXCEEDED` (4), `INTERNAL` (13), and `UNAVAILABLE` (14) —
-/// plus `OK` (0) or any out-of-range code — are `Ambiguous` because the call may still be
-/// running inside lnd (`rpcserver.go:2626`: `OpenChannelSync` does not cancel the funding
-/// flow when the client disconnects). Any other gRPC error code is an explicit rejection
-/// returned by lnd before funding completed (`Rejected`).
-pub const fn classify_grpc_error_code(code: i32) -> FailureKind {
-    match code {
-        0 | 1 | 4 | 13 | 14 => FailureKind::Ambiguous,
-        2 | 3 | 5..=12 | 15 | 16 => FailureKind::Rejected,
-        _ => FailureKind::Ambiguous,
+/// `Rejected` (short release delay) means lnd itself answered that the open failed, so no
+/// funding flow is left running. That is only certain when both hold:
+///
+/// - the status came from lnd's response (`from_lnd`), not from the gRPC client reporting
+///   a broken connection or a local failure. lnd does not stop a funding flow when the
+///   client goes away (`rpcserver.go`: `OpenChannelSync` does not watch the request
+///   context), so after a transport failure the channel may still open;
+/// - the code is one lnd's handler uses for a failed open: `UNKNOWN` (2, a plain Go error,
+///   which is what the funding manager and the peer's rejection produce),
+///   `INVALID_ARGUMENT` (3) or `FAILED_PRECONDITION` (9).
+///
+/// Everything else is `Ambiguous` (long release delay), including `CANCELLED` (1),
+/// `DEADLINE_EXCEEDED` (4), `INTERNAL` (13), `UNAVAILABLE` (14) and codes the gRPC client
+/// derives from an HTTP status.
+pub const fn classify_grpc_error(code: i32, from_lnd: bool) -> FailureKind {
+    if from_lnd && matches!(code, 2 | 3 | 9) {
+        FailureKind::Rejected
+    } else {
+        FailureKind::Ambiguous
     }
 }
 
@@ -164,8 +180,13 @@ pub fn classify_open_result(result: Result<ProtoChannelPoint, LndError>) -> Open
                 error: "OpenChannelSync returned no usable channel point".to_string(),
             },
         },
-        Err(LndError::Rpc { code, message, .. }) => OpenOutcome::Unknown {
-            failure_kind: classify_grpc_error_code(code),
+        Err(LndError::Rpc {
+            code,
+            message,
+            from_lnd,
+            ..
+        }) => OpenOutcome::Unknown {
+            failure_kind: classify_grpc_error(code, from_lnd),
             error: truncate_error(&format!("gRPC code {code}: {message}")),
         },
         Err(err) => OpenOutcome::Unknown {
@@ -482,6 +503,8 @@ struct WorkerState {
     in_flight_attempts: HashSet<String>,
     unknown_last_checked: HashMap<String, (Instant, Option<i64>)>,
     last_guard_reason: HashMap<i64, GuardSkipReason>,
+    /// Requests held back by a guard that asks lnd, and when to ask again.
+    guard_recheck_at: HashMap<i64, Instant>,
     last_unknown_reason: HashMap<String, UnknownReasonTag>,
 }
 
@@ -493,8 +516,14 @@ impl WorkerState {
             in_flight_attempts: HashSet::new(),
             unknown_last_checked: HashMap::new(),
             last_guard_reason: HashMap::new(),
+            guard_recheck_at: HashMap::new(),
             last_unknown_reason: HashMap::new(),
         }
+    }
+
+    fn defer_guards(&mut self, request_id: i64, timings: ChannelTimings) {
+        self.guard_recheck_at
+            .insert(request_id, Instant::now() + timings.guard_recheck_interval);
     }
 
     fn log_guard_once(&mut self, req: &ChannelRequest, reason: GuardSkipReason, detail: &str) {
@@ -796,6 +825,9 @@ async fn run_pass(
     state
         .last_guard_reason
         .retain(|id, _| openable_ids.contains(id));
+    state
+        .guard_recheck_at
+        .retain(|id, _| openable_ids.contains(id));
 
     if openable.is_empty() {
         return;
@@ -876,6 +908,16 @@ async fn run_pass(
             continue;
         }
 
+        // The guards below ask lnd. A request one of them held back is not asked about
+        // again until the recheck interval has passed.
+        if state
+            .guard_recheck_at
+            .get(&req.id)
+            .is_some_and(|at| Instant::now() < *at)
+        {
+            continue;
+        }
+
         // Guard 4: no pending-open channel with this peer.
         match lnd.has_pending_open_channel(&req.pubkey).await {
             Ok(true) => {
@@ -884,6 +926,7 @@ async fn run_pass(
                     GuardSkipReason::PendingChannelExists,
                     "peer already has a pending-open channel on lnd",
                 );
+                state.defer_guards(req.id, timings);
                 continue;
             }
             Ok(false) => {}
@@ -892,6 +935,7 @@ async fn run_pass(
                     "channel pass PendingChannels failed for request_id={}: {err}",
                     req.id
                 );
+                state.defer_guards(req.id, timings);
                 continue;
             }
         }
@@ -902,6 +946,7 @@ async fn run_pass(
                 req.capacity_sat,
                 req.id
             );
+            state.defer_guards(req.id, timings);
             continue;
         };
 
@@ -914,6 +959,7 @@ async fn run_pass(
                     "channel pass EstimateFee failed for request_id={}: {err}",
                     req.id
                 );
+                state.defer_guards(req.id, timings);
                 continue;
             }
         };
@@ -926,6 +972,7 @@ async fn run_pass(
                     estimate.fee_sat, estimate.fee_rate_sat_per_vbyte
                 ),
             );
+            state.defer_guards(req.id, timings);
             continue;
         }
         if estimate.fee_rate_sat_per_vbyte == 0 {
@@ -934,6 +981,7 @@ async fn run_pass(
                 GuardSkipReason::ZeroFeeRate,
                 "on-chain fee estimate returned 0 sat/vbyte",
             );
+            state.defer_guards(req.id, timings);
             continue;
         }
 
@@ -945,6 +993,7 @@ async fn run_pass(
                     "channel pass WalletBalance failed for request_id={}: {err}",
                     req.id
                 );
+                state.defer_guards(req.id, timings);
                 continue;
             }
         };
@@ -953,6 +1002,7 @@ async fn run_pass(
             Err(DbError::Closed) => return,
             Err(err) => {
                 log::warn!("channel pass failed to query active open attempts budget: {err}");
+                state.defer_guards(req.id, timings);
                 continue;
             }
         };
@@ -975,6 +1025,7 @@ async fn run_pass(
                     other_active.count
                 ),
             );
+            state.defer_guards(req.id, timings);
             continue;
         }
 
@@ -992,6 +1043,8 @@ async fn run_pass(
         {
             active_pubkeys.insert(req.pubkey.clone());
             state.last_guard_reason.remove(&req.id);
+        } else {
+            state.defer_guards(req.id, timings);
         }
     }
 }
@@ -1633,21 +1686,24 @@ mod tests {
 
     #[test]
     fn grpc_code_classification_and_channel_point_parsing() {
-        // Ambiguous gRPC codes: 0 (OK), 1 (CANCELLED), 4 (DEADLINE_EXCEEDED),
-        // 13 (INTERNAL), 14 (UNAVAILABLE), plus out-of-range codes.
-        for code in [-1, 0, 1, 4, 13, 14, 17, 999] {
+        // Rejected only for a status lnd itself sent, with a code its handler uses.
+        for code in [2, 3, 9] {
+            assert_eq!(classify_grpc_error(code, true), FailureKind::Rejected);
+        }
+        // The same codes made up by the gRPC client (broken connection): lnd may still be
+        // running the funding flow.
+        for code in -1..=20 {
             assert_eq!(
-                classify_grpc_error_code(code),
+                classify_grpc_error(code, false),
                 FailureKind::Ambiguous,
-                "code {code} must be Ambiguous"
+                "client-side code {code} must be Ambiguous"
             );
         }
-        // Explicit lnd rejections.
-        for code in [2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16] {
+        for code in [-1, 0, 1, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 999] {
             assert_eq!(
-                classify_grpc_error_code(code),
-                FailureKind::Rejected,
-                "code {code} must be Rejected"
+                classify_grpc_error(code, true),
+                FailureKind::Ambiguous,
+                "code {code} must be Ambiguous"
             );
         }
 

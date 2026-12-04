@@ -32,6 +32,7 @@ fn test_channel_timings() -> ChannelTimings {
         open_call_deadline: Duration::from_secs(30),
         poll_interval: Duration::from_millis(200),
         unknown_recheck_interval: Duration::from_millis(200),
+        guard_recheck_interval: Duration::from_millis(200),
     }
 }
 

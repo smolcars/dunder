@@ -148,7 +148,7 @@ A request is openable only when it is in `settled`, has at least one stored `req
 
 ### Guards before reserving
 
-All guards must pass in order; a failed guard creates no attempt and is retried on a later pass (logged once per request per reason while it lasts):
+All guards must pass in order; a failed guard creates no attempt and is retried on a later pass (logged once per request per reason while it lasts). A request held back by one of the guards that ask lnd (4 to 6, or a failed baseline) is not asked about again for 10 seconds:
 
 1. **`channel.openingEnabled` is true.** When `false`, new registrations are also refused and held payments are cancelled; already-settled requests wait, while reconciliation of existing attempts still runs.
 2. **No per-wallet backoff in force.** Backoff is computed solely from stored attempts: count the wallet's sent-then-cancelled attempts (`state = 'cancelled'` and `failure_kind IS NOT NULL`) with `updated_at` within the last 24 hours. With `n >= 1`, no new attempt is allowed before `latest updated_at + min(5 min * 2^(n - 1), 6 h)`.
@@ -165,8 +165,8 @@ All guards must pass in order; a failed guard creates no attempt and is retried 
 4. Spawn `OpenChannelSync` with a 120-second client deadline (independent of `lnd.callTimeoutSecs`), reading all amounts and flags from the stored attempt row: `private = true`, `min_confs = 1`, `spend_unconfirmed = false`, the checked `sat_per_vbyte`, `memo = "dunder-payout:<attempt id>"`, `SIMPLE_TAPROOT` when `taproot` else `ANCHORS`, and `zero_conf` as configured.
 5. Record the outcome:
    - `OK` with a usable channel point (`funding_txid_str`, or 32-byte `funding_txid_bytes` reversed to display order, plus `output_index`): in one database transaction set the attempt `opened` with `channel_point` and move the request `settled -> opened`.
-   - An explicit lnd gRPC rejection (any code other than `OK` (0), `CANCELLED` (1), `DEADLINE_EXCEEDED` (4), `INTERNAL` (13), `UNAVAILABLE` (14)): attempt `sent -> unknown` with `failure_kind = 'rejected'` and bounded error text.
-   - Anything else (those codes, client deadline, transport error, missing/unusable channel point, or task ending without a result): attempt `sent -> unknown` with `failure_kind = 'ambiguous'`.
+   - lnd itself answered that the open failed: the gRPC status was read from lnd's response (not made by the gRPC client from a broken connection or another local failure) and its code is one lnd's handler uses for a failed open, `UNKNOWN` (2), `INVALID_ARGUMENT` (3) or `FAILED_PRECONDITION` (9). Attempt `sent -> unknown` with `failure_kind = 'rejected'` and bounded error text.
+   - Anything else (any other code, a status made by the client, the client deadline, a missing or unusable channel point, or the task ending without a result): attempt `sent -> unknown` with `failure_kind = 'ambiguous'`. lnd does not stop a funding flow when the client goes away, so after any of these the channel may still open.
    - An attempt never moves directly from `sent` to `cancelled`, and `OpenChannelSync` is never called a second time for the same attempt.
 
 On shutdown, in-flight open tasks are dropped; their rows stay `sent` and are reconciled on the next start.

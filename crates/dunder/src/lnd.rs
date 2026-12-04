@@ -83,6 +83,11 @@ pub enum LndError {
         method: &'static str,
         code: i32,
         message: String,
+        /// True when the status was read from lnd's response. False when the gRPC client
+        /// made it up from a local failure (broken connection, HTTP/2 error, timeout): tonic
+        /// attaches the underlying error as the status's source in that case, and a status
+        /// parsed from lnd's response headers or trailers has none.
+        from_lnd: bool,
     },
     InvalidResponse {
         method: &'static str,
@@ -115,6 +120,7 @@ impl fmt::Display for LndError {
                 method,
                 code,
                 message,
+                ..
             } => write!(f, "lnd RPC {method} failed (code {code}): {message}"),
             Self::InvalidResponse { method, details } => {
                 write!(f, "lnd RPC {method} returned invalid response: {details}")
@@ -1045,6 +1051,7 @@ impl Lnd {
             method,
             code: status.code() as i32,
             message: status.message().to_string(),
+            from_lnd: std::error::Error::source(&status).is_none(),
         })
     }
 }
