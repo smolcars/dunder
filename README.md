@@ -44,7 +44,7 @@ Dunder is in development and has not been released.
 | Admin login and read-only admin API | Done |
 | Admin actions: pause channel opening, record a refund, return a request from review | Done |
 | Admin actions for channel opens and payments that need a person to decide | Done |
-| Admin dashboard (web page) | In progress (serving, login, overview, lists, details, and charts done; operator actions and admin management next) |
+| Admin dashboard (web page) | Done |
 | Deployment guide, container image, and restricted macaroon | Done (see [docs/deployment.md](docs/deployment.md)) |
 
 [TODO.md](TODO.md) has the full work list.

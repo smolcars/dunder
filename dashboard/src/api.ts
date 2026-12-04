@@ -19,6 +19,8 @@
  * from a state, judgement, or verdict that this dashboard build does not understand.
  */
 
+import { UNKNOWN_OUTCOME_MESSAGE, describeWriteErrorCode } from "./writeErrors.ts";
+
 export const REQUEST_KINDS = ["receive", "purchase"] as const;
 export type RequestKind = (typeof REQUEST_KINDS)[number];
 
@@ -384,17 +386,84 @@ export interface OkResponse {
   readonly status: "OK";
 }
 
+export interface AdminRecord {
+  readonly pubkey: string;
+  readonly name: string;
+  readonly createdAt: number;
+}
+
+export interface AdminsListResponse {
+  readonly status: "OK";
+  readonly admins: readonly AdminRecord[];
+}
+
+export interface AddAdminResponse {
+  readonly status: "OK";
+  readonly admin: AdminRecord;
+}
+
+export interface DeleteAdminResponse {
+  readonly status: "OK";
+  readonly pubkey: string;
+}
+
+export interface SetChannelOpeningResponse {
+  readonly status: "OK";
+  readonly channelOpeningEnabled: boolean;
+  readonly channelOpeningConfigEnabled: boolean;
+  readonly channelOpeningPaused: boolean;
+  readonly changed: boolean;
+  readonly action: AdminAction | null;
+}
+
+export interface RefundRequestResponse {
+  readonly status: "OK";
+  readonly request: AdminRequest;
+  readonly receivedMsat: number;
+  readonly action: AdminAction;
+}
+
+export interface ReturnToSettledResponse {
+  readonly status: "OK";
+  readonly request: AdminRequest;
+  readonly action: AdminAction;
+}
+
+export interface CancelSettlingResponse {
+  readonly status: "OK";
+  readonly request: AdminRequest;
+  readonly action: AdminAction;
+}
+
+export interface AcknowledgeChannelResponse {
+  readonly status: "OK";
+  readonly attemptId: string;
+  readonly channelPoint: string;
+  readonly changed: boolean;
+  readonly action: AdminAction | null;
+}
+
+export interface MarkAttemptOpenedResponse {
+  readonly status: "OK";
+  readonly openAttempt: AdminOpenAttempt;
+  readonly request: AdminRequest;
+  readonly action: AdminAction;
+}
+
 export class ApiError extends Error {
   readonly httpStatus: number;
   readonly code: string;
   readonly reason: string;
   readonly retryAfterSecs: number | null;
+  /** True only when the response body matched Dunder's `{ status: "ERROR", code, reason }` shape. */
+  readonly fromDunder: boolean;
 
   constructor(
     httpStatus: number,
     code: string,
     reason: string,
     retryAfterSecs: number | null = null,
+    fromDunder = false,
   ) {
     super(reason);
     this.name = "ApiError";
@@ -402,6 +471,7 @@ export class ApiError extends Error {
     this.code = code;
     this.reason = reason;
     this.retryAfterSecs = retryAfterSecs;
+    this.fromDunder = fromDunder;
   }
 }
 
@@ -523,25 +593,79 @@ export function parseRetryAfterHeader(raw: string | null): number | null {
   return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
-let unauthorizedHandler: (() => void) | null = null;
+export const ACTING_ADMIN_HEADER = "Dunder-Acting-Admin";
 
-export function setUnauthorizedHandler(handler: (() => void) | null): void {
-  unauthorizedHandler = handler;
-}
+let sessionEpochProvider: () => number = () => 0;
 
-export interface ApiRequestOptions {
-  readonly method?: "GET" | "POST" | "DELETE";
-  readonly body?: Record<string, unknown>;
-  readonly signal?: AbortSignal;
-  /** Set false when probing session state on startup so it doesn't recursively notify. */
-  readonly notifyUnauthorized?: boolean;
+export function setSessionEpochProvider(provider: (() => number) | null): void {
+  sessionEpochProvider = provider ?? (() => 0);
 }
 
 /**
- * How long one request may take, answer body included. Dunder itself answers a slow lnd
- * with `503` after 20 seconds, so a request still open after this is stuck somewhere.
+ * Called with the epoch of the request that was answered `401`, and whether that request
+ * is itself counted among the writes in flight (it went through `apiWrite`).
+ */
+export type UnauthorizedHandler = (requestEpoch: number, answeredWrite: boolean) => void;
+
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
+const inFlightWritesByEpoch = new Map<number, number>();
+type InFlightWriteListener = () => void;
+const inFlightWriteListeners = new Set<InFlightWriteListener>();
+
+function notifyInFlightWriteListeners(): void {
+  for (const listener of inFlightWriteListeners) {
+    listener();
+  }
+}
+
+export function subscribeInFlightWrites(listener: InFlightWriteListener): () => void {
+  inFlightWriteListeners.add(listener);
+  return () => {
+    inFlightWriteListeners.delete(listener);
+  };
+}
+
+export function hasInFlightWriteForEpoch(epoch: number): boolean {
+  return (inFlightWritesByEpoch.get(epoch) ?? 0) > 0;
+}
+
+export function inFlightWriteCountForEpoch(epoch: number): number {
+  return inFlightWritesByEpoch.get(epoch) ?? 0;
+}
+
+export interface ApiRequestOptions<T = unknown> {
+  readonly method?: "GET" | "POST" | "DELETE";
+  readonly body?: Record<string, unknown>;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly signal?: AbortSignal;
+  /** Override the default request timeout (defaults to `REQUEST_TIMEOUT_MS` for reads). */
+  readonly timeoutMs?: number;
+  /** When true, only HTTP 200 is accepted as success; any other 2xx throws `INVALID_RESPONSE`. */
+  readonly requireHttp200?: boolean;
+  /** Set by `apiWrite` only: this request is counted among the writes in flight. */
+  readonly countedWrite?: boolean;
+  /** Set false when probing session state on startup so it doesn't recursively notify. */
+  readonly notifyUnauthorized?: boolean;
+  /** Optional post-shape check (e.g. matching requested record id); returns an error reason if invalid. */
+  readonly verifyBody?: (data: T) => string | null;
+}
+
+/**
+ * How long a read request may take, answer body included. Dunder itself answers a slow lnd
+ * with `503` after 20 seconds, so a read still open after this is stuck somewhere.
  */
 export const REQUEST_TIMEOUT_MS = 30_000;
+
+/**
+ * How long a write request may take, answer body included. Set above Dunder's 45-second
+ * overall `REQUEST_TIMEOUT` so the client does not give up while the server may still commit.
+ */
+export const WRITE_REQUEST_TIMEOUT_MS = 50_000;
 
 type Body = Record<string, unknown>;
 
@@ -591,6 +715,15 @@ function isArrayOf(value: unknown, check: (item: unknown) => boolean): boolean {
 
 function isAdminIdentity(value: unknown): boolean {
   return isRecord(value) && isStr(value["pubkey"]) && isStr(value["name"]);
+}
+
+function isAdminRecord(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isStr(value["pubkey"]) &&
+    isStr(value["name"]) &&
+    isInt(value["createdAt"])
+  );
 }
 
 function isBaselinePoints(value: unknown): boolean {
@@ -893,6 +1026,32 @@ export const responseShapes = {
       body["days"],
       body["generatedAt"],
     ),
+  setChannelOpening: (body: Body): boolean =>
+    isBool(body["channelOpeningEnabled"]) &&
+    isBool(body["channelOpeningConfigEnabled"]) &&
+    isBool(body["channelOpeningPaused"]) &&
+    isBool(body["changed"]) &&
+    (body["changed"] ? isAdminAction(body["action"]) : body["action"] === null),
+  refundRequest: (body: Body): boolean =>
+    isAdminRequest(body["request"]) &&
+    isInt(body["receivedMsat"]) &&
+    isAdminAction(body["action"]),
+  returnToSettled: (body: Body): boolean =>
+    isAdminRequest(body["request"]) && isAdminAction(body["action"]),
+  cancelSettling: (body: Body): boolean =>
+    isAdminRequest(body["request"]) && isAdminAction(body["action"]),
+  acknowledgeChannel: (body: Body): boolean =>
+    isStr(body["attemptId"]) &&
+    isStr(body["channelPoint"]) &&
+    isBool(body["changed"]) &&
+    (body["changed"] ? isAdminAction(body["action"]) : body["action"] === null),
+  markAttemptOpened: (body: Body): boolean =>
+    isAdminOpenAttempt(body["openAttempt"]) &&
+    isAdminRequest(body["request"]) &&
+    isAdminAction(body["action"]),
+  adminsList: (body: Body): boolean => isArrayOf(body["admins"], isAdminRecord),
+  addAdmin: (body: Body): boolean => isAdminRecord(body["admin"]),
+  deleteAdmin: (body: Body): boolean => isStr(body["pubkey"]),
 } as const;
 
 function isAbort(err: unknown): boolean {
@@ -902,9 +1061,11 @@ function isAbort(err: unknown): boolean {
 export async function apiRequest<T>(
   path: string,
   hasShape: (body: Body) => boolean,
-  options: ApiRequestOptions = {},
+  options: ApiRequestOptions<T> = {},
 ): Promise<T> {
   const method = options.method ?? "GET";
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const requestEpoch = sessionEpochProvider();
 
   // The request's own deadline, joined with the caller's signal.
   const controller = new AbortController();
@@ -912,7 +1073,7 @@ export async function apiRequest<T>(
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, REQUEST_TIMEOUT_MS);
+  }, timeoutMs);
   const callerSignal = options.signal;
   const onCallerAbort = (): void => controller.abort();
   if (callerSignal !== undefined) {
@@ -926,7 +1087,7 @@ export async function apiRequest<T>(
     new ApiError(
       0,
       "TIMEOUT",
-      `No answer within ${REQUEST_TIMEOUT_MS / 1000} seconds. Check that Dunder is running.`,
+      `No answer within ${timeoutMs / 1000} seconds. Check that Dunder is running.`,
     );
 
   const init: RequestInit = {
@@ -936,8 +1097,13 @@ export async function apiRequest<T>(
     signal: controller.signal,
   };
   if (method !== "GET") {
-    init.headers = { "Content-Type": "application/json" };
+    init.headers = {
+      ...(options.headers ?? {}),
+      "Content-Type": "application/json",
+    };
     init.body = JSON.stringify(options.body ?? {});
+  } else if (options.headers !== undefined) {
+    init.headers = { ...options.headers };
   }
 
   let response: Response;
@@ -996,16 +1162,26 @@ export async function apiRequest<T>(
         : null;
     const code = dunderError !== null ? dunderError.code : `HTTP_${response.status}`;
     const reason = dunderError !== null ? dunderError.reason : notFromDunder(response);
-    const error = new ApiError(response.status, code, reason, retryAfterSecs);
+    const error = new ApiError(
+      response.status,
+      code,
+      reason,
+      retryAfterSecs,
+      dunderError !== null,
+    );
     if (
       response.status === 401 &&
       code === "UNAUTHORIZED" &&
       options.notifyUnauthorized !== false &&
       unauthorizedHandler !== null
     ) {
-      unauthorizedHandler();
+      unauthorizedHandler(requestEpoch, options.countedWrite === true);
     }
     throw error;
+  }
+
+  if (options.requireHttp200 === true && response.status !== 200) {
+    throw new ApiError(response.status, "INVALID_RESPONSE", notFromDunder(response));
   }
 
   if (!isRecord(parsed) || parsed["status"] !== "OK") {
@@ -1018,8 +1194,15 @@ export async function apiRequest<T>(
       "Unexpected answer: it lacks the fields this page reads. It did not come from Dunder, or this dashboard build does not match the running Dunder.",
     );
   }
+  const typed = parsed as T;
+  if (options.verifyBody !== undefined) {
+    const mismatchReason = options.verifyBody(typed);
+    if (mismatchReason !== null) {
+      throw new ApiError(response.status, "INVALID_RESPONSE", mismatchReason);
+    }
+  }
 
-  return parsed as T;
+  return typed;
 }
 
 export function startLogin(signal?: AbortSignal): Promise<LoginStartResponse> {
@@ -1137,6 +1320,10 @@ export function getRequestDetail(
     {
       method: "GET",
       signal,
+      verifyBody: (detail) =>
+        detail.request.id === id
+          ? null
+          : `Unexpected answer: asked for request #${id}, but received request #${detail.request.id}.`,
     },
   );
 }
@@ -1190,6 +1377,15 @@ export function getOpenAttemptDetail(
     {
       method: "GET",
       signal,
+      verifyBody: (detail) => {
+        if (detail.openAttempt.id !== id) {
+          return `Unexpected answer: asked for open attempt ${id}, but received ${detail.openAttempt.id}.`;
+        }
+        if (detail.openAttempt.requestId !== detail.requestId) {
+          return `Unexpected answer: open attempt ${id} reported mismatched request ids (#${detail.openAttempt.requestId} vs #${detail.requestId}).`;
+        }
+        return null;
+      },
     },
   );
 }
@@ -1249,6 +1445,368 @@ export function getDailyStats(
     {
       method: "GET",
       signal,
+    },
+  );
+}
+
+/**
+ * Outcome of an operator write request. Every write lands in one of:
+ * - `done`: `200 OK` matching the endpoint's documented shape.
+ * - `refused`: a Dunder error response (`status: "ERROR"`, `code`, `reason`) for which
+ *   `docs/admin-api.md` guarantees nothing was written (`400`, `403`, `404`, `409`, `413`,
+ *   `415`, `429`, or `503 LND_UNAVAILABLE`).
+ * - `unknown`: everything else (network error, timeout, abort, `500`, `504`, non-Dunder
+ *   `502`/`503` or non-JSON body, or a `200` whose shape is not understood).
+ * - `unauthorized`: `401 UNAUTHORIZED` from Dunder (the global unauthorized handler has
+ *   already been triggered; the server verified the session inside the transaction so nothing
+ *   was written).
+ */
+export type WriteOutcome<T> =
+  | { readonly kind: "done"; readonly data: T }
+  | {
+      readonly kind: "refused";
+      readonly httpStatus: number;
+      readonly code: string;
+      readonly explanation: string | null;
+      readonly reason: string;
+    }
+  | { readonly kind: "unknown"; readonly message: string }
+  | { readonly kind: "unauthorized" };
+
+const REFUSED_WRITE_STATUSES = new Set([400, 403, 404, 409, 413, 415, 429]);
+
+export function classifyWriteError(
+  error: unknown,
+): Exclude<WriteOutcome<never>, { readonly kind: "done" }> {
+  if (error instanceof ApiError && error.fromDunder) {
+    if (error.httpStatus === 401 && error.code === "UNAUTHORIZED") {
+      return { kind: "unauthorized" };
+    }
+    if (
+      REFUSED_WRITE_STATUSES.has(error.httpStatus) ||
+      (error.httpStatus === 503 && error.code === "LND_UNAVAILABLE")
+    ) {
+      return {
+        kind: "refused",
+        httpStatus: error.httpStatus,
+        code: error.code,
+        explanation: describeWriteErrorCode(error.code),
+        reason: error.reason,
+      };
+    }
+  }
+  return {
+    kind: "unknown",
+    message: UNKNOWN_OUTCOME_MESSAGE,
+  };
+}
+
+export interface ApiWriteOptions<T = unknown> {
+  readonly method: "POST" | "DELETE";
+  readonly body?: Record<string, unknown>;
+  /** 66-character lower-case hex pubkey of the admin shown in the review step. */
+  readonly actingAdmin: string;
+  /** Verifies that a 200 OK body matches the target and requested state of this write. */
+  readonly matchesExpected?: (data: T) => boolean;
+  /** Set false when the caller handles 401 itself (self-removal). */
+  readonly notifyUnauthorized?: boolean;
+}
+
+/**
+ * Sends a single operator write request and classifies its answer into `done`, `refused`,
+ * `unknown`, or `unauthorized`. Never retries, accepts no caller abort signal (so navigating
+ * away does not cancel an in-flight write that the server acts on anyway), requires HTTP 200
+ * with the expected target/state, carries `Dunder-Acting-Admin`, and uses the 50 s write
+ * timeout.
+ */
+export async function apiWrite<T>(
+  path: string,
+  hasShape: (body: Body) => boolean,
+  options: ApiWriteOptions<T>,
+): Promise<WriteOutcome<T>> {
+  const writeEpoch = sessionEpochProvider();
+  inFlightWritesByEpoch.set(writeEpoch, (inFlightWritesByEpoch.get(writeEpoch) ?? 0) + 1);
+  notifyInFlightWriteListeners();
+  try {
+    const data = await apiRequest<T>(path, hasShape, {
+      method: options.method,
+      body: options.body ?? {},
+      headers: { [ACTING_ADMIN_HEADER]: options.actingAdmin },
+      timeoutMs: WRITE_REQUEST_TIMEOUT_MS,
+      requireHttp200: true,
+      countedWrite: true,
+      notifyUnauthorized: options.notifyUnauthorized ?? true,
+    });
+    if (options.matchesExpected !== undefined && !options.matchesExpected(data)) {
+      return {
+        kind: "unknown",
+        message: UNKNOWN_OUTCOME_MESSAGE,
+      };
+    }
+    return { kind: "done", data };
+  } catch (err) {
+    return classifyWriteError(err);
+  } finally {
+    const remaining = (inFlightWritesByEpoch.get(writeEpoch) ?? 1) - 1;
+    if (remaining <= 0) {
+      inFlightWritesByEpoch.delete(writeEpoch);
+    } else {
+      inFlightWritesByEpoch.set(writeEpoch, remaining);
+    }
+    notifyInFlightWriteListeners();
+  }
+}
+
+export function setChannelOpening(
+  paused: boolean,
+  note: string | null,
+  actingAdmin: string,
+): Promise<WriteOutcome<SetChannelOpeningResponse>> {
+  const body: Record<string, unknown> = note === null ? { paused } : { paused, note };
+  const expectedAction = paused ? "pause_channel_opening" : "resume_channel_opening";
+  return apiWrite<SetChannelOpeningResponse>(
+    "/admin/api/channel-opening",
+    responseShapes.setChannelOpening,
+    {
+      method: "POST",
+      body,
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.channelOpeningPaused === paused &&
+        data.channelOpeningEnabled ===
+          (data.channelOpeningConfigEnabled && !data.channelOpeningPaused) &&
+        (!data.changed ||
+          (data.action !== null &&
+            data.action.action === expectedAction &&
+            data.action.adminPubkey === actingAdmin)),
+    },
+  );
+}
+
+export function refundRequest(
+  id: number,
+  amountMsat: number,
+  note: string,
+  actingAdmin: string,
+): Promise<WriteOutcome<RefundRequestResponse>> {
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return Promise.resolve({
+      kind: "refused",
+      httpStatus: 400,
+      code: "INVALID_REQUEST",
+      explanation: describeWriteErrorCode("INVALID_REQUEST"),
+      reason: "Invalid request id.",
+    });
+  }
+  if (!Number.isSafeInteger(amountMsat) || amountMsat < 0) {
+    return Promise.resolve({
+      kind: "refused",
+      httpStatus: 400,
+      code: "INVALID_REQUEST",
+      explanation: describeWriteErrorCode("INVALID_REQUEST"),
+      reason: "Refund amount must be a non-negative integer in millisatoshi.",
+    });
+  }
+  return apiWrite<RefundRequestResponse>(
+    `/admin/api/requests/${id}/refund`,
+    responseShapes.refundRequest,
+    {
+      method: "POST",
+      body: { note, amountMsat },
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.request.id === id &&
+        data.request.state === "refunded" &&
+        data.action.action === "refund_request" &&
+        data.action.requestId === id &&
+        data.action.amountMsat === amountMsat &&
+        data.action.adminPubkey === actingAdmin,
+    },
+  );
+}
+
+export function returnRequestToSettled(
+  id: number,
+  note: string,
+  actingAdmin: string,
+): Promise<WriteOutcome<ReturnToSettledResponse>> {
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return Promise.resolve({
+      kind: "refused",
+      httpStatus: 400,
+      code: "INVALID_REQUEST",
+      explanation: describeWriteErrorCode("INVALID_REQUEST"),
+      reason: "Invalid request id.",
+    });
+  }
+  return apiWrite<ReturnToSettledResponse>(
+    `/admin/api/requests/${id}/return-to-settled`,
+    responseShapes.returnToSettled,
+    {
+      method: "POST",
+      body: { note },
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.request.id === id &&
+        data.request.state === "settled" &&
+        data.action.action === "return_to_settled" &&
+        data.action.requestId === id &&
+        data.action.adminPubkey === actingAdmin,
+    },
+  );
+}
+
+export function cancelSettlingRequest(
+  id: number,
+  note: string,
+  actingAdmin: string,
+): Promise<WriteOutcome<CancelSettlingResponse>> {
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return Promise.resolve({
+      kind: "refused",
+      httpStatus: 400,
+      code: "INVALID_REQUEST",
+      explanation: describeWriteErrorCode("INVALID_REQUEST"),
+      reason: "Invalid request id.",
+    });
+  }
+  return apiWrite<CancelSettlingResponse>(
+    `/admin/api/requests/${id}/cancel-settling`,
+    responseShapes.cancelSettling,
+    {
+      method: "POST",
+      body: { note },
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.request.id === id &&
+        data.request.state === "cancelled" &&
+        data.action.action === "cancel_settling_request" &&
+        data.action.requestId === id &&
+        data.action.adminPubkey === actingAdmin,
+    },
+  );
+}
+
+export function acknowledgeChannel(
+  attemptId: string,
+  channelPoint: string,
+  note: string,
+  actingAdmin: string,
+  expectedRequestId: number,
+): Promise<WriteOutcome<AcknowledgeChannelResponse>> {
+  if (!/^[0-9a-f]{32}$/.test(attemptId)) {
+    return Promise.resolve({
+      kind: "refused",
+      httpStatus: 400,
+      code: "INVALID_REQUEST",
+      explanation: describeWriteErrorCode("INVALID_REQUEST"),
+      reason: "Invalid open attempt id.",
+    });
+  }
+  return apiWrite<AcknowledgeChannelResponse>(
+    `/admin/api/open-attempts/${attemptId}/acknowledge-channel`,
+    responseShapes.acknowledgeChannel,
+    {
+      method: "POST",
+      body: { channelPoint, note },
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.attemptId === attemptId &&
+        data.channelPoint === channelPoint &&
+        (!data.changed ||
+          (data.action !== null &&
+            data.action.action === "acknowledge_channel" &&
+            data.action.attemptId === attemptId &&
+            data.action.requestId === expectedRequestId &&
+            data.action.channelPoint === channelPoint &&
+            data.action.adminPubkey === actingAdmin)),
+    },
+  );
+}
+
+export function markAttemptOpened(
+  attemptId: string,
+  channelPoint: string,
+  note: string,
+  actingAdmin: string,
+  expectedRequestId?: number,
+): Promise<WriteOutcome<MarkAttemptOpenedResponse>> {
+  if (!/^[0-9a-f]{32}$/.test(attemptId)) {
+    return Promise.resolve({
+      kind: "refused",
+      httpStatus: 400,
+      code: "INVALID_REQUEST",
+      explanation: describeWriteErrorCode("INVALID_REQUEST"),
+      reason: "Invalid open attempt id.",
+    });
+  }
+  return apiWrite<MarkAttemptOpenedResponse>(
+    `/admin/api/open-attempts/${attemptId}/mark-opened`,
+    responseShapes.markAttemptOpened,
+    {
+      method: "POST",
+      body: { channelPoint, note },
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.openAttempt.id === attemptId &&
+        data.openAttempt.state === "opened" &&
+        data.openAttempt.channelPoint === channelPoint &&
+        data.request.id === data.openAttempt.requestId &&
+        (expectedRequestId === undefined || data.request.id === expectedRequestId) &&
+        data.request.state === "opened" &&
+        data.request.channelPoint === channelPoint &&
+        data.action.action === "mark_attempt_opened" &&
+        data.action.attemptId === attemptId &&
+        data.action.requestId === data.openAttempt.requestId &&
+        data.action.channelPoint === channelPoint &&
+        data.action.adminPubkey === actingAdmin,
+    },
+  );
+}
+
+export function getAdmins(signal?: AbortSignal): Promise<AdminsListResponse> {
+  return apiRequest<AdminsListResponse>("/admin/api/admins", responseShapes.adminsList, {
+    method: "GET",
+    signal,
+  });
+}
+
+export function addAdmin(
+  pubkey: string,
+  name: string,
+  actingAdmin: string,
+): Promise<WriteOutcome<AddAdminResponse>> {
+  return apiWrite<AddAdminResponse>("/admin/api/admins", responseShapes.addAdmin, {
+    method: "POST",
+    body: { pubkey, name },
+    actingAdmin,
+    matchesExpected: (data) => data.admin.pubkey === pubkey && data.admin.name === name,
+  });
+}
+
+export function removeAdmin(
+  pubkey: string,
+  actingAdmin: string,
+  notifyUnauthorized = true,
+): Promise<WriteOutcome<DeleteAdminResponse>> {
+  if (!/^[0-9a-f]{66}$/.test(pubkey)) {
+    return Promise.resolve({
+      kind: "refused",
+      httpStatus: 400,
+      code: "INVALID_REQUEST",
+      explanation: describeWriteErrorCode("INVALID_REQUEST"),
+      reason: "Invalid admin public key.",
+    });
+  }
+  return apiWrite<DeleteAdminResponse>(
+    `/admin/api/admins/${pubkey}`,
+    responseShapes.deleteAdmin,
+    {
+      method: "DELETE",
+      body: {},
+      actingAdmin,
+      notifyUnauthorized,
+      matchesExpected: (data) => data.pubkey === pubkey,
     },
   );
 }

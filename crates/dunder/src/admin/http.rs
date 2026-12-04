@@ -10,11 +10,11 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::admin::auth::{
-    CompleteLoginOutcome, CrossSiteError, FetchSiteDecision, LOGIN_NONCE_LEN, MAX_LOGIN_APPROVALS,
-    RecordApprovalOutcome, build_clear_session_cookie_header, build_session_cookie_header,
-    check_authenticated_fetch_site, check_same_origin, extract_session_cookie, hash_session_token,
-    is_https_via_trusted_proxy, validate_action_note, validate_admin_name,
-    validate_optional_action_note,
+    ActingAdminError, CompleteLoginOutcome, CrossSiteError, FetchSiteDecision, LOGIN_NONCE_LEN,
+    MAX_LOGIN_APPROVALS, RecordApprovalOutcome, build_clear_session_cookie_header,
+    build_session_cookie_header, check_acting_admin, check_authenticated_fetch_site,
+    check_same_origin, extract_session_cookie, hash_session_token, is_https_via_trusted_proxy,
+    validate_action_note, validate_admin_name, validate_optional_action_note,
 };
 use crate::channels::{
     AcknowledgeChannelCheckError, ChannelJudgement, MarkOpenedCheckError,
@@ -348,7 +348,14 @@ pub(crate) async fn dispatch_admin_request(
                         );
                     }
                 };
-            let auth = match require_admin_session(state, req.headers(), refresh_last_seen).await {
+            let auth = match require_admin_session_for_request(
+                &state.db,
+                req.method(),
+                req.headers(),
+                refresh_last_seen,
+            )
+            .await
+            {
                 Ok(a) => a,
                 Err(resp) => return resp,
             };
@@ -480,8 +487,40 @@ fn parse_optional_empty_json(body: &[u8]) -> Result<(), Response<Full<Bytes>>> {
     Ok(())
 }
 
-async fn require_admin_session(
-    state: &HttpState,
+fn check_write_acting_admin(
+    headers: &hyper::HeaderMap,
+    session_pubkey: &str,
+) -> Result<(), Response<Full<Bytes>>> {
+    match check_acting_admin(headers, session_pubkey) {
+        Ok(()) => Ok(()),
+        Err(ActingAdminError::Required) => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "ACTING_ADMIN_REQUIRED",
+            "Header Dunder-Acting-Admin must be present once with 66 lower-case hexadecimal characters.",
+            None,
+        )),
+        Err(ActingAdminError::Mismatch) => Err(error_response(
+            StatusCode::CONFLICT,
+            "ACTING_ADMIN_MISMATCH",
+            "Acting admin does not match the authenticated session.",
+            None,
+        )),
+    }
+}
+
+/// Authenticates the session cookie and, for authenticated admin writes (any non-`GET`
+/// session route), verifies that `Dunder-Acting-Admin` matches the session's admin before
+/// refreshing `last_seen_at` or reading/acting on the request body.
+///
+/// The session is checked first (without refreshing on writes) so an unauthenticated client
+/// still receives `401`, and a write refused with `ACTING_ADMIN_REQUIRED` or
+/// `ACTING_ADMIN_MISMATCH` writes nothing to SQLite (`last_seen_at` included).
+/// Comparing once against `session.pubkey` is enough because a session row's `pubkey`
+/// never changes after creation (and admin deletion cascades to delete the session, which
+/// `with_authenticated_admin_tx` re-verifies inside the write transaction).
+async fn require_admin_session_for_request(
+    db: &crate::db::Db,
+    method: &Method,
     headers: &hyper::HeaderMap,
     refresh_last_seen: bool,
 ) -> Result<AuthenticatedAdmin, Response<Full<Bytes>>> {
@@ -490,21 +529,39 @@ async fn require_admin_session(
         return Err(unauthorized_response());
     };
     let token_hash = hash_session_token(token_hex);
-    match state
-        .db
-        .authenticate_admin_session(token_hash.clone(), refresh_last_seen)
+    let is_write = *method != Method::GET;
+    let initial_refresh = !is_write && refresh_last_seen;
+    let mut session = match db
+        .authenticate_admin_session(token_hash.clone(), initial_refresh)
         .await
     {
-        Ok(Some(session)) => Ok(AuthenticatedAdmin {
-            session,
-            token_hash,
-        }),
-        Ok(None) => Err(unauthorized_response()),
+        Ok(Some(session)) => session,
+        Ok(None) => return Err(unauthorized_response()),
         Err(err) => {
             log::error!("failed to authenticate admin session: {err}");
-            Err(internal_error_response())
+            return Err(internal_error_response());
+        }
+    };
+    if is_write {
+        check_write_acting_admin(headers, &session.pubkey)?;
+        if refresh_last_seen {
+            session = match db
+                .authenticate_admin_session(token_hash.clone(), true)
+                .await
+            {
+                Ok(Some(refreshed)) => refreshed,
+                Ok(None) => return Err(unauthorized_response()),
+                Err(err) => {
+                    log::error!("failed to refresh admin session: {err}");
+                    return Err(internal_error_response());
+                }
+            };
         }
     }
+    Ok(AuthenticatedAdmin {
+        session,
+        token_hash,
+    })
 }
 
 fn unauthorized_response() -> Response<Full<Bytes>> {
@@ -2187,6 +2244,14 @@ async fn handle_delete_admin(
     auth: &AuthenticatedAdmin,
     target_pubkey: &str,
 ) -> Response<Full<Bytes>> {
+    delete_admin_response(&state.db, auth, target_pubkey).await
+}
+
+async fn delete_admin_response(
+    db: &crate::db::Db,
+    auth: &AuthenticatedAdmin,
+    target_pubkey: &str,
+) -> Response<Full<Bytes>> {
     if !hex::is_lower_hex(target_pubkey, 66) {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -2197,8 +2262,7 @@ async fn handle_delete_admin(
     }
 
     let target = target_pubkey.to_string();
-    match state
-        .db
+    match db
         .with_authenticated_admin_tx(auth.token_hash.clone(), move |tx, _, _| {
             remove_admin_in_tx(tx, &target, true)
         })
@@ -2211,20 +2275,16 @@ async fn handle_delete_admin(
                 target_pubkey,
                 auth.session.pubkey
             );
-            let mut resp = json_response(
+            // Do not send a clearing Set-Cookie on self-removal: the cookie belongs to the
+            // browser, so a late answer could sign out a newer login in another tab. Deleting
+            // the admin row already cascades to delete the session immediately.
+            json_response(
                 StatusCode::OK,
                 &DeleteAdminResponse {
                     status: "OK",
                     pubkey: target_pubkey.to_string(),
                 },
-            );
-            if target_pubkey == auth.session.pubkey {
-                resp.headers_mut().append(
-                    SET_COOKIE,
-                    HeaderValue::from_static(build_clear_session_cookie_header()),
-                );
-            }
-            resp
+            )
         }
         Ok(AdminWriteOutcome::Done(RemoveAdminOutcome::NotFound)) => {
             error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Admin not found.", None)
@@ -4941,5 +5001,231 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn acting_admin_header_enforced_on_authenticated_writes_without_side_effects() {
+        use http_body_util::BodyExt;
+        use hyper::HeaderMap;
+        use hyper::header::HeaderName;
+
+        use crate::ChannelOpeningSwitch;
+        use crate::admin::auth::{ACTING_ADMIN_HEADER, SESSION_COOKIE_NAME};
+        use crate::cache::SingleFlightCache;
+        use crate::db::{Db, SESSION_TOUCH_INTERVAL_SECS, create_admin_session, insert_admin};
+
+        let db = Db::open_in_memory().unwrap();
+        let alice_pk = format!("02{}", "a".repeat(64));
+        let bob_pk = format!("03{}", "b".repeat(64));
+        let alice_token = "1".repeat(64);
+        let alice_token_hash = hash_session_token(&alice_token);
+        let now = crate::time::unix_now_secs();
+        // Start the session far enough in the past that a `last_seen_at` refresh is due now,
+        // while still well inside the 30-minute idle timeout.
+        let initial_last_seen = now - SESSION_TOUCH_INTERVAL_SECS - 10;
+
+        db.call({
+            let alice_pk = alice_pk.clone();
+            let bob_pk = bob_pk.clone();
+            let alice_token_hash = alice_token_hash.clone();
+            move |conn| {
+                insert_admin(conn, &alice_pk, "Alice", initial_last_seen)?;
+                insert_admin(conn, &bob_pk, "Bob", initial_last_seen)?;
+                assert!(
+                    create_admin_session(conn, &alice_token_hash, &alice_pk, &|| {
+                        initial_last_seen
+                    },)?
+                    .is_some()
+                );
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let read_last_seen = || {
+            let db = db.clone();
+            let token_hash = alice_token_hash.clone();
+            async move {
+                db.call(move |conn| {
+                    let ts: i64 = conn.query_row(
+                        "SELECT last_seen_at FROM admin_session WHERE token_hash = ?1",
+                        rusqlite::params![token_hash],
+                        |row| row.get(0),
+                    )?;
+                    Ok(ts)
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        let opening_switch = ChannelOpeningSwitch::new(true, false);
+        let handles = || AdminActionHandles {
+            opening_switch: opening_switch.clone(),
+            service_status_cache: SingleFlightCache::new(
+                Duration::from_secs(30),
+                Duration::from_secs(3),
+            ),
+            admin_overview_cache: SingleFlightCache::new(Duration::from_secs(5), Duration::ZERO),
+            channel_wake: Arc::new(tokio::sync::Notify::new()),
+            payment_wake: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        let cookie_val = format!("{SESSION_COOKIE_NAME}={alice_token}");
+        let acting_hdr = HeaderName::from_static(ACTING_ADMIN_HEADER);
+
+        async fn response_json(resp: Response<Full<Bytes>>) -> (StatusCode, serde_json::Value) {
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        // Helper mimicking the write path: gate first, only pause if the gate succeeds.
+        let try_pause = |headers: HeaderMap| {
+            let db = db.clone();
+            let handles = handles();
+            async move {
+                let auth =
+                    match require_admin_session_for_request(&db, &Method::POST, &headers, true)
+                        .await
+                    {
+                        Ok(a) => a,
+                        Err(resp) => return Err(resp),
+                    };
+                let outcome = set_channel_opening(
+                    &db,
+                    handles,
+                    auth.token_hash,
+                    auth.session.pubkey,
+                    true,
+                    Some("test pause".to_string()),
+                )
+                .await
+                .unwrap();
+                Ok(outcome)
+            }
+        };
+
+        // 1. Unauthenticated POST without Dunder-Acting-Admin still returns 401 UNAUTHORIZED.
+        let (st, val) = response_json(try_pause(HeaderMap::new()).await.unwrap_err()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(val["code"], "UNAUTHORIZED");
+
+        // 2. Authenticated POST with missing Dunder-Acting-Admin returns 400 ACTING_ADMIN_REQUIRED
+        //    and leaves the pause switch, admin_action table, and last_seen_at untouched.
+        let mut missing_h = HeaderMap::new();
+        missing_h.insert(COOKIE, HeaderValue::from_str(&cookie_val).unwrap());
+        let (st, val) = response_json(try_pause(missing_h).await.unwrap_err()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(val["code"], "ACTING_ADMIN_REQUIRED");
+        assert!(!opening_switch.is_paused());
+        assert!(!db.is_channel_opening_paused().await.unwrap());
+        assert_eq!(
+            db.list_admin_actions(None, 10).await.unwrap().actions.len(),
+            0
+        );
+        assert_eq!(read_last_seen().await, initial_last_seen);
+
+        // 3. Authenticated POST naming another existing admin (Bob) returns 409 ACTING_ADMIN_MISMATCH
+        //    and leaves the pause switch, admin_action table, and last_seen_at untouched.
+        let mut mismatch_h = HeaderMap::new();
+        mismatch_h.insert(COOKIE, HeaderValue::from_str(&cookie_val).unwrap());
+        mismatch_h.insert(acting_hdr.clone(), HeaderValue::from_str(&bob_pk).unwrap());
+        let (st, val) = response_json(try_pause(mismatch_h).await.unwrap_err()).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(val["code"], "ACTING_ADMIN_MISMATCH");
+        assert!(!opening_switch.is_paused());
+        assert!(!db.is_channel_opening_paused().await.unwrap());
+        assert_eq!(
+            db.list_admin_actions(None, 10).await.unwrap().actions.len(),
+            0
+        );
+        assert_eq!(read_last_seen().await, initial_last_seen);
+
+        // 4. Authenticated GET does not require Dunder-Acting-Admin.
+        let mut get_h = HeaderMap::new();
+        get_h.insert(COOKIE, HeaderValue::from_str(&cookie_val).unwrap());
+        assert!(
+            require_admin_session_for_request(&db, &Method::GET, &get_h, false)
+                .await
+                .is_ok()
+        );
+        assert_eq!(read_last_seen().await, initial_last_seen);
+
+        // 5. Authenticated POST with Alice's pubkey succeeds, refreshes last_seen_at, and
+        //    records the pause under Alice.
+        let mut ok_h = HeaderMap::new();
+        ok_h.insert(COOKIE, HeaderValue::from_str(&cookie_val).unwrap());
+        ok_h.insert(acting_hdr, HeaderValue::from_str(&alice_pk).unwrap());
+        let done = try_pause(ok_h).await.unwrap();
+        assert!(matches!(
+            done,
+            AdminWriteOutcome::Done(ref out) if out.changed && out.paused
+        ));
+        assert!(opening_switch.is_paused());
+        assert!(db.is_channel_opening_paused().await.unwrap());
+        assert!(read_last_seen().await >= now);
+        let actions = db.list_admin_actions(None, 10).await.unwrap().actions;
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].admin_pubkey, alice_pk);
+    }
+
+    #[tokio::test]
+    async fn self_removal_omits_clear_cookie_header_and_revokes_session() {
+        use http_body_util::BodyExt;
+        use hyper::HeaderMap;
+
+        use crate::admin::auth::SESSION_COOKIE_NAME;
+        use crate::db::{Db, create_admin_session, insert_admin};
+
+        let db = Db::open_in_memory().unwrap();
+        let alice_pk = format!("02{}", "a".repeat(64));
+        let bob_pk = format!("03{}", "b".repeat(64));
+        let alice_token = "1".repeat(64);
+        let alice_token_hash = hash_session_token(&alice_token);
+        let now = crate::time::unix_now_secs();
+
+        let session = db
+            .call({
+                let alice_pk = alice_pk.clone();
+                let bob_pk = bob_pk.clone();
+                let alice_token_hash = alice_token_hash.clone();
+                move |conn| {
+                    insert_admin(conn, &alice_pk, "Alice", now)?;
+                    insert_admin(conn, &bob_pk, "Bob", now)?;
+                    Ok(create_admin_session(conn, &alice_token_hash, &alice_pk, &|| now)?.unwrap())
+                }
+            })
+            .await
+            .unwrap();
+
+        let auth = AuthenticatedAdmin {
+            session,
+            token_hash: alice_token_hash.clone(),
+        };
+
+        let resp = delete_admin_response(&db, &auth, &alice_pk).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers().get(SET_COOKIE).is_none(),
+            "self-removal must not send a clearing Set-Cookie header"
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["status"], "OK");
+        assert_eq!(val["pubkey"], alice_pk);
+
+        // The session row was deleted by ON DELETE CASCADE, so further requests get 401.
+        let mut h = HeaderMap::new();
+        h.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={alice_token}")).unwrap(),
+        );
+        let err = require_admin_session_for_request(&db, &Method::GET, &h, false)
+            .await
+            .err()
+            .expect("session must be revoked after self-removal");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
     }
 }

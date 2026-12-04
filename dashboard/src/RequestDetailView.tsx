@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onSettled } from "solid-js";
 
 import { formatInteger, formatMsatAsSat, formatSat } from "./amounts.ts";
-import { type RequestDetailResponse, getRequestDetail } from "./api.ts";
+import { type AdminIdentity, type RequestDetailResponse, getRequestDetail } from "./api.ts";
 import {
   actionKindLabel,
   htlcOffchainLabel,
@@ -13,31 +13,65 @@ import { CopyButton } from "./CopyButton.tsx";
 import { shortenChannelPoint, shortenMiddle } from "./ids.ts";
 import { describeLoadError } from "./loadError.ts";
 import { describeReceived } from "./received.ts";
+import { RequestActionsPanel } from "./RequestActionsPanel.tsx";
 import { openAttemptDetailHash, requestsHash } from "./router.ts";
 import { RequestGuard } from "./stale.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
+import type { UnknownOutcomeStore } from "./unknownOutcomes.ts";
+import { type PageWriteNotice, WriteOutcomeBanner } from "./WriteFeedback.tsx";
 
 export interface RequestDetailViewProps {
   /** Called after a load has succeeded: the server has counted it as activity. */
   readonly onLoaded: () => void;
+  readonly actingAdmin: AdminIdentity;
+  readonly unknownOutcomes: UnknownOutcomeStore;
+  readonly onActingAdminMismatch: () => void;
   readonly id: number;
 }
 
 export function RequestDetailView(props: RequestDetailViewProps) {
+  // Capture the signed-in view's store once at creation so a late write answer can only
+  // reach the store of the view tree it was sent from (which is retired on session change).
+  const unknownOutcomes = props.unknownOutcomes;
+  const initialUnknown = unknownOutcomes.get({ page: "request", id: props.id });
   const [data, setData] = createSignal<RequestDetailResponse | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
   const [loadedAt, setLoadedAt] = createSignal<string | null>(null);
   const [reloadTick, setReloadTick] = createSignal(0);
+  const [writeNotice, setWriteNotice] = createSignal<PageWriteNotice | null>(initialUnknown);
+  const [unknownLocked, setUnknownLocked] = createSignal(initialUnknown !== null);
+  const [reloadingAfterUnknown, setReloadingAfterUnknown] = createSignal(false);
+  const [sendingWrite, setSendingWrite] = createSignal(false);
 
   const guard = new RequestGuard();
   let lastLoadedKey: string | null = null;
+  let lastNoticeId: number | null = null;
+  let unlockNextLoad = false;
 
   onSettled(() => () => guard.dispose());
+
+  // Never keep a notice or lock from one request when moving to another request; restore
+  // any pending unknown outcome for the target request from the session store.
+  createEffect(
+    () => props.id,
+    (id) => {
+      if (lastNoticeId !== null && id !== lastNoticeId) {
+        const pending = unknownOutcomes.get({ page: "request", id });
+        setWriteNotice(pending);
+        setUnknownLocked(pending !== null);
+        setReloadingAfterUnknown(false);
+        unlockNextLoad = false;
+      }
+      lastNoticeId = id;
+    },
+  );
 
   const runLoad = async (id: number): Promise<void> => {
     const key = `request:${id}`;
     const { stamp, signal } = guard.begin(key);
+    const unlockThisLoad = unlockNextLoad;
+    unlockNextLoad = false;
     if (key !== lastLoadedKey) {
       setData(null);
       setLoadedAt(null);
@@ -56,6 +90,11 @@ export function RequestDetailView(props: RequestDetailViewProps) {
       setError(null);
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
+      if (unlockThisLoad) {
+        unknownOutcomes.clear({ page: "request", id: resp.request.id });
+        setUnknownLocked(false);
+        setReloadingAfterUnknown(false);
+      }
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
         return;
@@ -66,6 +105,9 @@ export function RequestDetailView(props: RequestDetailViewProps) {
         setData(null);
         setLoadedAt(null);
         setError(message);
+      }
+      if (unlockThisLoad) {
+        setReloadingAfterUnknown(false);
       }
       setLoading(false);
     }
@@ -119,13 +161,30 @@ export function RequestDetailView(props: RequestDetailViewProps) {
           <button
             type="button"
             class="btn btn-sm"
-            disabled={loading()}
+            disabled={loading() || sendingWrite()}
             onClick={() => setReloadTick((n) => n + 1)}
           >
             {loading() ? "Loading…" : "Refresh"}
           </button>
         </div>
       </div>
+
+      <Show when={writeNotice()}>
+        <WriteOutcomeBanner
+          notice={writeNotice()}
+          onDismiss={unknownLocked() ? undefined : () => setWriteNotice(null)}
+          onLoadAgain={
+            unknownLocked()
+              ? () => {
+                  unlockNextLoad = true;
+                  setReloadingAfterUnknown(true);
+                  setReloadTick((n) => n + 1);
+                }
+              : undefined
+          }
+          loadingAgain={reloadingAfterUnknown()}
+        />
+      </Show>
 
       <Show when={error()}>
         {(msg) => (
@@ -220,8 +279,38 @@ export function RequestDetailView(props: RequestDetailViewProps) {
                 </Show>
               </section>
 
-              {/* Reserved structural slot for M7c operator actions (no writes in M7b). */}
-              <div class="detail-actions-slot" data-slot="request-actions" />
+              {/* Operator actions slot */}
+              <div class="detail-actions-slot" data-slot="request-actions">
+                <Show when={receivedSummary()}>
+                  {(summary) => (
+                    <RequestActionsPanel
+                      detail={detail()}
+                      receivedSummary={summary()}
+                      actingAdmin={props.actingAdmin}
+                      unknownLocked={unknownLocked()}
+                      loading={loading()}
+                      onActingAdminMismatch={props.onActingAdminMismatch}
+                      onSendingChange={setSendingWrite}
+                      onOutcome={(notice) => {
+                        if (notice.kind === "unknown") {
+                          unknownOutcomes.set(
+                            { page: "request", id: detail().request.id },
+                            {
+                              kind: "unknown",
+                              badge: notice.badge,
+                              subject: notice.subject,
+                              summary: notice.summary,
+                            },
+                          );
+                          setUnknownLocked(true);
+                        }
+                        setWriteNotice(notice);
+                      }}
+                      onReload={() => setReloadTick((n) => n + 1)}
+                    />
+                  )}
+                </Show>
+              </div>
 
               {/* Request terms and identifiers */}
               <section class="panel" aria-labelledby="request-fields-heading">

@@ -1,14 +1,19 @@
 import { Match, Show, Switch, createMemo, createSignal, onSettled } from "solid-js";
 
 import { ActionsView } from "./ActionsView.tsx";
+import { AdminsView } from "./AdminsView.tsx";
 import {
   ApiError,
   type LoginCompleteAuthenticatedResponse,
   type SessionResponse,
   classifyApiError,
   getSession,
+  hasInFlightWriteForEpoch,
+  inFlightWriteCountForEpoch,
   logout,
+  setSessionEpochProvider,
   setUnauthorizedHandler,
+  subscribeInFlightWrites,
 } from "./api.ts";
 import { LoginView } from "./LoginView.tsx";
 import { OpenAttemptDetailView } from "./OpenAttemptDetailView.tsx";
@@ -17,16 +22,27 @@ import { OverviewView } from "./OverviewView.tsx";
 import { PendingChannelsView } from "./PendingChannelsView.tsx";
 import { RequestDetailView } from "./RequestDetailView.tsx";
 import { RequestsView } from "./RequestsView.tsx";
-import { type DashboardRoute, parseHashRoute } from "./router.ts";
-import { judgeSessionAnswer } from "./session.ts";
+import { type DashboardRoute, parseHashRoute, routeToHash, routesEqual } from "./router.ts";
+import {
+  describeLogoutNotice,
+  describeSessionEndedNotice,
+  describeSessionRestartNotice,
+  judgeSessionAnswer,
+} from "./session.ts";
+import { type SelfRemovalOutcomeKind, SessionAuthGuard } from "./sessionGuard.ts";
 import { Shell } from "./Shell.tsx";
 import { StatisticsView } from "./StatisticsView.tsx";
+import { UnknownOutcomeStore } from "./unknownOutcomes.ts";
 
 type AuthState =
   | { readonly kind: "checking" }
   | { readonly kind: "unauthenticated"; readonly notice: string | null }
   | { readonly kind: "config_error"; readonly title: string; readonly message: string }
-  | { readonly kind: "authenticated"; readonly session: SessionResponse };
+  | {
+      readonly kind: "authenticated";
+      readonly session: SessionResponse;
+      readonly unknownOutcomes: UnknownOutcomeStore;
+    };
 
 export function App() {
   const [auth, setAuth] = createSignal<AuthState>({ kind: "checking" });
@@ -35,26 +51,103 @@ export function App() {
   );
   const [loggingOut, setLoggingOut] = createSignal(false);
   const [logoutError, setLogoutError] = createSignal<string | null>(null);
+  const [sessionNotice, setSessionNotice] = createSignal<string | null>(null);
+  const [navBlockedNotice, setNavBlockedNotice] = createSignal<string | null>(null);
 
-  // Counts the sessions this page has shown, so an answer about an earlier one is dropped.
-  let sessionEpoch = 0;
+  // Tracks the session epoch and any in-flight self-removal so a late `401` cannot touch a
+  // newer session or clobber the self-removal outcome.
+  const sessionGuard = new SessionAuthGuard();
+  let unknownOutcomes = new UnknownOutcomeStore();
   let deadlinesRequest: AbortController | null = null;
+  let beforeUnloadRegistered = false;
+
+  const onBeforeUnload = (event: BeforeUnloadEvent): void => {
+    if (hasInFlightWriteForEpoch(sessionGuard.currentEpoch())) {
+      event.preventDefault();
+    }
+  };
+
+  const syncInFlightWriteState = (): void => {
+    const active = hasInFlightWriteForEpoch(sessionGuard.currentEpoch());
+    if (active && !beforeUnloadRegistered) {
+      window.addEventListener("beforeunload", onBeforeUnload);
+      beforeUnloadRegistered = true;
+    } else if (!active && beforeUnloadRegistered) {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      beforeUnloadRegistered = false;
+    }
+    if (!active) {
+      setNavBlockedNotice(null);
+    }
+  };
+
+  const retireUnknownOutcomes = (): number => {
+    const dropped = unknownOutcomes.retire();
+    unknownOutcomes = new UnknownOutcomeStore();
+    return dropped;
+  };
 
   // Called wherever the session on screen ends or is replaced.
   const nextSessionEpoch = (): number => {
-    sessionEpoch += 1;
     deadlinesRequest?.abort();
     deadlinesRequest = null;
-    return sessionEpoch;
+    retireUnknownOutcomes();
+    const epoch = sessionGuard.advanceEpoch();
+    syncInFlightWriteState();
+    return epoch;
   };
 
-  const showSessionEnded = (): void => {
-    nextSessionEpoch();
+  const showUnauthenticated = (notice: string): void => {
+    deadlinesRequest?.abort();
+    deadlinesRequest = null;
+    retireUnknownOutcomes();
+    syncInFlightWriteState();
     setLogoutError(null);
-    setAuth({
-      kind: "unauthenticated",
-      notice: "Your session expired or was revoked. Log in again.",
+    setSessionNotice(null);
+    setAuth({ kind: "unauthenticated", notice });
+  };
+
+  // `answeredWrite`: the request that got the `401` is itself a write in flight (it is
+  // answered now, and refused). Any other write still in flight under that session will
+  // get its answer after the view that sent it has gone, so the login notice says so.
+  const handleUnauthorizedForEpoch = (requestEpoch: number, answeredWrite = false): void => {
+    const otherWrites = inFlightWriteCountForEpoch(requestEpoch) - (answeredWrite ? 1 : 0);
+    const notice = sessionGuard.handleUnauthorized(requestEpoch);
+    if (notice !== null) {
+      showUnauthenticated(describeSessionEndedNotice(notice, otherWrites > 0));
+    }
+  };
+
+  const handleSelfRemovalStart = (): number => {
+    deadlinesRequest?.abort();
+    deadlinesRequest = null;
+    return sessionGuard.beginSelfRemoval();
+  };
+
+  const handleSelfRemovalFinish = (
+    requestEpoch: number,
+    outcomeKind: SelfRemovalOutcomeKind,
+  ): boolean => {
+    const notice = sessionGuard.finishSelfRemoval(requestEpoch, outcomeKind);
+    if (notice !== null) {
+      showUnauthenticated(notice);
+      return true;
+    }
+    return false;
+  };
+
+  const handleActingAdminMismatch = (): void => {
+    if (auth().kind !== "authenticated") {
+      return;
+    }
+    const notice = describeSessionRestartNotice({
+      cause: "acting-admin-mismatch",
+      adminChanged: true,
+      writeInFlight: hasInFlightWriteForEpoch(sessionGuard.currentEpoch()),
+      droppedUnknownCount: unknownOutcomes.size(),
     });
+    setSessionNotice(notice);
+    void checkSession();
   };
 
   const checkSession = async (): Promise<void> => {
@@ -63,21 +156,24 @@ export function App() {
     setAuth({ kind: "checking" });
     try {
       const session = await getSession(undefined, false);
-      if (epoch !== sessionEpoch) {
+      if (epoch !== sessionGuard.currentEpoch()) {
         return;
       }
-      setAuth({ kind: "authenticated", session });
+      setAuth({ kind: "authenticated", session, unknownOutcomes });
     } catch (err) {
-      if (epoch !== sessionEpoch) {
+      if (epoch !== sessionGuard.currentEpoch()) {
         return;
       }
       if (err instanceof ApiError) {
         const action = classifyApiError(err);
         if (action.kind === "unauthorized") {
-          setAuth({ kind: "unauthenticated", notice: null });
+          const carried = sessionNotice();
+          setSessionNotice(null);
+          setAuth({ kind: "unauthenticated", notice: carried });
           return;
         }
         if (action.kind === "config_error") {
+          setSessionNotice(null);
           setAuth({
             kind: "config_error",
             title: action.title,
@@ -85,9 +181,11 @@ export function App() {
           });
           return;
         }
+        setSessionNotice(null);
         setAuth({ kind: "unauthenticated", notice: action.message });
         return;
       }
+      setSessionNotice(null);
       setAuth({
         kind: "unauthenticated",
         notice: "Could not verify session with Dunder.",
@@ -96,16 +194,40 @@ export function App() {
   };
 
   onSettled(() => {
-    setUnauthorizedHandler(showSessionEnded);
+    setSessionEpochProvider(() => sessionGuard.currentEpoch());
+    setUnauthorizedHandler(handleUnauthorizedForEpoch);
+    const unsubscribeInFlight = subscribeInFlightWrites(syncInFlightWriteState);
 
     const onHashChange = (): void => {
-      setRoute(parseHashRoute(window.location.hash));
+      const next = parseHashRoute(window.location.hash);
+      const current = route();
+      if (routesEqual(current, next)) {
+        return;
+      }
+      if (
+        auth().kind === "authenticated" &&
+        hasInFlightWriteForEpoch(sessionGuard.currentEpoch())
+      ) {
+        window.history.replaceState(window.history.state, "", routeToHash(current));
+        setNavBlockedNotice(
+          "An action is being sent. You can leave this page once its answer has arrived.",
+        );
+        return;
+      }
+      setNavBlockedNotice(null);
+      setRoute(next);
     };
     window.addEventListener("hashchange", onHashChange);
 
     void checkSession();
 
     return () => {
+      unsubscribeInFlight();
+      if (beforeUnloadRegistered) {
+        window.removeEventListener("beforeunload", onBeforeUnload);
+        beforeUnloadRegistered = false;
+      }
+      setSessionEpochProvider(null);
       setUnauthorizedHandler(null);
       window.removeEventListener("hashchange", onHashChange);
     };
@@ -114,6 +236,7 @@ export function App() {
   const handleAuthenticated = (resp: LoginCompleteAuthenticatedResponse): void => {
     nextSessionEpoch();
     setLogoutError(null);
+    setSessionNotice(null);
     setAuth({
       kind: "authenticated",
       session: {
@@ -124,6 +247,7 @@ export function App() {
         expiresAt: resp.expiresAt,
         idleExpiresAt: resp.idleExpiresAt,
       },
+      unknownOutcomes,
     });
   };
 
@@ -137,16 +261,27 @@ export function App() {
     }
     switch (judgeSessionAnswer(a.session, session)) {
       case "current":
-        setAuth({ kind: "authenticated", session });
+        setAuth({ kind: "authenticated", session, unknownOutcomes: a.unknownOutcomes });
         return;
       case "older":
         // Read before what is shown: it would move the idle deadline back.
         return;
-      case "different":
+      case "different": {
         // Another tab signed in. What is on screen was loaded under the earlier session:
         // drop it and start again under the one the browser has now.
+        const notice = describeSessionRestartNotice({
+          cause: "session-answer",
+          adminChanged: session.admin.pubkey !== a.session.admin.pubkey,
+          writeInFlight: hasInFlightWriteForEpoch(sessionGuard.currentEpoch()),
+          droppedUnknownCount: unknownOutcomes.size(),
+        });
+        // Nothing to say about this restart: leave a notice from an earlier one in place.
+        if (notice !== null) {
+          setSessionNotice(notice);
+        }
         void checkSession();
         return;
+      }
     }
   };
 
@@ -162,12 +297,14 @@ export function App() {
     deadlinesRequest?.abort();
     const controller = new AbortController();
     deadlinesRequest = controller;
-    const epoch = sessionEpoch;
+    const epoch = sessionGuard.currentEpoch();
     // This request can outlive the session it was sent under (the views' own requests are
     // aborted when the signed-in view goes; this one belongs to no view). So its answers,
     // Dunder's "no session" answer included, count only while that session is on screen:
-    // a late one must not sign a new login out.
-    const stillCurrent = (): boolean => epoch === sessionEpoch && !controller.signal.aborted;
+    // a late one must not sign a new login out, and a `401` while self-removal is in flight
+    // is routed through `sessionGuard`.
+    const stillCurrent = (): boolean =>
+      epoch === sessionGuard.currentEpoch() && !controller.signal.aborted;
     getSession(controller.signal, false).then(
       (session) => {
         if (stillCurrent()) {
@@ -182,7 +319,7 @@ export function App() {
           err instanceof ApiError &&
           classifyApiError(err).kind === "unauthorized"
         ) {
-          showSessionEnded();
+          handleUnauthorizedForEpoch(epoch);
         }
       },
     );
@@ -197,6 +334,8 @@ export function App() {
     // An answer about the session that arrives from here on is about one being ended.
     deadlinesRequest?.abort();
     deadlinesRequest = null;
+    const logoutEpoch = sessionGuard.currentEpoch();
+    const hadInFlightWriteAtStart = hasInFlightWriteForEpoch(logoutEpoch);
     setLoggingOut(true);
     setLogoutError(null);
     let ended = false;
@@ -212,9 +351,21 @@ export function App() {
       }
     }
     setLoggingOut(false);
+    if (sessionGuard.currentEpoch() !== logoutEpoch) {
+      // The session on screen ended or was replaced while the log out was under way (a
+      // `401` on another request, a new login): what is shown now is not about this log
+      // out, and its notice may say more than "Logged out."
+      return;
+    }
     if (ended) {
+      const writeWasInFlight =
+        hadInFlightWriteAtStart || hasInFlightWriteForEpoch(logoutEpoch);
       nextSessionEpoch();
-      setAuth({ kind: "unauthenticated", notice: "Logged out." });
+      setSessionNotice(null);
+      setAuth({
+        kind: "unauthenticated",
+        notice: describeLogoutNotice(writeWasInFlight),
+      });
     } else {
       setLogoutError(`Log out is not confirmed: you may still be signed in. ${failure}`);
     }
@@ -230,9 +381,9 @@ export function App() {
     return a.kind === "unauthenticated" ? a : null;
   });
 
-  const authSession = createMemo(() => {
+  const authenticatedState = createMemo(() => {
     const a = auth();
-    return a.kind === "authenticated" ? a.session : null;
+    return a.kind === "authenticated" ? a : null;
   });
 
   const requestsRoute = createMemo(() => {
@@ -240,9 +391,9 @@ export function App() {
     return r.view === "requests" ? r : null;
   });
 
-  const requestDetailRoute = createMemo(() => {
+  const requestDetailId = createMemo(() => {
     const r = route();
-    return r.view === "request-detail" ? r : null;
+    return r.view === "request-detail" ? r.id : null;
   });
 
   const openAttemptsRoute = createMemo(() => {
@@ -250,9 +401,9 @@ export function App() {
     return r.view === "open-attempts" ? r : null;
   });
 
-  const openAttemptDetailRoute = createMemo(() => {
+  const openAttemptDetailId = createMemo(() => {
     const r = route();
-    return r.view === "open-attempt-detail" ? r : null;
+    return r.view === "open-attempt-detail" ? r.id : null;
   });
 
   const actionsRoute = createMemo(() => {
@@ -316,14 +467,51 @@ export function App() {
         )}
       </Match>
 
-      <Match when={authSession()}>
-        {(session) => (
+      <Match when={authenticatedState()}>
+        {(signedIn) => (
           <Shell
-            session={session()}
+            session={signedIn().session}
             route={route()}
             loggingOut={loggingOut()}
             onLogout={() => void handleLogout()}
           >
+            <Show when={navBlockedNotice()}>
+              {(msg) => (
+                <div class="warnings-stack">
+                  <div
+                    class="alert alert-warn"
+                    role="alert"
+                    data-notice="write-in-flight"
+                  >
+                    <span class="badge">Action in progress</span>
+                    <span class="alert-body">{msg()}</span>
+                  </div>
+                </div>
+              )}
+            </Show>
+
+            <Show when={sessionNotice()}>
+              {(msg) => (
+                <div class="warnings-stack">
+                  <div
+                    class="alert alert-danger"
+                    role="alert"
+                    data-notice="acting-admin-mismatch"
+                  >
+                    <span class="badge">Session changed</span>
+                    <span class="alert-body">{msg()}</span>
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      onClick={() => setSessionNotice(null)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
+            </Show>
+
             <Show when={logoutError()}>
               {(msg) => (
                 <div class="warnings-stack">
@@ -337,7 +525,12 @@ export function App() {
 
             <Switch>
               <Match when={route().view === "overview"}>
-                <OverviewView onSessionUpdated={adoptSession} />
+                <OverviewView
+                  actingAdmin={signedIn().session.admin}
+                  unknownOutcomes={signedIn().unknownOutcomes}
+                  onSessionUpdated={adoptSession}
+                  onActingAdminMismatch={handleActingAdminMismatch}
+                />
               </Match>
               <Match when={requestsRoute()}>
                 {(r) => (
@@ -349,8 +542,16 @@ export function App() {
                   />
                 )}
               </Match>
-              <Match when={requestDetailRoute()}>
-                {(r) => <RequestDetailView id={r().id} onLoaded={refreshSessionDeadlines} />}
+              <Match when={requestDetailId()} keyed>
+                {(id) => (
+                  <RequestDetailView
+                    id={id}
+                    actingAdmin={signedIn().session.admin}
+                    unknownOutcomes={signedIn().unknownOutcomes}
+                    onLoaded={refreshSessionDeadlines}
+                    onActingAdminMismatch={handleActingAdminMismatch}
+                  />
+                )}
               </Match>
               <Match when={openAttemptsRoute()}>
                 {(r) => (
@@ -361,8 +562,16 @@ export function App() {
                   />
                 )}
               </Match>
-              <Match when={openAttemptDetailRoute()}>
-                {(r) => <OpenAttemptDetailView id={r().id} onLoaded={refreshSessionDeadlines} />}
+              <Match when={openAttemptDetailId()} keyed>
+                {(id) => (
+                  <OpenAttemptDetailView
+                    id={id}
+                    actingAdmin={signedIn().session.admin}
+                    unknownOutcomes={signedIn().unknownOutcomes}
+                    onLoaded={refreshSessionDeadlines}
+                    onActingAdminMismatch={handleActingAdminMismatch}
+                  />
+                )}
               </Match>
               <Match when={route().view === "pending-channels"}>
                 <PendingChannelsView onLoaded={refreshSessionDeadlines} />
@@ -372,6 +581,16 @@ export function App() {
               </Match>
               <Match when={statisticsRoute()}>
                 {(r) => <StatisticsView days={r().days} onLoaded={refreshSessionDeadlines} />}
+              </Match>
+              <Match when={route().view === "admins"}>
+                <AdminsView
+                  actingAdmin={signedIn().session.admin}
+                  unknownOutcomes={signedIn().unknownOutcomes}
+                  onLoaded={refreshSessionDeadlines}
+                  onActingAdminMismatch={handleActingAdminMismatch}
+                  onSelfRemovalStart={handleSelfRemovalStart}
+                  onSelfRemovalFinish={handleSelfRemovalFinish}
+                />
               </Match>
               <Match when={notFoundRoute()}>
                 {(nf) => (

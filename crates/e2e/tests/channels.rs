@@ -1743,6 +1743,7 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", &admin_pk)
         .json(&json!({
             "channelPoint": w4_baseline_cp,
             "note": "baseline channel"
@@ -1763,6 +1764,7 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", &admin_pk)
         .json(&json!({
             "channelPoint": wallet4_opened_cp,
             "note": "wallet4 opened this 50k channel itself"
@@ -1787,6 +1789,7 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", &admin_pk)
         .json(&json!({
             "channelPoint": wallet4_opened_cp,
             "note": "duplicate ack"
@@ -1894,6 +1897,7 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", &admin_pk)
         .json(&json!({
             "channelPoint": late_cp,
             "note": "trying to acknowledge the attempt's own channel"
@@ -1915,6 +1919,7 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", &admin_pk)
         .json(&json!({
             "channelPoint": late_cp,
             "note": "the released attempt's channel turned up"
@@ -2025,6 +2030,7 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", &admin_pk)
         .json(&json!({
             "channelPoint": unexplained_cp,
             "note": "an earlier request's channel, not this attempt's"
@@ -2159,6 +2165,7 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", &admin_pk)
         .json(&json!({ "note": "should be refused because lnd has invoice" }))
         .send()
         .await?;
@@ -2184,6 +2191,7 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", &admin_pk)
         .json(&json!({ "note": "invoice absent from lnd" }))
         .send()
         .await?;
