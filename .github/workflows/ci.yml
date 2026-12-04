@@ -122,7 +122,7 @@ jobs:
 
           overall=0
           if [[ "${{ matrix.suite }}" == "channels" ]]; then
-            run_logged channels "${bin_by_name[channels]}" --nocapture || overall=1
+            run_logged channels "${bin_by_name[channels]}" || overall=1
           else
             # Two parallel lanes keep peak container count low on a 4-vCPU runner:
             #   Lane 1: payments -> startup (plus any future extra test binaries)
@@ -131,13 +131,13 @@ jobs:
               local fail=0
               for t in payments startup; do
                 if [[ -n "${bin_by_name[$t]:-}" ]]; then
-                  run_logged "$t" "${bin_by_name[$t]}" --nocapture || fail=1
+                  run_logged "$t" "${bin_by_name[$t]}" || fail=1
                 fi
               done
               for t in "${!bin_by_name[@]}"; do
                 case "$t" in
                   payments|startup|wallet_api) ;;
-                  *) run_logged "$t" "${bin_by_name[$t]}" --nocapture || fail=1 ;;
+                  *) run_logged "$t" "${bin_by_name[$t]}" || fail=1 ;;
                 esac
               done
               return "$fail"
@@ -145,7 +145,7 @@ jobs:
             lane2() {
               local fail=0
               if [[ -n "${bin_by_name[wallet_api]:-}" ]]; then
-                run_logged wallet_api "${bin_by_name[wallet_api]}" --nocapture || fail=1
+                run_logged wallet_api "${bin_by_name[wallet_api]}" || fail=1
               fi
               run_logged clippy cargo clippy -p dunder-e2e --all-targets --locked -- -D warnings || fail=1
               return "$fail"

@@ -17,17 +17,20 @@ use dunder::{App, AppError, AppHandle};
 use futures_core::Stream;
 use lnd_grpc_rust::lnrpc::channel_point::FundingTxid;
 use lnd_grpc_rust::lnrpc::{
-    AddressType, ChannelAcceptRequest, ChannelAcceptResponse, ConnectPeerRequest, GetInfoRequest,
-    LightningAddress, ListChannelsRequest, ListUnspentRequest, NewAddressRequest,
-    OpenChannelRequest, PendingChannelsRequest, SignMessageRequest, WalletBalanceRequest,
+    AddressType, ChannelAcceptRequest, ChannelAcceptResponse, ConnectPeerRequest, GenSeedRequest,
+    GetInfoRequest, InitWalletRequest, LightningAddress, ListChannelsRequest, ListUnspentRequest,
+    NewAddressRequest, OpenChannelRequest, PendingChannelsRequest, SignMessageRequest,
+    WalletBalanceRequest,
 };
 use lnd_grpc_rust::{LndClient, LndClientError, LndNodeClients, LndNodeConfig};
 use serde_json::{Value, json};
 use spawn_lnd::{
-    BitcoinCore, BitcoinCoreConfig, DEFAULT_BITCOIN_WALLET_NAME, DEFAULT_BITCOIND_IMAGE,
+    BITCOIND_P2P_PORT, BITCOIND_RPC_PORT, BitcoinCore, BitcoinRpcAuth, BitcoinRpcClient,
+    ContainerRole, ContainerSpec, DEFAULT_BITCOIN_WALLET_NAME, DEFAULT_BITCOIND_IMAGE,
     DEFAULT_CHANNEL_CONFIRMATION_BLOCKS, DEFAULT_FUNDING_CONFIRMATION_BLOCKS,
-    DEFAULT_GENERATE_ADDRESS, DockerClient, LND_P2P_PORT, LndConfig, LndDaemon, ManagedNetwork,
-    NetworkSpec, NodeConfig, RetryPolicy, SpawnError,
+    DEFAULT_GENERATE_ADDRESS, DockerClient, LND_ADMIN_MACAROON_PATH, LND_GRPC_PORT, LND_P2P_PORT,
+    LND_TLS_CERT_PATH, LND_WALLET_PASSWORD, LndDaemon, ManagedNetwork, NetworkSpec, NodeConfig,
+    SpawnError, managed_container_labels,
 };
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -53,9 +56,10 @@ pub const CLUSTER_SPAWN_TIMEOUT: Duration = Duration::from_secs(120);
 /// Fast regtest-only lnd flags appended to every spawned test node unless already set.
 ///
 /// `spawn-lnd` runs lnd with `--bitcoind.rpcpolling`, whose default block/tx polling intervals
-/// are tens of seconds. Lowering those intervals and disabling the unused REST server and
-/// mainnet peer bootstrap only speeds up regtest startup and block discovery; it does not alter
-/// Lightning protocol behavior or any flag Dunder validates.
+/// are tens of seconds. Lowering those intervals, shortening graph/gossip batch delays, and
+/// disabling the unused REST server and mainnet peer bootstrap only speeds up regtest startup
+/// and block/edge discovery; it does not alter Lightning protocol behavior or any flag Dunder
+/// validates.
 const REGTEST_FAST_LND_ARGS: &[(&str, &str)] = &[
     (
         "--bitcoind.blockpollinginterval=",
@@ -65,6 +69,11 @@ const REGTEST_FAST_LND_ARGS: &[(&str, &str)] = &[
         "--bitcoind.txpollinginterval=",
         "--bitcoind.txpollinginterval=100ms",
     ),
+    (
+        "--db.batch-commit-interval=",
+        "--db.batch-commit-interval=50ms",
+    ),
+    ("--gossip.sub-batch-delay=", "--gossip.sub-batch-delay=50ms"),
     ("--norest", "--norest"),
     ("--nobootstrap", "--nobootstrap"),
     ("--trickledelay=", "--trickledelay=50"),
@@ -72,16 +81,11 @@ const REGTEST_FAST_LND_ARGS: &[(&str, &str)] = &[
 
 const GENERATED_SUBNET_ATTEMPTS: u32 = 64;
 const FIRST_STATIC_IP_OFFSET: u32 = 10;
-const BITCOIND_READY_RETRY: RetryPolicy = RetryPolicy {
-    attempts: 400,
-    interval_ms: 50,
-};
-const LND_READY_RETRY: RetryPolicy = RetryPolicy {
-    attempts: 800,
-    interval_ms: 50,
-};
 const CLUSTER_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const CLUSTER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Per-attempt timeout for startup readiness RPCs so a half-open connection during daemon
+/// initialization (e.g. LND switching from WalletUnlocker to Lightning gRPC) never hangs.
+const STARTUP_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 const SATOSHIS_PER_BTC: f64 = 100_000_000.0;
 /// 102 regtest blocks yield 2 mature coinbase outputs (100 BTC, far above any test's funding)
 /// while cutting ~32% off initial mining and every LND node's startup chain scan vs 150.
@@ -146,9 +150,10 @@ impl TestNode {
     }
 }
 
-/// Regtest Bitcoin Core + LND cluster built on `spawn-lnd`'s public primitives with
-/// concurrent node startup, reused gRPC clients, fast parallel teardown, and a firm
-/// startup timeout that cleans up partial containers on failure.
+/// Regtest Bitcoin Core + LND cluster built on `spawn-lnd`'s public Docker/RPC primitives with
+/// concurrent node startup, per-attempt RPC timeouts (preventing hung readiness polls), reused
+/// gRPC clients, fast parallel teardown, and a firm startup timeout that cleans up partial
+/// containers on failure.
 pub struct TestCluster {
     docker: DockerClient,
     cluster_id: String,
@@ -343,7 +348,6 @@ impl TestCluster {
             prepared.push(item);
         }
 
-        let started = Instant::now();
         let funder = &self.bitcoinds[0];
         funder.wallet_rpc.send_many(&amounts).await?;
         funder
@@ -385,11 +389,6 @@ impl TestCluster {
             }
         }
 
-        eprintln!(
-            "[e2e-timing] cluster {} fund_nodes_with_amount done in {:?}",
-            self.cluster_id,
-            started.elapsed()
-        );
         Ok(())
     }
 
@@ -414,7 +413,6 @@ impl TestCluster {
             return Ok(());
         }
 
-        let started = Instant::now();
         let mut opened = Vec::with_capacity(specs.len());
         for &(from_alias, to_alias, amount_sat) in specs {
             self.connect_peer(from_alias, to_alias).await?;
@@ -486,12 +484,6 @@ impl TestCluster {
             }
         }
 
-        eprintln!(
-            "[e2e-timing] cluster {} open_channels ({}) done in {:?}",
-            self.cluster_id,
-            specs.len(),
-            started.elapsed()
-        );
         Ok(())
     }
 
@@ -585,8 +577,13 @@ async fn wait_node_synced_to_height(
     let deadline = Instant::now() + CLUSTER_OP_TIMEOUT;
     let mut last_state = String::new();
     while Instant::now() < deadline {
-        match client.lightning().get_info(GetInfoRequest {}).await {
-            Ok(resp) => {
+        match tokio::time::timeout(
+            STARTUP_ATTEMPT_TIMEOUT,
+            client.lightning().get_info(GetInfoRequest {}),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
                 let info = resp.into_inner();
                 if info.synced_to_chain && u64::from(info.block_height) >= target_height {
                     return Ok(());
@@ -596,9 +593,8 @@ async fn wait_node_synced_to_height(
                     info.synced_to_chain, info.block_height
                 );
             }
-            Err(err) => {
-                last_state = err.to_string();
-            }
+            Ok(Err(err)) => last_state = err.to_string(),
+            Err(_) => last_state = "GetInfo attempt timed out".to_string(),
         }
         tokio::time::sleep(CLUSTER_POLL_INTERVAL).await;
     }
@@ -798,6 +794,283 @@ async fn create_cluster_network(
     }
 }
 
+/// Spawns a regtest Bitcoin Core container without unused Neutrino/coinstats indexes
+/// (`-blockfilterindex`, `-coinstatsindex`) and bounds each readiness RPC attempt.
+async fn spawn_regtest_bitcoind(
+    docker: &DockerClient,
+    cluster_id: &str,
+    network_name: &str,
+    ipv4_address: &str,
+) -> Result<BitcoinCore, BoxError> {
+    let auth = BitcoinRpcAuth::random();
+    let name = format!("spawn-lnd-{cluster_id}-bitcoind-0");
+    let labels = managed_container_labels(cluster_id, ContainerRole::Bitcoind, None);
+    let cmd = vec![
+        "-regtest".to_string(),
+        "-printtoconsole".to_string(),
+        "-rpcbind=0.0.0.0".to_string(),
+        "-rpcallowip=0.0.0.0/0".to_string(),
+        "-fallbackfee=0.00001".to_string(),
+        "-server".to_string(),
+        "-txindex".to_string(),
+        format!("-rpcuser={}", auth.user),
+        format!("-rpcpassword={}", auth.password),
+    ];
+    let spec = ContainerSpec::new(name, BITCOIND_IMAGE)
+        .cmd(cmd)
+        .labels(labels)
+        .expose_ports([BITCOIND_RPC_PORT, BITCOIND_P2P_PORT])
+        .network(network_name)
+        .ipv4_address(ipv4_address);
+    let container = docker.create_and_start(spec).await?;
+    let rpc_port = container
+        .host_port(BITCOIND_RPC_PORT)
+        .ok_or("bitcoind container missing published RPC port")?;
+    let p2p_port = container
+        .host_port(BITCOIND_P2P_PORT)
+        .ok_or("bitcoind container missing published P2P port")?;
+    let rpc = BitcoinRpcClient::new("127.0.0.1", rpc_port, &auth.user, &auth.password);
+    let wallet_rpc = rpc.wallet(DEFAULT_BITCOIN_WALLET_NAME);
+
+    let deadline = Instant::now() + CLUSTER_OP_TIMEOUT;
+    loop {
+        let last_err =
+            match tokio::time::timeout(STARTUP_ATTEMPT_TIMEOUT, rpc.get_blockchain_info()).await {
+                Ok(Ok(_)) => break,
+                Ok(Err(err)) => err.to_string(),
+                Err(_) => "bitcoind getblockchaininfo attempt timed out".to_string(),
+            };
+        if Instant::now() >= deadline {
+            let logs = docker.container_logs(&container.id).await.ok();
+            return Err(format!(
+                "bitcoind container {} did not become ready: {last_err}; logs: {logs:?}",
+                container.id
+            )
+            .into());
+        }
+        tokio::time::sleep(CLUSTER_POLL_INTERVAL).await;
+    }
+
+    Ok(BitcoinCore {
+        rpc_socket: format!("127.0.0.1:{rpc_port}"),
+        p2p_socket: format!("127.0.0.1:{p2p_port}"),
+        container,
+        auth,
+        rpc,
+        wallet_rpc,
+    })
+}
+
+struct LndNodeSpawnSpec {
+    cluster_id: String,
+    network_name: String,
+    ipv4_address: String,
+    node_index: usize,
+    node_cfg: NodeConfig,
+    target_height: u64,
+}
+
+/// Spawns one LND node and initializes its wallet with per-attempt timeouts on every gRPC
+/// call so a half-open connection during LND's WalletUnlocker -> Lightning transition cannot
+/// wedge startup indefinitely (unlike `spawn_lnd::LndDaemon::spawn`, which has no RPC timeout).
+async fn spawn_regtest_lnd_node(
+    docker: &DockerClient,
+    bitcoind: &BitcoinCore,
+    spawn_spec: LndNodeSpawnSpec,
+) -> Result<(TestNode, LndClient), String> {
+    let LndNodeSpawnSpec {
+        cluster_id,
+        network_name,
+        ipv4_address,
+        node_index,
+        node_cfg,
+        target_height,
+    } = spawn_spec;
+    let bitcoind_ip = bitcoind
+        .container
+        .ip_address
+        .as_deref()
+        .ok_or_else(|| "bitcoind missing bridge IP".to_string())?;
+    let node_cfg = with_fast_regtest_args(node_cfg);
+    let alias = node_cfg.alias.clone();
+    let name = format!("spawn-lnd-{cluster_id}-lnd-{node_index}-{alias}");
+    let labels = managed_container_labels(&cluster_id, ContainerRole::Lnd, Some(&alias));
+
+    let mut args = vec![
+        "--bitcoin.regtest".to_string(),
+        "--bitcoin.node=bitcoind".to_string(),
+        "--bitcoind.rpcpolling".to_string(),
+        format!("--bitcoind.rpchost={bitcoind_ip}:{BITCOIND_RPC_PORT}"),
+        format!("--bitcoind.rpcuser={}", bitcoind.auth.user),
+        format!("--bitcoind.rpcpass={}", bitcoind.auth.password),
+        "--accept-keysend".to_string(),
+        "--allow-circular-route".to_string(),
+        "--debuglevel=info".to_string(),
+        "--noseedbackup".to_string(),
+        "--listen=0.0.0.0:9735".to_string(),
+        "--rpclisten=0.0.0.0:10009".to_string(),
+    ];
+    args.extend(node_cfg.lnd_args);
+
+    let spec = ContainerSpec::new(name, LND_IMAGE)
+        .cmd(args)
+        .labels(labels)
+        .expose_ports([LND_GRPC_PORT, LND_P2P_PORT])
+        .network(network_name)
+        .ipv4_address(ipv4_address);
+    let container = docker
+        .create_and_start(spec)
+        .await
+        .map_err(|err| format!("create/start LND {alias}: {err}"))?;
+    let container_id = container.id.clone();
+
+    let rpc_port = container
+        .host_port(LND_GRPC_PORT)
+        .ok_or_else(|| format!("LND {alias} missing published gRPC port"))?;
+    let p2p_port = container
+        .host_port(LND_P2P_PORT)
+        .ok_or_else(|| format!("LND {alias} missing published P2P port"))?;
+    let rpc_socket = format!("127.0.0.1:{rpc_port}");
+    let p2p_socket = format!("127.0.0.1:{p2p_port}");
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+
+    // 1. Wait for TLS cert.
+    let cert_bytes = loop {
+        match tokio::time::timeout(
+            STARTUP_ATTEMPT_TIMEOUT,
+            docker.copy_file_from_container(&container_id, LND_TLS_CERT_PATH),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) if !bytes.is_empty() => break bytes,
+            _ if Instant::now() < deadline => tokio::time::sleep(CLUSTER_POLL_INTERVAL).await,
+            _ => {
+                let logs = docker.container_logs(&container_id).await.ok();
+                return Err(format!(
+                    "LND {alias} did not write {LND_TLS_CERT_PATH}; logs: {logs:?}"
+                ));
+            }
+        }
+    };
+    let cert_hex = dunder::hex::encode(&cert_bytes);
+
+    // 2. Initialize wallet via WalletUnlocker with per-attempt timeouts.
+    let macaroon_hex = loop {
+        let attempt = async {
+            let mut client =
+                lnd_grpc_rust::connect(cert_hex.clone(), String::new(), rpc_socket.clone())
+                    .await
+                    .map_err(|e| format!("connect WalletUnlocker: {e}"))?;
+            let seed = client
+                .wallet_unlocker()
+                .gen_seed(GenSeedRequest {
+                    aezeed_passphrase: Vec::new(),
+                    seed_entropy: Vec::new(),
+                })
+                .await
+                .map_err(|e| format!("GenSeed: {e}"))?
+                .into_inner()
+                .cipher_seed_mnemonic;
+            let resp = client
+                .wallet_unlocker()
+                .init_wallet(InitWalletRequest {
+                    wallet_password: LND_WALLET_PASSWORD.to_vec(),
+                    cipher_seed_mnemonic: seed,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| format!("InitWallet: {e}"))?
+                .into_inner();
+            Ok::<_, String>(dunder::hex::encode(&resp.admin_macaroon))
+        };
+        let last_init_err = match tokio::time::timeout(STARTUP_ATTEMPT_TIMEOUT, attempt).await {
+            Ok(Ok(mac)) if !mac.is_empty() => break mac,
+            Ok(Ok(_)) => "InitWallet returned empty admin macaroon".to_string(),
+            Ok(Err(err)) => {
+                // If an earlier timed-out InitWallet actually succeeded on lnd, read the macaroon.
+                if let Ok(Ok(mac_bytes)) = tokio::time::timeout(
+                    STARTUP_ATTEMPT_TIMEOUT,
+                    docker.copy_file_from_container(&container_id, LND_ADMIN_MACAROON_PATH),
+                )
+                .await
+                    && !mac_bytes.is_empty()
+                {
+                    break dunder::hex::encode(&mac_bytes);
+                }
+                err
+            }
+            Err(_) => {
+                if let Ok(Ok(mac_bytes)) = tokio::time::timeout(
+                    STARTUP_ATTEMPT_TIMEOUT,
+                    docker.copy_file_from_container(&container_id, LND_ADMIN_MACAROON_PATH),
+                )
+                .await
+                    && !mac_bytes.is_empty()
+                {
+                    break dunder::hex::encode(&mac_bytes);
+                }
+                "WalletUnlocker attempt timed out".to_string()
+            }
+        };
+        if Instant::now() >= deadline {
+            let logs = docker.container_logs(&container_id).await.ok();
+            return Err(format!(
+                "LND {alias} wallet init failed: {last_init_err}; logs: {logs:?}"
+            ));
+        }
+        tokio::time::sleep(CLUSTER_POLL_INTERVAL).await;
+    };
+
+    // 3. Connect authenticated Lightning client and wait until synced to target_height.
+    let (client, public_key) = loop {
+        let attempt = async {
+            let mut client =
+                lnd_grpc_rust::connect(cert_hex.clone(), macaroon_hex.clone(), rpc_socket.clone())
+                    .await
+                    .map_err(|e| format!("connect Lightning: {e}"))?;
+            let info = client
+                .lightning()
+                .get_info(GetInfoRequest {})
+                .await
+                .map_err(|e| format!("GetInfo: {e}"))?
+                .into_inner();
+            Ok::<_, String>((client, info))
+        };
+        let last_sync_err = match tokio::time::timeout(STARTUP_ATTEMPT_TIMEOUT, attempt).await {
+            Ok(Ok((client, info)))
+                if info.synced_to_chain && u64::from(info.block_height) >= target_height =>
+            {
+                break (client, info.identity_pubkey);
+            }
+            Ok(Ok((_, info))) => format!(
+                "synced_to_chain={} block_height={} (need >= {target_height})",
+                info.synced_to_chain, info.block_height
+            ),
+            Ok(Err(err)) => err,
+            Err(_) => "GetInfo attempt timed out".to_string(),
+        };
+        if Instant::now() >= deadline {
+            let logs = docker.container_logs(&container_id).await.ok();
+            return Err(format!(
+                "LND {alias} did not sync to chain: {last_sync_err}; logs: {logs:?}"
+            ));
+        }
+        tokio::time::sleep(CLUSTER_POLL_INTERVAL).await;
+    };
+
+    let daemon = LndDaemon {
+        alias: alias.clone(),
+        container,
+        cert_hex,
+        macaroon_hex,
+        rpc_socket,
+        p2p_socket,
+        public_key,
+    };
+    Ok((TestNode { alias, daemon }, client))
+}
+
 /// Stops and removes all containers in `cluster_id` concurrently, then removes the network.
 pub async fn cleanup_cluster_fast(docker: &DockerClient, cluster_id: &str) -> Result<(), BoxError> {
     let container_ids = docker.cluster_container_ids(cluster_id).await?;
@@ -842,23 +1115,14 @@ async fn spawn_cluster_inner(
         guard.0 = phase.to_string();
     };
 
-    let t_total = Instant::now();
     set_phase("creating Docker network");
     let network = create_cluster_network(&docker, &cluster_id).await?;
     let network_base = parse_subnet_network(&network.subnet)?;
 
     set_phase("spawning bitcoind");
-    let t_btc = Instant::now();
     let bitcoind_ip = static_ip(network_base, FIRST_STATIC_IP_OFFSET);
-    let bitcoind = BitcoinCore::spawn(
-        &docker,
-        BitcoinCoreConfig::new(&cluster_id, 0)
-            .image(BITCOIND_IMAGE)
-            .startup_retry_policy(BITCOIND_READY_RETRY)
-            .network(&network.name)
-            .ipv4_address(bitcoind_ip),
-    )
-    .await?;
+    let bitcoind =
+        spawn_regtest_bitcoind(&docker, &cluster_id, &network.name, &bitcoind_ip).await?;
 
     set_phase("preparing bitcoind mining wallet");
     bitcoind
@@ -870,7 +1134,7 @@ async fn spawn_cluster_inner(
         .rpc
         .generate_to_address(INITIAL_MINING_BLOCKS, &mining_addr)
         .await?;
-    let btc_elapsed = t_btc.elapsed();
+    let target_height = bitcoind.rpc.get_blockchain_info().await?.blocks;
 
     let node_order: Vec<String> = nodes.iter().map(|n| n.alias.clone()).collect();
     {
@@ -881,45 +1145,47 @@ async fn spawn_cluster_inner(
         guard.1 = node_order.iter().cloned().collect();
     }
 
-    // Spawn all LND nodes concurrently.
-    let t_lnds = Instant::now();
+    // Spawn all LND nodes concurrently with per-attempt RPC timeouts.
     let mut spawn_set = JoinSet::new();
     for (node_index, node_cfg) in nodes.into_iter().enumerate() {
-        let node_cfg = with_fast_regtest_args(node_cfg);
         let alias = node_cfg.alias.clone();
         let lnd_ip = static_ip(network_base, FIRST_STATIC_IP_OFFSET + 1 + node_index as u32);
-        let lnd_cfg = LndConfig::new(&cluster_id, &alias, node_index)
-            .image(LND_IMAGE)
-            .extra_args(node_cfg.lnd_args)
-            .startup_retry_policy(LND_READY_RETRY)
-            .network(&network.name)
-            .ipv4_address(lnd_ip);
         let docker_clone = docker.clone();
         let bitcoind_clone = bitcoind.clone();
+        let cluster_id_clone = cluster_id.clone();
+        let network_name = network.name.clone();
         let status_clone = Arc::clone(&status);
 
         spawn_set.spawn(async move {
-            let t_node = Instant::now();
-            let daemon = LndDaemon::spawn(&docker_clone, &bitcoind_clone, lnd_cfg)
-                .await
-                .map_err(|err| format!("failed to spawn LND node {alias}: {err}"))?;
-            eprintln!(
-                "[e2e-timing] lnd node {alias} spawned in {:?}",
-                t_node.elapsed()
-            );
+            let (node, client) = spawn_regtest_lnd_node(
+                &docker_clone,
+                &bitcoind_clone,
+                LndNodeSpawnSpec {
+                    cluster_id: cluster_id_clone,
+                    network_name,
+                    ipv4_address: lnd_ip,
+                    node_index,
+                    node_cfg,
+                    target_height,
+                },
+            )
+            .await?;
             let mut guard = status_clone
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.1.remove(&alias);
-            Ok::<_, String>((alias, daemon))
+            Ok::<_, String>((node, client))
         });
     }
 
     let mut spawned_nodes = HashMap::with_capacity(node_order.len());
+    let mut clients = HashMap::with_capacity(node_order.len());
     while let Some(res) = spawn_set.join_next().await {
         match res {
-            Ok(Ok((alias, daemon))) => {
-                spawned_nodes.insert(alias.clone(), TestNode { alias, daemon });
+            Ok(Ok((node, client))) => {
+                let alias = node.alias.clone();
+                spawned_nodes.insert(alias.clone(), node);
+                clients.insert(alias, client);
             }
             Ok(Err(err)) => {
                 spawn_set.abort_all();
@@ -933,44 +1199,6 @@ async fn spawn_cluster_inner(
             }
         }
     }
-    let lnds_elapsed = t_lnds.elapsed();
-
-    set_phase("connecting LND clients and syncing to tip");
-    let t_sync = Instant::now();
-    let configs: Vec<LndNodeConfig> = node_order
-        .iter()
-        .filter_map(|alias| spawned_nodes.get(alias).map(TestNode::node_config))
-        .collect();
-    let connected = lnd_grpc_rust::connect_nodes(configs).await?;
-    let mut clients = HashMap::with_capacity(node_order.len());
-    for alias in &node_order {
-        let client = connected
-            .get_cloned(alias)
-            .ok_or_else(|| format!("missing connected LND client for {alias}"))?;
-        clients.insert(alias.clone(), client);
-    }
-
-    let target_height = bitcoind.rpc.get_blockchain_info().await?.blocks;
-    let mut sync_set = JoinSet::new();
-    for alias in &node_order {
-        let mut client = clients[alias].clone();
-        let alias = alias.clone();
-        sync_set.spawn(async move {
-            wait_node_synced_to_height(&mut client, &alias, target_height).await
-        });
-    }
-    while let Some(res) = sync_set.join_next().await {
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err.into()),
-            Err(err) => return Err(format!("LND tip-sync task failed: {err}").into()),
-        }
-    }
-    eprintln!(
-        "[e2e-timing] cluster {cluster_id} spawn total={:?} (bitcoind={btc_elapsed:?}, lnds={lnds_elapsed:?}, sync={:?})",
-        t_total.elapsed(),
-        t_sync.elapsed()
-    );
 
     Ok(TestCluster {
         docker,
