@@ -24,6 +24,10 @@ pub const MIN_EXTRA_CHANNEL_CAPACITY_SAT: u64 = 10_000;
 pub const MAX_LND_INVOICE_EXPIRY_SECS: u64 = 365 * 24 * 60 * 60;
 /// Minimum user-chosen final CLTV delta accepted by lnd (`routing.MinCLTVDelta` in `routing/router.go`).
 pub const MIN_LND_FINAL_CLTV_DELTA: u32 = 24;
+/// Smallest allowed `invoice.minHtlcExpiryBlocks`: one more than lnd's hold-invoice expiry
+/// delta (18 blocks, at which lnd cancels a held payment itself). Settling any closer to
+/// expiry would leave lnd no room to claim the payment before it has to go on-chain.
+pub const MIN_HTLC_EXPIRY_BLOCKS: u32 = 19;
 /// Maximum final CLTV delta accepted by lnd (`invoices.MaxFinalCltvDelta` in `invoices/invoices.go`).
 pub const MAX_LND_FINAL_CLTV_DELTA: u32 = 65_535;
 /// Maximum parts-per-million rate (100%).
@@ -462,8 +466,11 @@ impl Config {
                 self.invoice.max_hold_secs, self.invoice.expiry_secs
             ));
         }
-        if self.invoice.min_htlc_expiry_blocks == 0 {
-            errors.push("invoice.minHtlcExpiryBlocks must be greater than zero".to_string());
+        if self.invoice.min_htlc_expiry_blocks < MIN_HTLC_EXPIRY_BLOCKS {
+            errors.push(format!(
+                "invoice.minHtlcExpiryBlocks must be at least {MIN_HTLC_EXPIRY_BLOCKS} (lnd cancels a held payment itself 18 blocks before it expires), got {}",
+                self.invoice.min_htlc_expiry_blocks
+            ));
         }
         if self.invoice.final_cltv_delta > 0
             && self.invoice.min_htlc_expiry_blocks > self.invoice.final_cltv_delta

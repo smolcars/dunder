@@ -43,7 +43,7 @@ So Dunder opens the channel only after lnd reports every part of the payment as 
 
 If a part ends up final but not settled, Dunder received less than the invoice amount. The request goes to `review` and nothing is paid out until an admin decides.
 
-A part that lnd claimed on-chain also sends the request to `review`. lnd records such a part as settled when the claim confirms, and a chain reorganisation could still replace the claim with the payer's timeout. This only happens after a force close with the payer's side, so an admin checks the claim's depth and returns the request to `settled`. Dunder keeps looking up the pending parts of a request in `review`, so the stored parts show how each one ended.
+A part that lnd claimed on-chain also sends the request to `review`. lnd records such a part as settled when the claim confirms, and a chain reorganisation could still replace the claim with the payer's timeout. Dunder also paid the on-chain fees of the force close and the claim, so it received less than the part's amount. This only happens after a force close with the payer's side, so an admin checks the claim's depth and returns the request to `settled`. Dunder keeps looking up the pending parts of a request in `review`, so the stored parts show how each one ended.
 
 If the channel open fails after settling, Dunder owes the user. The debt is stored and paid by a later open: when the wallet reconnects, when it calls `/claim`, or from a background loop.
 

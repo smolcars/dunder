@@ -24,6 +24,13 @@ use crate::preimage::Preimage;
 // gRPC status code for `NotFound` (`tonic::Code::NotFound`).
 const GRPC_CODE_NOT_FOUND: i32 = 5;
 
+/// Largest gRPC message accepted from lnd: lnd's own send limit (`lnrpc.MaxGrpcMsgSize`).
+///
+/// The client library's default is 4 MiB. An invoice carries every HTLC ever sent to it,
+/// with the sender's custom records, so a payer can grow one past that, and Dunder must
+/// still be able to read any invoice lnd can send.
+const MAX_LND_MESSAGE_BYTES: usize = 200 * 1024 * 1024;
+
 /// Page size used when paginating `ListInvoices`.
 const LIST_INVOICES_PAGE_SIZE: u64 = 100;
 
@@ -223,7 +230,12 @@ impl Lnd {
             timeout: call_timeout,
         })?;
 
-        let client = connect_result.map_err(|err| LndError::Connect(err.to_string()))?;
+        let mut client = connect_result.map_err(|err| LndError::Connect(err.to_string()))?;
+        let lightning = client
+            .lightning()
+            .clone()
+            .max_decoding_message_size(MAX_LND_MESSAGE_BYTES);
+        *client.lightning() = lightning;
         Ok(Self {
             client,
             call_timeout,
