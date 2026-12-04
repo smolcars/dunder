@@ -9,7 +9,7 @@ use lnd_grpc_rust::invoicesrpc::{AddHoldInvoiceRequest, CancelInvoiceMsg, Settle
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState as ProtoInvoiceState;
 use lnd_grpc_rust::lnrpc::{
     AddressType, ChannelPoint as ProtoChannelPoint, ClosedChannelsRequest, CommitmentType,
-    EstimateFeeRequest, GetInfoRequest, Invoice as ProtoInvoice,
+    DisconnectPeerRequest, EstimateFeeRequest, GetInfoRequest, Invoice as ProtoInvoice,
     InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest, ListInvoiceRequest,
     ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest, OpenChannelRequest,
     PaymentHash, PendingChannelsRequest, VerifyMessageRequest, WalletBalanceRequest,
@@ -836,9 +836,14 @@ impl Lnd {
     /// Reads all channels lnd knows about for `pubkey` via `PendingChannels`, `ListChannels`
     /// (including private and inactive), and `ClosedChannels`.
     ///
-    /// Queried in `PendingChannels` -> `ListChannels` -> `ClosedChannels` order so a channel
-    /// transitioning `pending_open -> open` or `waiting_close -> closed` between calls is
-    /// seen in both rather than missed.
+    /// A channel only moves forward: pending-open, open, waiting-close or force-closing,
+    /// closed. The lists are therefore read in that order, which takes `PendingChannels`
+    /// twice (once for the pending-open list, once more after `ListChannels` for the closing
+    /// lists). A channel that moves on while the lists are being read is then still seen in
+    /// a later list. Reading the closing lists before the open list would miss a channel
+    /// that starts to close in between: it would be in neither, and not yet in
+    /// `ClosedChannels` either, and the caller would take its absence as proof that no
+    /// channel exists.
     pub async fn peer_channels_snapshot(
         &self,
         pubkey: &str,
@@ -854,20 +859,7 @@ impl Lnd {
             });
         }
 
-        let mut pending_client = self.client.clone();
-        let pending_resp = self
-            .with_timeout("PendingChannels", async move {
-                pending_client
-                    .lightning()
-                    .clone()
-                    .max_decoding_message_size(MAX_CHANNEL_LIST_MESSAGE_BYTES)
-                    .pending_channels(PendingChannelsRequest {
-                        include_raw_tx: false,
-                    })
-                    .await
-            })
-            .await?
-            .into_inner();
+        let pending_first = self.pending_channels().await?;
 
         let mut list_client = self.client.clone();
         let list_resp = self
@@ -887,6 +879,8 @@ impl Lnd {
             .await?
             .into_inner();
 
+        let pending_second = self.pending_channels().await?;
+
         let mut closed_client = self.client.clone();
         let closed_resp = self
             .with_timeout("ClosedChannels", async move {
@@ -902,7 +896,7 @@ impl Lnd {
 
         let mut open_channels = Vec::new();
         let mut closed_channels = Vec::new();
-        let mut pending_open_count = 0usize;
+        let mut pending_open_points: HashSet<Option<String>> = HashSet::new();
 
         for ch in list_resp.channels {
             if ch.remote_pubkey == pubkey {
@@ -913,49 +907,54 @@ impl Lnd {
             }
         }
 
-        for pending in pending_resp.pending_open_channels {
-            if let Some(ch) = pending.channel
-                && ch.remote_node_pub == pubkey
-            {
-                pending_open_count += 1;
-                open_channels.push(ObservedChannel {
-                    channel_point: non_empty(ch.channel_point),
-                    memo: Some(ch.memo),
-                });
+        // Both reads count: the first for a channel that became open since, the second for
+        // a funding flow that completed after the first read.
+        for pending_resp in [pending_first, pending_second] {
+            for pending in pending_resp.pending_open_channels {
+                if let Some(ch) = pending.channel
+                    && ch.remote_node_pub == pubkey
+                {
+                    let channel_point = non_empty(ch.channel_point);
+                    pending_open_points.insert(channel_point.clone());
+                    open_channels.push(ObservedChannel {
+                        channel_point,
+                        memo: Some(ch.memo),
+                    });
+                }
             }
-        }
 
-        for waiting in pending_resp.waiting_close_channels {
-            if let Some(ch) = waiting.channel
-                && ch.remote_node_pub == pubkey
-            {
-                closed_channels.push(ObservedChannel {
-                    channel_point: non_empty(ch.channel_point),
-                    memo: Some(ch.memo),
-                });
+            for waiting in pending_resp.waiting_close_channels {
+                if let Some(ch) = waiting.channel
+                    && ch.remote_node_pub == pubkey
+                {
+                    closed_channels.push(ObservedChannel {
+                        channel_point: non_empty(ch.channel_point),
+                        memo: Some(ch.memo),
+                    });
+                }
             }
-        }
 
-        for force in pending_resp.pending_force_closing_channels {
-            if let Some(ch) = force.channel
-                && ch.remote_node_pub == pubkey
-            {
-                closed_channels.push(ObservedChannel {
-                    channel_point: non_empty(ch.channel_point),
-                    memo: Some(ch.memo),
-                });
+            for force in pending_resp.pending_force_closing_channels {
+                if let Some(ch) = force.channel
+                    && ch.remote_node_pub == pubkey
+                {
+                    closed_channels.push(ObservedChannel {
+                        channel_point: non_empty(ch.channel_point),
+                        memo: Some(ch.memo),
+                    });
+                }
             }
-        }
 
-        #[allow(deprecated)]
-        for closing in pending_resp.pending_closing_channels {
-            if let Some(ch) = closing.channel
-                && ch.remote_node_pub == pubkey
-            {
-                closed_channels.push(ObservedChannel {
-                    channel_point: non_empty(ch.channel_point),
-                    memo: Some(ch.memo),
-                });
+            #[allow(deprecated)]
+            for closing in pending_resp.pending_closing_channels {
+                if let Some(ch) = closing.channel
+                    && ch.remote_node_pub == pubkey
+                {
+                    closed_channels.push(ObservedChannel {
+                        channel_point: non_empty(ch.channel_point),
+                        memo: Some(ch.memo),
+                    });
+                }
             }
         }
 
@@ -971,8 +970,48 @@ impl Lnd {
         Ok(PeerChannelsSnapshot {
             open_channels,
             closed_channels,
-            pending_open_count,
+            pending_open_count: pending_open_points.len(),
         })
+    }
+
+    async fn pending_channels(
+        &self,
+    ) -> Result<lnd_grpc_rust::lnrpc::PendingChannelsResponse, LndError> {
+        let mut client = self.client.clone();
+        Ok(self
+            .with_timeout("PendingChannels", async move {
+                client
+                    .lightning()
+                    .clone()
+                    .max_decoding_message_size(MAX_CHANNEL_LIST_MESSAGE_BYTES)
+                    .pending_channels(PendingChannelsRequest {
+                        include_raw_tx: false,
+                    })
+                    .await
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// Asks lnd to drop its connection to `pubkey`.
+    ///
+    /// lnd cancels every funding flow it has in progress with a peer when that peer's
+    /// connection ends (`server.go` `peerTerminationWatcher` calls
+    /// `fundingMgr.CancelPeerReservations` before the peer is removed from the peer list).
+    /// lnd refuses this call when the peer is not connected, and a build of lnd may refuse it
+    /// for a peer it has a channel with (`rpcserver.go` `DisconnectPeer`; release builds of
+    /// v0.21 allow it, `lncfg/dev.go` says that may change). The caller looks at the peer
+    /// list afterwards and does not rely on the answer.
+    pub async fn disconnect_peer(&self, pubkey: &str) -> Result<(), LndError> {
+        let mut client = self.client.clone();
+        let req = DisconnectPeerRequest {
+            pub_key: pubkey.to_string(),
+        };
+        self.with_timeout("DisconnectPeer", async move {
+            client.lightning().disconnect_peer(req).await
+        })
+        .await?;
+        Ok(())
     }
 
     /// Calls `OpenChannelSync` with an explicit client deadline (not `lnd.callTimeoutSecs`).

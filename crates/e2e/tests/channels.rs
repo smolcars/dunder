@@ -33,6 +33,8 @@ fn test_channel_timings() -> ChannelTimings {
         poll_interval: Duration::from_millis(200),
         unknown_recheck_interval: Duration::from_millis(200),
         guard_recheck_interval: Duration::from_millis(200),
+        stuck_recheck_interval: Duration::from_secs(2),
+        offline_settle: Duration::from_millis(300),
     }
 }
 
@@ -654,6 +656,24 @@ async fn scenario_3_wallet_rejects_backoff_then_accepts(
     })
     .await??;
 
+    // Dunder released the attempt only after making its node drop the wallet's connection
+    // (lnd cancels a peer's funding flows when the connection ends): the wallet is gone
+    // from the peer list. A real wallet reconnects by itself; here the test does it.
+    let peers_after_release = ctx
+        .dunder_lnd
+        .lightning()
+        .list_peers(ListPeersRequest::default())
+        .await?
+        .into_inner()
+        .peers;
+    assert!(
+        peers_after_release
+            .iter()
+            .all(|peer| peer.pub_key != ctx.wallet4_pub),
+        "an attempt must not be released while its wallet is still connected"
+    );
+    ctx.cluster.connect_peer("wallet4", "dunder").await?;
+
     // `/claim` reports `retryAfter` with a future `retryAtUnix`.
     let claim_backoff =
         post_claim(&ctx.http, &base_url, &mut ctx.wallet4_lnd, &ctx.wallet4_pub).await?;
@@ -882,9 +902,32 @@ async fn scenario_4b_stop_mid_open_then_reject(
     w2_manual.stop().await;
     let w2_auto = AutoChannelAcceptor::start(ctx.wallet2_lnd.clone(), AcceptAction::Accept).await?;
 
-    // Restart Dunder: `sent -> unknown (ambiguous)` -> release after shortened 3s ambiguous
-    // delay (clean non-empty baseline) -> backoff -> retry opens 1 channel.
+    // Restart Dunder: `sent -> unknown (ambiguous)` -> after the shortened 3s ambiguous
+    // delay Dunder has its node disconnect the wallet, sees it gone, and releases the
+    // attempt (clean non-empty baseline) -> backoff -> retry opens 1 channel.
     app = App::start_with_timings(ctx.config.clone(), ctx.timings).await?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let aid = sent_4b_id.clone();
+            let st: String = app
+                .db()
+                .call(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT state FROM channel_open_attempt WHERE id = ?1",
+                        [aid],
+                        |row| row.get(0),
+                    )?)
+                })
+                .await?;
+            if st == "cancelled" {
+                return Ok::<_, dunder::db::DbError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    // The wallet comes back, as a real one does by itself.
+    ctx.cluster.connect_peer("wallet2", "dunder").await?;
     let (_, _cp4b, attempt4b_id) =
         wait_for_request_opened(&app, &reg4b_hash, Duration::from_secs(20)).await?;
     assert_ne!(attempt4b_id, sent_4b_id);

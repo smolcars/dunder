@@ -261,7 +261,7 @@ Response (`200 OK`):
 
 ### `POST /api/v1/claim`
 
-Signed request checking whether Dunder currently owes the authenticated wallet a channel (a request in `settled` state) and waking the background channel opener if it is ready to open. Makes no lnd call beyond signature verification and never opens a channel synchronously.
+Signed request checking whether the authenticated wallet has paid for a channel it does not have yet (a request in `settled` or `review` state) and waking the background channel opener if it is ready to open. Makes no lnd call beyond signature verification and never opens a channel synchronously.
 
 Signed `data`:
 
@@ -286,7 +286,7 @@ Response (`200 OK`) when a channel is owed:
 }
 ```
 
-Response (`200 OK`) when nothing is owed (no request in `settled`, including unpaid, cancelled, opened, or refunded requests):
+Response (`200 OK`) when nothing is owed (no request in `settled` or `review`; unpaid, cancelled, opened and refunded requests are not owed anything):
 
 ```json
 {
@@ -298,7 +298,9 @@ Response (`200 OK`) when nothing is owed (no request in `settled`, including unp
 `owed.status` is one of:
 
 - `"waitingForFinalPayment"`: the invoice is settled, but one or more incoming HTLC parts are not yet final.
-- `"opening"`: the payment is final and either an open attempt is in progress/reconciling or the channel opener has been woken to open it.
+- `"opening"`: the payment is final and either an open call is in progress or the channel opener has been woken to open it.
+- `"checking"`: an open call ended without a clear answer, and Dunder is finding out from its node whether the channel exists before it tries again. Dunder only tries again once it has seen the wallet disconnected from its node, so a wallet that stays in this status should disconnect from Dunder's node and connect again. If that does not help, the request needs Dunder's operator.
+- `"underReview"`: the payment was settled but a part of it did not arrive off-chain; Dunder's operator decides what happens. Nothing the wallet does changes this.
 - `"retryAfter"`: a previous open attempt failed and the wallet is in exponential backoff until `retryAtUnix` (Unix seconds, UTC).
 - `"paused"`: the payment is final, no attempt is active, and `channel.openingEnabled` is `false`.
 

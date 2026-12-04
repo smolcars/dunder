@@ -25,7 +25,10 @@ use crate::cache::SingleFlightCache;
 use crate::channels::{self, ChannelTimings};
 use crate::client_ip::{self, ClientKey, TrustedProxies};
 use crate::config::Config;
-use crate::db::{Db, InsertRequestOutcome, NewChannelRequest, RequestKind, WalletRequestSummary};
+use crate::db::{
+    Db, InsertRequestOutcome, NewChannelRequest, OpenAttemptState, RequestKind, RequestState,
+    WalletRequestSummary,
+};
 use crate::eligibility::{self, EligibilityError};
 use crate::fees::{self, ChannelTerms, FeeError, FeeEstimate};
 use crate::hex;
@@ -1433,9 +1436,13 @@ async fn handle_claim(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {
     };
 
     let (owed_status, retry_at_unix, should_wake) =
-        if !owed_state.has_parts || owed_state.has_pending_parts {
+        if owed_state.request.state == RequestState::Review {
+            ("underReview", None, false)
+        } else if !owed_state.has_parts || owed_state.has_pending_parts {
             ("waitingForFinalPayment", None, false)
-        } else if owed_state.has_active_attempt {
+        } else if owed_state.active_attempt_state == Some(OpenAttemptState::Unknown) {
+            ("checking", None, true)
+        } else if owed_state.active_attempt_state.is_some() {
             ("opening", None, true)
         } else if !state.config.channel.opening_enabled {
             ("paused", None, false)

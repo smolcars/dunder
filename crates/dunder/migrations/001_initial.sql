@@ -265,13 +265,18 @@ BEGIN
        OR NEW.request_id IS NOT OLD.request_id
        OR NEW.pubkey IS NOT OLD.pubkey
        OR NEW.capacity_sat IS NOT OLD.capacity_sat
-       OR NEW.push_sat IS NOT OLD.push_sat;
+       OR NEW.push_sat IS NOT OLD.push_sat
+       OR NEW.zero_conf IS NOT OLD.zero_conf
+       OR NEW.taproot IS NOT OLD.taproot
+       OR NEW.baseline_open_channel_points IS NOT OLD.baseline_open_channel_points
+       OR NEW.baseline_closed_channel_points IS NOT OLD.baseline_closed_channel_points
+       OR NEW.created_at IS NOT OLD.created_at;
 
     SELECT RAISE(ABORT, 'disallowed channel_open_attempt state transition')
     WHERE NEW.state IS NOT OLD.state
       AND NOT (
           (OLD.state = 'reserved' AND NEW.state IN ('sent', 'cancelled'))
-          OR (OLD.state = 'sent' AND NEW.state IN ('opened', 'unknown', 'cancelled'))
+          OR (OLD.state = 'sent' AND NEW.state IN ('opened', 'unknown'))
           OR (OLD.state = 'unknown' AND NEW.state IN ('opened', 'cancelled'))
       );
 

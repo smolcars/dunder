@@ -444,6 +444,24 @@ impl Db {
         .await
     }
 
+    /// Returns the ids of every open attempt ever made for `request_id`.
+    pub async fn list_request_open_attempt_ids(
+        &self,
+        request_id: i64,
+    ) -> Result<Vec<String>, DbError> {
+        self.call(move |conn| {
+            let mut stmt =
+                conn.prepare("SELECT id FROM channel_open_attempt WHERE request_id = ?1")?;
+            let rows = stmt.query_map(params![request_id], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Counts a wallet's sent-then-cancelled open attempts (`failure_kind IS NOT NULL`)
     /// with `updated_at >= since_secs`, plus their latest `updated_at`.
     pub async fn recent_failed_open_attempts(
@@ -1459,13 +1477,15 @@ pub struct RecentFailedAttempts {
     pub latest_updated_at: Option<i64>,
 }
 
-/// Database view of a wallet's currently owed (`settled`) request, used by `POST /api/v1/claim`.
+/// Database view of a wallet's paid request with no channel yet (`settled` or `review`;
+/// a wallet has at most one), used by `POST /api/v1/claim`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalletOwedState {
     pub request: ChannelRequest,
     pub has_parts: bool,
     pub has_pending_parts: bool,
-    pub has_active_attempt: bool,
+    /// State of the request's active attempt (`reserved`, `sent` or `unknown`), if any.
+    pub active_attempt_state: Option<OpenAttemptState>,
     pub recent_failed: RecentFailedAttempts,
 }
 
@@ -1818,7 +1838,7 @@ pub fn get_wallet_owed_state(
                     invoice_amount_msat, fee_msat, capacity_sat, push_sat,
                     state, amount_paid_msat, created_at, expires_at
              FROM channel_request
-             WHERE pubkey = ?1 AND state = 'settled'
+             WHERE pubkey = ?1 AND state IN ('settled', 'review')
              LIMIT 1",
             params![pubkey],
             decode_channel_request_row,
@@ -1838,9 +1858,9 @@ pub fn get_wallet_owed_state(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
 
-    let has_active_attempt: Option<i64> = conn
+    let active_attempt_state: Option<String> = conn
         .query_row(
-            "SELECT 1 FROM channel_open_attempt
+            "SELECT state FROM channel_open_attempt
              WHERE request_id = ?1
                AND state IN ('reserved', 'sent', 'unknown')
              LIMIT 1",
@@ -1848,6 +1868,12 @@ pub fn get_wallet_owed_state(
             |row| row.get(0),
         )
         .optional()?;
+    let active_attempt_state = active_attempt_state
+        .map(|raw| {
+            OpenAttemptState::parse(&raw)
+                .ok_or_else(|| DbError::CorruptData(format!("unknown open attempt state {raw:?}")))
+        })
+        .transpose()?;
 
     let recent_failed = recent_failed_open_attempts(conn, pubkey, failed_since_secs)?;
 
@@ -1855,7 +1881,7 @@ pub fn get_wallet_owed_state(
         request,
         has_parts: total_parts > 0,
         has_pending_parts: pending_parts > 0,
-        has_active_attempt: has_active_attempt.is_some(),
+        active_attempt_state,
         recent_failed,
     }))
 }
@@ -3570,10 +3596,26 @@ mod tests {
             // Second attempt: reserved -> sent -> unknown -> cancelled (sets failure_kind for backoff).
             let second = reserve_channel_open_attempt(conn, &attempt_for(&req, req_id, 3005))?;
             assert!(mark_open_attempt_sent(conn, &second.id, now + 4)?);
-            // Never allow cancel directly from sent.
+            // Never allow cancel directly from sent: not through the function, and not in
+            // the database either. The baseline the release decision depends on is fixed.
             assert!(
                 cancel_open_attempt(conn, &second.id, OpenAttemptState::Sent, None, now + 5)
                     .is_err()
+            );
+            assert!(
+                conn.execute(
+                    "UPDATE channel_open_attempt SET state = 'cancelled' WHERE id = ?1",
+                    params![second.id],
+                )
+                .is_err()
+            );
+            assert!(
+                conn.execute(
+                    "UPDATE channel_open_attempt SET baseline_open_channel_points = 'changed'
+                     WHERE id = ?1",
+                    params![second.id],
+                )
+                .is_err()
             );
             assert!(mark_open_attempt_unknown(
                 conn,

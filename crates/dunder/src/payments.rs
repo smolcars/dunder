@@ -558,8 +558,17 @@ async fn advance(
                     let expiry_heights: Vec<u32> =
                         accepted_htlcs.iter().map(|h| h.expiry_height).collect();
                     let outcome = if row.state == RequestState::Settling {
-                        // Every other check was passed when the decision was stored.
-                        Some(eligibility::check_htlc_expiry(config, lnd, &expiry_heights).await)
+                        if config.channel.opening_enabled {
+                            // Every other check was passed when the decision was stored.
+                            Some(eligibility::check_htlc_expiry(config, lnd, &expiry_heights).await)
+                        } else {
+                            // Opening was switched off after the decision to settle was
+                            // stored and before lnd settled. Taking the money now would
+                            // leave the wallet waiting for a channel nobody will open.
+                            Some(HeldCheckOutcome::Failed(HeldCheckFailure::ProductDisabled(
+                                row.kind,
+                            )))
+                        }
                     } else if eligibility::hold_time_exceeded(
                         held_since_secs(&accepted_htlcs),
                         time::unix_now_secs(),

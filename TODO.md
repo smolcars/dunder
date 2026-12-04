@@ -71,7 +71,7 @@ This is where funds move. Port the original's logic with care.
 - [ ] Login with LNURL-auth; sessions with idle and absolute timeouts; same-origin checks; Secure cookie
 - [ ] Command to create the first admin
 - [ ] API: requests, open attempts (with a safe cancel for stuck ones), pending channels, owed payouts, requests in review, admins, on/off switch state
-- [ ] Resolve an `unknown` open attempt by hand
+- [ ] Resolve an `unknown` open attempt by hand, and a `settled` request held back because a channel carries the memo of one of its cancelled attempts
 - [ ] Switch channel opening on and off from the dashboard
 - [ ] B: an admin can mark an owed request as refunded
 - [ ] Requests in review: show each part's outcome and whether it was resolved on-chain; returning a request to `settled` is an admin action only

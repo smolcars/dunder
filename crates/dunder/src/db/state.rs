@@ -144,7 +144,7 @@ impl OpenAttemptState {
         matches!(
             (self, next),
             (Self::Reserved, Self::Sent | Self::Cancelled)
-                | (Self::Sent, Self::Opened | Self::Unknown | Self::Cancelled)
+                | (Self::Sent, Self::Opened | Self::Unknown)
                 | (Self::Unknown, Self::Opened | Self::Cancelled)
         )
     }

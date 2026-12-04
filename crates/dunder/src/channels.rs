@@ -11,7 +11,7 @@ use crate::db::{
     ChannelOpenAttempt, ChannelRequest, CommittedRequests, Db, DbError, FailureKind,
     NewChannelOpenAttempt, OpenAttemptState, RecentFailedAttempts,
 };
-use crate::fees::{self, BalanceCheck};
+use crate::fees::{self, BalanceCheck, FeeEstimate};
 use crate::hex;
 use crate::lnd::{
     Lnd, LndError, ObservedChannel, OpenChannelParams, PeerChannelsSnapshot, WalletBalance,
@@ -36,13 +36,14 @@ pub const DEFAULT_REJECTED_RELEASE_DELAY_SECS: u64 = 60;
 
 /// Wait before releasing an attempt whose outcome is unknown (30 minutes).
 ///
-/// Checked in lnd v0.21 (`lnwallet/chanfunding/wallet_assembler.go`:
-/// `DefaultReservationTimeout = 10 * time.Minute`, `lncfg/config.go`:
-/// `DefaultZombieSweeperInterval = 1 * time.Minute`, `funding/manager.go`:
-/// `pruneZombieReservations`): lnd fails a funding reservation that sees no progress for
-/// 10 minutes, swept every minute. The initiator waits on the peer twice (`accept_channel`
-/// and `funding_signed`), resetting `lastUpdated` between steps, so a stalled funding flow
-/// is pruned within about 22 minutes. 30 minutes is safely longer.
+/// lnd v0.21 fails a funding reservation that sees no progress for 10 minutes
+/// (`lnwallet/chanfunding/wallet_assembler.go` `DefaultReservationTimeout`, swept every
+/// minute by `funding/manager.go` `pruneZombieReservations`), and the initiator waits on
+/// the peer twice, so an honest stalled flow is gone within about 22 minutes. This is
+/// **not** a bound on a dishonest peer: every `accept_channel` it repeats refreshes the
+/// reservation's timestamp (`funderProcessAcceptChannel` updates it before looking at the
+/// state), so it can keep the flow alive as long as it likes and complete it later. The
+/// delay is therefore only the first condition for a release; see [`ReleaseEvidence`].
 pub const DEFAULT_AMBIGUOUS_RELEASE_DELAY_SECS: u64 = 30 * 60;
 
 /// Initial per-wallet backoff after a sent attempt ends `cancelled` (5 minutes).
@@ -63,6 +64,15 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Minimum cadence for re-checking `unknown` open attempts against lnd.
 pub const DEFAULT_UNKNOWN_RECHECK_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How often an `unknown` attempt that only a human can resolve (or that is waiting for the
+/// wallet to disconnect) gets a full re-check against lnd's channel lists.
+pub const DEFAULT_STUCK_RECHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// How long after the wallet was seen disconnected before the channel lists are read for
+/// the release decision. lnd cancels a peer's funding flows when its connection ends; this
+/// gives a message that was already being handled time to finish.
+pub const DEFAULT_OFFLINE_SETTLE: Duration = Duration::from_secs(5);
+
 /// How long a request waits after one of the guards that asks lnd (pending channel, fee
 /// estimate, balance, baseline) held it back, before those guards are asked again. Keeps a
 /// long fee spike or a low balance from costing several lnd calls per owed request per second.
@@ -80,6 +90,8 @@ pub struct ChannelTimings {
     pub poll_interval: Duration,
     pub unknown_recheck_interval: Duration,
     pub guard_recheck_interval: Duration,
+    pub stuck_recheck_interval: Duration,
+    pub offline_settle: Duration,
 }
 
 impl Default for ChannelTimings {
@@ -94,6 +106,8 @@ impl Default for ChannelTimings {
             poll_interval: DEFAULT_POLL_INTERVAL,
             unknown_recheck_interval: DEFAULT_UNKNOWN_RECHECK_INTERVAL,
             guard_recheck_interval: DEFAULT_GUARD_RECHECK_INTERVAL,
+            stuck_recheck_interval: DEFAULT_STUCK_RECHECK_INTERVAL,
+            offline_settle: DEFAULT_OFFLINE_SETTLE,
         }
     }
 }
@@ -132,24 +146,41 @@ pub fn parse_channel_point(cp: &ProtoChannelPoint) -> Option<String> {
     Some(format!("{txid_hex}:{}", cp.output_index))
 }
 
+/// Error texts lnd v0.21 gives when a funding flow has ended without a channel because
+/// of the peer: the peer refused (`funding/manager.go` "received funding error from"), the
+/// peer's connection ended ("peer disconnected", from `CancelPeerReservations`), the peer
+/// was not connected (`server.go` "is not online"), or the flow timed out waiting for the
+/// peer ("reservation timed out waiting for peer").
+const LND_REJECTION_TEXTS: [&str; 4] = [
+    "received funding error from",
+    "peer disconnected",
+    "is not online",
+    "reservation timed out waiting for peer",
+];
+
 /// Classifies a gRPC error from `OpenChannelSync`.
 ///
-/// `Rejected` (short release delay) means lnd itself answered that the open failed, so no
-/// funding flow is left running. That is only certain when both hold:
+/// `Rejected` (short release delay) means lnd itself answered that the funding flow ended
+/// without a channel. All three must hold:
 ///
-/// - the status came from lnd's response (`from_lnd`), not from the gRPC client reporting
-///   a broken connection or a local failure. lnd does not stop a funding flow when the
-///   client goes away (`rpcserver.go`: `OpenChannelSync` does not watch the request
-///   context), so after a transport failure the channel may still open;
-/// - the code is one lnd's handler uses for a failed open: `UNKNOWN` (2, a plain Go error,
-///   which is what the funding manager and the peer's rejection produce),
-///   `INVALID_ARGUMENT` (3) or `FAILED_PRECONDITION` (9).
+/// - the status has no local source error (`from_lnd`): a broken connection or HTTP/2 error
+///   reported by the gRPC client has one;
+/// - the code is `UNKNOWN` (2), which is what a plain Go error from lnd's handler becomes;
+/// - the message contains one of [`LND_REJECTION_TEXTS`].
 ///
-/// Everything else is `Ambiguous` (long release delay), including `CANCELLED` (1),
-/// `DEADLINE_EXCEEDED` (4), `INTERNAL` (13), `UNAVAILABLE` (14) and codes the gRPC client
-/// derives from an HTTP status.
-pub const fn classify_grpc_error(code: i32, from_lnd: bool) -> FailureKind {
-    if from_lnd && matches!(code, 2 | 3 | 9) {
+/// The first two are not enough: the gRPC client also makes up a source-less `UNKNOWN`
+/// when a response ends without a status (tonic `infer_grpc_status`), which says nothing
+/// about the funding flow, and lnd does not stop a funding flow when the client goes away
+/// (`rpcserver.go`: `OpenChannelSync` does not watch the request context). Matching on
+/// lnd's own words fails safe: if lnd changes them, the attempt is `Ambiguous` and only
+/// waits longer.
+pub fn classify_grpc_error(code: i32, from_lnd: bool, message: &str) -> FailureKind {
+    if from_lnd
+        && code == 2
+        && LND_REJECTION_TEXTS
+            .iter()
+            .any(|text| message.contains(text))
+    {
         FailureKind::Rejected
     } else {
         FailureKind::Ambiguous
@@ -186,7 +217,7 @@ pub fn classify_open_result(result: Result<ProtoChannelPoint, LndError>) -> Open
             from_lnd,
             ..
         }) => OpenOutcome::Unknown {
-            failure_kind: classify_grpc_error(code, from_lnd),
+            failure_kind: classify_grpc_error(code, from_lnd, &message),
             error: truncate_error(&format!("gRPC code {code}: {message}")),
         },
         Err(err) => OpenOutcome::Unknown {
@@ -266,14 +297,31 @@ pub fn has_sufficient_open_balance(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnknownReason {
     LndUnavailable,
-    ReleaseDelayNotElapsed { release_at: i64 },
+    ReleaseDelayNotElapsed {
+        release_at: i64,
+    },
+    /// The stored delay has passed, but this process has not itself watched the attempt
+    /// for that long yet (it restarted, or the clock was set forward).
+    WatchedTooShort {
+        remaining_secs: u64,
+    },
+    /// Everything else allows a release, but the wallet has not been seen disconnected.
+    PeerStillConnected,
     MatchingMemoMissingChannelPoint,
-    MultipleMatchingMemos { count: usize },
-    MatchingMemoInClosingChannel { channel_point: String },
+    MultipleMatchingMemos {
+        count: usize,
+    },
+    MatchingMemoInClosingChannel {
+        channel_point: String,
+    },
     CorruptBaseline,
     UnidentifiedPeerChannel,
-    UnexpectedOpenChannel { channel_point: String },
-    UnexpectedClosedChannel { channel_point: String },
+    UnexpectedOpenChannel {
+        channel_point: String,
+    },
+    UnexpectedClosedChannel {
+        channel_point: String,
+    },
 }
 
 /// Coarse tag used to deduplicate log messages per attempt per reason.
@@ -281,6 +329,8 @@ pub enum UnknownReason {
 enum UnknownReasonTag {
     LndUnavailable,
     ReleaseDelayNotElapsed,
+    WatchedTooShort,
+    PeerStillConnected,
     MatchingMemoMissingChannelPoint,
     MultipleMatchingMemos,
     MatchingMemoInClosingChannel,
@@ -291,10 +341,26 @@ enum UnknownReasonTag {
 }
 
 impl UnknownReason {
+    /// True when nothing the worker does will resolve the attempt: a human has to look.
+    const fn needs_human(&self) -> bool {
+        matches!(
+            self,
+            Self::MatchingMemoMissingChannelPoint
+                | Self::MultipleMatchingMemos { .. }
+                | Self::MatchingMemoInClosingChannel { .. }
+                | Self::CorruptBaseline
+                | Self::UnidentifiedPeerChannel
+                | Self::UnexpectedOpenChannel { .. }
+                | Self::UnexpectedClosedChannel { .. }
+        )
+    }
+
     const fn tag(&self) -> UnknownReasonTag {
         match self {
             Self::LndUnavailable => UnknownReasonTag::LndUnavailable,
             Self::ReleaseDelayNotElapsed { .. } => UnknownReasonTag::ReleaseDelayNotElapsed,
+            Self::WatchedTooShort { .. } => UnknownReasonTag::WatchedTooShort,
+            Self::PeerStillConnected => UnknownReasonTag::PeerStillConnected,
             Self::MatchingMemoMissingChannelPoint => {
                 UnknownReasonTag::MatchingMemoMissingChannelPoint
             }
@@ -323,24 +389,49 @@ pub enum ReconcileDecision {
     FinalizeOpened {
         channel_point: String,
     },
-    /// Release delay elapsed and all evidence matches baselines with no memo match -> `cancelled`.
+    /// The delays have passed and the channel lists are clean, but the wallet has not been
+    /// seen disconnected since: make lnd drop the connection if it will, and look again.
+    ConfirmPeerOffline,
+    /// Every condition for a release holds -> `cancelled`.
     CancelConfirmedDead,
     /// Keep `unknown` and log once per attempt per reason.
     LeaveUnknown(UnknownReason),
 }
 
+/// What this process has itself seen that tells it an `unknown` attempt's funding flow is
+/// over. Kept in memory only: after a restart it is gathered again.
+///
+/// lnd shows a funding flow in no RPC until the channel exists, and a peer can keep one
+/// alive without limit (see [`DEFAULT_AMBIGUOUS_RELEASE_DELAY_SECS`]). What does end it for
+/// certain is the peer's connection ending: lnd then cancels every funding flow with that
+/// peer (`server.go` `peerTerminationWatcher` calls `fundingMgr.CancelPeerReservations`
+/// before the peer leaves the peer list), and a flow whose reservation is gone cannot be
+/// completed by a later message. A channel that was completed before that is in lnd's
+/// database and shows in the channel lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseEvidence {
+    /// Seconds this process has known the attempt to be `unknown`, by a monotonic clock.
+    /// The stored `updated_at` is wall-clock time and could be passed by a clock step.
+    pub watched_secs: u64,
+    /// The wallet was seen absent from lnd's peer list after both delays had passed and
+    /// at least `offline_settle` before the channel lists given to the decision were read.
+    pub peer_seen_offline: bool,
+}
+
 /// Pure reconciliation decision for a single open attempt.
 ///
 /// Nothing except an exact unique memo match on an open or pending-open channel yields
-/// [`ReconcileDecision::FinalizeOpened`]. An `unknown` attempt is cancelled only when
-/// the release delay has elapsed AND every piece of peer-channel evidence is clean against
-/// the baselines captured before the attempt was reserved.
+/// [`ReconcileDecision::FinalizeOpened`]. An `unknown` attempt is cancelled only when all
+/// of these hold: the release delay has passed by the stored time and by this process's
+/// own clock, every channel point with the peer is explained by the baselines captured
+/// before the attempt was reserved, and the wallet has been seen disconnected since.
 pub fn decide_reconcile(
     attempt: &ChannelOpenAttempt,
     in_flight: bool,
     snapshot: Option<&PeerChannelsSnapshot>,
     now_secs: i64,
     timings: ChannelTimings,
+    evidence: ReleaseEvidence,
 ) -> ReconcileDecision {
     match attempt.state {
         OpenAttemptState::Opened | OpenAttemptState::Cancelled => ReconcileDecision::Noop,
@@ -411,6 +502,11 @@ pub fn decide_reconcile(
                     release_at,
                 });
             }
+            if evidence.watched_secs < delay_secs {
+                return ReconcileDecision::LeaveUnknown(UnknownReason::WatchedTooShort {
+                    remaining_secs: delay_secs - evidence.watched_secs,
+                });
+            }
 
             // 3. Baselines must parse cleanly as JSON string arrays.
             let (Some(open_baseline), Some(closed_baseline)) = (
@@ -456,9 +552,66 @@ pub fn decide_reconcile(
                 }
             }
 
+            // 6. The channel lists are clean. They only show channels that exist: a funding
+            // flow still in progress shows nowhere. Release only once the wallet has been
+            // seen disconnected, which is when lnd drops such a flow.
+            if !evidence.peer_seen_offline {
+                return ReconcileDecision::ConfirmPeerOffline;
+            }
+
             ReconcileDecision::CancelConfirmedDead
         }
     }
+}
+
+/// The fee rate to open with, and the fee it implies, from lnd's estimate.
+///
+/// lnd reports the estimate's rate in whole sat/vbyte, rounded down from sat/kw, and takes
+/// the open's rate in whole sat/vbyte too. A rate rounded down can fall below lnd's relay
+/// floor (625 sat/kw is reported as 2 sat/vbyte, sent back as 500 sat/kw and refused), so
+/// the open uses one sat/vbyte more than the estimate reports. The returned fee is the
+/// estimate's fee scaled up to that rate, rounded up; it is what the ceilings are checked
+/// against. `None` for a zero rate or on overflow.
+pub fn open_fee_from_estimate(estimate: FeeEstimate) -> Option<FeeEstimate> {
+    if estimate.fee_rate_sat_per_vbyte == 0 {
+        return None;
+    }
+    let rate = estimate.fee_rate_sat_per_vbyte.checked_add(1)?;
+    let fee_sat = estimate
+        .fee_sat
+        .checked_mul(rate)?
+        .div_ceil(estimate.fee_rate_sat_per_vbyte);
+    Some(FeeEstimate {
+        fee_sat,
+        fee_rate_sat_per_vbyte: rate,
+    })
+}
+
+/// Returns the channel point of a channel with the peer that carries the memo of one of
+/// `request_attempt_ids`, the request's earlier attempts.
+///
+/// Every earlier attempt of a request that can be opened is `cancelled`, which means Dunder
+/// decided no channel came of it. A channel carrying such an attempt's memo says that
+/// decision was wrong, and opening again would pay the request twice.
+pub fn earlier_attempt_channel(
+    snapshot: &PeerChannelsSnapshot,
+    request_attempt_ids: &[String],
+) -> Option<String> {
+    snapshot
+        .open_channels
+        .iter()
+        .chain(&snapshot.closed_channels)
+        .find(|ch| {
+            ch.memo
+                .as_deref()
+                .and_then(|memo| memo.strip_prefix(CHANNEL_OPEN_MEMO_PREFIX))
+                .is_some_and(|id| request_attempt_ids.iter().any(|known| known == id))
+        })
+        .map(|ch| {
+            ch.channel_point
+                .clone()
+                .unwrap_or_else(|| "(no channel point)".to_string())
+        })
 }
 
 fn parse_baseline_channel_points(json: &str) -> Option<HashSet<String>> {
@@ -488,6 +641,7 @@ enum GuardSkipReason {
     ZeroFeeRate,
     InsufficientBalance,
     UnidentifiedBaselineChannel,
+    EarlierAttemptChannel,
 }
 
 struct CompletedOpen {
@@ -501,7 +655,14 @@ struct WorkerState {
     in_flight_tasks: JoinSet<CompletedOpen>,
     in_flight_by_task: HashMap<tokio::task::Id, (String, i64, String)>,
     in_flight_attempts: HashSet<String>,
-    unknown_last_checked: HashMap<String, (Instant, Option<i64>)>,
+    /// When this process first saw each attempt as `unknown` (monotonic).
+    unknown_first_seen: HashMap<String, Instant>,
+    /// Earliest time each `unknown` attempt is looked at again.
+    unknown_next_check: HashMap<String, Instant>,
+    /// When the wallet of each `unknown` attempt was seen disconnected, after its delays.
+    offline_seen: HashMap<String, Instant>,
+    /// Attempts waiting only for their wallet to disconnect, and their last full check.
+    awaiting_offline: HashMap<String, Instant>,
     last_guard_reason: HashMap<i64, GuardSkipReason>,
     /// Requests held back by a guard that asks lnd, and when to ask again.
     guard_recheck_at: HashMap<i64, Instant>,
@@ -514,11 +675,48 @@ impl WorkerState {
             in_flight_tasks: JoinSet::new(),
             in_flight_by_task: HashMap::new(),
             in_flight_attempts: HashSet::new(),
-            unknown_last_checked: HashMap::new(),
+            unknown_first_seen: HashMap::new(),
+            unknown_next_check: HashMap::new(),
+            offline_seen: HashMap::new(),
+            awaiting_offline: HashMap::new(),
             last_guard_reason: HashMap::new(),
             guard_recheck_at: HashMap::new(),
             last_unknown_reason: HashMap::new(),
         }
+    }
+
+    fn retain_attempts(&mut self, active_ids: &HashSet<&str>) {
+        self.unknown_first_seen
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.unknown_next_check
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.offline_seen
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.awaiting_offline
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.last_unknown_reason
+            .retain(|id, _| active_ids.contains(id.as_str()));
+    }
+
+    fn check_again_in(&mut self, attempt_id: &str, wait: Duration) {
+        self.unknown_next_check
+            .insert(attempt_id.to_string(), Instant::now() + wait);
+    }
+
+    /// Records that the attempt's wallet was seen disconnected, and looks at the attempt
+    /// again once lnd has had time to finish what it was doing with that connection.
+    fn note_peer_offline(&mut self, attempt: &ChannelOpenAttempt, timings: ChannelTimings) {
+        if !self.offline_seen.contains_key(&attempt.id) {
+            log::info!(
+                "unknown attempt_id={} request_id={} pubkey={}: wallet seen disconnected; lnd has dropped any funding flow with it",
+                attempt.id,
+                attempt.request_id,
+                attempt.pubkey
+            );
+            self.offline_seen.insert(attempt.id.clone(), Instant::now());
+        }
+        self.awaiting_offline.remove(&attempt.id);
+        self.check_again_in(&attempt.id, timings.offline_settle);
     }
 
     fn defer_guards(&mut self, request_id: i64, timings: ChannelTimings) {
@@ -559,6 +757,22 @@ impl WorkerState {
                     attempt.request_id,
                     attempt.pubkey,
                     attempt.failure_kind
+                );
+            }
+            UnknownReason::WatchedTooShort { remaining_secs } => {
+                log::info!(
+                    "unknown attempt_id={} request_id={} pubkey={}: stored release delay has passed but this process has watched the attempt too briefly; waiting {remaining_secs}s more",
+                    attempt.id,
+                    attempt.request_id,
+                    attempt.pubkey
+                );
+            }
+            UnknownReason::PeerStillConnected => {
+                log::warn!(
+                    "unknown attempt_id={} request_id={} pubkey={}: no channel found, but the wallet is still connected and lnd could still be running the funding flow; the attempt is released once the wallet has been seen disconnected (a human can resolve it sooner)",
+                    attempt.id,
+                    attempt.request_id,
+                    attempt.pubkey
                 );
             }
             UnknownReason::MatchingMemoMissingChannelPoint => {
@@ -758,7 +972,6 @@ async fn handle_completed_open(
                     log::warn!(
                         "attempt_id={attempt_id} request_id={request_id} pubkey={pubkey} state sent -> unknown ({failure_kind}): {error}"
                     );
-                    state.unknown_last_checked.remove(&attempt_id);
                 }
                 Ok(false) => {
                     log::warn!(
@@ -773,6 +986,45 @@ async fn handle_completed_open(
                 }
             }
         }
+    }
+}
+
+/// What one pass has learned from lnd, shared by every step of the pass.
+struct PassCtx {
+    /// lnd's connected peers, read at most once per pass (and again after a disconnect).
+    peers: Option<HashSet<String>>,
+    /// An lnd call failed in this pass. The rest of the pass makes no further lnd calls:
+    /// with lnd down or slow, each would wait for its timeout, and results of open calls
+    /// that have come back would wait behind them.
+    lnd_failed: bool,
+}
+
+impl PassCtx {
+    const fn new() -> Self {
+        Self {
+            peers: None,
+            lnd_failed: false,
+        }
+    }
+
+    async fn is_connected(&mut self, lnd: &Lnd, pubkey: &str) -> Result<bool, LndError> {
+        if self.peers.is_none() {
+            match lnd.list_peer_pubkeys().await {
+                Ok(set) => self.peers = Some(set),
+                Err(err) => {
+                    self.lnd_failed = true;
+                    return Err(err);
+                }
+            }
+        }
+        Ok(self.peers.as_ref().is_some_and(|set| set.contains(pubkey)))
+    }
+}
+
+/// Records the results of open calls that have come back, without waiting for any.
+async fn record_completed_opens(db: &Db, state: &mut WorkerState) {
+    while let Some(join_res) = state.in_flight_tasks.try_join_next_with_id() {
+        Box::pin(handle_completed_open(db, state, join_res)).await;
     }
 }
 
@@ -794,18 +1046,16 @@ async fn run_pass(
 
     // Prune per-attempt tracking maps for attempts that are no longer active.
     let active_ids: HashSet<&str> = active_attempts.iter().map(|a| a.id.as_str()).collect();
-    state
-        .unknown_last_checked
-        .retain(|id, _| active_ids.contains(id.as_str()));
-    state
-        .last_unknown_reason
-        .retain(|id, _| active_ids.contains(id.as_str()));
+    state.retain_attempts(&active_ids);
+
+    let mut ctx = PassCtx::new();
 
     // Step 1: Reconcile every active attempt before considering any new open.
     // Reconciling runs even when `channel.openingEnabled` is false.
     let mut active_pubkeys: HashSet<String> = HashSet::new();
     for attempt in &active_attempts {
-        let still_active = reconcile_attempt(db, lnd, timings, state, attempt).await;
+        record_completed_opens(db, state).await;
+        let still_active = reconcile_attempt(db, lnd, timings, state, &mut ctx, attempt).await;
         if still_active {
             active_pubkeys.insert(attempt.pubkey.clone());
         }
@@ -845,10 +1095,11 @@ async fn run_pass(
         return;
     }
 
-    // Lazily read the connected peer list at most once per pass, only when a request needs it.
-    let mut connected_peers: Option<HashSet<String>> = None;
-
     for req in openable {
+        record_completed_opens(db, state).await;
+        if ctx.lnd_failed {
+            return;
+        }
         if state.in_flight_attempts.len() >= MAX_CONCURRENT_OPENS {
             break;
         }
@@ -862,7 +1113,26 @@ async fn run_pass(
             continue;
         }
 
-        // Guard 2: per-wallet backoff from stored sent-then-cancelled attempts.
+        // Guard 2: wallet is a connected peer (ListPeers read once per pass). Checked
+        // before anything that costs a query or an lnd call per request: most owed wallets
+        // that cannot be opened for are simply offline.
+        match ctx.is_connected(lnd, &req.pubkey).await {
+            Ok(true) => {}
+            Ok(false) => {
+                state.log_guard_once(
+                    &req,
+                    GuardSkipReason::PeerNotConnected,
+                    "wallet is not connected as a peer",
+                );
+                continue;
+            }
+            Err(err) => {
+                log::warn!("channel pass ListPeers failed: {err}");
+                return;
+            }
+        }
+
+        // Guard 3: per-wallet backoff from stored sent-then-cancelled attempts.
         let now_secs = time::unix_now_secs();
         let cutoff = backoff_lookback_cutoff(now_secs, timings);
         let recent_failed = match db
@@ -888,28 +1158,8 @@ async fn run_pass(
             continue;
         }
 
-        // Guard 3: wallet is a connected peer (ListPeers read once per pass).
-        let peers = match &connected_peers {
-            Some(set) => set,
-            None => match lnd.list_peer_pubkeys().await {
-                Ok(set) => connected_peers.insert(set),
-                Err(err) => {
-                    log::warn!("channel pass ListPeers failed: {err}");
-                    return;
-                }
-            },
-        };
-        if !peers.contains(&req.pubkey) {
-            state.log_guard_once(
-                &req,
-                GuardSkipReason::PeerNotConnected,
-                "wallet is not connected as a peer",
-            );
-            continue;
-        }
-
-        // The guards below ask lnd. A request one of them held back is not asked about
-        // again until the recheck interval has passed.
+        // The guards below ask lnd about this request alone. A request one of them held
+        // back is not asked about again until the recheck interval has passed.
         if state
             .guard_recheck_at
             .get(&req.id)
@@ -918,136 +1168,204 @@ async fn run_pass(
             continue;
         }
 
-        // Guard 4: no pending-open channel with this peer.
-        match lnd.has_pending_open_channel(&req.pubkey).await {
-            Ok(true) => {
-                state.log_guard_once(
-                    &req,
-                    GuardSkipReason::PendingChannelExists,
-                    "peer already has a pending-open channel on lnd",
-                );
-                state.defer_guards(req.id, timings);
-                continue;
+        match Box::pin(guard_and_open(config, db, lnd, timings, state, &req)).await {
+            GuardOutcome::Opened => {
+                active_pubkeys.insert(req.pubkey.clone());
+                state.last_guard_reason.remove(&req.id);
             }
-            Ok(false) => {}
-            Err(err) => {
-                log::warn!(
-                    "channel pass PendingChannels failed for request_id={}: {err}",
-                    req.id
-                );
+            GuardOutcome::Held => state.defer_guards(req.id, timings),
+            GuardOutcome::LndFailed => {
                 state.defer_guards(req.id, timings);
-                continue;
+                ctx.lnd_failed = true;
             }
-        }
-
-        let Ok(capacity_sat) = u64::try_from(req.capacity_sat) else {
-            log::error!(
-                "invalid negative capacity_sat {} on request_id={}",
-                req.capacity_sat,
-                req.id
-            );
-            state.defer_guards(req.id, timings);
-            continue;
-        };
-
-        // Guard 5: fresh on-chain fee estimate within ceilings and rate >= 1 sat/vbyte.
-        // The exact checked rate is passed to OpenChannelSync (`sat_per_vbyte`).
-        let estimate = match lnd.estimate_fee(capacity_sat, OPEN_FEE_TARGET_CONF).await {
-            Ok(est) => est,
-            Err(err) => {
-                log::warn!(
-                    "channel pass EstimateFee failed for request_id={}: {err}",
-                    req.id
-                );
-                state.defer_guards(req.id, timings);
-                continue;
-            }
-        };
-        if fees::is_fee_too_high(estimate, &config.on_chain_fee) {
-            state.log_guard_once(
-                &req,
-                GuardSkipReason::FeeTooHigh,
-                &format!(
-                    "on-chain fee {} sat ({} sat/vB) exceeds configured ceiling",
-                    estimate.fee_sat, estimate.fee_rate_sat_per_vbyte
-                ),
-            );
-            state.defer_guards(req.id, timings);
-            continue;
-        }
-        if estimate.fee_rate_sat_per_vbyte == 0 {
-            state.log_guard_once(
-                &req,
-                GuardSkipReason::ZeroFeeRate,
-                "on-chain fee estimate returned 0 sat/vbyte",
-            );
-            state.defer_guards(req.id, timings);
-            continue;
-        }
-
-        // Guard 6: confirmed default-account balance covers this channel + other active attempts.
-        let balance = match lnd.wallet_balance().await {
-            Ok(b) => b,
-            Err(err) => {
-                log::warn!(
-                    "channel pass WalletBalance failed for request_id={}: {err}",
-                    req.id
-                );
-                state.defer_guards(req.id, timings);
-                continue;
-            }
-        };
-        let other_active = match db.active_open_attempts_budget().await {
-            Ok(b) => b,
-            Err(DbError::Closed) => return,
-            Err(err) => {
-                log::warn!("channel pass failed to query active open attempts budget: {err}");
-                state.defer_guards(req.id, timings);
-                continue;
-            }
-        };
-        if !has_sufficient_open_balance(
-            balance,
-            other_active,
-            config.on_chain_fee.max_fee_sat,
-            capacity_sat,
-            estimate.fee_sat,
-        ) {
-            state.log_guard_once(
-                &req,
-                GuardSkipReason::InsufficientBalance,
-                &format!(
-                    "confirmed balance {} sat (anchor reserve {} sat) does not cover channel {} sat + fee {} sat and {} other active attempt(s)",
-                    balance.confirmed_balance_sat,
-                    balance.anchor_reserve_sat,
-                    capacity_sat,
-                    estimate.fee_sat,
-                    other_active.count
-                ),
-            );
-            state.defer_guards(req.id, timings);
-            continue;
-        }
-
-        // Reserve -> mark sent -> spawn OpenChannelSync.
-        if Box::pin(reserve_and_spawn_open(
-            config,
-            db,
-            lnd,
-            timings,
-            state,
-            &req,
-            estimate.fee_rate_sat_per_vbyte,
-        ))
-        .await
-        {
-            active_pubkeys.insert(req.pubkey.clone());
-            state.last_guard_reason.remove(&req.id);
-        } else {
-            state.defer_guards(req.id, timings);
+            GuardOutcome::DbClosed => return,
         }
     }
 }
+
+enum GuardOutcome {
+    /// An attempt was stored (and, unless marking it `sent` failed, the open call sent).
+    Opened,
+    /// A guard held the request back; nothing was stored.
+    Held,
+    /// An lnd call failed; nothing was stored.
+    LndFailed,
+    DbClosed,
+}
+
+/// Runs the guards that ask lnd about one request and, when they pass, reserves and sends
+/// the open.
+async fn guard_and_open(
+    config: &Config,
+    db: &Db,
+    lnd: &Lnd,
+    timings: ChannelTimings,
+    state: &mut WorkerState,
+    req: &ChannelRequest,
+) -> GuardOutcome {
+    let Ok(capacity_sat) = u64::try_from(req.capacity_sat) else {
+        log::error!(
+            "invalid negative capacity_sat {} on request_id={}",
+            req.capacity_sat,
+            req.id
+        );
+        return GuardOutcome::Held;
+    };
+
+    // Guard 4: no pending-open channel with this peer, and no channel left by an earlier
+    // attempt of this request. The same read is the baseline for the new attempt.
+    let baseline = match lnd.peer_channels_snapshot(&req.pubkey).await {
+        Ok(snap) => snap,
+        Err(err) => {
+            log::warn!(
+                "baseline snapshot failed before reserving request_id={} pubkey={}: {err}",
+                req.id,
+                req.pubkey
+            );
+            return GuardOutcome::LndFailed;
+        }
+    };
+    if baseline.pending_open_count > 0 {
+        state.log_guard_once(
+            req,
+            GuardSkipReason::PendingChannelExists,
+            "peer already has a pending-open channel on lnd",
+        );
+        return GuardOutcome::Held;
+    }
+    let earlier_ids = match db.list_request_open_attempt_ids(req.id).await {
+        Ok(ids) => ids,
+        Err(DbError::Closed) => return GuardOutcome::DbClosed,
+        Err(err) => {
+            log::warn!(
+                "failed to read earlier attempts of request_id={}: {err}",
+                req.id
+            );
+            return GuardOutcome::Held;
+        }
+    };
+    if let Some(channel_point) = earlier_attempt_channel(&baseline, &earlier_ids) {
+        if state.last_guard_reason.get(&req.id) != Some(&GuardSkipReason::EarlierAttemptChannel) {
+            log::error!(
+                "request_id={} pubkey={}: channel {channel_point} carries the memo of an earlier, cancelled attempt of this request; not opening again; manual resolution required",
+                req.id,
+                req.pubkey
+            );
+        }
+        state
+            .last_guard_reason
+            .insert(req.id, GuardSkipReason::EarlierAttemptChannel);
+        return GuardOutcome::Held;
+    }
+    let (Some(baseline_open_json), Some(baseline_closed_json)) = (
+        encode_baseline_channel_points(&baseline.open_channels),
+        encode_baseline_channel_points(&baseline.closed_channels),
+    ) else {
+        state.log_guard_once(
+            req,
+            GuardSkipReason::UnidentifiedBaselineChannel,
+            "lnd reported a peer channel without a channel_point during baseline capture",
+        );
+        return GuardOutcome::Held;
+    };
+
+    // Guard 5: fresh on-chain fee estimate. The open uses one sat/vbyte more than the
+    // estimate reports (see `open_fee_from_estimate`); that rate and the fee it implies
+    // must be within the ceilings, and that exact rate is passed to OpenChannelSync.
+    let estimate = match lnd.estimate_fee(capacity_sat, OPEN_FEE_TARGET_CONF).await {
+        Ok(est) => est,
+        Err(err) => {
+            log::warn!(
+                "channel pass EstimateFee failed for request_id={}: {err}",
+                req.id
+            );
+            return GuardOutcome::LndFailed;
+        }
+    };
+    let Some(open_fee) = open_fee_from_estimate(estimate) else {
+        state.log_guard_once(
+            req,
+            GuardSkipReason::ZeroFeeRate,
+            "on-chain fee estimate returned an unusable rate",
+        );
+        return GuardOutcome::Held;
+    };
+    if fees::is_fee_too_high(open_fee, &config.on_chain_fee) {
+        state.log_guard_once(
+            req,
+            GuardSkipReason::FeeTooHigh,
+            &format!(
+                "on-chain fee {} sat ({} sat/vB) exceeds configured ceiling",
+                open_fee.fee_sat, open_fee.fee_rate_sat_per_vbyte
+            ),
+        );
+        return GuardOutcome::Held;
+    }
+
+    // Guard 6: confirmed default-account balance covers this channel + other active attempts.
+    let balance = match lnd.wallet_balance().await {
+        Ok(b) => b,
+        Err(err) => {
+            log::warn!(
+                "channel pass WalletBalance failed for request_id={}: {err}",
+                req.id
+            );
+            return GuardOutcome::LndFailed;
+        }
+    };
+    let other_active = match db.active_open_attempts_budget().await {
+        Ok(b) => b,
+        Err(DbError::Closed) => return GuardOutcome::DbClosed,
+        Err(err) => {
+            log::warn!("channel pass failed to query active open attempts budget: {err}");
+            return GuardOutcome::Held;
+        }
+    };
+    if !has_sufficient_open_balance(
+        balance,
+        other_active,
+        config.on_chain_fee.max_fee_sat,
+        capacity_sat,
+        open_fee.fee_sat,
+    ) {
+        state.log_guard_once(
+            req,
+            GuardSkipReason::InsufficientBalance,
+            &format!(
+                "confirmed balance {} sat (anchor reserve {} sat) does not cover channel {} sat + fee {} sat and {} other active attempt(s)",
+                balance.confirmed_balance_sat,
+                balance.anchor_reserve_sat,
+                capacity_sat,
+                open_fee.fee_sat,
+                other_active.count
+            ),
+        );
+        return GuardOutcome::Held;
+    }
+
+    // Reserve -> mark sent -> spawn OpenChannelSync.
+    if Box::pin(reserve_and_spawn_open(
+        config,
+        db,
+        timings,
+        lnd,
+        state,
+        req,
+        (baseline_open_json, baseline_closed_json),
+        open_fee.fee_rate_sat_per_vbyte,
+    ))
+    .await
+    {
+        GuardOutcome::Opened
+    } else {
+        GuardOutcome::Held
+    }
+}
+
+/// How often and how many times the peer list is read after asking lnd to disconnect a
+/// peer, to see it gone before it reconnects.
+const OFFLINE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const OFFLINE_POLL_ATTEMPTS: u32 = 20;
 
 /// Reconciles one active attempt. Returns `true` if the attempt remains active (so the
 /// wallet should not start another open on this pass).
@@ -1056,24 +1374,65 @@ async fn reconcile_attempt(
     lnd: &Lnd,
     timings: ChannelTimings,
     state: &mut WorkerState,
+    ctx: &mut PassCtx,
     attempt: &ChannelOpenAttempt,
 ) -> bool {
     let in_flight = state.in_flight_attempts.contains(&attempt.id);
-    let now_secs = time::unix_now_secs();
+    let mut evidence = ReleaseEvidence {
+        watched_secs: 0,
+        peer_seen_offline: false,
+    };
 
     let snapshot = if attempt.state == OpenAttemptState::Unknown {
-        // Re-check immediately on first sighting, when `unknown_recheck_interval` has
-        // elapsed, or once the previously computed `release_at` time has been reached.
-        let due = match state.unknown_last_checked.get(&attempt.id) {
-            None => true,
-            Some((last_checked, release_at)) => {
-                last_checked.elapsed() >= timings.unknown_recheck_interval
-                    || release_at.is_some_and(|at| now_secs >= at)
-            }
-        };
-        if !due {
+        // The monotonic clock for this attempt starts the first time this process sees it.
+        let first_seen = *state
+            .unknown_first_seen
+            .entry(attempt.id.clone())
+            .or_insert_with(Instant::now);
+
+        if state
+            .unknown_next_check
+            .get(&attempt.id)
+            .is_some_and(|at| Instant::now() < *at)
+        {
             return true;
         }
+        if ctx.lnd_failed {
+            return true;
+        }
+
+        // Waiting only for the wallet to disconnect: look at the peer list, which is
+        // cheap, and read the channel lists again only now and then.
+        if let Some(last_full_check) = state.awaiting_offline.get(&attempt.id).copied() {
+            match ctx.is_connected(lnd, &attempt.pubkey).await {
+                Ok(false) => {
+                    state.note_peer_offline(attempt, timings);
+                    return true;
+                }
+                Ok(true) if last_full_check.elapsed() < timings.stuck_recheck_interval => {
+                    state.check_again_in(&attempt.id, timings.unknown_recheck_interval);
+                    return true;
+                }
+                Ok(true) => {}
+                Err(err) => {
+                    log::warn!(
+                        "ListPeers failed while reconciling attempt_id={}: {err}",
+                        attempt.id
+                    );
+                    state.check_again_in(&attempt.id, timings.unknown_recheck_interval);
+                    return true;
+                }
+            }
+        }
+
+        // Read before the channel lists, so that the lists are newer than the evidence.
+        evidence = ReleaseEvidence {
+            watched_secs: first_seen.elapsed().as_secs(),
+            peer_seen_offline: state
+                .offline_seen
+                .get(&attempt.id)
+                .is_some_and(|at| at.elapsed() >= timings.offline_settle),
+        };
 
         match lnd.peer_channels_snapshot(&attempt.pubkey).await {
             Ok(snap) => Some(snap),
@@ -1083,9 +1442,8 @@ async fn reconcile_attempt(
                     attempt.id,
                     attempt.pubkey
                 );
-                state
-                    .unknown_last_checked
-                    .insert(attempt.id.clone(), (Instant::now(), None));
+                ctx.lnd_failed = true;
+                state.check_again_in(&attempt.id, timings.unknown_recheck_interval);
                 state.log_unknown_once(attempt, &UnknownReason::LndUnavailable);
                 return true;
             }
@@ -1095,7 +1453,14 @@ async fn reconcile_attempt(
     };
 
     let now_secs = time::unix_now_secs();
-    let decision = decide_reconcile(attempt, in_flight, snapshot.as_ref(), now_secs, timings);
+    let decision = decide_reconcile(
+        attempt,
+        in_flight,
+        snapshot.as_ref(),
+        now_secs,
+        timings,
+        evidence,
+    );
 
     match decision {
         ReconcileDecision::Noop => false,
@@ -1120,8 +1485,7 @@ async fn reconcile_attempt(
                     );
                     false
                 }
-                Ok(false) => true,
-                Err(DbError::Closed) => true,
+                Ok(false) | Err(DbError::Closed) => true,
                 Err(err) => {
                     log::error!("failed to cancel pre-send attempt_id={}: {err}", attempt.id);
                     true
@@ -1149,16 +1513,14 @@ async fn reconcile_attempt(
                         attempt.request_id,
                         attempt.pubkey
                     );
-                    state.unknown_last_checked.remove(&attempt.id);
                     // Re-check immediately on this pass in case the channel already exists on lnd.
                     let mut updated = attempt.clone();
                     updated.state = OpenAttemptState::Unknown;
                     updated.failure_kind = Some(FailureKind::Ambiguous);
                     updated.updated_at = now_secs;
-                    return Box::pin(reconcile_attempt(db, lnd, timings, state, &updated)).await;
+                    Box::pin(reconcile_attempt(db, lnd, timings, state, ctx, &updated)).await
                 }
-                Ok(false) => true,
-                Err(DbError::Closed) => true,
+                Ok(false) | Err(DbError::Closed) => true,
                 Err(err) => {
                     log::error!(
                         "failed to move orphaned sent attempt_id={} to unknown: {err}",
@@ -1187,12 +1549,9 @@ async fn reconcile_attempt(
                         attempt.request_id,
                         attempt.pubkey
                     );
-                    state.unknown_last_checked.remove(&attempt.id);
-                    state.last_unknown_reason.remove(&attempt.id);
                     false
                 }
-                Ok(false) => true,
-                Err(DbError::Closed) => true,
+                Ok(false) | Err(DbError::Closed) => true,
                 Err(err) => {
                     log::error!(
                         "failed to finalize reconciled attempt_id={} channel_point={channel_point}: {err}",
@@ -1201,6 +1560,11 @@ async fn reconcile_attempt(
                     true
                 }
             }
+        }
+
+        ReconcileDecision::ConfirmPeerOffline => {
+            Box::pin(confirm_peer_offline(lnd, timings, state, ctx, attempt)).await;
+            true
         }
 
         ReconcileDecision::CancelConfirmedDead => {
@@ -1215,17 +1579,14 @@ async fn reconcile_attempt(
             {
                 Ok(true) => {
                     log::warn!(
-                        "attempt_id={} request_id={} pubkey={} state unknown -> cancelled (release delay elapsed, evidence clean)",
+                        "attempt_id={} request_id={} pubkey={} state unknown -> cancelled (delay passed, channel lists clean, wallet seen disconnected)",
                         attempt.id,
                         attempt.request_id,
                         attempt.pubkey
                     );
-                    state.unknown_last_checked.remove(&attempt.id);
-                    state.last_unknown_reason.remove(&attempt.id);
                     false
                 }
-                Ok(false) => true,
-                Err(DbError::Closed) => true,
+                Ok(false) | Err(DbError::Closed) => true,
                 Err(err) => {
                     log::error!(
                         "failed to cancel confirmed-dead attempt_id={}: {err}",
@@ -1237,64 +1598,107 @@ async fn reconcile_attempt(
         }
 
         ReconcileDecision::LeaveUnknown(reason) => {
-            let release_at = match reason {
-                UnknownReason::ReleaseDelayNotElapsed { release_at } => Some(release_at),
-                _ => None,
+            let recheck_in = match reason {
+                UnknownReason::ReleaseDelayNotElapsed { release_at } => {
+                    let wait_secs = u64::try_from(release_at.saturating_sub(now_secs)).unwrap_or(0);
+                    timings
+                        .unknown_recheck_interval
+                        .min(Duration::from_secs(wait_secs))
+                }
+                UnknownReason::WatchedTooShort { remaining_secs } => timings
+                    .unknown_recheck_interval
+                    .min(Duration::from_secs(remaining_secs)),
+                ref other if other.needs_human() => timings.stuck_recheck_interval,
+                _ => timings.unknown_recheck_interval,
             };
-            state
-                .unknown_last_checked
-                .insert(attempt.id.clone(), (Instant::now(), release_at));
+            state.check_again_in(&attempt.id, recheck_in);
             state.log_unknown_once(attempt, &reason);
             true
         }
     }
 }
 
-/// Captures baseline, reserves `reserved`, marks `sent`, and spawns `OpenChannelSync`.
-/// Returns `true` if a new attempt was reserved (even if marking `sent` failed, so this
-/// pass does not touch the wallet again until the next reconcile).
-async fn reserve_and_spawn_open(
-    config: &Config,
-    db: &Db,
+/// Makes sure the wallet has been disconnected since the attempt's delays passed.
+///
+/// If the wallet is not connected now, that is the evidence. If it is, lnd is asked to
+/// disconnect it (the wallet reconnects by itself) and the peer list is read until it is
+/// gone. If lnd will not disconnect it, or it is back before it was seen gone, the attempt
+/// waits until the wallet is seen offline on its own, or a human resolves it.
+async fn confirm_peer_offline(
     lnd: &Lnd,
     timings: ChannelTimings,
     state: &mut WorkerState,
-    req: &ChannelRequest,
-    sat_per_vbyte: u64,
-) -> bool {
-    // Step 1: Read baseline from lnd. If any call fails, stop; nothing was stored.
-    let baseline = match lnd.peer_channels_snapshot(&req.pubkey).await {
-        Ok(snap) => snap,
+    ctx: &mut PassCtx,
+    attempt: &ChannelOpenAttempt,
+) {
+    match ctx.is_connected(lnd, &attempt.pubkey).await {
+        Ok(false) => {
+            state.note_peer_offline(attempt, timings);
+            return;
+        }
+        Ok(true) => {}
         Err(err) => {
             log::warn!(
-                "baseline snapshot failed before reserving request_id={} pubkey={}: {err}",
-                req.id,
-                req.pubkey
+                "ListPeers failed while reconciling attempt_id={}: {err}",
+                attempt.id
             );
-            return false;
+            state.check_again_in(&attempt.id, timings.unknown_recheck_interval);
+            return;
         }
-    };
-    if baseline.pending_open_count > 0 {
-        state.log_guard_once(
-            req,
-            GuardSkipReason::PendingChannelExists,
-            "peer already has a pending-open channel on lnd",
-        );
-        return false;
     }
 
-    let (Some(baseline_open_json), Some(baseline_closed_json)) = (
-        encode_baseline_channel_points(&baseline.open_channels),
-        encode_baseline_channel_points(&baseline.closed_channels),
-    ) else {
-        state.log_guard_once(
-            req,
-            GuardSkipReason::UnidentifiedBaselineChannel,
-            "lnd reported a peer channel without a channel_point during baseline capture",
-        );
-        return false;
-    };
+    match lnd.disconnect_peer(&attempt.pubkey).await {
+        Ok(()) => {
+            // The peer list read earlier in this pass is no longer true.
+            ctx.peers = None;
+            for _ in 0..OFFLINE_POLL_ATTEMPTS {
+                match lnd.list_peer_pubkeys().await {
+                    Ok(peers) if !peers.contains(&attempt.pubkey) => {
+                        state.note_peer_offline(attempt, timings);
+                        return;
+                    }
+                    Ok(_) => tokio::time::sleep(OFFLINE_POLL_INTERVAL).await,
+                    Err(err) => {
+                        log::warn!(
+                            "ListPeers failed after disconnecting pubkey={}: {err}",
+                            attempt.pubkey
+                        );
+                        ctx.lnd_failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            log::info!(
+                "attempt_id={} pubkey={}: lnd did not disconnect the wallet: {err}",
+                attempt.id,
+                attempt.pubkey
+            );
+        }
+    }
 
+    state
+        .awaiting_offline
+        .insert(attempt.id.clone(), Instant::now());
+    state.check_again_in(&attempt.id, timings.unknown_recheck_interval);
+    state.log_unknown_once(attempt, &UnknownReason::PeerStillConnected);
+}
+
+/// Reserves the attempt with the given baselines, marks it `sent`, and spawns
+/// `OpenChannelSync`. Returns `true` if a new attempt was reserved (even if marking `sent`
+/// failed, so this pass does not touch the wallet again until the next reconcile).
+#[allow(clippy::too_many_arguments)]
+async fn reserve_and_spawn_open(
+    config: &Config,
+    db: &Db,
+    timings: ChannelTimings,
+    lnd: &Lnd,
+    state: &mut WorkerState,
+    req: &ChannelRequest,
+    (baseline_open_json, baseline_closed_json): (String, String),
+    sat_per_vbyte: u64,
+) -> bool {
     let attempt_id = match random::random_hex::<16>() {
         Ok(id) => id,
         Err(err) => {
@@ -1410,6 +1814,12 @@ mod tests {
     const ATTEMPT_ID: &str = "0123456789abcdef0123456789abcdef";
     const NOW: i64 = 1_700_005_000;
 
+    /// Evidence that allows a release: watched long enough, wallet seen disconnected.
+    const READY: ReleaseEvidence = ReleaseEvidence {
+        watched_secs: 7 * 24 * 3_600,
+        peer_seen_offline: true,
+    };
+
     fn sample_attempt(
         state: OpenAttemptState,
         failure_kind: Option<FailureKind>,
@@ -1455,7 +1865,7 @@ mod tests {
         for terminal in [OpenAttemptState::Opened, OpenAttemptState::Cancelled] {
             let attempt = sample_attempt(terminal, None);
             assert_eq!(
-                decide_reconcile(&attempt, false, None, NOW, timings),
+                decide_reconcile(&attempt, false, None, NOW, timings, READY),
                 ReconcileDecision::Noop
             );
         }
@@ -1463,22 +1873,22 @@ mod tests {
         // `reserved` with no call in flight -> CancelPreSend.
         let reserved = sample_attempt(OpenAttemptState::Reserved, None);
         assert_eq!(
-            decide_reconcile(&reserved, false, None, NOW, timings),
+            decide_reconcile(&reserved, false, None, NOW, timings, READY),
             ReconcileDecision::CancelPreSend
         );
         assert_eq!(
-            decide_reconcile(&reserved, true, None, NOW, timings),
+            decide_reconcile(&reserved, true, None, NOW, timings, READY),
             ReconcileDecision::WaitInFlight
         );
 
         // `sent`: leave if in flight, move to ambiguous if not.
         let sent = sample_attempt(OpenAttemptState::Sent, None);
         assert_eq!(
-            decide_reconcile(&sent, true, None, NOW, timings),
+            decide_reconcile(&sent, true, None, NOW, timings, READY),
             ReconcileDecision::WaitInFlight
         );
         assert_eq!(
-            decide_reconcile(&sent, false, None, NOW, timings),
+            decide_reconcile(&sent, false, None, NOW, timings, READY),
             ReconcileDecision::MarkAmbiguous
         );
     }
@@ -1492,18 +1902,28 @@ mod tests {
 
         // Missing snapshot -> LndUnavailable.
         assert_eq!(
-            decide_reconcile(&attempt, false, None, NOW, timings),
+            decide_reconcile(&attempt, false, None, NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::LndUnavailable)
         );
 
-        // Single open channel with matching memo -> FinalizeOpened.
+        // Single open channel with matching memo -> FinalizeOpened, with no evidence at all.
         let mut snap = clean_snapshot();
         snap.open_channels.push(ObservedChannel {
             channel_point: Some("cccc:0".to_string()),
             memo: Some(attempt_memo(ATTEMPT_ID)),
         });
+        let no_evidence = ReleaseEvidence {
+            watched_secs: 0,
+            peer_seen_offline: false,
+        };
         assert_eq!(
-            decide_reconcile(&attempt, false, Some(&snap), NOW, timings),
+            decide_reconcile(&attempt, false, Some(&snap), NOW, timings, no_evidence),
+            ReconcileDecision::FinalizeOpened {
+                channel_point: "cccc:0".to_string()
+            }
+        );
+        assert_eq!(
+            decide_reconcile(&attempt, false, Some(&snap), NOW, timings, READY),
             ReconcileDecision::FinalizeOpened {
                 channel_point: "cccc:0".to_string()
             }
@@ -1516,7 +1936,7 @@ mod tests {
             memo: Some(attempt_memo(ATTEMPT_ID)),
         });
         assert_eq!(
-            decide_reconcile(&attempt, false, Some(&snap), NOW, timings),
+            decide_reconcile(&attempt, false, Some(&snap), NOW, timings, READY),
             ReconcileDecision::FinalizeOpened {
                 channel_point: "cccc:0".to_string()
             }
@@ -1528,7 +1948,7 @@ mod tests {
             memo: Some(attempt_memo(ATTEMPT_ID)),
         });
         assert_eq!(
-            decide_reconcile(&attempt, false, Some(&snap), NOW, timings),
+            decide_reconcile(&attempt, false, Some(&snap), NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::MultipleMatchingMemos { count: 2 })
         );
 
@@ -1539,7 +1959,7 @@ mod tests {
             memo: Some(attempt_memo(ATTEMPT_ID)),
         });
         assert_eq!(
-            decide_reconcile(&attempt, false, Some(&no_cp_memo), NOW, timings),
+            decide_reconcile(&attempt, false, Some(&no_cp_memo), NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::MatchingMemoMissingChannelPoint)
         );
 
@@ -1551,7 +1971,7 @@ mod tests {
         });
         attempt.updated_at = NOW - 3_600;
         assert_eq!(
-            decide_reconcile(&attempt, false, Some(&wrong_memo), NOW, timings),
+            decide_reconcile(&attempt, false, Some(&wrong_memo), NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::UnexpectedOpenChannel {
                 channel_point: "eeee:0".to_string()
             })
@@ -1567,14 +1987,14 @@ mod tests {
         let mut rejected = sample_attempt(OpenAttemptState::Unknown, Some(FailureKind::Rejected));
         rejected.updated_at = NOW - 59;
         assert_eq!(
-            decide_reconcile(&rejected, false, Some(&snap), NOW, timings),
+            decide_reconcile(&rejected, false, Some(&snap), NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::ReleaseDelayNotElapsed {
                 release_at: rejected.updated_at + 60
             })
         );
         rejected.updated_at = NOW - 60;
         assert_eq!(
-            decide_reconcile(&rejected, false, Some(&snap), NOW, timings),
+            decide_reconcile(&rejected, false, Some(&snap), NOW, timings, READY),
             ReconcileDecision::CancelConfirmedDead
         );
 
@@ -1582,15 +2002,66 @@ mod tests {
         let mut ambiguous = sample_attempt(OpenAttemptState::Unknown, Some(FailureKind::Ambiguous));
         ambiguous.updated_at = NOW - 1_799;
         assert_eq!(
-            decide_reconcile(&ambiguous, false, Some(&snap), NOW, timings),
+            decide_reconcile(&ambiguous, false, Some(&snap), NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::ReleaseDelayNotElapsed {
                 release_at: ambiguous.updated_at + 1_800
             })
         );
         ambiguous.updated_at = NOW - 1_800;
         assert_eq!(
-            decide_reconcile(&ambiguous, false, Some(&snap), NOW, timings),
+            decide_reconcile(&ambiguous, false, Some(&snap), NOW, timings, READY),
             ReconcileDecision::CancelConfirmedDead
+        );
+
+        // The stored delay has passed (a clock step, or a restart) but this process has not
+        // itself watched the attempt that long: no release.
+        let watched_briefly = ReleaseEvidence {
+            watched_secs: 1_799,
+            peer_seen_offline: true,
+        };
+        assert_eq!(
+            decide_reconcile(
+                &ambiguous,
+                false,
+                Some(&snap),
+                NOW,
+                timings,
+                watched_briefly
+            ),
+            ReconcileDecision::LeaveUnknown(UnknownReason::WatchedTooShort { remaining_secs: 1 })
+        );
+
+        // Delay passed and the channel lists are clean, but the wallet has stayed connected:
+        // lnd could still be running the funding flow (a peer can keep one alive without
+        // limit), so the attempt is not released.
+        let still_connected = ReleaseEvidence {
+            watched_secs: 7 * 24 * 3_600,
+            peer_seen_offline: false,
+        };
+        for attempt in [&rejected, &ambiguous] {
+            assert_eq!(
+                decide_reconcile(attempt, false, Some(&snap), NOW, timings, still_connected),
+                ReconcileDecision::ConfirmPeerOffline
+            );
+        }
+        // Dirty channel lists are reported as such before the wallet is disconnected for nothing.
+        let mut dirty_first = clean_snapshot();
+        dirty_first.open_channels.push(ObservedChannel {
+            channel_point: Some("newopen:0".to_string()),
+            memo: Some(String::new()),
+        });
+        assert_eq!(
+            decide_reconcile(
+                &ambiguous,
+                false,
+                Some(&dirty_first),
+                NOW,
+                timings,
+                still_connected
+            ),
+            ReconcileDecision::LeaveUnknown(UnknownReason::UnexpectedOpenChannel {
+                channel_point: "newopen:0".to_string()
+            })
         );
 
         // A pre-existing open baseline channel (`aaaa:0`) that closed since the attempt was
@@ -1610,7 +2081,14 @@ mod tests {
             pending_open_count: 0,
         };
         assert_eq!(
-            decide_reconcile(&ambiguous, false, Some(&closed_baseline_open), NOW, timings),
+            decide_reconcile(
+                &ambiguous,
+                false,
+                Some(&closed_baseline_open),
+                NOW,
+                timings,
+                READY
+            ),
             ReconcileDecision::CancelConfirmedDead
         );
 
@@ -1621,7 +2099,7 @@ mod tests {
             memo: Some(String::new()),
         });
         assert_eq!(
-            decide_reconcile(&ambiguous, false, Some(&dirty_open), NOW, timings),
+            decide_reconcile(&ambiguous, false, Some(&dirty_open), NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::UnexpectedOpenChannel {
                 channel_point: "newopen:0".to_string()
             })
@@ -1634,7 +2112,7 @@ mod tests {
             memo: None,
         });
         assert_eq!(
-            decide_reconcile(&ambiguous, false, Some(&dirty_closed), NOW, timings),
+            decide_reconcile(&ambiguous, false, Some(&dirty_closed), NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::UnexpectedClosedChannel {
                 channel_point: "newclosed:0".to_string()
             })
@@ -1647,7 +2125,14 @@ mod tests {
             memo: Some(String::new()),
         });
         assert_eq!(
-            decide_reconcile(&ambiguous, false, Some(&missing_open_cp), NOW, timings),
+            decide_reconcile(
+                &ambiguous,
+                false,
+                Some(&missing_open_cp),
+                NOW,
+                timings,
+                READY
+            ),
             ReconcileDecision::LeaveUnknown(UnknownReason::UnidentifiedPeerChannel)
         );
 
@@ -1658,7 +2143,14 @@ mod tests {
             memo: None,
         });
         assert_eq!(
-            decide_reconcile(&ambiguous, false, Some(&missing_closed_cp), NOW, timings),
+            decide_reconcile(
+                &ambiguous,
+                false,
+                Some(&missing_closed_cp),
+                NOW,
+                timings,
+                READY
+            ),
             ReconcileDecision::LeaveUnknown(UnknownReason::UnidentifiedPeerChannel)
         );
 
@@ -1669,7 +2161,14 @@ mod tests {
             memo: Some(attempt_memo(ATTEMPT_ID)),
         });
         assert_eq!(
-            decide_reconcile(&ambiguous, false, Some(&memo_in_closing), NOW, timings),
+            decide_reconcile(
+                &ambiguous,
+                false,
+                Some(&memo_in_closing),
+                NOW,
+                timings,
+                READY
+            ),
             ReconcileDecision::LeaveUnknown(UnknownReason::MatchingMemoInClosingChannel {
                 channel_point: "aaaa:0".to_string()
             })
@@ -1679,33 +2178,125 @@ mod tests {
         let mut bad_baseline = ambiguous.clone();
         bad_baseline.baseline_open_channel_points = "not-json".to_string();
         assert_eq!(
-            decide_reconcile(&bad_baseline, false, Some(&snap), NOW, timings),
+            decide_reconcile(&bad_baseline, false, Some(&snap), NOW, timings, READY),
             ReconcileDecision::LeaveUnknown(UnknownReason::CorruptBaseline)
         );
     }
 
     #[test]
-    fn grpc_code_classification_and_channel_point_parsing() {
-        // Rejected only for a status lnd itself sent, with a code its handler uses.
-        for code in [2, 3, 9] {
-            assert_eq!(classify_grpc_error(code, true), FailureKind::Rejected);
+    fn open_fee_rounds_the_rate_up_and_scales_the_fee() {
+        // 625 sat/kw is reported as 2 sat/vbyte; 2 would be refused, 3 is sent.
+        assert_eq!(
+            open_fee_from_estimate(FeeEstimate {
+                fee_sat: 400,
+                fee_rate_sat_per_vbyte: 2,
+            }),
+            Some(FeeEstimate {
+                fee_sat: 600,
+                fee_rate_sat_per_vbyte: 3,
+            })
+        );
+        // The scaled fee is rounded up.
+        assert_eq!(
+            open_fee_from_estimate(FeeEstimate {
+                fee_sat: 1_001,
+                fee_rate_sat_per_vbyte: 7,
+            }),
+            Some(FeeEstimate {
+                fee_sat: 1_144,
+                fee_rate_sat_per_vbyte: 8,
+            })
+        );
+        for unusable in [
+            FeeEstimate {
+                fee_sat: 100,
+                fee_rate_sat_per_vbyte: 0,
+            },
+            FeeEstimate {
+                fee_sat: 100,
+                fee_rate_sat_per_vbyte: u64::MAX,
+            },
+            FeeEstimate {
+                fee_sat: u64::MAX,
+                fee_rate_sat_per_vbyte: 5,
+            },
+        ] {
+            assert_eq!(open_fee_from_estimate(unusable), None);
         }
-        // The same codes made up by the gRPC client (broken connection): lnd may still be
-        // running the funding flow.
+    }
+
+    #[test]
+    fn a_channel_left_by_an_earlier_attempt_of_the_request_is_found() {
+        let earlier = vec!["11111111111111111111111111111111".to_string()];
+        // Nothing with the peer carries an earlier attempt's memo.
+        let mut snap = clean_snapshot();
+        snap.open_channels.push(ObservedChannel {
+            channel_point: Some("other:0".to_string()),
+            memo: Some(attempt_memo(ATTEMPT_ID)),
+        });
+        assert_eq!(earlier_attempt_channel(&snap, &earlier), None);
+        // An open channel does, or a closing one.
+        let mut open = clean_snapshot();
+        open.open_channels.push(ObservedChannel {
+            channel_point: Some("late:1".to_string()),
+            memo: Some(attempt_memo(&earlier[0])),
+        });
+        assert_eq!(
+            earlier_attempt_channel(&open, &earlier),
+            Some("late:1".to_string())
+        );
+        let mut closing = clean_snapshot();
+        closing.closed_channels.push(ObservedChannel {
+            channel_point: Some("late:2".to_string()),
+            memo: Some(attempt_memo(&earlier[0])),
+        });
+        assert_eq!(
+            earlier_attempt_channel(&closing, &earlier),
+            Some("late:2".to_string())
+        );
+    }
+
+    #[test]
+    fn grpc_code_classification_and_channel_point_parsing() {
+        // Rejected only for lnd's own words about a funding flow that ended.
+        let refused = "received funding error from 02ab: chan_id=00, err=wallet rejected";
+        assert_eq!(classify_grpc_error(2, true, refused), FailureKind::Rejected);
+        assert_eq!(
+            classify_grpc_error(2, true, "peer disconnected"),
+            FailureKind::Rejected
+        );
+        // The same words in a status the gRPC client made from a broken connection, or with
+        // another code: lnd may still be running the funding flow.
         for code in -1..=20 {
             assert_eq!(
-                classify_grpc_error(code, false),
-                FailureKind::Ambiguous,
-                "client-side code {code} must be Ambiguous"
+                classify_grpc_error(code, false, refused),
+                FailureKind::Ambiguous
             );
+            if code != 2 {
+                assert_eq!(
+                    classify_grpc_error(code, true, refused),
+                    FailureKind::Ambiguous
+                );
+            }
         }
-        for code in [-1, 0, 1, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 999] {
-            assert_eq!(
-                classify_grpc_error(code, true),
-                FailureKind::Ambiguous,
-                "code {code} must be Ambiguous"
-            );
-        }
+        // What tonic 0.14 makes up when a response ends without a status: no source, code 2.
+        assert_eq!(
+            classify_grpc_error(
+                2,
+                true,
+                "protocol error: missing grpc-status trailer, stream was terminated without a final status"
+            ),
+            FailureKind::Ambiguous
+        );
+        // An lnd error that is not about the peer.
+        assert_eq!(
+            classify_grpc_error(
+                2,
+                true,
+                "not enough witness outputs to create funding transaction"
+            ),
+            FailureKind::Ambiguous
+        );
 
         // Channel point from bytes (reversed from internal byte order to display order).
         let mut internal_bytes = [0u8; 32];
