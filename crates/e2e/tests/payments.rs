@@ -124,7 +124,6 @@ impl TcpProxy {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
-        let mut frozen = 0;
         let mut acks = Vec::new();
         let mut parked = Vec::new();
         for conn in conns {
@@ -133,14 +132,17 @@ impl TcpProxy {
             }
             let (ack_tx, ack_rx) = oneshot::channel();
             if conn.freeze_tx.send(ack_tx).is_ok() {
-                frozen += 1;
                 acks.push(ack_rx);
                 parked.push(conn.handle);
             }
         }
+        // Only a connection that acknowledged was frozen: a task still connecting to lnd
+        // can end without one.
+        let mut frozen = 0;
         let mut first_stopped_at = None;
         for ack_rx in acks {
             if let Ok(stopped_at) = ack_rx.await {
+                frozen += 1;
                 first_stopped_at =
                     Some(first_stopped_at.map_or(stopped_at, |t: Instant| t.min(stopped_at)));
             }
