@@ -32,6 +32,7 @@ Copy [config.example.json](config.example.json) and adjust the lnd paths and pol
 
 What Dunder needs around it:
 
+- lnd v0.21 or later. Dunder is tested against v0.21.8 and relies on how that version reports invoices, channel-open failures and intercepted forwards.
 - lnd started with `store-final-htlc-resolutions=true`. Dunder refuses to start without it.
 - Matching lnd protocol flags for the configured channel options (Dunder verifies `GetInfo.features` at startup and refuses to start if a required feature is missing):
   - When `channel.zeroConf` is `true`: start lnd with `--protocol.option-scid-alias` and `--protocol.zero-conf` (both are required; `zero-conf` depends on `option-scid-alias`).

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use lnd_grpc_rust::lnrpc::failure::FailureCode;
@@ -39,6 +39,11 @@ fn is_not_a_channel_id(id: u64) -> bool {
     id == 0 || id == NODE_ID_FORWARD_SCID
 }
 
+/// At most one log line about refused forwards per this interval. Anyone can send
+/// forwards that will be refused, at no cost, so a line per forward would let them fill
+/// the log.
+pub const REJECT_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Policy decision for a single forwarded HTLC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardDecision {
@@ -72,15 +77,29 @@ pub fn decide_forward(
 }
 
 /// Builds a map from every non-zero id lnd's switch accepts for a channel to whether that
-/// channel is public (`!private`).
+/// channel counts as public for the policy.
+///
+/// A channel counts as public only when it is public **and its peer has no private
+/// channel with us**. The id in a forward names the peer more than the channel: lnd sends
+/// the forward over any channel it has with the peer of the requested one
+/// (`htlcswitch/switch.go`, non-strict forwarding). So a forward that names a peer's public
+/// channel may be carried by that peer's private channel, and refusing it could fail a
+/// wallet's payment. A peer with any private channel is treated as a wallet.
 ///
 /// Covers `chan_id`, `zero_conf_confirmed_scid` and every entry in `alias_scids`: the ids
 /// our own lnd assigned. Zero values are skipped. If two channels ever share an id, the
 /// entry is public only when both are, so a doubt lets the forward through.
 pub fn build_channel_visibility_map(channels: &[ChannelVisibilityInfo]) -> HashMap<u64, bool> {
+    let peers_with_private_channel: HashSet<&str> = channels
+        .iter()
+        .filter(|ch| ch.private)
+        .map(|ch| ch.remote_pubkey.as_str())
+        .collect();
+
     let mut map = HashMap::new();
     for ch in channels {
-        let is_public = !ch.private;
+        let is_public =
+            !ch.private && !peers_with_private_channel.contains(ch.remote_pubkey.as_str());
         for id in [ch.chan_id, ch.zero_conf_confirmed_scid]
             .into_iter()
             .chain(ch.alias_scids.iter().copied())
@@ -196,9 +215,42 @@ impl ChannelVisibilityCache {
     }
 }
 
+/// Limits the log lines about refused forwards to one per [`REJECT_LOG_INTERVAL`]; the
+/// next line says how many were left out.
+struct RejectLog {
+    last_logged_at: Option<Instant>,
+    unlogged: u64,
+}
+
+impl RejectLog {
+    fn new() -> Self {
+        Self {
+            last_logged_at: None,
+            unlogged: 0,
+        }
+    }
+
+    fn record(&mut self, incoming_chan_id: u64, outgoing_chan_id: u64) {
+        if self
+            .last_logged_at
+            .is_some_and(|t| t.elapsed() < REJECT_LOG_INTERVAL)
+        {
+            self.unlogged = self.unlogged.saturating_add(1);
+            return;
+        }
+        log::info!(
+            "rejecting public-to-public HTLC forward incoming_chan_id={incoming_chan_id} outgoing_chan_id={outgoing_chan_id} ({} more rejected since the last such line)",
+            self.unlogged
+        );
+        self.last_logged_at = Some(Instant::now());
+        self.unlogged = 0;
+    }
+}
+
 async fn handle_request(
     lnd: &Lnd,
     cache: &mut ChannelVisibilityCache,
+    reject_log: &mut RejectLog,
     req: ForwardHtlcInterceptRequest,
 ) -> Option<ForwardHtlcInterceptResponse> {
     let Some(circuit_key) = req.incoming_circuit_key else {
@@ -221,11 +273,7 @@ async fn handle_request(
 
     match decision {
         ForwardDecision::Reject => {
-            log::info!(
-                "rejecting public-to-public HTLC forward incoming_chan_id={} outgoing_chan_id={}",
-                circuit_key.chan_id,
-                req.outgoing_requested_chan_id
-            );
+            reject_log.record(circuit_key.chan_id, req.outgoing_requested_chan_id);
             Some(ForwardHtlcInterceptResponse {
                 incoming_circuit_key: Some(circuit_key),
                 action: ResolveHoldForwardAction::Fail as i32,
@@ -286,6 +334,7 @@ fn classify_stream_result(result: &Result<(), LndError>) -> StreamEndKind {
 struct PolicyInterceptor {
     lnd: Lnd,
     cache: ChannelVisibilityCache,
+    reject_log: RejectLog,
 }
 
 impl HtlcInterceptHandler for PolicyInterceptor {
@@ -293,7 +342,7 @@ impl HtlcInterceptHandler for PolicyInterceptor {
         &mut self,
         req: ForwardHtlcInterceptRequest,
     ) -> Option<ForwardHtlcInterceptResponse> {
-        handle_request(&self.lnd, &mut self.cache, req).await
+        handle_request(&self.lnd, &mut self.cache, &mut self.reject_log, req).await
     }
 }
 
@@ -301,11 +350,16 @@ pub async fn run_worker(lnd: Lnd, mut shutdown_rx: oneshot::Receiver<()>) {
     let mut handler = PolicyInterceptor {
         lnd: lnd.clone(),
         cache: ChannelVisibilityCache::new(),
+        reject_log: RejectLog::new(),
     };
     let mut backoff = STREAM_RECONNECT_INITIAL;
-    let mut last_failure: Option<StreamEndKind> = None;
+    // The kinds of failure already logged in the current outage.
+    let mut logged_failures: Vec<StreamEndKind> = Vec::new();
 
     loop {
+        // A new stream starts from a fresh channel list: what was loaded before the
+        // stream ended may be from before an lnd restart.
+        handler.cache = ChannelVisibilityCache::new();
         let attempt_started = Instant::now();
         let result = tokio::select! {
             biased;
@@ -315,12 +369,12 @@ pub async fn run_worker(lnd: Lnd, mut shutdown_rx: oneshot::Receiver<()>) {
 
         if attempt_started.elapsed() >= STREAM_STABLE_DURATION {
             backoff = STREAM_RECONNECT_INITIAL;
-            last_failure = None;
+            logged_failures.clear();
         }
 
         let kind = classify_stream_result(&result);
-        if last_failure != Some(kind) {
-            last_failure = Some(kind);
+        if !logged_failures.contains(&kind) {
+            logged_failures.push(kind);
             match &result {
                 Ok(()) => {
                     log::warn!(
@@ -418,12 +472,14 @@ mod tests {
     fn build_channel_visibility_map_indexes_zero_conf_aliases_and_confirmed_scid() {
         let channels = vec![
             ChannelVisibilityInfo {
+                remote_pubkey: "routing-peer".to_string(),
                 private: false,
                 chan_id: 1_000_001,
                 zero_conf_confirmed_scid: 0,
                 alias_scids: vec![],
             },
             ChannelVisibilityInfo {
+                remote_pubkey: "wallet".to_string(),
                 private: true,
                 chan_id: 16_000_000_001,
                 zero_conf_confirmed_scid: 850_000_001,
@@ -447,6 +503,46 @@ mod tests {
                 ForwardDecision::Resume
             );
         }
+    }
+
+    /// lnd may carry a forward over any channel it has with the requested channel's peer.
+    /// A forward naming the public channel of a peer that also has a private channel must
+    /// therefore pass; one between peers with only public channels is still refused.
+    #[test]
+    fn public_channel_of_a_peer_with_a_private_channel_is_not_refused() {
+        let public = |peer: &str, chan_id: u64| ChannelVisibilityInfo {
+            remote_pubkey: peer.to_string(),
+            private: false,
+            chan_id,
+            zero_conf_confirmed_scid: 0,
+            alias_scids: vec![],
+        };
+        let channels = vec![
+            public("routing-a", 1),
+            public("routing-b", 2),
+            public("wallet", 3),
+            ChannelVisibilityInfo {
+                remote_pubkey: "wallet".to_string(),
+                private: true,
+                chan_id: 4,
+                zero_conf_confirmed_scid: 0,
+                alias_scids: vec![],
+            },
+        ];
+        let map = build_channel_visibility_map(&channels);
+
+        assert_eq!(
+            decide_forward(Some(1), Some(2), &map),
+            ForwardDecision::Reject
+        );
+        assert_eq!(
+            decide_forward(Some(1), Some(3), &map),
+            ForwardDecision::Resume
+        );
+        assert_eq!(
+            decide_forward(Some(3), Some(2), &map),
+            ForwardDecision::Resume
+        );
     }
 
     #[test]

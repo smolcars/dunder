@@ -61,6 +61,10 @@ const MAX_INVOICE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// channels are in these lists, so nobody outside can grow them cheaply.
 const MAX_CHANNEL_LIST_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
+/// How long an answer to an intercepted forward may wait to be handed to the stream
+/// before the stream is given up.
+const HTLC_RESPONSE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Largest invoice, as lnd encodes it, that Dunder will settle.
 ///
 /// Once an invoice is `ACCEPTED` no HTLC is added to it, and settling adds only a few
@@ -368,6 +372,7 @@ pub struct HtlcFinalResolution {
 /// another channel of ours.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelVisibilityInfo {
+    pub remote_pubkey: String,
     pub private: bool,
     pub chan_id: u64,
     pub zero_conf_confirmed_scid: u64,
@@ -940,6 +945,7 @@ impl Lnd {
             .channels
             .into_iter()
             .map(|ch| ChannelVisibilityInfo {
+                remote_pubkey: ch.remote_pubkey,
                 private: ch.private,
                 chan_id: ch.chan_id,
                 zero_conf_confirmed_scid: ch.zero_conf_confirmed_scid,
@@ -978,10 +984,22 @@ impl Lnd {
         loop {
             match stream.message().await {
                 Ok(Some(req)) => {
-                    if let Some(resp) = handler.handle(req).await
-                        && resp_tx.send(resp).await.is_err()
+                    let Some(resp) = handler.handle(req).await else {
+                        continue;
+                    };
+                    // If lnd stops taking answers, give up the stream: lnd releases every
+                    // forward it holds for an interceptor whose stream has ended, which is
+                    // better than holding them behind a queue that does not move.
+                    match tokio::time::timeout(HTLC_RESPONSE_SEND_TIMEOUT, resp_tx.send(resp)).await
                     {
-                        return Ok(());
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => return Ok(()),
+                        Err(_) => {
+                            return Err(LndError::Timeout {
+                                method: "HtlcInterceptor",
+                                timeout: HTLC_RESPONSE_SEND_TIMEOUT,
+                            });
+                        }
                     }
                 }
                 Ok(None) => return Ok(()),
