@@ -15,10 +15,11 @@ use lnd_grpc_rust::invoicesrpc::{
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState as ProtoInvoiceState;
 use lnd_grpc_rust::lnrpc::{
     AddressType, ChannelPoint as ProtoChannelPoint, ClosedChannelsRequest, CommitmentType,
-    DisconnectPeerRequest, EstimateFeeRequest, GetInfoRequest, Invoice as ProtoInvoice,
-    InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest, ListInvoiceRequest,
-    ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest, OpenChannelRequest,
-    PaymentHash, PendingChannelsRequest, VerifyMessageRequest, WalletBalanceRequest,
+    DisconnectPeerRequest, EstimateFeeRequest, GetInfoRequest, Initiator as ProtoInitiator,
+    Invoice as ProtoInvoice, InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest,
+    ListInvoiceRequest, ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest,
+    OpenChannelRequest, PaymentHash, PendingChannelsRequest, VerifyMessageRequest,
+    WalletBalanceRequest,
 };
 use lnd_grpc_rust::routerrpc::{ForwardHtlcInterceptRequest, ForwardHtlcInterceptResponse};
 use lnd_grpc_rust::{LndClient, LndClientError};
@@ -240,6 +241,60 @@ pub fn verify_channel_features(
     Ok(())
 }
 
+/// Which lnd channel list an [`ObservedChannel`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ObservedChannelList {
+    Open,
+    PendingOpen,
+    Closing,
+    Closed,
+}
+
+impl ObservedChannelList {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::PendingOpen => "pendingOpen",
+            Self::Closing => "closing",
+            Self::Closed => "closed",
+        }
+    }
+
+    pub const fn lifecycle_rank(self) -> u8 {
+        match self {
+            Self::PendingOpen => 0,
+            Self::Open => 1,
+            Self::Closing => 2,
+            Self::Closed => 3,
+        }
+    }
+
+    pub const fn is_open_side(self) -> bool {
+        matches!(self, Self::Open | Self::PendingOpen)
+    }
+}
+
+/// Who initiated opening a channel, as reported by lnd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChannelInitiator {
+    /// Dunder's lnd node initiated the channel open.
+    Local,
+    /// The remote wallet initiated the channel open.
+    Remote,
+    /// lnd does not know (or reported both/unrecognized) who initiated the open.
+    Unknown,
+}
+
+impl ChannelInitiator {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "dunder",
+            Self::Remote => "wallet",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// A channel observed on lnd for a single peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedChannel {
@@ -248,6 +303,12 @@ pub struct ObservedChannel {
     /// Local channel memo when returned by the RPC (`ListChannels` and `PendingChannels`
     /// return `memo`; `ClosedChannels` does not).
     pub memo: Option<String>,
+    /// Which lnd list the channel was observed in.
+    pub list: ObservedChannelList,
+    /// Channel capacity in satoshi.
+    pub capacity_sat: i64,
+    /// Who opened the channel as lnd reports it.
+    pub initiator: ChannelInitiator,
 }
 
 /// Snapshot of pending channels reported by lnd's `PendingChannels` RPC, for the admin API.
@@ -1213,6 +1274,13 @@ impl Lnd {
                 open_channels.push(ObservedChannel {
                     channel_point: non_empty(ch.channel_point),
                     memo: Some(ch.memo),
+                    list: ObservedChannelList::Open,
+                    capacity_sat: ch.capacity,
+                    initiator: if ch.initiator {
+                        ChannelInitiator::Local
+                    } else {
+                        ChannelInitiator::Remote
+                    },
                 });
             }
         }
@@ -1229,6 +1297,9 @@ impl Lnd {
                     open_channels.push(ObservedChannel {
                         channel_point,
                         memo: Some(ch.memo),
+                        list: ObservedChannelList::PendingOpen,
+                        capacity_sat: ch.capacity,
+                        initiator: parse_proto_initiator(ch.initiator),
                     });
                 }
             }
@@ -1240,6 +1311,9 @@ impl Lnd {
                     closed_channels.push(ObservedChannel {
                         channel_point: non_empty(ch.channel_point),
                         memo: Some(ch.memo),
+                        list: ObservedChannelList::Closing,
+                        capacity_sat: ch.capacity,
+                        initiator: parse_proto_initiator(ch.initiator),
                     });
                 }
             }
@@ -1251,6 +1325,9 @@ impl Lnd {
                     closed_channels.push(ObservedChannel {
                         channel_point: non_empty(ch.channel_point),
                         memo: Some(ch.memo),
+                        list: ObservedChannelList::Closing,
+                        capacity_sat: ch.capacity,
+                        initiator: parse_proto_initiator(ch.initiator),
                     });
                 }
             }
@@ -1263,6 +1340,9 @@ impl Lnd {
                     closed_channels.push(ObservedChannel {
                         channel_point: non_empty(ch.channel_point),
                         memo: Some(ch.memo),
+                        list: ObservedChannelList::Closing,
+                        capacity_sat: ch.capacity,
+                        initiator: parse_proto_initiator(ch.initiator),
                     });
                 }
             }
@@ -1273,6 +1353,9 @@ impl Lnd {
                 closed_channels.push(ObservedChannel {
                     channel_point: non_empty(closed.channel_point),
                     memo: None,
+                    list: ObservedChannelList::Closed,
+                    capacity_sat: closed.capacity,
+                    initiator: parse_proto_initiator(closed.open_initiator),
                 });
             }
         }
@@ -1503,6 +1586,14 @@ impl Lnd {
             message: status.message().to_string(),
             from_lnd: std::error::Error::source(&status).is_none(),
         })
+    }
+}
+
+fn parse_proto_initiator(raw: i32) -> ChannelInitiator {
+    match ProtoInitiator::try_from(raw) {
+        Ok(ProtoInitiator::Local) => ChannelInitiator::Local,
+        Ok(ProtoInitiator::Remote) => ChannelInitiator::Remote,
+        Ok(ProtoInitiator::Unknown | ProtoInitiator::Both) | Err(_) => ChannelInitiator::Unknown,
     }
 }
 

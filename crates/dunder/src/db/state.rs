@@ -230,6 +230,9 @@ pub enum AdminActionKind {
     ResumeChannelOpening,
     RefundRequest,
     ReturnToSettled,
+    AcknowledgeChannel,
+    MarkAttemptOpened,
+    CancelSettlingRequest,
 }
 
 impl AdminActionKind {
@@ -239,6 +242,9 @@ impl AdminActionKind {
             Self::ResumeChannelOpening => "resume_channel_opening",
             Self::RefundRequest => "refund_request",
             Self::ReturnToSettled => "return_to_settled",
+            Self::AcknowledgeChannel => "acknowledge_channel",
+            Self::MarkAttemptOpened => "mark_attempt_opened",
+            Self::CancelSettlingRequest => "cancel_settling_request",
         }
     }
 
@@ -248,6 +254,9 @@ impl AdminActionKind {
             "resume_channel_opening" => Some(Self::ResumeChannelOpening),
             "refund_request" => Some(Self::RefundRequest),
             "return_to_settled" => Some(Self::ReturnToSettled),
+            "acknowledge_channel" => Some(Self::AcknowledgeChannel),
+            "mark_attempt_opened" => Some(Self::MarkAttemptOpened),
+            "cancel_settling_request" => Some(Self::CancelSettlingRequest),
             _ => None,
         }
     }
