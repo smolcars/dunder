@@ -19,6 +19,9 @@ import {
   readClocks,
   windowPassed,
 } from "./refresh.ts";
+import { CopyButton } from "./CopyButton.tsx";
+import { openAttemptsHash, requestsHash } from "./router.ts";
+import { formatClockTime } from "./time.ts";
 
 /**
  * Why the node panel has no data: Dunder asked lnd and got no usable answer (`lnd` is true:
@@ -49,13 +52,6 @@ const REQUEST_STATES: readonly StateRow[] = [
   { key: "refunded", label: "refunded", note: "Manual refund recorded" },
 ];
 
-function formatClockTime(date: Date): string {
-  const hh = date.getHours().toString().padStart(2, "0");
-  const mm = date.getMinutes().toString().padStart(2, "0");
-  const ss = date.getSeconds().toString().padStart(2, "0");
-  return `${hh}:${mm}:${ss}`;
-}
-
 export function OverviewView(props: OverviewViewProps) {
   const [overview, setOverview] = createSignal<OverviewResponse | null>(null);
   const [node, setNode] = createSignal<NodeResponse | null>(null);
@@ -69,7 +65,6 @@ export function OverviewView(props: OverviewViewProps) {
   // other succeeds, and a shared time would then stand over data it does not belong to.
   const [overviewUpdated, setOverviewUpdated] = createSignal<string | null>(null);
   const [nodeUpdated, setNodeUpdated] = createSignal<string | null>(null);
-  const [copiedPubkey, setCopiedPubkey] = createSignal(false);
 
   // When the last real input happened, on both clocks (see refresh.ts). It is written in
   // one place only, `noteInput`.
@@ -78,7 +73,6 @@ export function OverviewView(props: OverviewViewProps) {
   let lastLoadStart: ClockReading | null = null;
   let inFlight = false;
   let disposed = false;
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let activeAbort: AbortController | null = null;
 
   const loadAll = async (): Promise<void> => {
@@ -239,10 +233,6 @@ export function OverviewView(props: OverviewViewProps) {
         activeAbort.abort();
         activeAbort = null;
       }
-      if (copyTimer !== null) {
-        clearTimeout(copyTimer);
-        copyTimer = null;
-      }
       window.removeEventListener("pointerdown", handleUserInput);
       window.removeEventListener("keydown", handleUserInput);
       window.removeEventListener("touchstart", handleUserInput);
@@ -289,24 +279,6 @@ export function OverviewView(props: OverviewViewProps) {
     }
     return false;
   });
-
-  const handleCopyPubkey = async (): Promise<void> => {
-    const nd = node();
-    if (nd === null) {
-      return;
-    }
-    if (copyTimer !== null) {
-      clearTimeout(copyTimer);
-      copyTimer = null;
-    }
-    try {
-      await navigator.clipboard.writeText(nd.identityPubkey);
-      setCopiedPubkey(true);
-      copyTimer = setTimeout(() => setCopiedPubkey(false), 2500);
-    } catch {
-      setCopiedPubkey(false);
-    }
-  };
 
   return (
     <div>
@@ -371,7 +343,10 @@ export function OverviewView(props: OverviewViewProps) {
                   {overview()!.owed.count === 1 ? "request" : "requests"} owed a channel
                 </span>{" "}
                 — receive-on-demand push owed:{" "}
-                <strong>{formatSat(overview()!.owed.receivePushSat)}</strong>.
+                <strong>{formatSat(overview()!.owed.receivePushSat)}</strong>.{" "}
+                <a class="alert-link" href={requestsHash({ state: "settled" })}>
+                  View settled requests →
+                </a>
               </span>
             </div>
           </Show>
@@ -384,7 +359,10 @@ export function OverviewView(props: OverviewViewProps) {
                   {formatInteger(overview()!.reviewCount)}{" "}
                   {overview()!.reviewCount === 1 ? "request" : "requests"} in review
                 </span>{" "}
-                — a payment part failed or resolved on-chain; manual admin decision required.
+                — a payment part failed or resolved on-chain; manual admin decision required.{" "}
+                <a class="alert-link" href={requestsHash({ state: "review" })}>
+                  View requests in review →
+                </a>
               </span>
             </div>
           </Show>
@@ -399,9 +377,10 @@ export function OverviewView(props: OverviewViewProps) {
                   unknown state
                 </span>{" "}
                 — Dunder is asking lnd what happened and will not open again for these
-                requests until it knows. Do not open a channel for them by hand. If an attempt
-                stays unknown, inspect it through the admin API and tell Dunder which channel
-                is or is not its own (acknowledge-channel, mark-opened).
+                requests until it knows. Do not open a channel for them by hand.{" "}
+                <a class="alert-link" href={openAttemptsHash({ state: "unknown" })}>
+                  View unknown open attempts →
+                </a>
               </span>
             </div>
           </Show>
@@ -510,7 +489,9 @@ export function OverviewView(props: OverviewViewProps) {
                           (row.key === "settled" || row.key === "review") && count() > 0;
                         return (
                           <tr class={{ "row-attention": attention() }}>
-                            <td class="state-name">{row.label}</td>
+                            <td class="state-name">
+                              <a href={requestsHash({ state: row.key })}>{row.label}</a>
+                            </td>
                             <td class="muted">{row.note}</td>
                             <td class="num">{formatInteger(count())}</td>
                           </tr>
@@ -530,7 +511,11 @@ export function OverviewView(props: OverviewViewProps) {
                   <dt>Owed push sum</dt>
                   <dd>{formatSat(ov().owed.receivePushSat)}</dd>
                   <dt>Unknown opens</dt>
-                  <dd>{formatInteger(ov().unknownOpenAttemptCount)}</dd>
+                  <dd>
+                    <a href={openAttemptsHash({ state: "unknown" })}>
+                      {formatInteger(ov().unknownOpenAttemptCount)}
+                    </a>
+                  </dd>
                   <dt>Config switch</dt>
                   <dd>{ov().channelOpeningConfigEnabled ? "Enabled" : "Disabled"}</dd>
                   <dt>Runtime pause</dt>
@@ -610,13 +595,7 @@ export function OverviewView(props: OverviewViewProps) {
                   <dd>
                     <div class="copy-row">
                       <span class="mono">{nd().identityPubkey}</span>
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        onClick={() => void handleCopyPubkey()}
-                      >
-                        {copiedPubkey() ? "Copied" : "Copy"}
-                      </button>
+                      <CopyButton value={nd().identityPubkey} label="Copy node public key" />
                     </div>
                   </dd>
                   <dt>lnd version</dt>

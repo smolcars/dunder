@@ -748,6 +748,13 @@ async fn run_admin_api_scenario(
         .await?;
     assert_eq!(unauth_node_resp.status(), 401);
 
+    let unauth_stats_resp = http
+        .get(format!("{base_url}/admin/api/stats/daily"))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(unauth_stats_resp.status(), 401);
+
     // With no dashboard configured, /admin and /admin/ return 404 as before.
     let no_dash_root = http.get(format!("{base_url}/admin")).send().await?;
     assert_eq!(no_dash_root.status(), 404);
@@ -1145,6 +1152,69 @@ async fn run_admin_api_scenario(
         node_json["onChainBalance"]["anchorReserveSat"],
         lnd_wb.reserved_balance_anchor_chan
     );
+
+    // GET /admin/api/stats/daily: invalid days rejected, valid days reports created & opened by kind.
+    let bad_stats_resp = http
+        .get(format!("{base_url}/admin/api/stats/daily?days=0"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?;
+    assert_eq!(bad_stats_resp.status(), 400);
+    let bad_stats_json: Value = bad_stats_resp.json().await?;
+    assert_eq!(bad_stats_json["code"], "INVALID_REQUEST");
+
+    let stats_resp = http
+        .get(format!("{base_url}/admin/api/stats/daily?days=7"))
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie_header)
+        .send()
+        .await?;
+    assert_eq!(stats_resp.status(), 200);
+    assert_eq!(
+        stats_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let stats_json: Value = stats_resp.json().await?;
+    assert_eq!(stats_json["status"], "OK");
+    assert_eq!(stats_json["days"], 7);
+    assert!(stats_json["generatedAt"].as_i64().is_some());
+    let daily = stats_json["daily"]
+        .as_array()
+        .ok_or("missing daily array")?;
+    assert_eq!(daily.len(), 7);
+    let today_entry = daily.last().ok_or("missing today stats entry")?;
+    let today_start = today_entry["dayStartUnix"]
+        .as_i64()
+        .ok_or("missing dayStartUnix")?;
+    let all_created_today = reqs.iter().all(|r| {
+        r["createdAt"]
+            .as_i64()
+            .is_some_and(|ts| ts >= today_start && ts < today_start + 86_400)
+    });
+    if all_created_today {
+        assert_eq!(today_entry["requestsCreated"]["receive"], 1);
+        assert_eq!(today_entry["requestsCreated"]["purchase"], 1);
+        assert_eq!(today_entry["channelsOpened"]["receive"], 1);
+        assert_eq!(today_entry["channelsOpened"]["purchase"], 0);
+    } else {
+        // Fallback if the test happened to straddle 00:00:00 UTC.
+        let sum = |field: &str, kind: &str| -> u64 {
+            daily
+                .iter()
+                .map(|d| d[field][kind].as_u64().unwrap_or(0))
+                .sum()
+        };
+        assert_eq!(sum("requestsCreated", "receive"), 1);
+        assert_eq!(sum("requestsCreated", "purchase"), 1);
+        assert_eq!(sum("channelsOpened", "receive"), 1);
+        assert_eq!(sum("channelsOpened", "purchase"), 0);
+    }
 
     // Bad case: POST with another Origin (sibling subdomain) is refused despite valid cookie.
     let bad_origin_resp = http

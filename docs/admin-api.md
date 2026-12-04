@@ -437,8 +437,35 @@ Response (`200 OK`) when lnd responds:
       "fundingExpiryBlocks": 2016
     }
   ],
-  "waitingCloseChannels": [],
-  "pendingForceClosingChannels": []
+  "waitingCloseChannels": [
+    {
+      "remoteNodePub": "02...",
+      "channelPoint": "txid:0",
+      "capacitySat": 500000,
+      "localBalanceSat": 400000,
+      "remoteBalanceSat": 98000,
+      "private": true,
+      "memo": "",
+      "limboBalanceSat": 400000,
+      "closingTxid": "64-char-lowercase-hex"
+    }
+  ],
+  "pendingForceClosingChannels": [
+    {
+      "remoteNodePub": "02...",
+      "channelPoint": "txid:1",
+      "capacitySat": 200000,
+      "localBalanceSat": 150000,
+      "remoteBalanceSat": 48000,
+      "private": true,
+      "memo": "",
+      "limboBalanceSat": 150000,
+      "closingTxid": "64-char-lowercase-hex",
+      "maturityHeight": 891564,
+      "blocksTilMaturity": 144,
+      "recoveredBalanceSat": 0
+    }
+  ]
 }
 ```
 
@@ -477,6 +504,58 @@ Response (`200 OK`):
 ```
 
 `action` is one of `pause_channel_opening`, `resume_channel_opening`, `refund_request`, `return_to_settled`, `acknowledge_channel`, `mark_attempt_opened`, `cancel_settling_request`. `requestId` is `null` for channel-opening switch changes and non-null for all other actions. `attemptId` and `channelPoint` are non-null for `acknowledge_channel` and `mark_attempt_opened` and `null` for all other actions. `amountMsat` is a non-negative integer for `refund_request` (`0` when closing a `review` request for which nothing arrived) and `null` for all other actions.
+
+### `GET /admin/api/stats/daily`
+
+Returns daily counts of requests created and channels opened, split by product kind (`receive`, `purchase`), over the last `days` UTC days ending with today (oldest first). Reads SQLite only (no lnd calls), scanning only rows inside the requested window via covering indexes on `(created_at, kind)` and `(opened_at, kind) WHERE opened_at IS NOT NULL`.
+
+Query parameters (all optional):
+
+- `days`: integer `1` to `90` (default `30`). Any non-integer, out-of-range value, unknown parameter, or repeated parameter returns `400` (`INVALID_REQUEST`).
+
+A day is a UTC day computed in integer arithmetic (`unix_seconds / 86400`, no date functions and no floating point). Every day in the window is present in `daily`, with zeros on days where nothing happened, so clients never have to guess whether a gap means zero or missing data. The last element is the UTC day that was in progress at `generatedAt`; the `dayStartUnix` values are consecutive multiples of `86400`.
+
+Counts only: no fee or amount totals are returned, because summing fees would read as profit while Dunder does not record actual on-chain channel-opening costs.
+
+Results are cached in memory via `SingleFlightCache`, keyed by `days`, for **60 seconds** on success and **3 seconds** on error. Admin actions do not invalidate this cache; `generatedAt` reports the Unix time (UTC) when the cached counts were read from SQLite. An answer cached before the UTC day changed is not served after it: Dunder reads the counts again, so the last element is the current UTC day.
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "days": 2,
+  "generatedAt": 1731672000,
+  "daily": [
+    {
+      "dayStartUnix": 1731542400,
+      "requestsCreated": {
+        "receive": 0,
+        "purchase": 0
+      },
+      "channelsOpened": {
+        "receive": 0,
+        "purchase": 0
+      }
+    },
+    {
+      "dayStartUnix": 1731628800,
+      "requestsCreated": {
+        "receive": 4,
+        "purchase": 2
+      },
+      "channelsOpened": {
+        "receive": 3,
+        "purchase": 1
+      }
+    }
+  ]
+}
+```
+
+- `dayStartUnix`: midnight UTC of the bucketed day (`day_number * 86400`).
+- `requestsCreated`: counts of `channel_request` rows whose `created_at` falls in `[dayStartUnix, dayStartUnix + 86400)`, in any state.
+- `channelsOpened`: counts of `channel_request` rows whose `opened_at` falls in `[dayStartUnix, dayStartUnix + 86400)`.
 
 ## Operator action endpoints
 

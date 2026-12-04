@@ -63,6 +63,10 @@ CREATE UNIQUE INDEX idx_channel_request_one_paid_per_wallet ON channel_request(p
 CREATE INDEX idx_channel_request_pubkey_created_at ON channel_request(pubkey, created_at DESC, id DESC);
 CREATE INDEX idx_channel_request_pubkey_id ON channel_request(pubkey, id DESC);
 CREATE INDEX idx_channel_request_state ON channel_request(state);
+CREATE INDEX idx_channel_request_created_at_kind ON channel_request(created_at, kind);
+CREATE INDEX idx_channel_request_opened_at_kind
+    ON channel_request(opened_at, kind)
+    WHERE opened_at IS NOT NULL;
 CREATE UNIQUE INDEX idx_channel_request_channel_point
     ON channel_request(channel_point)
     WHERE channel_point IS NOT NULL;

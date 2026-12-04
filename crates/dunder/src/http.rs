@@ -30,8 +30,8 @@ use crate::client_ip::{self, ClientKey, TrustedProxies};
 use crate::config::Config;
 use crate::dashboard::{self, DashboardAssets};
 use crate::db::{
-    AdminOverview, Db, InsertRequestOutcome, NewChannelRequest, OpenAttemptState, RequestKind,
-    RequestState, WalletRequestSummary,
+    AdminDailyStats, AdminOverview, Db, InsertRequestOutcome, NewChannelRequest, OpenAttemptState,
+    RequestKind, RequestState, WalletRequestSummary,
 };
 use crate::eligibility::{self, EligibilityError};
 use crate::fees::{self, ChannelTerms, FeeError, FeeEstimate};
@@ -95,6 +95,15 @@ pub const ADMIN_NODE_CACHE_TTL: Duration = Duration::from_secs(10);
 /// Shorter cache TTL for failed `GET /admin/api/node` responses so a failing lnd is not
 /// hammered while still recovering quickly.
 pub const ADMIN_NODE_ERROR_CACHE_TTL: Duration = Duration::from_secs(3);
+
+/// Cache TTL for successful `GET /admin/api/stats/daily` responses (keyed by `days`, 1..=90)
+/// so repeated dashboard loads do not re-aggregate over the SQLite connection shared with the
+/// payment worker.
+pub const ADMIN_DAILY_STATS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Shorter cache TTL for failed `GET /admin/api/stats/daily` responses so errors recover
+/// quickly without letting rapid retries pile up on SQLite.
+pub const ADMIN_DAILY_STATS_ERROR_CACHE_TTL: Duration = Duration::from_secs(3);
 
 /// Maximum UTF-8 byte length of the optional `description` field on `/api/v1/register`.
 pub const MAX_DESCRIPTION_BYTES: usize = 200;
@@ -183,6 +192,7 @@ pub(crate) struct HttpState {
     estimate_fee_cache: SingleFlightCache<u32, FeeEstimate, CachedError>,
     pub(crate) admin_overview_cache: SingleFlightCache<(), AdminOverview, ()>,
     pub(crate) admin_node_cache: SingleFlightCache<(), AdminNodeSnapshot, ()>,
+    pub(crate) admin_daily_stats_cache: SingleFlightCache<u32, AdminDailyStats, ()>,
     dashboard: Option<Arc<DashboardAssets>>,
 }
 
@@ -337,6 +347,10 @@ pub async fn serve(
         estimate_fee_cache: SingleFlightCache::new(PUBLIC_CACHE_TTL, PUBLIC_ERROR_CACHE_TTL),
         admin_overview_cache: SingleFlightCache::new(ADMIN_OVERVIEW_CACHE_TTL, Duration::ZERO),
         admin_node_cache: SingleFlightCache::new(ADMIN_NODE_CACHE_TTL, ADMIN_NODE_ERROR_CACHE_TTL),
+        admin_daily_stats_cache: SingleFlightCache::new(
+            ADMIN_DAILY_STATS_CACHE_TTL,
+            ADMIN_DAILY_STATS_ERROR_CACHE_TTL,
+        ),
         dashboard,
         login_approvals: LoginApprovalStore::new(login_secret, MAX_LOGIN_APPROVALS, LOGIN_TTL_SECS),
         config,
