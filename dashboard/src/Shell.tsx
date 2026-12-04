@@ -38,6 +38,7 @@ const NAV_ITEMS: readonly NavItem[] = [
   },
   { href: "#/actions", label: "Actions", matches: (v) => v === "actions" },
   { href: "#/statistics", label: "Statistics", matches: (v) => v === "statistics" },
+  { href: "#/admins", label: "Admins", matches: (v) => v === "admins" },
 ];
 
 export function Shell(props: ShellProps) {
@@ -94,14 +95,6 @@ export function Shell(props: ShellProps) {
               </a>
             )}
           </For>
-          <span
-            class="nav-item nav-disabled"
-            aria-disabled="true"
-            title="Not yet available (planned for M7c)"
-          >
-            Admins
-            <span class="nav-tag">Soon</span>
-          </span>
         </div>
       </nav>
 

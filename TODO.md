@@ -101,8 +101,8 @@ This is where funds move. Port the original's logic with care.
 
 ### M7c. Operator actions and admin management
 
-- [ ] Operator actions UI: pause/resume channel opening, record refund, return from review to settled, acknowledge channel, mark attempt opened, cancel settling request
-- [ ] Admin management UI (`GET`/`POST`/`DELETE /admin/api/admins`)
+- [x] Operator actions UI: pause/resume channel opening, record refund, return from review to settled, acknowledge channel, mark attempt opened, cancel settling request
+- [x] Admin management UI (`GET`/`POST`/`DELETE /admin/api/admins`)
 
 ## M8. Operations and cutover
 

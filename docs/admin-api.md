@@ -29,10 +29,11 @@ Dunder serves plain HTTP and must run behind a TLS-terminating reverse proxy lis
 - Cookie name: `__Host-dunder_session`
 - Attributes: `Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=43200` (no `Domain` attribute; `Secure` is always on and cannot be disabled).
 - Only the SHA-256 hash of the 32-byte random token is stored in SQLite (`admin_session.token_hash`).
-- Idle timeout: **30 minutes** since `last_seen_at`. `last_seen_at` is refreshed only by requests known to come from Dunder's own origin: a non-`GET` request (which passed the `Origin` check) or a `GET` request with `Sec-Fetch-Site: same-origin` (written at most once per minute so ordinary reads do not write to SQLite on every request). Authenticated `GET` requests with `Sec-Fetch-Site: none` or without `Sec-Fetch-Site` are served while the session is valid, but do not count as activity — a non-browser client must send `Sec-Fetch-Site: same-origin` on `GET` requests or it will be logged out after the 30-minute idle timeout.
+- Idle timeout: **30 minutes** since `last_seen_at`. `last_seen_at` is refreshed only by requests known to come from Dunder's own origin: an authenticated non-`GET` request whose `Origin` and `Dunder-Acting-Admin` headers passed, or a `GET` request with `Sec-Fetch-Site: same-origin` (written at most once per minute so ordinary reads do not write to SQLite on every request). A write refused with `ACTING_ADMIN_REQUIRED` or `ACTING_ADMIN_MISMATCH` does not refresh `last_seen_at`. Authenticated `GET` requests with `Sec-Fetch-Site: none` or without `Sec-Fetch-Site` are served while the session is valid, but do not count as activity — a non-browser client must send `Sec-Fetch-Site: same-origin` on `GET` requests or it will be logged out after the 30-minute idle timeout.
 - Absolute timeout: **12 hours** since `created_at` (`expires_at`).
 - Both timeouts are judged at the moment Dunder handles the request in the database, not at the moment it arrived.
 - Every authenticated request verifies that the session's admin still exists in the `admin` table, and every admin write re-verifies the session inside the same `BEGIN IMMEDIATE` write transaction, with the time read after the write lock is held, so a session that was revoked or timed out while the request was in flight commits nothing. Removing an admin deletes their sessions immediately (`ON DELETE CASCADE`).
+- Because the session cookie belongs to the browser rather than to a single tab, every authenticated admin write also requires a `Dunder-Acting-Admin` header naming the 66-character lower-case hex public key of the admin the client believes it is acting as; if another tab signed in as a different admin, Dunder refuses the write with `409` (`ACTING_ADMIN_MISMATCH`) without refreshing `last_seen_at` or acting on the body.
 - Expired session rows are swept whenever sessions are created, touched, expired, or logged out.
 
 ## Login endpoints
@@ -559,7 +560,7 @@ Response (`200 OK`):
 
 ## Operator action endpoints
 
-All endpoints below require a valid session, exact `Origin`, `Content-Type: application/json`, and a JSON object body (JSON arrays and primitives are refused with `400 INVALID_REQUEST`). Every write re-verifies the acting session inside the `BEGIN IMMEDIATE` transaction that performs the change and inserts the `admin_action` row. Post-commit side effects (in-memory switch update, cache invalidations, and worker wakes) run inside the database job immediately after SQLite commits, so a client disconnecting after dispatch cannot leave stale caches or un-woken workers. If the session has ended or any precondition fails, nothing is written and no `admin_action` row is recorded. Changes are logged at `info` level with the acting admin's public key.
+All endpoints below require a valid session, exact `Origin`, `Content-Type: application/json`, a single `Dunder-Acting-Admin: <66 lower-case hex characters>` header matching the authenticated session's admin public key (checked after session authentication and before acting on the body; missing, repeated, or malformed returns `400 ACTING_ADMIN_REQUIRED`, mismatch returns `409 ACTING_ADMIN_MISMATCH`), and a JSON object body (JSON arrays and primitives are refused with `400 INVALID_REQUEST`). Every write re-verifies the acting session inside the `BEGIN IMMEDIATE` transaction that performs the change and inserts the `admin_action` row. Post-commit side effects (in-memory switch update, cache invalidations, and worker wakes) run inside the database job immediately after SQLite commits, so a client disconnecting after dispatch cannot leave stale caches or un-woken workers. If the session has ended or any precondition fails, nothing is written and no `admin_action` row is recorded. Changes are logged at `info` level with the acting admin's public key.
 
 ### `POST /admin/api/channel-opening`
 
@@ -795,7 +796,7 @@ Response (`200 OK`):
 
 ## Admin management endpoints
 
-All endpoints below require a valid session. Non-`GET` endpoints also require `Origin` and `Content-Type: application/json`. Changes are logged at `info` level with the acting admin's public key.
+All endpoints below require a valid session. Non-`GET` endpoints (`POST /admin/api/admins`, `DELETE /admin/api/admins/<pubkey>`) also require `Origin`, `Content-Type: application/json`, and a single `Dunder-Acting-Admin: <66 lower-case hex characters>` header matching the authenticated session's admin public key (`400 ACTING_ADMIN_REQUIRED` or `409 ACTING_ADMIN_MISMATCH`). Changes are logged at `info` level with the acting admin's public key.
 
 ### `GET /admin/api/admins`
 
@@ -846,7 +847,7 @@ Response (`200 OK`):
 
 ### `DELETE /admin/api/admins/<pubkey>`
 
-Removes an admin by 66-character lower-case hex `<pubkey>`, immediately deleting all of their active sessions. Refuses with `409` (`LAST_ADMIN`) if removing `<pubkey>` would leave zero admins.
+Removes an admin by 66-character lower-case hex `<pubkey>`, immediately deleting all of their active sessions. Refuses with `409` (`LAST_ADMIN`) if removing `<pubkey>` would leave zero admins. Removing your own key does not send a clearing `Set-Cookie` header (so a late response cannot sign out a newer login in another tab); deleting the admin row ends the session immediately via `ON DELETE CASCADE`.
 
 Request body: `{}` (or empty body).
 
@@ -864,6 +865,7 @@ Response (`200 OK`):
 | HTTP status | `code` | Meaning |
 | --- | --- | --- |
 | `400` | `INVALID_REQUEST` | Malformed JSON, non-object JSON body, unknown or duplicate fields, invalid query parameter, negative/non-integer `amountMsat`, invalid pubkey/name/note/id. |
+| `400` | `ACTING_ADMIN_REQUIRED` | Missing, repeated, or malformed `Dunder-Acting-Admin` header on an authenticated admin write (must be 66 lower-case hex characters). Nothing was written. |
 | `401` | `UNAUTHORIZED` | Missing, invalid, expired, or revoked admin session cookie. |
 | `401` | `INVALID_LOGIN_TOKEN` | `k1` not issued by this process or expired, `token` not belonging to `k1`, or login already completed, on `/admin/api/login/complete`. |
 | `403` | `ADMIN_API_DISABLED` | `publicDomain` is not configured with `https://`, so the admin API is off. |
@@ -871,6 +873,7 @@ Response (`200 OK`):
 | `403` | `HTTPS_REQUIRED` | `/admin/api/` request did not arrive from a trusted proxy with `X-Forwarded-Proto: https`. |
 | `404` | `NOT_FOUND` | Unknown path, request id, open attempt id, or admin pubkey. |
 | `405` | `METHOD_NOT_ALLOWED` | Known path called with a disallowed HTTP method. |
+| `409` | `ACTING_ADMIN_MISMATCH` | `Dunder-Acting-Admin` header on an authenticated admin write named a different admin than the authenticated session (for example, another tab signed in as a different admin). Nothing was written. |
 | `409` | `ADMIN_ALREADY_EXISTS` | `POST /admin/api/admins` for a pubkey that is already an admin. |
 | `409` | `LAST_ADMIN` | `DELETE /admin/api/admins/<pubkey>` would remove the last remaining admin. |
 | `409` | `REQUEST_NOT_REFUNDABLE` | `POST /admin/api/requests/<id>/refund` for a request not in `review` and not a `settled` `purchase` (including already-`refunded` requests and `settled` `receive` requests). |

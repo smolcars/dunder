@@ -16,6 +16,10 @@ use crate::hex;
 /// Session cookie name using the `__Host-` prefix (`Path=/`, `Secure`, no `Domain`).
 pub const SESSION_COOKIE_NAME: &str = "__Host-dunder_session";
 
+/// Header required on every authenticated admin write request, naming the 66-character
+/// lower-case hex public key of the admin the client believes it is acting as.
+pub const ACTING_ADMIN_HEADER: &str = "dunder-acting-admin";
+
 /// Lifetime of an LNURL-auth login challenge (5 minutes). A wallet approval and the mark left
 /// by a completed login are kept until the challenge expires.
 pub const LOGIN_TTL_SECS: u64 = 5 * 60;
@@ -210,6 +214,46 @@ fn is_json_content_type(raw: &str) -> bool {
         }
     }
     saw_param
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActingAdminError {
+    Required,
+    Mismatch,
+}
+
+/// Checks the `Dunder-Acting-Admin` header on an authenticated admin write request against
+/// the authenticated session's admin public key.
+///
+/// Missing, repeated, non-UTF-8, or non-66-char lower-case hex values return
+/// [`ActingAdminError::Required`]. A well-formed value that differs from `session_pubkey`
+/// returns [`ActingAdminError::Mismatch`].
+///
+/// Comparing once against the authenticated session's `pubkey` is enough: an `admin_session`
+/// row's `pubkey` is set at creation and never changes (and removing the admin deletes its
+/// sessions via `ON DELETE CASCADE`, which `with_authenticated_admin_tx` re-verifies inside
+/// the write transaction).
+pub fn check_acting_admin(
+    headers: &HeaderMap,
+    session_pubkey: &str,
+) -> Result<(), ActingAdminError> {
+    let mut values = headers.get_all(ACTING_ADMIN_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Err(ActingAdminError::Required);
+    };
+    if values.next().is_some() {
+        return Err(ActingAdminError::Required);
+    }
+    let Ok(val) = first.to_str() else {
+        return Err(ActingAdminError::Required);
+    };
+    if !hex::is_lower_hex(val, 66) {
+        return Err(ActingAdminError::Required);
+    }
+    if val != session_pubkey {
+        return Err(ActingAdminError::Mismatch);
+    }
+    Ok(())
 }
 
 /// Outcome of checking `Sec-Fetch-Site` on an authenticated admin request.
@@ -1072,6 +1116,66 @@ mod tests {
         assert_eq!(
             validate_optional_action_note(Some("\t")),
             Err(InvalidActionNote)
+        );
+    }
+
+    #[test]
+    fn check_acting_admin_enforces_single_lowercase_hex_matching_session() {
+        use hyper::header::{HeaderName, HeaderValue};
+
+        let alice = format!("02{}", "a".repeat(64));
+        let bob = format!("03{}", "b".repeat(64));
+        let hdr = HeaderName::from_static(ACTING_ADMIN_HEADER);
+
+        // Missing header -> Required
+        assert_eq!(
+            check_acting_admin(&HeaderMap::new(), &alice),
+            Err(ActingAdminError::Required)
+        );
+
+        // Matching header -> Ok
+        let mut ok_h = HeaderMap::new();
+        ok_h.insert(hdr.clone(), HeaderValue::from_str(&alice).unwrap());
+        assert_eq!(check_acting_admin(&ok_h, &alice), Ok(()));
+
+        // Repeated header (even if identical) -> Required
+        let mut dup_h = ok_h.clone();
+        dup_h.append(hdr.clone(), HeaderValue::from_str(&alice).unwrap());
+        assert_eq!(
+            check_acting_admin(&dup_h, &alice),
+            Err(ActingAdminError::Required)
+        );
+
+        // Invalid shapes (uppercase, short, padded, non-hex, non-UTF-8) -> Required
+        for bad in [
+            alice.to_ascii_uppercase(),
+            format!(" {alice}"),
+            format!("{alice} "),
+            "02aa".to_string(),
+            format!("02{}", "g".repeat(64)),
+            String::new(),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(hdr.clone(), HeaderValue::from_str(&bad).unwrap());
+            assert_eq!(
+                check_acting_admin(&h, &alice),
+                Err(ActingAdminError::Required),
+                "expected {bad:?} to be refused as Required"
+            );
+        }
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(hdr.clone(), HeaderValue::from_bytes(&[0xff; 66]).unwrap());
+        assert_eq!(
+            check_acting_admin(&non_utf8, &alice),
+            Err(ActingAdminError::Required)
+        );
+
+        // Different valid 66-char lowercase hex pubkey -> Mismatch
+        let mut mismatch_h = HeaderMap::new();
+        mismatch_h.insert(hdr, HeaderValue::from_str(&bob).unwrap());
+        assert_eq!(
+            check_acting_admin(&mismatch_h, &alice),
+            Err(ActingAdminError::Mismatch)
         );
     }
 }
