@@ -62,9 +62,9 @@ This is where funds move. Port the original's logic with care.
 
 ## M4.1. Invoice subscription
 
-- [ ] One `SubscribeSingleInvoice` stream per unpaid sale invoice (`registered` or `settling`): opened when the invoice is created and at startup, closed when the request ends. An event only wakes the payment pass; the pass still reads lnd and decides
-- [ ] The one-second poll becomes a slow fallback timer; a dropped stream is re-opened
-- [ ] End-to-end: a held payment is handled without waiting for the timer; handling still works after the streams drop
+- [x] One `SubscribeSingleInvoice` stream per unpaid sale invoice (`registered` or `settling`): opened when the invoice is created and at startup, closed when the request ends. An event only wakes the payment pass; the pass still reads lnd and decides
+- [x] The one-second poll becomes a slow fallback timer; a dropped stream is re-opened
+- [x] End-to-end: a held payment is handled without waiting for the timer; handling still works after the streams drop
 
 ## M5. Node policy
 

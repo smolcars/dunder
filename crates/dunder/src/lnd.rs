@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lnd_grpc_rust::invoicesrpc::{AddHoldInvoiceRequest, CancelInvoiceMsg, SettleInvoiceMsg};
+use lnd_grpc_rust::invoicesrpc::{
+    AddHoldInvoiceRequest, CancelInvoiceMsg, SettleInvoiceMsg, SubscribeSingleInvoiceRequest,
+};
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState as ProtoInvoiceState;
 use lnd_grpc_rust::lnrpc::{
     AddressType, ChannelPoint as ProtoChannelPoint, ClosedChannelsRequest, CommitmentType,
@@ -796,6 +798,47 @@ impl Lnd {
         }
 
         Ok(out)
+    }
+
+    /// Subscribes to `invoicesrpc.SubscribeSingleInvoice` for `payment_hash` and runs until
+    /// lnd closes the stream (`Ok(())`) or an RPC/transport error occurs (`Err`).
+    ///
+    /// Opening the stream is bounded by `lnd.callTimeoutSecs`; reading subsequent messages
+    /// has no timeout. Each incoming message invokes `on_message` without inspecting the
+    /// invoice payload.
+    pub async fn subscribe_single_invoice_events<F>(
+        &self,
+        payment_hash: &[u8; 32],
+        mut on_message: F,
+    ) -> Result<(), LndError>
+    where
+        F: FnMut(),
+    {
+        let mut client = self.client.clone();
+        let req = SubscribeSingleInvoiceRequest {
+            r_hash: payment_hash.to_vec(),
+        };
+        let mut stream = self
+            .with_timeout("SubscribeSingleInvoice", async move {
+                client.invoices().subscribe_single_invoice(req).await
+            })
+            .await?
+            .into_inner();
+
+        loop {
+            match stream.message().await {
+                Ok(Some(_invoice)) => on_message(),
+                Ok(None) => return Ok(()),
+                Err(status) => {
+                    return Err(LndError::Rpc {
+                        method: "SubscribeSingleInvoice",
+                        code: status.code() as i32,
+                        message: status.message().to_string(),
+                        from_lnd: std::error::Error::source(&status).is_none(),
+                    });
+                }
+            }
+        }
     }
 
     /// Settles an accepted hold invoice with its preimage.

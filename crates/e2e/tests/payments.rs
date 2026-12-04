@@ -1,8 +1,11 @@
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use dunder::channels::ChannelTimings;
 use dunder::db::HtlcResolution;
 use dunder::lnd::{InvoiceLookup, Lnd, LndHtlcState, LndInvoiceState};
+use dunder::payments::{DEFAULT_FAST_POLL_INTERVAL, PaymentWorkerTimings};
 use dunder::{App, AppHandle};
 use dunder_e2e::{
     AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, dunder_lnd_node,
@@ -18,6 +21,102 @@ use lnd_grpc_rust::routerrpc::SendPaymentRequest;
 use reqwest::Client;
 use serde_json::{Value, json};
 use spawn_lnd::NodeConfig;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+/// Transparent loopback TCP forwarder placed in front of Dunder's lnd gRPC port so the
+/// test can forcibly sever all active HTTP/2 connections (and thus all live
+/// `SubscribeSingleInvoice` streams) while keeping TLS verified end-to-end.
+struct TcpProxy {
+    listen_addr: String,
+    connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    accept_task: JoinHandle<()>,
+}
+
+impl TcpProxy {
+    async fn start(upstream: String) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listen_addr = listener.local_addr()?.to_string();
+        let connections: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let conns_for_accept = Arc::clone(&connections);
+
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                let upstream = upstream.clone();
+                let handle = tokio::spawn(async move {
+                    let Ok(mut server) = TcpStream::connect(&upstream).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+                let mut guard = conns_for_accept
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.retain(|h| !h.is_finished());
+                guard.push(handle);
+            }
+        });
+
+        Ok(Self {
+            listen_addr,
+            connections,
+            accept_task,
+        })
+    }
+
+    fn addr(&self) -> &str {
+        &self.listen_addr
+    }
+
+    fn active_connections(&self) -> usize {
+        let guard = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.iter().filter(|h| !h.is_finished()).count()
+    }
+
+    /// Aborts every forwarded TCP connection and waits for all tasks to exit so the
+    /// sockets are closed before returning. Returns how many live connections were dropped.
+    async fn drop_connections(&self) -> usize {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self
+                .connections
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        let mut dropped = 0;
+        for handle in &handles {
+            if !handle.is_finished() {
+                dropped += 1;
+            }
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+        dropped
+    }
+
+    async fn stop(mut self) {
+        self.accept_task.abort();
+        let _ = (&mut self.accept_task).await;
+        let _ = self.drop_connections().await;
+    }
+}
+
+fn stream_driven_payment_timings() -> PaymentWorkerTimings {
+    PaymentWorkerTimings {
+        fast_poll_interval: DEFAULT_FAST_POLL_INTERVAL,
+        // Set very long so scenarios pass only when SubscribeSingleInvoice streams and
+        // wakes actually drive the payment worker.
+        slow_poll_interval: Duration::from_secs(3600),
+    }
+}
 
 async fn channel_local_balance_with_peer_sat(
     client: &mut LndClient,
@@ -156,7 +255,9 @@ async fn wait_for_cancelled(
     .await?
 }
 
-/// Runs the M3 payment-handling end-to-end scenarios on one 4-node regtest cluster:
+/// Runs the M3/M4.1 payment-handling end-to-end scenarios on one 4-node regtest cluster
+/// with the payment worker's slow fallback timer set to one hour so streams and wakes must
+/// drive handling:
 /// - `dunder`: Dunder's lnd node (`--store-final-htlc-resolutions`), funded on-chain.
 /// - `wallet1`, `wallet2`: Blixt-like wallets connected as peers without channels.
 /// - `payer`: Lightning payer node with a confirmed channel to `dunder`.
@@ -167,6 +268,8 @@ async fn wait_for_cancelled(
 ///    payment is cancelled and the payer refunded. A new registration is refused (409).
 /// 3. Wallet offline -> held invoice cancelled, payer refunded, no `request_htlc` rows.
 /// 4. Dunder shuts down and restarts while a payment is held -> advances to `settled` and final.
+/// 5. Active gRPC stream is dropped while an invoice is unpaid -> stream reconnects and a
+///    subsequent payment is still settled and opened without waiting for the 1-hour slow timer.
 #[tokio::test]
 async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
     let nodes = [
@@ -180,9 +283,9 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         let temp_dir = TempDir::new("payments").expect("create temp dir");
 
         cluster
-            .fund_nodes_with_amount(["dunder", "dunder", "payer"], 0.1)
+            .fund_nodes_with_amount(["dunder", "dunder", "dunder", "payer"], 0.1)
             .await
-            .expect("fund dunder (2 UTXOs) and payer");
+            .expect("fund dunder (3 UTXOs) and payer");
         cluster
             .open_channel_with_amount("payer", "dunder", 500_000)
             .await
@@ -215,9 +318,21 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             .public_key
             .clone();
 
-        let (config, _config_path) =
+        let (mut config, _config_path) =
             write_dunder_config(&cluster, "dunder", temp_dir.path()).expect("write dunder config");
-        let app = App::start(config.clone()).await.expect("start dunder");
+        let lnd_proxy = TcpProxy::start(config.lnd.grpc_address.clone())
+            .await
+            .expect("start lnd TCP proxy");
+        config.lnd.grpc_address = lnd_proxy.addr().to_string();
+
+        let payment_timings = stream_driven_payment_timings();
+        let app = App::start_with_timings(
+            config.clone(),
+            ChannelTimings::default(),
+            payment_timings,
+        )
+        .await
+        .expect("start dunder");
         let base_url = format!("http://{}", app.listen_addr());
 
         let clients = cluster.connect_nodes().await.expect("connect lnd clients");
@@ -520,6 +635,10 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             .expect("POST /api/v1/register wallet2 open");
         assert_eq!(open_resp.status(), 200);
         let open_json: Value = open_resp.json().await.expect("parse open JSON");
+        let open_payreq = open_json["paymentRequest"]
+            .as_str()
+            .expect("open paymentRequest")
+            .to_string();
         let open_hash = open_json["paymentHash"]
             .as_str()
             .expect("open paymentHash")
@@ -640,9 +759,13 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         assert_eq!(balance_while_held, balance_after_3);
 
         // Start Dunder again on the same database -> startup pass settles the held payment.
-        let app = App::start(config.clone())
-            .await
-            .expect("restart dunder on same database");
+        let app = App::start_with_timings(
+            config.clone(),
+            ChannelTimings::default(),
+            payment_timings,
+        )
+        .await
+        .expect("restart dunder on same database");
         let restarted_url = format!("http://{}", app.listen_addr());
 
         let pay4_status = tokio::time::timeout(Duration::from_secs(20), payer_task)
@@ -703,9 +826,63 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         assert_eq!(state_of(&open_hash), "registered");
         assert_eq!(state_of(&reg3_hash), "cancelled");
 
+        // --- Scenario 5: Dropped stream reconnects and still handles a later payment ---
+        // `open_hash` (40,000 sat) is still registered and unpaid, with a live stream and
+        // the worker sleeping on the 1-hour slow timer. Sever Dunder's TCP connection to
+        // lnd so the stream fails, wait for the stream to reconnect and return to live,
+        // then pay the invoice and confirm it still completes promptly.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let dropped = lnd_proxy.drop_connections().await;
+        assert!(
+            dropped >= 1,
+            "expected at least one active lnd gRPC connection to drop"
+        );
+
+        // Allow the 1 s reconnect backoff + re-subscription + initial OPEN message to
+        // return the stream to live (and the worker back to the 1-hour slow timer).
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            lnd_proxy.active_connections() >= 1,
+            "expected Dunder to reconnect to lnd after stream drop"
+        );
+
+        let amount5_sat = 40_000u64;
+        let amount5_msat = (amount5_sat * 1000) as i64;
+        let pay5_started = Instant::now();
+        let pay5_status = tokio::time::timeout(
+            Duration::from_secs(20),
+            send_payment_to_completion(payer_lnd.clone(), open_payreq),
+        )
+        .await
+        .expect("scenario 5 payment timed out after stream drop")
+        .expect("scenario 5 SendPaymentV2");
+        assert_eq!(pay5_status, Some(PaymentStatus::Succeeded as i32));
+
+        let (state5, cp5, htlcs5) = wait_for_final_htlcs(&app, &open_hash, amount5_msat, true)
+            .await
+            .expect("scenario 5 settled, final, and opened after stream drop");
+        eprintln!(
+            "scenario 5 (after stream drop): settled+opened in {:?}, state={state5}",
+            pay5_started.elapsed()
+        );
+        assert_eq!(state5, "opened");
+        assert!(cp5.is_some());
+        let htlc5_sum: i64 = htlcs5.iter().map(|(_, _, amt, _)| *amt).sum();
+        assert_eq!(htlc5_sum, amount5_msat);
+
+        let balance_after_5 = channel_local_balance_with_peer_sat(&mut dunder_lnd, &payer_pubkey)
+            .await
+            .expect("read balance after scenario 5");
+        assert_eq!(
+            balance_after_5,
+            initial_balance_sat + amount1_sat as i64 + amount4_sat as i64 + amount5_sat as i64,
+            "dunder channel balance must rise by the third settled invoice amount too"
+        );
+
         wallet1_acceptor.stop().await;
         wallet2_acceptor.stop().await;
         app.shutdown().await.expect("clean final shutdown");
+        lnd_proxy.stop().await;
         cluster
     })
     .await;
