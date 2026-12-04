@@ -18,7 +18,7 @@ use crate::admin::auth::{
 };
 use crate::channels::{
     AcknowledgeChannelCheckError, ChannelJudgement, MarkOpenedCheckError,
-    RefundChannelCheckFailure, SnapshotBaselineFailure, check_refund_attempts_against_channels,
+    SentAttemptsChannelFailure, SnapshotBaselineFailure, check_sent_attempts_against_channels,
     check_snapshot_against_attempt_baselines, deduplicate_snapshot_channels,
     is_valid_channel_point, judge_observed_channel, parse_attempt_baselines,
     validate_acknowledge_channel_on_snapshot, validate_mark_opened_on_snapshot,
@@ -2658,13 +2658,13 @@ async fn handle_refund_request(
                 return lnd_unavailable_for_refund_response();
             }
         };
-        if let Err(failure) = check_refund_attempts_against_channels(
+        if let Err(failure) = check_sent_attempts_against_channels(
             &snapshot,
             &precheck.attempts,
             &precheck.acknowledged_by_attempt,
         ) {
             return match failure {
-                RefundChannelCheckFailure::MatchingMemo {
+                SentAttemptsChannelFailure::MatchingMemo {
                     attempt_id,
                     channel_point,
                 } => {
@@ -2681,7 +2681,7 @@ async fn handle_refund_request(
                         None,
                     )
                 }
-                RefundChannelCheckFailure::UnexpectedOpenChannel {
+                SentAttemptsChannelFailure::UnexpectedOpenChannel {
                     attempt_id,
                     channel_point,
                 } => {
@@ -2698,7 +2698,7 @@ async fn handle_refund_request(
                         None,
                     )
                 }
-                RefundChannelCheckFailure::UnexpectedClosedChannel {
+                SentAttemptsChannelFailure::UnexpectedClosedChannel {
                     attempt_id,
                     channel_point,
                 } => {
@@ -2715,7 +2715,7 @@ async fn handle_refund_request(
                         None,
                     )
                 }
-                RefundChannelCheckFailure::UnidentifiedPeerChannel { attempt_id } => {
+                SentAttemptsChannelFailure::UnidentifiedPeerChannel { attempt_id } => {
                     log::error!(
                         "refund of request_id={request_id} refused: lnd reported a channel without a channel point while checking attempt {attempt_id}"
                     );
@@ -2726,7 +2726,7 @@ async fn handle_refund_request(
                         None,
                     )
                 }
-                RefundChannelCheckFailure::CorruptBaseline { attempt_id } => {
+                SentAttemptsChannelFailure::CorruptBaseline { attempt_id } => {
                     log::error!(
                         "refund of request_id={request_id} refused: stored baseline for earlier attempt {attempt_id} is unreadable"
                     );

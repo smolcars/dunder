@@ -1375,6 +1375,123 @@ async fn count_admin_actions(app: &AppHandle) -> DynResult<i64> {
     Ok(count)
 }
 
+/// Stores a `settled` purchase request for `pubkey` with one attempt that was sent, became
+/// `unknown` and was released (`cancelled`), through the states the triggers allow. All rows
+/// carry the time `at`.
+async fn seed_settled_request_with_released_attempt(
+    app: &AppHandle,
+    pubkey: &str,
+    attempt_id: &str,
+    seed: u8,
+    capacity_sat: i64,
+    baseline_open_json: String,
+    at: i64,
+) -> DynResult<i64> {
+    let pk = pubkey.to_string();
+    let aid = attempt_id.to_string();
+    let req_id = app
+        .db()
+        .call(move |conn| {
+            let preimage = Preimage::from_bytes([seed; 32]);
+            let fee_msat: i64 = 5_000_000;
+            let chan_id = 8_888_800 + u64::from(seed);
+            let inserted = dunder::db::insert_channel_request_with_cap(
+                conn,
+                &NewChannelRequest {
+                    kind: RequestKind::Purchase,
+                    pubkey: pk.clone(),
+                    payment_hash: preimage.payment_hash_hex(),
+                    preimage,
+                    invoice: Some(format!("lnbc1m6cseed{seed}")),
+                    lnd_add_index: Some(888_800 + u64::from(seed)),
+                    invoice_amount_msat: fee_msat,
+                    fee_msat,
+                    capacity_sat,
+                    push_sat: 0,
+                    created_at: at,
+                    expires_at: at + 600,
+                },
+                &|| at,
+                600,
+                100,
+                0,
+            )?;
+            let req_id = match inserted {
+                InsertRequestOutcome::Inserted { id, .. } => id,
+                other => {
+                    return Err(dunder::db::DbError::CorruptData(format!(
+                        "unexpected seed insert: {other:?}"
+                    )));
+                }
+            };
+            assert!(dunder::db::transition_request_state(
+                conn,
+                req_id,
+                RequestState::Registered,
+                RequestState::Settling,
+                &TransitionDetails {
+                    now: at,
+                    ..Default::default()
+                },
+            )?);
+            assert!(dunder::db::settle_request_with_htlcs(
+                conn,
+                req_id,
+                &[NewRequestHtlc {
+                    chan_id,
+                    htlc_index: 1,
+                    amount_msat: fee_msat,
+                    expiry_height: 850_000,
+                }],
+                at,
+            )?);
+            dunder::db::apply_htlc_resolutions(
+                conn,
+                req_id,
+                &[HtlcResolutionUpdate {
+                    chan_id,
+                    htlc_index: 1,
+                    resolution: HtlcResolution::Settled,
+                    offchain: true,
+                }],
+                at,
+            )?;
+            dunder::db::reserve_channel_open_attempt(
+                conn,
+                &NewChannelOpenAttempt {
+                    id: aid.clone(),
+                    request_id: req_id,
+                    pubkey: pk,
+                    capacity_sat,
+                    push_sat: 0,
+                    zero_conf: true,
+                    taproot: true,
+                    baseline_open_channel_points: baseline_open_json,
+                    baseline_closed_channel_points: "[]".to_string(),
+                    created_at: at,
+                },
+            )?;
+            assert!(dunder::db::mark_open_attempt_sent(conn, &aid, at)?);
+            assert!(dunder::db::mark_open_attempt_unknown(
+                conn,
+                &aid,
+                FailureKind::Rejected,
+                Some("synthetic rejected"),
+                at,
+            )?);
+            assert!(dunder::db::cancel_open_attempt(
+                conn,
+                &aid,
+                OpenAttemptState::Unknown,
+                None,
+                at,
+            )?);
+            Ok(req_id)
+        })
+        .await?;
+    Ok(req_id)
+}
+
 /// Scenario 6 (M6c admin resolution):
 /// - Good case (acknowledge channel): wallet4's acceptor rejects Dunder's open so the
 ///   attempt enters `unknown`, and wallet4 opens an unrelated channel to Dunder. The worker
@@ -1384,6 +1501,9 @@ async fn count_admin_actions(app: &AppHandle) -> DynResult<i64> {
 /// - Bad cases (each writes nothing): acknowledging without a session (401), marking opened
 ///   with a baseline channel (409), acknowledging a channel that carries the attempt's memo
 ///   (409), and `cancel-settling` when lnd still has the invoice (409).
+/// - Guard 4: a `settled` request with a released attempt is not opened again while a
+///   channel with the wallet is unexplained for that attempt (bad case); after the admin
+///   acknowledges the channel, the worker opens exactly one channel (good case).
 /// - Good cases (mark opened & cancel-settling): marking a sent-then-cancelled attempt
 ///   opened with its late channel (the one carrying its memo) moves attempt and request to
 ///   `opened` and the worker opens nothing more; `cancel-settling` cancels a `settling`
@@ -1698,110 +1818,16 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
     // Create a settled purchase request (capacity 100k) and a sent-then-cancelled attempt
     // through the states the triggers allow, with the baseline taken before the channel
     // existed. The channel's memo makes the worker hold the request (guard 4).
-    let synth_req_id: i64 = {
-        let pk = ctx.wallet1_pub.clone();
-        let baseline_open = w1_baseline_json.clone();
-        let aid = synth_attempt_id.clone();
-        let now = dunder::time::unix_now_secs();
-        app.db()
-            .call(move |conn| {
-                let preimage = Preimage::from_bytes([0x61u8; 32]);
-                let fee_msat: i64 = 5_000_000;
-                let inserted = dunder::db::insert_channel_request_with_cap(
-                    conn,
-                    &NewChannelRequest {
-                        kind: RequestKind::Purchase,
-                        pubkey: pk.clone(),
-                        payment_hash: preimage.payment_hash_hex(),
-                        preimage,
-                        invoice: Some("lnbc1m6cmark".to_string()),
-                        lnd_add_index: Some(888_881),
-                        invoice_amount_msat: fee_msat,
-                        fee_msat,
-                        capacity_sat: 100_000,
-                        push_sat: 0,
-                        created_at: now,
-                        expires_at: now + 600,
-                    },
-                    &|| now,
-                    600,
-                    100,
-                    0,
-                )?;
-                let req_id = match inserted {
-                    InsertRequestOutcome::Inserted { id, .. } => id,
-                    other => {
-                        return Err(dunder::db::DbError::CorruptData(format!(
-                            "unexpected synth insert: {other:?}"
-                        )));
-                    }
-                };
-                assert!(dunder::db::transition_request_state(
-                    conn,
-                    req_id,
-                    RequestState::Registered,
-                    RequestState::Settling,
-                    &TransitionDetails {
-                        now,
-                        ..Default::default()
-                    },
-                )?);
-                assert!(dunder::db::settle_request_with_htlcs(
-                    conn,
-                    req_id,
-                    &[NewRequestHtlc {
-                        chan_id: 8_888_881,
-                        htlc_index: 1,
-                        amount_msat: fee_msat,
-                        expiry_height: 850_000,
-                    }],
-                    now,
-                )?);
-                dunder::db::apply_htlc_resolutions(
-                    conn,
-                    req_id,
-                    &[HtlcResolutionUpdate {
-                        chan_id: 8_888_881,
-                        htlc_index: 1,
-                        resolution: HtlcResolution::Settled,
-                        offchain: true,
-                    }],
-                    now,
-                )?;
-                dunder::db::reserve_channel_open_attempt(
-                    conn,
-                    &NewChannelOpenAttempt {
-                        id: aid.clone(),
-                        request_id: req_id,
-                        pubkey: pk,
-                        capacity_sat: 100_000,
-                        push_sat: 0,
-                        zero_conf: true,
-                        taproot: true,
-                        baseline_open_channel_points: baseline_open,
-                        baseline_closed_channel_points: "[]".to_string(),
-                        created_at: now,
-                    },
-                )?;
-                assert!(dunder::db::mark_open_attempt_sent(conn, &aid, now)?);
-                assert!(dunder::db::mark_open_attempt_unknown(
-                    conn,
-                    &aid,
-                    FailureKind::Rejected,
-                    Some("synthetic rejected"),
-                    now,
-                )?);
-                assert!(dunder::db::cancel_open_attempt(
-                    conn,
-                    &aid,
-                    OpenAttemptState::Unknown,
-                    None,
-                    now,
-                )?);
-                Ok(req_id)
-            })
-            .await?
-    };
+    let synth_req_id = seed_settled_request_with_released_attempt(
+        app,
+        &ctx.wallet1_pub,
+        &synth_attempt_id,
+        0x61,
+        100_000,
+        w1_baseline_json.clone(),
+        dunder::time::unix_now_secs(),
+    )
+    .await?;
 
     // Bad case 3: acknowledging the channel that carries the attempt's memo is refused (409)
     // and writes nothing.
@@ -1883,6 +1909,81 @@ async fn scenario_6_admin_resolution(ctx: &mut TestCtx, app: &AppHandle) -> DynR
         .map(|c| c.channel_point)
         .collect();
     assert_eq!(w1_pending, vec![late_cp.clone()]);
+
+    // --- Part D: an unexplained channel after a released attempt holds the request ---
+    // lnd shows no memo for a closed channel, so the worker cannot tell a channel that the
+    // released attempt's baseline does not explain from that attempt's own channel turning
+    // up late. Here wallet3's newest channel is left out of the stored baseline. The worker
+    // must not open again (guard 4) until an admin has acknowledged that channel.
+    let w3_acceptor =
+        AutoChannelAcceptor::start(ctx.wallet3_lnd.clone(), AcceptAction::Accept).await?;
+    ctx.cluster.connect_peer("dunder", "wallet3").await?;
+    let w3_before = list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet3_pub).await?;
+    let (unexplained, explained) = w3_before
+        .split_last()
+        .ok_or("wallet3 has no channel with dunder")?;
+    let unexplained_cp = unexplained.channel_point.clone();
+    let w3_baseline_json = serde_json::to_string(
+        &explained
+            .iter()
+            .map(|c| c.channel_point.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    let held_attempt_id = "c0ffeec0ffeec0ffeec0ffeec0ffee02".to_string();
+    // Stored more than an hour ago, outside the backoff lookback: no backoff holds the
+    // request, only guard 4 does.
+    let held_req_id = seed_settled_request_with_released_attempt(
+        app,
+        &ctx.wallet3_pub,
+        &held_attempt_id,
+        0x64,
+        30_000,
+        w3_baseline_json,
+        dunder::time::unix_now_secs() - 4_000,
+    )
+    .await?;
+    let held_payment_hash = Preimage::from_bytes([0x64u8; 32]).payment_hash_hex();
+
+    // Bad case: several worker poll intervals pass and nothing is opened.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        app.db()
+            .list_request_open_attempt_ids(held_req_id)
+            .await?
+            .len(),
+        1,
+        "guard 4 must hold a request while a channel is unexplained for its released attempt"
+    );
+    assert_eq!(
+        list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet3_pub)
+            .await?
+            .len(),
+        w3_before.len()
+    );
+
+    // Good case: once the admin acknowledges the channel on the released attempt, the
+    // worker opens exactly one channel for the request.
+    let ack_held = ctx
+        .http
+        .post(format!(
+            "{base_url}/admin/api/open-attempts/{held_attempt_id}/acknowledge-channel"
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({
+            "channelPoint": unexplained_cp,
+            "note": "an earlier request's channel, not this attempt's"
+        }))
+        .send()
+        .await?;
+    assert_eq!(ack_held.status(), 200);
+    let (opened_req_id, _, held_opened_attempt) =
+        wait_for_request_opened(app, &held_payment_hash, Duration::from_secs(30)).await?;
+    assert_eq!(opened_req_id, held_req_id);
+    assert_ne!(held_opened_attempt, held_attempt_id);
+    wait_for_channel_count(&mut ctx.dunder_lnd, &ctx.wallet3_pub, w3_before.len() + 1).await?;
+    w3_acceptor.stop().await;
 
     // --- Part C: cancel-settling bad case (lnd still has invoice) and good case (not found) ---
     // Create and pay a small regular invoice on dunder_lnd (1,000 sat) while storing a

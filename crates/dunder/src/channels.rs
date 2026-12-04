@@ -638,7 +638,7 @@ pub fn is_channel_in_attempt_baselines(
 /// and admin-acknowledged channel points.
 ///
 /// This is the single comparison used by reconciliation (`decide_reconcile`), the pre-refund
-/// channel check (`check_refund_attempts_against_channels`), and the admin open-attempt
+/// channel check (`check_sent_attempts_against_channels`), and the admin open-attempt
 /// inspection endpoint. An acknowledgement never makes a channel carrying the attempt's memo
 /// acceptable.
 pub fn check_snapshot_against_attempt_baselines(
@@ -1041,9 +1041,10 @@ pub fn validate_mark_opened_on_snapshot(
     Ok(())
 }
 
-/// Why a peer's channel snapshot refuses a manual refund of a request with sent attempts.
+/// Why a peer's channel snapshot does not fit the sent attempts of a request: the reason a
+/// manual refund is refused, and the reason the worker does not open again (guard 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RefundChannelCheckFailure {
+pub enum SentAttemptsChannelFailure {
     /// A channel in lnd's open, pending-open, or closing lists carries the memo of an
     /// earlier sent attempt of this request.
     MatchingMemo {
@@ -1068,18 +1069,20 @@ pub enum RefundChannelCheckFailure {
 }
 
 /// Checks a peer's channel snapshot against every sent open attempt (`failure_kind.is_some()`)
-/// of a request before recording a refund.
+/// of a request. Used before a refund is recorded and, by the worker, before a request with
+/// earlier attempts gets a new one (guard 4): both are ways of paying the request a second
+/// time if one of those attempts did open a channel.
 ///
 /// Shares the exact memo and baseline comparison with [`decide_reconcile`] (conditions 3 to
 /// 5). Attempts cancelled while `reserved` (`failure_kind.is_none()`) never reached lnd and
 /// are skipped. A memo match on any sent attempt takes precedence over an unexplained channel
 /// or corrupt baseline on another attempt.
-pub fn check_refund_attempts_against_channels(
+pub fn check_sent_attempts_against_channels(
     snapshot: &PeerChannelsSnapshot,
     attempts: &[ChannelOpenAttempt],
     acknowledged_by_attempt: &HashMap<String, HashSet<String>>,
-) -> Result<(), RefundChannelCheckFailure> {
-    let mut first_other_failure: Option<RefundChannelCheckFailure> = None;
+) -> Result<(), SentAttemptsChannelFailure> {
+    let mut first_other_failure: Option<SentAttemptsChannelFailure> = None;
     let empty_ack = HashSet::new();
 
     for attempt in attempts {
@@ -1098,27 +1101,29 @@ pub fn check_refund_attempts_against_channels(
         ) {
             match err {
                 SnapshotBaselineFailure::MatchingMemo { channel_point, .. } => {
-                    return Err(RefundChannelCheckFailure::MatchingMemo {
+                    return Err(SentAttemptsChannelFailure::MatchingMemo {
                         attempt_id: attempt.id.clone(),
                         channel_point: channel_point
                             .unwrap_or_else(|| "(no channel point)".to_string()),
                     });
                 }
                 SnapshotBaselineFailure::CorruptBaseline => {
-                    first_other_failure.get_or_insert(RefundChannelCheckFailure::CorruptBaseline {
-                        attempt_id: attempt.id.clone(),
-                    });
+                    first_other_failure.get_or_insert(
+                        SentAttemptsChannelFailure::CorruptBaseline {
+                            attempt_id: attempt.id.clone(),
+                        },
+                    );
                 }
                 SnapshotBaselineFailure::UnidentifiedPeerChannel => {
                     first_other_failure.get_or_insert(
-                        RefundChannelCheckFailure::UnidentifiedPeerChannel {
+                        SentAttemptsChannelFailure::UnidentifiedPeerChannel {
                             attempt_id: attempt.id.clone(),
                         },
                     );
                 }
                 SnapshotBaselineFailure::UnexpectedOpenChannel { channel_point } => {
                     first_other_failure.get_or_insert(
-                        RefundChannelCheckFailure::UnexpectedOpenChannel {
+                        SentAttemptsChannelFailure::UnexpectedOpenChannel {
                             attempt_id: attempt.id.clone(),
                             channel_point,
                         },
@@ -1126,7 +1131,7 @@ pub fn check_refund_attempts_against_channels(
                 }
                 SnapshotBaselineFailure::UnexpectedClosedChannel { channel_point } => {
                     first_other_failure.get_or_insert(
-                        RefundChannelCheckFailure::UnexpectedClosedChannel {
+                        SentAttemptsChannelFailure::UnexpectedClosedChannel {
                             attempt_id: attempt.id.clone(),
                             channel_point,
                         },
@@ -1197,6 +1202,7 @@ enum GuardSkipReason {
     InsufficientBalance,
     UnidentifiedBaselineChannel,
     EarlierAttemptChannel,
+    EarlierAttemptUnexplainedChannel,
 }
 
 struct CompletedOpen {
@@ -1801,8 +1807,12 @@ async fn guard_and_open(
         );
         return GuardOutcome::Held;
     }
-    let earlier_ids = match db.list_request_open_attempt_ids(req.id).await {
-        Ok(ids) => ids,
+    let earlier = match db.load_refund_precheck(req.id).await {
+        Ok(Some(earlier)) => earlier,
+        Ok(None) => {
+            log::error!("request_id={} disappeared before reserving", req.id);
+            return GuardOutcome::Held;
+        }
         Err(DbError::Closed) => return GuardOutcome::DbClosed,
         Err(err) => {
             log::warn!(
@@ -1812,6 +1822,7 @@ async fn guard_and_open(
             return GuardOutcome::Held;
         }
     };
+    let earlier_ids: Vec<String> = earlier.attempts.iter().map(|a| a.id.clone()).collect();
     if let Some(channel_point) = earlier_attempt_channel(&baseline, &earlier_ids) {
         if state.last_guard_reason.get(&req.id) != Some(&GuardSkipReason::EarlierAttemptChannel) {
             log::error!(
@@ -1823,6 +1834,30 @@ async fn guard_and_open(
         state
             .last_guard_reason
             .insert(req.id, GuardSkipReason::EarlierAttemptChannel);
+        return GuardOutcome::Held;
+    }
+    // The memo check cannot see a channel that has fully closed: lnd reports no memo for
+    // it. So every earlier attempt that reached lnd is held to the comparison that released
+    // it, on the lists as they are now: a channel with the wallet that the attempt's
+    // baselines and acknowledgements do not explain may be that attempt's channel turning
+    // up late, and opening again would pay the request twice.
+    if let Err(failure) = check_sent_attempts_against_channels(
+        &baseline,
+        &earlier.attempts,
+        &earlier.acknowledged_by_attempt,
+    ) {
+        if state.last_guard_reason.get(&req.id)
+            != Some(&GuardSkipReason::EarlierAttemptUnexplainedChannel)
+        {
+            log::error!(
+                "request_id={} pubkey={}: not opening again, the wallet's channels are not explained for an earlier attempt of this request ({failure:?}); manual resolution required",
+                req.id,
+                req.pubkey
+            );
+        }
+        state
+            .last_guard_reason
+            .insert(req.id, GuardSkipReason::EarlierAttemptUnexplainedChannel);
         return GuardOutcome::Held;
     }
     let (Some(baseline_open_json), Some(baseline_closed_json)) = (
@@ -2895,7 +2930,7 @@ mod tests {
     }
 
     #[test]
-    fn check_refund_attempts_against_channels_checks_baselines_memos_and_skips_reserved() {
+    fn check_sent_attempts_against_channels_checks_baselines_memos_and_skips_reserved() {
         let sent_attempt = |id: &str, open_baseline: &str, closed_baseline: &str| {
             let mut a = sample_attempt(OpenAttemptState::Cancelled, Some(FailureKind::Rejected));
             a.id = id.to_string();
@@ -2929,7 +2964,7 @@ mod tests {
             pending_open_count: 0,
         };
         assert_eq!(
-            check_refund_attempts_against_channels(
+            check_sent_attempts_against_channels(
                 &clean,
                 std::slice::from_ref(&base_attempt),
                 &no_acks,
@@ -2944,12 +2979,12 @@ mod tests {
             .closed_channels
             .push(obs_closed(Some("dddd:3"), None));
         assert_eq!(
-            check_refund_attempts_against_channels(
+            check_sent_attempts_against_channels(
                 &unexpected_closed,
                 std::slice::from_ref(&base_attempt),
                 &no_acks,
             ),
-            Err(RefundChannelCheckFailure::UnexpectedClosedChannel {
+            Err(SentAttemptsChannelFailure::UnexpectedClosedChannel {
                 attempt_id: id1.to_string(),
                 channel_point: "dddd:3".to_string(),
             })
@@ -2961,12 +2996,12 @@ mod tests {
             .open_channels
             .push(obs_open(Some("eeee:4"), None));
         assert_eq!(
-            check_refund_attempts_against_channels(
+            check_sent_attempts_against_channels(
                 &unexpected_open,
                 std::slice::from_ref(&base_attempt),
                 &no_acks,
             ),
-            Err(RefundChannelCheckFailure::UnexpectedOpenChannel {
+            Err(SentAttemptsChannelFailure::UnexpectedOpenChannel {
                 attempt_id: id1.to_string(),
                 channel_point: "eeee:4".to_string(),
             })
@@ -2978,12 +3013,12 @@ mod tests {
             .open_channels
             .push(obs_open(Some("ffff:5"), Some(attempt_memo(id1))));
         assert_eq!(
-            check_refund_attempts_against_channels(
+            check_sent_attempts_against_channels(
                 &open_memo,
                 std::slice::from_ref(&base_attempt),
                 &no_acks,
             ),
-            Err(RefundChannelCheckFailure::MatchingMemo {
+            Err(SentAttemptsChannelFailure::MatchingMemo {
                 attempt_id: id1.to_string(),
                 channel_point: "ffff:5".to_string(),
             })
@@ -2994,12 +3029,12 @@ mod tests {
             .closed_channels
             .push(obs_closed(Some("ffff:6"), Some(attempt_memo(id1))));
         assert_eq!(
-            check_refund_attempts_against_channels(
+            check_sent_attempts_against_channels(
                 &closing_memo,
                 std::slice::from_ref(&base_attempt),
                 &no_acks,
             ),
-            Err(RefundChannelCheckFailure::MatchingMemo {
+            Err(SentAttemptsChannelFailure::MatchingMemo {
                 attempt_id: id1.to_string(),
                 channel_point: "ffff:6".to_string(),
             })
@@ -3013,12 +3048,12 @@ mod tests {
             .open_channels
             .push(obs_open(Some("9999:0"), Some(attempt_memo(id2))));
         assert_eq!(
-            check_refund_attempts_against_channels(
+            check_sent_attempts_against_channels(
                 &second_memo,
                 &[base_attempt.clone(), second_attempt],
                 &no_acks,
             ),
-            Err(RefundChannelCheckFailure::MatchingMemo {
+            Err(SentAttemptsChannelFailure::MatchingMemo {
                 attempt_id: id2.to_string(),
                 channel_point: "9999:0".to_string(),
             })
@@ -3028,12 +3063,12 @@ mod tests {
         // even if its baseline is unreadable and unexpected channels exist.
         let reserved_only = [reserved_cancelled(id_reserved)];
         assert_eq!(
-            check_refund_attempts_against_channels(&unexpected_closed, &reserved_only, &no_acks),
+            check_sent_attempts_against_channels(&unexpected_closed, &reserved_only, &no_acks),
             Ok(())
         );
         // Combined with a clean sent attempt, the reserved-cancelled attempt is still skipped.
         assert_eq!(
-            check_refund_attempts_against_channels(
+            check_sent_attempts_against_channels(
                 &clean,
                 &[reserved_cancelled(id_reserved), base_attempt.clone()],
                 &no_acks,
@@ -3044,15 +3079,15 @@ mod tests {
         // 7. Corrupt baseline on a sent attempt refuses.
         let bad_open_baseline = sent_attempt(id1, "not-json", "[]");
         assert_eq!(
-            check_refund_attempts_against_channels(&clean, &[bad_open_baseline], &no_acks),
-            Err(RefundChannelCheckFailure::CorruptBaseline {
+            check_sent_attempts_against_channels(&clean, &[bad_open_baseline], &no_acks),
+            Err(SentAttemptsChannelFailure::CorruptBaseline {
                 attempt_id: id1.to_string(),
             })
         );
         let bad_closed_baseline = sent_attempt(id1, r#"["aaaa:0","bbbb:1"]"#, "{bad");
         assert_eq!(
-            check_refund_attempts_against_channels(&clean, &[bad_closed_baseline], &no_acks),
-            Err(RefundChannelCheckFailure::CorruptBaseline {
+            check_sent_attempts_against_channels(&clean, &[bad_closed_baseline], &no_acks),
+            Err(SentAttemptsChannelFailure::CorruptBaseline {
                 attempt_id: id1.to_string(),
             })
         );
@@ -3061,8 +3096,8 @@ mod tests {
         let mut missing_cp = clean;
         missing_cp.closed_channels.push(obs_closed(None, None));
         assert_eq!(
-            check_refund_attempts_against_channels(&missing_cp, &[base_attempt], &no_acks),
-            Err(RefundChannelCheckFailure::UnidentifiedPeerChannel {
+            check_sent_attempts_against_channels(&missing_cp, &[base_attempt], &no_acks),
+            Err(SentAttemptsChannelFailure::UnidentifiedPeerChannel {
                 attempt_id: id1.to_string(),
             })
         );
@@ -3135,7 +3170,7 @@ mod tests {
         acks_map.insert(ATTEMPT_ID.to_string(), both.clone());
         let cancelled = sample_attempt(OpenAttemptState::Cancelled, Some(FailureKind::Rejected));
         assert_eq!(
-            check_refund_attempts_against_channels(&snap, &[cancelled], &acks_map),
+            check_sent_attempts_against_channels(&snap, &[cancelled], &acks_map),
             Ok(())
         );
 
