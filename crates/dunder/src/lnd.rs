@@ -45,6 +45,15 @@ const GRPC_CODE_NOT_FOUND: i32 = 5;
 /// single lookups, and a page of other people's invoices is not worth the memory.
 const MAX_INVOICE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Largest `PendingChannels` or `ClosedChannels` response the channel worker accepts.
+///
+/// Neither call can be filtered by peer, so both return the whole node's list, and lnd
+/// keeps every closed channel for ever. At a few hundred bytes per closed channel the
+/// client's default 4 MiB limit would be passed after roughly ten thousand closed channels;
+/// from then on no baseline could be read and no channel opened. Only the node's own
+/// channels are in these lists, so nobody outside can grow them cheaply.
+const MAX_CHANNEL_LIST_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Largest invoice, as lnd encodes it, that Dunder will settle.
 ///
 /// Once an invoice is `ACCEPTED` no HTLC is added to it, and settling adds only a few
@@ -850,6 +859,8 @@ impl Lnd {
             .with_timeout("PendingChannels", async move {
                 pending_client
                     .lightning()
+                    .clone()
+                    .max_decoding_message_size(MAX_CHANNEL_LIST_MESSAGE_BYTES)
                     .pending_channels(PendingChannelsRequest {
                         include_raw_tx: false,
                     })
@@ -881,6 +892,8 @@ impl Lnd {
             .with_timeout("ClosedChannels", async move {
                 closed_client
                     .lightning()
+                    .clone()
+                    .max_decoding_message_size(MAX_CHANNEL_LIST_MESSAGE_BYTES)
                     .closed_channels(ClosedChannelsRequest::default())
                     .await
             })
