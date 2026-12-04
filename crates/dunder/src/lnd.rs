@@ -24,12 +24,15 @@ use crate::preimage::Preimage;
 // gRPC status code for `NotFound` (`tonic::Code::NotFound`).
 const GRPC_CODE_NOT_FOUND: i32 = 5;
 
-/// Largest gRPC message accepted from lnd: lnd's own send limit (`lnrpc.MaxGrpcMsgSize`).
+/// Largest `LookupInvoice` response Dunder accepts, a bound of its own choosing.
 ///
-/// The client library's default is 4 MiB. An invoice carries every HTLC ever sent to it,
-/// with the sender's custom records, so a payer can grow one past that, and Dunder must
-/// still be able to read any invoice lnd can send.
-const MAX_LND_MESSAGE_BYTES: usize = 200 * 1024 * 1024;
+/// The client library's default for every call is 4 MiB. An invoice carries every HTLC
+/// ever sent to it, with the sender's custom records, so a payer can grow one past that
+/// (about 6 MiB per channel they have with Dunder over an invoice's life). A request
+/// whose invoice cannot be read cannot be advanced, so single lookups get more room.
+/// `ListInvoices` keeps the default: when a page is too large the pass falls back to
+/// single lookups, and a page of other people's invoices is not worth the memory.
+const MAX_INVOICE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Page size used when paginating `ListInvoices`.
 const LIST_INVOICES_PAGE_SIZE: u64 = 100;
@@ -230,12 +233,7 @@ impl Lnd {
             timeout: call_timeout,
         })?;
 
-        let mut client = connect_result.map_err(|err| LndError::Connect(err.to_string()))?;
-        let lightning = client
-            .lightning()
-            .clone()
-            .max_decoding_message_size(MAX_LND_MESSAGE_BYTES);
-        *client.lightning() = lightning;
+        let client = connect_result.map_err(|err| LndError::Connect(err.to_string()))?;
         Ok(Self {
             client,
             call_timeout,
@@ -530,7 +528,12 @@ impl Lnd {
         };
         match self
             .with_timeout("LookupInvoice", async move {
-                client.lightning().lookup_invoice(req).await
+                client
+                    .lightning()
+                    .clone()
+                    .max_decoding_message_size(MAX_INVOICE_MESSAGE_BYTES)
+                    .lookup_invoice(req)
+                    .await
             })
             .await
         {

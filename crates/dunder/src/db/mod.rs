@@ -44,6 +44,8 @@ pub enum DbError {
     InUse {
         path: PathBuf,
     },
+    /// The tables, indexes or triggers differ from what this binary's migrations create.
+    SchemaMismatch,
 }
 
 impl fmt::Display for DbError {
@@ -52,6 +54,10 @@ impl fmt::Display for DbError {
             Self::Io { path, source } => {
                 write!(f, "database file error at {}: {source}", path.display())
             }
+            Self::SchemaMismatch => write!(
+                f,
+                "database schema does not match this binary. Until the first release the schema changes in place, so a database made by an earlier development build cannot be used: start with a new database file"
+            ),
             Self::InUse { path } => write!(
                 f,
                 "database {} is already in use by another dunder process",
@@ -131,10 +137,18 @@ impl Db {
     }
 
     fn open_sync(path: &Path) -> Result<Self, DbError> {
-        let lock = lock_database(path)?;
         prepare_database_file(path)?;
+        // The file exists now. Its real path names the lock, so opening the database
+        // through a symlink or a different relative path takes the same lock. (Hard links
+        // to a database are not supported by SQLite itself.)
+        let path = &fs::canonicalize(path).map_err(|source| DbError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let lock = lock_database(path)?;
         let mut conn = Connection::open(path)?;
         configure_and_migrate(&mut conn)?;
+        migrations::verify_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             gate: Arc::new(tokio::sync::RwLock::new(false)),
@@ -2832,7 +2846,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wallet_cannot_have_two_paid_requests_and_a_database_cannot_be_opened_twice() {
+    fn one_paid_request_per_wallet_one_process_per_database_and_only_the_current_schema() {
         // The index behind the "one paid request per wallet" rule refuses a second
         // `settling` row for the same wallet even when the Rust checks are bypassed.
         let db = Db::open_in_memory().unwrap();
@@ -2868,7 +2882,8 @@ mod tests {
         })
         .unwrap();
 
-        // A second `Db` on the same file is refused until the first is closed.
+        // A second `Db` on the same file is refused until the first is closed, also when
+        // the file is reached through a symlink.
         let dir = std::env::temp_dir().join(format!(
             "dunder-lock-test-{}-{}",
             std::process::id(),
@@ -2876,13 +2891,28 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dunder.sqlite");
+        let alias = dir.join("alias.sqlite");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         let first = Db::open_sync(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
         assert!(matches!(Db::open_sync(&path), Err(DbError::InUse { .. })));
+        assert!(matches!(Db::open_sync(&alias), Err(DbError::InUse { .. })));
         runtime.block_on(first.close());
-        Db::open_sync(&path).unwrap();
+        drop(first);
+        let second = Db::open_sync(&alias).unwrap();
+        runtime.block_on(second.close());
+        drop(second);
+
+        // A database whose layout is not what this binary creates is refused at startup,
+        // even though its version number is current (the initial migration is edited in
+        // place before the first release).
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP INDEX idx_channel_request_one_paid_per_wallet")
+            .unwrap();
+        drop(conn);
+        assert!(matches!(Db::open_sync(&path), Err(DbError::SchemaMismatch)));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
