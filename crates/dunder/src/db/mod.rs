@@ -363,6 +363,107 @@ impl Db {
         self.call(move |conn| has_incomplete_paid_request(conn, &pubkey, exclude_request_id))
             .await
     }
+
+    /// Lists all active channel open attempts (`reserved`, `sent`, `unknown`), oldest first.
+    pub async fn list_active_open_attempts(&self) -> Result<Vec<ChannelOpenAttempt>, DbError> {
+        self.call(|conn| list_active_open_attempts(conn)).await
+    }
+
+    /// Lists all requests ready for a channel open: `settled`, at least one stored HTLC part,
+    /// no `pending` part, and no `reserved`/`sent`/`unknown`/`opened` attempt. Oldest first.
+    pub async fn list_openable_requests(&self) -> Result<Vec<ChannelRequest>, DbError> {
+        self.call(|conn| list_openable_requests(conn)).await
+    }
+
+    /// Returns total `capacity_sat` and count across all active (`reserved`, `sent`, `unknown`)
+    /// channel open attempts.
+    pub async fn active_open_attempts_budget(&self) -> Result<CommittedRequests, DbError> {
+        self.call(|conn| active_open_attempts_budget(conn)).await
+    }
+
+    /// Atomically reserves a new `reserved` open attempt inside `BEGIN IMMEDIATE` and returns
+    /// the stored row. Database triggers re-check request state and payment finality.
+    pub async fn reserve_channel_open_attempt(
+        &self,
+        attempt: NewChannelOpenAttempt,
+    ) -> Result<ChannelOpenAttempt, DbError> {
+        self.call(move |conn| reserve_channel_open_attempt(conn, &attempt))
+            .await
+    }
+
+    /// Moves a `reserved` open attempt to `sent` via compare-and-swap.
+    pub async fn mark_open_attempt_sent(
+        &self,
+        attempt_id: String,
+        now: i64,
+    ) -> Result<bool, DbError> {
+        self.call(move |conn| mark_open_attempt_sent(conn, &attempt_id, now))
+            .await
+    }
+
+    /// Moves a `sent` open attempt to `unknown` with its `failure_kind` and optional error text.
+    pub async fn mark_open_attempt_unknown(
+        &self,
+        attempt_id: String,
+        failure_kind: FailureKind,
+        error: Option<String>,
+        now: i64,
+    ) -> Result<bool, DbError> {
+        self.call(move |conn| {
+            mark_open_attempt_unknown(conn, &attempt_id, failure_kind, error.as_deref(), now)
+        })
+        .await
+    }
+
+    /// Moves a `reserved` or `unknown` open attempt to `cancelled` via compare-and-swap.
+    /// Never moves directly from `sent`.
+    pub async fn cancel_open_attempt(
+        &self,
+        attempt_id: String,
+        from: OpenAttemptState,
+        error: Option<String>,
+        now: i64,
+    ) -> Result<bool, DbError> {
+        self.call(move |conn| cancel_open_attempt(conn, &attempt_id, from, error.as_deref(), now))
+            .await
+    }
+
+    /// Atomically marks an attempt (`sent` or `unknown`) and its `settled` request as `opened`
+    /// with `channel_point` inside a single `BEGIN IMMEDIATE` transaction.
+    pub async fn finalize_open_attempt(
+        &self,
+        attempt_id: String,
+        request_id: i64,
+        from: OpenAttemptState,
+        channel_point: String,
+        now: i64,
+    ) -> Result<bool, DbError> {
+        self.call(move |conn| {
+            finalize_open_attempt(conn, &attempt_id, request_id, from, &channel_point, now)
+        })
+        .await
+    }
+
+    /// Counts a wallet's sent-then-cancelled open attempts (`failure_kind IS NOT NULL`)
+    /// with `updated_at >= since_secs`, plus their latest `updated_at`.
+    pub async fn recent_failed_open_attempts(
+        &self,
+        pubkey: String,
+        since_secs: i64,
+    ) -> Result<RecentFailedAttempts, DbError> {
+        self.call(move |conn| recent_failed_open_attempts(conn, &pubkey, since_secs))
+            .await
+    }
+
+    /// Returns the wallet's currently owed (`settled`) request and its status inputs for `/claim`.
+    pub async fn get_wallet_owed_state(
+        &self,
+        pubkey: String,
+        failed_since_secs: i64,
+    ) -> Result<Option<WalletOwedState>, DbError> {
+        self.call(move |conn| get_wallet_owed_state(conn, &pubkey, failed_since_secs))
+            .await
+    }
 }
 
 /// Takes an exclusive lock on `<path>.lock`, held until the database is closed.
@@ -1331,6 +1432,43 @@ pub struct NewChannelOpenAttempt {
     pub created_at: i64,
 }
 
+/// Stored `channel_open_attempt` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelOpenAttempt {
+    pub id: String,
+    pub request_id: i64,
+    pub pubkey: String,
+    pub state: OpenAttemptState,
+    pub capacity_sat: i64,
+    pub push_sat: i64,
+    pub zero_conf: bool,
+    pub taproot: bool,
+    pub baseline_open_channel_points: String,
+    pub baseline_closed_channel_points: String,
+    pub channel_point: Option<String>,
+    pub failure_kind: Option<FailureKind>,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Count and latest timestamp of a wallet's sent-then-cancelled open attempts within the lookback window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecentFailedAttempts {
+    pub count: u64,
+    pub latest_updated_at: Option<i64>,
+}
+
+/// Database view of a wallet's currently owed (`settled`) request, used by `POST /api/v1/claim`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletOwedState {
+    pub request: ChannelRequest,
+    pub has_parts: bool,
+    pub has_pending_parts: bool,
+    pub has_active_attempt: bool,
+    pub recent_failed: RecentFailedAttempts,
+}
+
 /// Inserts a new open attempt in the `reserved` state.
 pub fn insert_channel_open_attempt(
     conn: &Connection,
@@ -1358,6 +1496,368 @@ pub fn insert_channel_open_attempt(
         ],
     )?;
     Ok(())
+}
+
+fn decode_open_attempt_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<ChannelOpenAttempt, DbError>> {
+    let id: String = row.get(0)?;
+    let request_id: i64 = row.get(1)?;
+    let pubkey: String = row.get(2)?;
+    let state_str: String = row.get(3)?;
+    let capacity_sat: i64 = row.get(4)?;
+    let push_sat: i64 = row.get(5)?;
+    let zero_conf_raw: i64 = row.get(6)?;
+    let taproot_raw: i64 = row.get(7)?;
+    let baseline_open_channel_points: String = row.get(8)?;
+    let baseline_closed_channel_points: String = row.get(9)?;
+    let channel_point: Option<String> = row.get(10)?;
+    let failure_kind_str: Option<String> = row.get(11)?;
+    let error: Option<String> = row.get(12)?;
+    let created_at: i64 = row.get(13)?;
+    let updated_at: i64 = row.get(14)?;
+
+    let parsed = (|| -> Result<ChannelOpenAttempt, DbError> {
+        let state = OpenAttemptState::parse(&state_str).ok_or_else(|| {
+            DbError::CorruptData(format!("unknown open attempt state {state_str:?}"))
+        })?;
+        let failure_kind = failure_kind_str
+            .as_deref()
+            .map(|raw| {
+                FailureKind::parse(raw)
+                    .ok_or_else(|| DbError::CorruptData(format!("unknown failure_kind {raw:?}")))
+            })
+            .transpose()?;
+        Ok(ChannelOpenAttempt {
+            id,
+            request_id,
+            pubkey,
+            state,
+            capacity_sat,
+            push_sat,
+            zero_conf: zero_conf_raw != 0,
+            taproot: taproot_raw != 0,
+            baseline_open_channel_points,
+            baseline_closed_channel_points,
+            channel_point,
+            failure_kind,
+            error,
+            created_at,
+            updated_at,
+        })
+    })();
+
+    Ok(parsed)
+}
+
+/// Reads a single `channel_open_attempt` row by id.
+pub fn get_channel_open_attempt(
+    conn: &Connection,
+    attempt_id: &str,
+) -> Result<Option<ChannelOpenAttempt>, DbError> {
+    let row = conn
+        .query_row(
+            "SELECT id, request_id, pubkey, state, capacity_sat, push_sat,
+                    zero_conf, taproot, baseline_open_channel_points,
+                    baseline_closed_channel_points, channel_point, failure_kind,
+                    error, created_at, updated_at
+             FROM channel_open_attempt
+             WHERE id = ?1",
+            params![attempt_id],
+            decode_open_attempt_row,
+        )
+        .optional()?;
+    row.transpose()
+}
+
+/// Lists all active channel open attempts (`reserved`, `sent`, `unknown`), oldest first.
+pub fn list_active_open_attempts(conn: &Connection) -> Result<Vec<ChannelOpenAttempt>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, request_id, pubkey, state, capacity_sat, push_sat,
+                zero_conf, taproot, baseline_open_channel_points,
+                baseline_closed_channel_points, channel_point, failure_kind,
+                error, created_at, updated_at
+         FROM channel_open_attempt
+         WHERE state IN ('reserved', 'sent', 'unknown')
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], decode_open_attempt_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row??);
+    }
+    Ok(out)
+}
+
+/// Lists every request eligible to open a channel: `settled`, at least one stored HTLC
+/// part, no `pending` part, and no attempt in `reserved`, `sent`, `unknown`, or `opened`.
+/// Ordered oldest first (`id ASC`).
+pub fn list_openable_requests(conn: &Connection) -> Result<Vec<ChannelRequest>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, pubkey, payment_hash, invoice, lnd_add_index,
+                invoice_amount_msat, fee_msat, capacity_sat, push_sat,
+                state, amount_paid_msat, created_at, expires_at
+         FROM channel_request
+         WHERE state = 'settled'
+           AND EXISTS (
+               SELECT 1 FROM request_htlc h
+               WHERE h.request_id = channel_request.id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM request_htlc h
+               WHERE h.request_id = channel_request.id
+                 AND h.resolution = 'pending'
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM channel_open_attempt a
+               WHERE a.request_id = channel_request.id
+                 AND a.state IN ('reserved', 'sent', 'unknown', 'opened')
+           )
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], decode_channel_request_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row??);
+    }
+    Ok(out)
+}
+
+/// Sums `capacity_sat` and counts all active (`reserved`, `sent`, `unknown`) open attempts.
+pub fn active_open_attempts_budget(conn: &Connection) -> Result<CommittedRequests, DbError> {
+    let (total_capacity, count): (i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(capacity_sat), 0), COUNT(*)
+         FROM channel_open_attempt
+         WHERE state IN ('reserved', 'sent', 'unknown')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let capacity_sat = u64::try_from(total_capacity).map_err(|_| {
+        DbError::CorruptData(format!(
+            "negative active attempt capacity sum: {total_capacity}"
+        ))
+    })?;
+    let count = u64::try_from(count)
+        .map_err(|_| DbError::CorruptData(format!("negative active attempt count: {count}")))?;
+    Ok(CommittedRequests {
+        capacity_sat,
+        count,
+    })
+}
+
+/// Reserves a new `reserved` open attempt inside a `BEGIN IMMEDIATE` transaction and
+/// returns the stored row. Triggers enforce request state, finalized payment parts,
+/// matching terms, and per-wallet / per-request uniqueness.
+pub fn reserve_channel_open_attempt(
+    conn: &mut Connection,
+    attempt: &NewChannelOpenAttempt,
+) -> Result<ChannelOpenAttempt, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    insert_channel_open_attempt(&tx, attempt)?;
+    let stored = get_channel_open_attempt(&tx, &attempt.id)?.ok_or_else(|| {
+        DbError::CorruptData(format!(
+            "newly inserted channel_open_attempt {} missing",
+            attempt.id
+        ))
+    })?;
+    tx.commit()?;
+    Ok(stored)
+}
+
+/// Moves a `reserved` open attempt to `sent` via compare-and-swap.
+pub fn mark_open_attempt_sent(
+    conn: &Connection,
+    attempt_id: &str,
+    now: i64,
+) -> Result<bool, DbError> {
+    let updated = conn.execute(
+        "UPDATE channel_open_attempt
+         SET state = 'sent', updated_at = ?1
+         WHERE id = ?2 AND state = 'reserved'",
+        params![now, attempt_id],
+    )?;
+    Ok(updated == 1)
+}
+
+/// Moves a `sent` open attempt to `unknown`, recording `failure_kind` and optional error text.
+pub fn mark_open_attempt_unknown(
+    conn: &Connection,
+    attempt_id: &str,
+    failure_kind: FailureKind,
+    error: Option<&str>,
+    now: i64,
+) -> Result<bool, DbError> {
+    let updated = conn.execute(
+        "UPDATE channel_open_attempt
+         SET state = 'unknown',
+             failure_kind = ?1,
+             error = ?2,
+             updated_at = ?3
+         WHERE id = ?4 AND state = 'sent'",
+        params![failure_kind.as_str(), error, now, attempt_id],
+    )?;
+    Ok(updated == 1)
+}
+
+/// Moves a `reserved` or `unknown` open attempt to `cancelled`. Never cancels directly
+/// from `sent`. Keeps `failure_kind` as-is (`NULL` for pre-send cancellations, non-null
+/// for sent attempts that went through `unknown`, which drives per-wallet backoff).
+pub fn cancel_open_attempt(
+    conn: &Connection,
+    attempt_id: &str,
+    from: OpenAttemptState,
+    error: Option<&str>,
+    now: i64,
+) -> Result<bool, DbError> {
+    if !matches!(from, OpenAttemptState::Reserved | OpenAttemptState::Unknown) {
+        return Err(DbError::CorruptData(format!(
+            "refusing to cancel open attempt {attempt_id} directly from state {from}"
+        )));
+    }
+    let updated = conn.execute(
+        "UPDATE channel_open_attempt
+         SET state = 'cancelled',
+             error = COALESCE(?1, error),
+             updated_at = ?2
+         WHERE id = ?3 AND state = ?4",
+        params![error, now, attempt_id, from.as_str()],
+    )?;
+    Ok(updated == 1)
+}
+
+/// Atomically marks an open attempt (`sent` or `unknown`) and its `settled` request as
+/// `opened` with `channel_point` inside a single `BEGIN IMMEDIATE` transaction.
+///
+/// Either both rows move to `opened` with `channel_point`, or neither does.
+pub fn finalize_open_attempt(
+    conn: &mut Connection,
+    attempt_id: &str,
+    request_id: i64,
+    from: OpenAttemptState,
+    channel_point: &str,
+    now: i64,
+) -> Result<bool, DbError> {
+    if !matches!(from, OpenAttemptState::Sent | OpenAttemptState::Unknown) {
+        return Err(DbError::CorruptData(format!(
+            "refusing to finalize open attempt {attempt_id} from state {from}"
+        )));
+    }
+    if channel_point.trim().is_empty() {
+        return Err(DbError::MissingTransitionField {
+            to: RequestState::Opened,
+            field: "channel_point",
+        });
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let updated = tx.execute(
+        "UPDATE channel_open_attempt
+         SET state = 'opened', channel_point = ?1, updated_at = ?2
+         WHERE id = ?3 AND request_id = ?4 AND state = ?5",
+        params![channel_point, now, attempt_id, request_id, from.as_str()],
+    )?;
+    if updated != 1 {
+        return Ok(false);
+    }
+
+    let moved = transition_request_state(
+        &tx,
+        request_id,
+        RequestState::Settled,
+        RequestState::Opened,
+        &TransitionDetails {
+            channel_point: Some(channel_point.to_string()),
+            now,
+            ..Default::default()
+        },
+    )?;
+    if !moved {
+        return Err(DbError::CorruptData(format!(
+            "cannot finalize attempt {attempt_id}: request {request_id} is not in settled state"
+        )));
+    }
+
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Counts a wallet's attempts that were sent and ended `cancelled` (`failure_kind IS NOT NULL`)
+/// with `updated_at >= since_secs`, together with the latest `updated_at` among them.
+pub fn recent_failed_open_attempts(
+    conn: &Connection,
+    pubkey: &str,
+    since_secs: i64,
+) -> Result<RecentFailedAttempts, DbError> {
+    let (count_raw, latest_updated_at): (i64, Option<i64>) = conn.query_row(
+        "SELECT COUNT(*), MAX(updated_at)
+         FROM channel_open_attempt
+         WHERE pubkey = ?1
+           AND state = 'cancelled'
+           AND failure_kind IS NOT NULL
+           AND updated_at >= ?2",
+        params![pubkey, since_secs],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let count = u64::try_from(count_raw)
+        .map_err(|_| DbError::CorruptData(format!("negative failed attempt count: {count_raw}")))?;
+    Ok(RecentFailedAttempts {
+        count,
+        latest_updated_at,
+    })
+}
+
+/// Reads the wallet's single `settled` request (if any) and the state needed by `POST /api/v1/claim`.
+pub fn get_wallet_owed_state(
+    conn: &Connection,
+    pubkey: &str,
+    failed_since_secs: i64,
+) -> Result<Option<WalletOwedState>, DbError> {
+    let request = conn
+        .query_row(
+            "SELECT id, kind, pubkey, payment_hash, invoice, lnd_add_index,
+                    invoice_amount_msat, fee_msat, capacity_sat, push_sat,
+                    state, amount_paid_msat, created_at, expires_at
+             FROM channel_request
+             WHERE pubkey = ?1 AND state = 'settled'
+             LIMIT 1",
+            params![pubkey],
+            decode_channel_request_row,
+        )
+        .optional()?
+        .transpose()?;
+
+    let Some(request) = request else {
+        return Ok(None);
+    };
+
+    let (total_parts, pending_parts): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN resolution = 'pending' THEN 1 ELSE 0 END), 0)
+         FROM request_htlc
+         WHERE request_id = ?1",
+        params![request.id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+
+    let has_active_attempt: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM channel_open_attempt
+             WHERE request_id = ?1
+               AND state IN ('reserved', 'sent', 'unknown')
+             LIMIT 1",
+            params![request.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    let recent_failed = recent_failed_open_attempts(conn, pubkey, failed_since_secs)?;
+
+    Ok(Some(WalletOwedState {
+        request,
+        has_parts: total_parts > 0,
+        has_pending_parts: pending_parts > 0,
+        has_active_attempt: has_active_attempt.is_some(),
+        recent_failed,
+    }))
 }
 
 #[cfg(test)]
@@ -1501,6 +2001,24 @@ mod tests {
         }
     }
 
+    fn attach_final_htlc(conn: &Connection, request_id: i64, seq: u32, amount_msat: i64) {
+        let chan_id = (1_000_000u64 + u64::from(seq)).to_string();
+        let htlc_index = u64::from(seq).to_string();
+        conn.execute(
+            "INSERT INTO request_htlc (
+                request_id, chan_id, htlc_index, amount_msat, expiry_height, resolution
+            ) VALUES (?1, ?2, ?3, ?4, 850144, 'pending')",
+            params![request_id, chan_id, htlc_index, amount_msat],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE request_htlc SET resolution = 'settled', offchain = 1
+             WHERE request_id = ?1 AND chan_id = ?2 AND htlc_index = ?3",
+            params![request_id, chan_id, htlc_index],
+        )
+        .unwrap();
+    }
+
     fn attach_opened_attempt(
         conn: &Connection,
         req: &NewChannelRequest,
@@ -1557,15 +2075,18 @@ mod tests {
             RequestState::Settled => {
                 advance(RequestState::Registered, RequestState::Settling, &plain);
                 advance(RequestState::Settling, RequestState::Settled, &paid);
+                attach_final_htlc(conn, id, seq, req.invoice_amount_msat);
             }
             RequestState::Review => {
                 advance(RequestState::Registered, RequestState::Settling, &plain);
                 advance(RequestState::Settling, RequestState::Settled, &paid);
+                attach_final_htlc(conn, id, seq, req.invoice_amount_msat);
                 advance(RequestState::Settled, RequestState::Review, &plain);
             }
             RequestState::Refunded => {
                 advance(RequestState::Registered, RequestState::Settling, &plain);
                 advance(RequestState::Settling, RequestState::Settled, &paid);
+                attach_final_htlc(conn, id, seq, req.invoice_amount_msat);
                 match kind {
                     RequestKind::Purchase => {
                         advance(RequestState::Settled, RequestState::Refunded, &plain);
@@ -1580,6 +2101,7 @@ mod tests {
                 let cp = format!("{seq:064x}:0");
                 advance(RequestState::Registered, RequestState::Settling, &plain);
                 advance(RequestState::Settling, RequestState::Settled, &paid);
+                attach_final_htlc(conn, id, seq, req.invoice_amount_msat);
                 attach_opened_attempt(conn, &req, id, seq, &cp);
                 let opened = TransitionDetails {
                     channel_point: Some(cp),
@@ -2941,5 +3463,213 @@ mod tests {
         drop(conn);
         assert!(matches!(Db::open_sync(&path), Err(DbError::SchemaMismatch)));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_attempt_trigger_enforces_payment_finality_and_uniqueness() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            let now = 1_700_000_100;
+            let req = sample_request_seq(RequestKind::Receive, 300);
+            let req_id = insert_channel_request(conn, &req)?;
+            assert!(transition_request_state(
+                conn,
+                req_id,
+                RequestState::Registered,
+                RequestState::Settling,
+                &TransitionDetails {
+                    now,
+                    ..Default::default()
+                },
+            )?);
+            assert!(transition_request_state(
+                conn,
+                req_id,
+                RequestState::Settling,
+                RequestState::Settled,
+                &TransitionDetails {
+                    amount_paid_msat: Some(req.invoice_amount_msat),
+                    now,
+                    ..Default::default()
+                },
+            )?);
+
+            // 1. Settled request with zero recorded HTLC parts cannot reserve an attempt.
+            let err = reserve_channel_open_attempt(conn, &attempt_for(&req, req_id, 3001))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("at least one recorded payment part"),
+                "expected no-parts trigger error, got: {err}"
+            );
+            assert!(list_openable_requests(conn)?.is_empty());
+
+            // 2. Settled request with two parts where one is still pending cannot reserve.
+            conn.execute(
+                "INSERT INTO request_htlc (request_id, chan_id, htlc_index, amount_msat, expiry_height, resolution)
+                 VALUES (?1, '100', '1', 60000000, 850144, 'pending'),
+                        (?1, '100', '2', 40000000, 850144, 'pending')",
+                params![req_id],
+            )?;
+            let outcome = apply_htlc_resolutions(
+                conn,
+                req_id,
+                &[HtlcResolutionUpdate {
+                    chan_id: 100,
+                    htlc_index: 1,
+                    resolution: HtlcResolution::Settled,
+                    offchain: true,
+                }],
+                now + 1,
+            )?;
+            assert!(!outcome.no_part_pending);
+            let err = reserve_channel_open_attempt(conn, &attempt_for(&req, req_id, 3002))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("no pending payment parts"),
+                "expected pending-part trigger error, got: {err}"
+            );
+            assert!(list_openable_requests(conn)?.is_empty());
+
+            // 3. Once all parts are final, request becomes openable and reserving succeeds.
+            let outcome = apply_htlc_resolutions(
+                conn,
+                req_id,
+                &[HtlcResolutionUpdate {
+                    chan_id: 100,
+                    htlc_index: 2,
+                    resolution: HtlcResolution::Settled,
+                    offchain: true,
+                }],
+                now + 2,
+            )?;
+            assert!(outcome.no_part_pending);
+            let openable = list_openable_requests(conn)?;
+            assert_eq!(openable.len(), 1);
+            assert_eq!(openable[0].id, req_id);
+
+            let first = reserve_channel_open_attempt(conn, &attempt_for(&req, req_id, 3003))?;
+            assert_eq!(first.state, OpenAttemptState::Reserved);
+            // Active attempt hides request from openable list and blocks a second reservation.
+            assert!(list_openable_requests(conn)?.is_empty());
+            assert!(reserve_channel_open_attempt(conn, &attempt_for(&req, req_id, 3004)).is_err());
+
+            // Pre-send cancellation frees the request without setting failure_kind (no backoff).
+            assert!(cancel_open_attempt(
+                conn,
+                &first.id,
+                OpenAttemptState::Reserved,
+                Some("pre-send cancel"),
+                now + 3,
+            )?);
+            let failed = recent_failed_open_attempts(conn, &req.pubkey, now - 100)?;
+            assert_eq!(failed.count, 0);
+            assert_eq!(list_openable_requests(conn)?.len(), 1);
+
+            // Second attempt: reserved -> sent -> unknown -> cancelled (sets failure_kind for backoff).
+            let second = reserve_channel_open_attempt(conn, &attempt_for(&req, req_id, 3005))?;
+            assert!(mark_open_attempt_sent(conn, &second.id, now + 4)?);
+            // Never allow cancel directly from sent.
+            assert!(
+                cancel_open_attempt(conn, &second.id, OpenAttemptState::Sent, None, now + 5)
+                    .is_err()
+            );
+            assert!(mark_open_attempt_unknown(
+                conn,
+                &second.id,
+                FailureKind::Rejected,
+                Some("peer rejected"),
+                now + 6,
+            )?);
+            assert!(cancel_open_attempt(
+                conn,
+                &second.id,
+                OpenAttemptState::Unknown,
+                None,
+                now + 70,
+            )?);
+            let failed = recent_failed_open_attempts(conn, &req.pubkey, now)?;
+            assert_eq!(failed.count, 1);
+            assert_eq!(failed.latest_updated_at, Some(now + 70));
+
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn finalize_open_attempt_is_atomic_across_attempt_and_request() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            let now = 1_700_000_500;
+            let (req_id, req) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Settled, 400);
+            let attempt = reserve_channel_open_attempt(conn, &attempt_for(&req, req_id, 4001))?;
+            assert!(mark_open_attempt_sent(conn, &attempt.id, now + 1)?);
+
+            // Wrong `from` state updates neither row.
+            let cp = format!("{:064x}:1", 0xab);
+            assert!(!finalize_open_attempt(
+                conn,
+                &attempt.id,
+                req_id,
+                OpenAttemptState::Unknown,
+                &cp,
+                now + 2,
+            )?);
+            assert_eq!(
+                get_channel_open_attempt(conn, &attempt.id)?.unwrap().state,
+                OpenAttemptState::Sent
+            );
+            assert_eq!(
+                get_channel_request(conn, req_id)?.unwrap().state,
+                RequestState::Settled
+            );
+
+            // Blank channel point fails and leaves both rows unchanged.
+            assert!(
+                finalize_open_attempt(
+                    conn,
+                    &attempt.id,
+                    req_id,
+                    OpenAttemptState::Sent,
+                    "   ",
+                    now + 2
+                )
+                .is_err()
+            );
+
+            // Valid finalize updates BOTH attempt and request together.
+            assert!(finalize_open_attempt(
+                conn,
+                &attempt.id,
+                req_id,
+                OpenAttemptState::Sent,
+                &cp,
+                now + 3,
+            )?);
+            let finalized_attempt = get_channel_open_attempt(conn, &attempt.id)?.unwrap();
+            assert_eq!(finalized_attempt.state, OpenAttemptState::Opened);
+            assert_eq!(
+                finalized_attempt.channel_point.as_deref(),
+                Some(cp.as_str())
+            );
+
+            let finalized_req = get_channel_request(conn, req_id)?.unwrap();
+            assert_eq!(finalized_req.state, RequestState::Opened);
+
+            // Finalized attempt cannot be modified further.
+            assert!(
+                conn.execute(
+                    "UPDATE channel_open_attempt SET error = 'tamper' WHERE id = ?1",
+                    params![attempt.id],
+                )
+                .is_err()
+            );
+
+            Ok(())
+        })
+        .unwrap();
     }
 }

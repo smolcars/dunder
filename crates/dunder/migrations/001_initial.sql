@@ -129,6 +129,10 @@ CREATE UNIQUE INDEX idx_channel_open_attempt_active_or_opened_request
     ON channel_open_attempt(request_id)
     WHERE state IN ('reserved', 'sent', 'unknown', 'opened');
 
+-- Supports per-wallet backoff queries over recently failed (cancelled) attempts.
+CREATE INDEX idx_channel_open_attempt_pubkey_state_updated
+    ON channel_open_attempt(pubkey, state, updated_at DESC);
+
 CREATE TRIGGER trg_channel_open_attempt_before_insert
 BEFORE INSERT ON channel_open_attempt
 BEGIN
@@ -139,6 +143,18 @@ BEGIN
     WHERE NOT EXISTS (
         SELECT 1 FROM channel_request
         WHERE id = NEW.request_id AND state = 'settled'
+    );
+
+    SELECT RAISE(ABORT, 'channel_open_attempt requires at least one recorded payment part')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM request_htlc
+        WHERE request_id = NEW.request_id
+    );
+
+    SELECT RAISE(ABORT, 'channel_open_attempt requires no pending payment parts')
+    WHERE EXISTS (
+        SELECT 1 FROM request_htlc
+        WHERE request_id = NEW.request_id AND resolution = 'pending'
     );
 END;
 
@@ -241,6 +257,9 @@ END;
 CREATE TRIGGER trg_channel_open_attempt_before_update
 BEFORE UPDATE ON channel_open_attempt
 BEGIN
+    SELECT RAISE(ABORT, 'final channel_open_attempt cannot be modified')
+    WHERE OLD.state IN ('opened', 'cancelled');
+
     SELECT RAISE(ABORT, 'channel_open_attempt identity and terms cannot change')
     WHERE NEW.id IS NOT OLD.id
        OR NEW.request_id IS NOT OLD.request_id

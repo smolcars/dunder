@@ -147,6 +147,7 @@ pub struct PurchaseConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChannelConfig {
+    pub opening_enabled: bool,
     pub zero_conf: bool,
     pub taproot: bool,
 }
@@ -691,12 +692,24 @@ mod tests {
     #[test]
     fn example_config_passes_validation() {
         let cfg = Config::parse_json(EXAMPLE_CONFIG).expect("config.example.json must be valid");
+        assert!(cfg.channel.opening_enabled);
         assert_eq!(cfg.on_chain_fee.user_fee_percent, 100);
         assert_eq!(cfg.receive.extra_channel_capacity_sat, 10_000);
         assert_eq!(cfg.invoice.expiry_secs, 600);
         assert_eq!(cfg.invoice.final_cltv_delta, 144);
         assert_eq!(cfg.invoice.max_hold_secs, 60);
         assert_eq!(cfg.invoice.min_htlc_expiry_blocks, 40);
+    }
+
+    #[test]
+    fn requires_channel_opening_enabled_field() {
+        let mut val: serde_json::Value = serde_json::from_str(EXAMPLE_CONFIG).unwrap();
+        val["channel"]
+            .as_object_mut()
+            .unwrap()
+            .remove("openingEnabled");
+        let err = Config::parse_json(&val.to_string()).unwrap_err();
+        assert!(matches!(err, ConfigError::ParseJson { .. }));
     }
 
     #[test]

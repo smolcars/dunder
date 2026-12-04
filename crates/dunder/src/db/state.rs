@@ -124,6 +124,30 @@ impl OpenAttemptState {
             Self::Cancelled => "cancelled",
         }
     }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "reserved" => Some(Self::Reserved),
+            "sent" => Some(Self::Sent),
+            "unknown" => Some(Self::Unknown),
+            "opened" => Some(Self::Opened),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Reserved | Self::Sent | Self::Unknown)
+    }
+
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Reserved, Self::Sent | Self::Cancelled)
+                | (Self::Sent, Self::Opened | Self::Unknown | Self::Cancelled)
+                | (Self::Unknown, Self::Opened | Self::Cancelled)
+        )
+    }
 }
 
 impl fmt::Display for OpenAttemptState {
@@ -143,6 +167,14 @@ impl FailureKind {
         match self {
             Self::Rejected => "rejected",
             Self::Ambiguous => "ambiguous",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "rejected" => Some(Self::Rejected),
+            "ambiguous" => Some(Self::Ambiguous),
+            _ => None,
         }
     }
 }

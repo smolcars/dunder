@@ -141,7 +141,8 @@ Response (`200 OK`):
 
 Notes:
 
-- `receive.feeSat` and `receive.minPaymentSat` are `null` when receive-on-demand is disabled or fee estimation failed.
+- `receive.available` and `purchase.available` are both `false` when `channel.openingEnabled` is `false`.
+- `receive.feeSat` and `receive.minPaymentSat` are `null` when receive-on-demand (or `channel.openingEnabled`) is disabled or fee estimation failed.
 - `purchase.onChainFeeSat` is estimated for `purchase.minChannelCapacitySat` and is approximate (`null` when disabled or fee estimation failed). The exact fee for a chosen capacity is computed and returned by `POST /api/v1/purchase`.
 
 ### `GET /api/v1/estimate-fee`
@@ -256,7 +257,52 @@ Response (`200 OK`):
 }
 ```
 
-`kind` is `"receive"` or `"purchase"`. `state` is one of `"registered"`, `"settling"`, `"settled"`, `"opened"`, `"cancelled"`, `"review"`, or `"refunded"`. `channelPoint` is `null` until the state is `"opened"`. `paymentRequest` may be `null` if invoice creation did not complete.
+`kind` is `"receive"` or `"purchase"`. `state` is one of `"registered"`, `"settling"`, `"settled"`, `"opened"`, `"cancelled"`, `"review"`, or `"refunded"`. `channelPoint` is `null` until the state is `"opened"`, when it contains `"<txid>:<output_index>"`. `paymentRequest` may be `null` if invoice creation did not complete.
+
+### `POST /api/v1/claim`
+
+Signed request checking whether Dunder currently owes the authenticated wallet a channel (a request in `settled` state) and waking the background channel opener if it is ready to open. Makes no lnd call beyond signature verification and never opens a channel synchronously.
+
+Signed `data`:
+
+```json
+{}
+```
+
+Response (`200 OK`) when a channel is owed:
+
+```json
+{
+  "status": "OK",
+  "owed": {
+    "requestId": 12,
+    "paymentHash": "64-char-lowercase-hex",
+    "kind": "receive",
+    "channelCapacitySat": 1010000,
+    "pushSat": 995000,
+    "status": "retryAfter",
+    "retryAtUnix": 1790000000
+  }
+}
+```
+
+Response (`200 OK`) when nothing is owed (no request in `settled`, including unpaid, cancelled, opened, or refunded requests):
+
+```json
+{
+  "status": "OK",
+  "owed": null
+}
+```
+
+`owed.status` is one of:
+
+- `"waitingForFinalPayment"`: the invoice is settled, but one or more incoming HTLC parts are not yet final.
+- `"opening"`: the payment is final and either an open attempt is in progress/reconciling or the channel opener has been woken to open it.
+- `"retryAfter"`: a previous open attempt failed and the wallet is in exponential backoff until `retryAtUnix` (Unix seconds, UTC).
+- `"paused"`: the payment is final, no attempt is active, and `channel.openingEnabled` is `false`.
+
+`retryAtUnix` is non-null only when `owed.status` is `"retryAfter"`.
 
 ## Error codes
 
@@ -289,7 +335,7 @@ All errors have the shape:
 | `429` | `RATE_LIMITED` | Per-IP or per-wallet request rate limit exceeded (`Retry-After` header set). |
 | `429` | `TOO_MANY_UNPAID_REQUESTS` | Wallet already has `limits.maxUnpaidRequestsPerPubkey` unexpired `registered` requests. |
 | `500` | `INTERNAL_ERROR` | Unexpected internal error (details are logged on the server, never returned). |
-| `503` | `PRODUCT_DISABLED` | Requested product (`receive` or `purchase`) is switched off in config. |
+| `503` | `PRODUCT_DISABLED` | Requested product (`receive` or `purchase`) or `channel.openingEnabled` is switched off in config. |
 | `503` | `FEE_TOO_HIGH` | Current on-chain fee estimate exceeds `onChainFee.maxFeeSat` or `onChainFee.maxFeeRateSatPerVbyte`. |
 | `503` | `INSUFFICIENT_BALANCE` | Dunder's confirmed on-chain balance (minus anchor reserve and committed capacity) does not cover the channel and its fee. |
 | `503` | `SERVICE_UNAVAILABLE` | lnd call failed or timed out, product cannot quote a non-zero invoice, or the replay table is full (includes `Retry-After` when busy). |

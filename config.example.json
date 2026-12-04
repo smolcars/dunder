@@ -29,6 +29,7 @@
     "feeRatePpm": 5000
   },
   "channel": {
+    "openingEnabled": true,
     "zeroConf": true,
     "taproot": true
   },
