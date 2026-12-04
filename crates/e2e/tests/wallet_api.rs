@@ -1244,6 +1244,7 @@ async fn run_admin_api_scenario(
         .header("x-forwarded-proto", "https")
         .header("cookie", &cookie_header)
         .header("origin", origin)
+        .header("dunder-acting-admin", &admin_pubkey)
         .json(&json!({ "pubkey": second_pubkey, "name": "Second Operator" }))
         .send()
         .await?;
@@ -1255,6 +1256,7 @@ async fn run_admin_api_scenario(
         .header("cookie", &cookie_header)
         .header("origin", origin)
         .header("content-type", "application/json")
+        .header("dunder-acting-admin", &admin_pubkey)
         .send()
         .await?;
     assert_eq!(del_second_resp.status(), 200);
@@ -1265,6 +1267,7 @@ async fn run_admin_api_scenario(
         .header("cookie", &cookie_header)
         .header("origin", origin)
         .header("content-type", "application/json")
+        .header("dunder-acting-admin", &admin_pubkey)
         .send()
         .await?;
     assert_eq!(del_last_resp.status(), 409);
@@ -1657,11 +1660,40 @@ async fn run_admin_actions_scenario(
     assert_eq!(overview_before["channelOpeningPaused"], false);
     assert_eq!(overview_before["owed"]["count"], 1);
 
+    // Bad cases: missing or mismatched Dunder-Acting-Admin header on a write is refused
+    // (400 / 409) without toggling channel opening or recording an action row.
+    let missing_hdr_resp = http
+        .post(format!("{base_url}/admin/api/channel-opening"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .json(&json!({ "paused": true, "note": "missing acting admin" }))
+        .send()
+        .await?;
+    assert_eq!(missing_hdr_resp.status(), 400);
+    let missing_hdr_json: Value = missing_hdr_resp.json().await?;
+    assert_eq!(missing_hdr_json["code"], "ACTING_ADMIN_REQUIRED");
+
+    let other_admin_pk = format!("03{}", "9".repeat(64));
+    let mismatch_hdr_resp = http
+        .post(format!("{base_url}/admin/api/channel-opening"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", origin)
+        .header("cookie", &cookie)
+        .header("dunder-acting-admin", &other_admin_pk)
+        .json(&json!({ "paused": true, "note": "wrong acting admin" }))
+        .send()
+        .await?;
+    assert_eq!(mismatch_hdr_resp.status(), 409);
+    let mismatch_hdr_json: Value = mismatch_hdr_resp.json().await?;
+    assert_eq!(mismatch_hdr_json["code"], "ACTING_ADMIN_MISMATCH");
+
     let pause_resp = http
         .post(format!("{base_url}/admin/api/channel-opening"))
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", admin_pubkey)
         .json(&json!({ "paused": true, "note": "maintenance pause" }))
         .send()
         .await?;
@@ -1680,6 +1712,7 @@ async fn run_admin_actions_scenario(
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", admin_pubkey)
         .json(&json!({ "paused": true, "note": "already paused" }))
         .send()
         .await?
@@ -1851,6 +1884,7 @@ async fn run_admin_actions_scenario(
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", admin_pubkey)
         .json(&json!({
             "note": "one msat too much",
             "amountMsat": pur1_received_msat + 1
@@ -1881,6 +1915,7 @@ async fn run_admin_actions_scenario(
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", admin_pubkey)
         .json(&json!({
             "note": "refunded purchase fee by hand ref=e2e-1",
             "amountMsat": pur1_received_msat
@@ -1904,6 +1939,7 @@ async fn run_admin_actions_scenario(
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", admin_pubkey)
         .json(&json!({ "note": "duplicate refund", "amountMsat": pur1_received_msat }))
         .send()
         .await?;
@@ -1937,6 +1973,7 @@ async fn run_admin_actions_scenario(
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", admin_pubkey)
         .json(&json!({ "paused": false, "note": "resuming after refund" }))
         .send()
         .await?;
@@ -2183,6 +2220,7 @@ async fn run_admin_actions_scenario(
         .header("x-forwarded-proto", "https")
         .header("origin", origin)
         .header("cookie", &cookie)
+        .header("dunder-acting-admin", admin_pubkey)
         .json(&json!({
             "note": "should be refused by lnd baseline check",
             "amountMsat": 5_000_000
