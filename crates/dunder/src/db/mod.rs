@@ -777,7 +777,7 @@ mod tests {
                         let sql_res = conn.execute(
                             "UPDATE channel_request
                              SET state = ?1,
-                                 amount_paid_msat = CASE WHEN ?1 = 'settled' THEN COALESCE(amount_paid_msat, ?2) ELSE amount_paid_msat END,
+                                 amount_paid_msat = CASE WHEN ?1 IN ('settled', 'opened', 'review', 'refunded') THEN COALESCE(amount_paid_msat, ?2) ELSE amount_paid_msat END,
                                  channel_point = CASE WHEN ?1 = 'opened' THEN ?3 ELSE channel_point END
                              WHERE id = ?4",
                             params![to.as_str(), sql_req.invoice_amount_msat, sql_cp, sql_id,],
@@ -1109,7 +1109,11 @@ mod tests {
                 "UPDATE channel_request SET amount_paid_msat = 1 WHERE state = 'opened'",
                 "UPDATE channel_request SET channel_point = 'early:0' WHERE state = 'settled'",
                 "INSERT OR REPLACE INTO channel_request SELECT * FROM channel_request",
-                "UPDATE channel_request SET rowid = rowid + 1000",
+                // Only requests without child rows, so the terms trigger refuses this and
+                // not a foreign key.
+                "UPDATE channel_request SET rowid = rowid + 1000
+                 WHERE id NOT IN (SELECT request_id FROM channel_open_attempt)
+                   AND id NOT IN (SELECT request_id FROM request_htlc)",
                 "UPDATE channel_request SET amount_paid_msat = 0 WHERE state = 'cancelled'",
             ] {
                 assert!(conn.execute(sql, []).is_err(), "must be refused: {sql}");
