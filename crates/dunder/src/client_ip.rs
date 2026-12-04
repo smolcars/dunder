@@ -212,11 +212,8 @@ mod tests {
     #[test]
     fn untrusted_peer_ignores_forged_xff() {
         let proxies = TrustedProxies::from_config(&["127.0.0.1".to_string()]).unwrap();
-        let resolved = resolve_client_ip(
-            ip("198.51.100.20"),
-            [b"203.0.113.99".as_slice()],
-            &proxies,
-        );
+        let resolved =
+            resolve_client_ip(ip("198.51.100.20"), [b"203.0.113.99".as_slice()], &proxies);
         assert_eq!(resolved, ip("198.51.100.20"));
     }
 
@@ -237,10 +234,7 @@ mod tests {
         // Multiple X-Forwarded-For headers are evaluated right to left.
         let resolved_multi = resolve_client_ip(
             ip("127.0.0.1"),
-            [
-                b"1.2.3.4, 203.0.113.5".as_slice(),
-                b"10.1.2.3".as_slice(),
-            ],
+            [b"1.2.3.4, 203.0.113.5".as_slice(), b"10.1.2.3".as_slice()],
             &proxies,
         );
         assert_eq!(resolved_multi, ip("203.0.113.5"));
@@ -254,11 +248,7 @@ mod tests {
         assert_eq!(malformed, ip("127.0.0.1"));
 
         // Non-UTF-8 header falls back to the proxy's own address.
-        let non_utf8 = resolve_client_ip(
-            ip("127.0.0.1"),
-            [&[0xff, 0xfe][..]],
-            &proxies,
-        );
+        let non_utf8 = resolve_client_ip(ip("127.0.0.1"), [&[0xff, 0xfe][..]], &proxies);
         assert_eq!(non_utf8, ip("127.0.0.1"));
 
         // All entries are trusted proxies -> falls back to peer.

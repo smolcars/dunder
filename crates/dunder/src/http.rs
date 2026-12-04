@@ -435,10 +435,7 @@ async fn read_request_body(req: Request<Incoming>) -> Result<Vec<u8>, Response<F
     }
 }
 
-async fn read_body_limited(
-    mut body: Incoming,
-    max_bytes: usize,
-) -> Result<Vec<u8>, BodyReadError> {
+async fn read_body_limited(mut body: Incoming, max_bytes: usize) -> Result<Vec<u8>, BodyReadError> {
     let mut buf = Vec::new();
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res.map_err(BodyReadError::Hyper)?;
@@ -673,8 +670,7 @@ async fn handle_service_status(state: &HttpState) -> Response<Full<Bytes>> {
                         .and_then(|c| fees::receive_min_payment_sat(c, &state.config.receive).ok());
                     let available = state.config.receive.enabled
                         && fee_ok
-                        && min_pay
-                            .is_some_and(|min| min <= state.config.receive.max_payment_sat);
+                        && min_pay.is_some_and(|min| min <= state.config.receive.max_payment_sat);
                     ReceiveStatus {
                         available,
                         fee_sat: charged,
@@ -781,9 +777,7 @@ async fn handle_estimate_fee(state: &HttpState, query: Option<&str>) -> Response
                 .estimate_fee(ESTIMATE_FEE_REFERENCE_SAT, target_conf)
                 .await
                 .map_err(|err| {
-                    log::warn!(
-                        "GET /api/v1/estimate-fee (targetConf={target_conf}) failed: {err}"
-                    );
+                    log::warn!("GET /api/v1/estimate-fee (targetConf={target_conf}) failed: {err}");
                     CachedError
                 })
         })
@@ -870,24 +864,19 @@ where
 }
 
 async fn handle_register(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {
-    let verified = match verify_wallet_post::<RegisterData, _>(
-        state,
-        body,
-        PATH_REGISTER,
-        |data| {
-            if let Some(desc) = &data.description
-                && desc.len() > MAX_DESCRIPTION_BYTES
-            {
-                return Err(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "INVALID_REQUEST",
-                    "Description must be at most 200 bytes.",
-                    None,
-                ));
-            }
-            Ok(())
-        },
-    )
+    let verified = match verify_wallet_post::<RegisterData, _>(state, body, PATH_REGISTER, |data| {
+        if let Some(desc) = &data.description
+            && desc.len() > MAX_DESCRIPTION_BYTES
+        {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+                "Description must be at most 200 bytes.",
+                None,
+            ));
+        }
+        Ok(())
+    })
     .await
     {
         Ok(v) => v,
@@ -908,19 +897,16 @@ async fn handle_register(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>
 }
 
 async fn handle_purchase(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {
-    let verified = match verify_wallet_post::<PurchaseData, _>(
-        state,
-        body,
-        PATH_PURCHASE,
-        |_| Ok(()),
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let verified =
+        match verify_wallet_post::<PurchaseData, _>(state, body, PATH_PURCHASE, |_| Ok(())).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
 
-    let memo = format!("Dunder channel purchase ({} sat)", verified.data.capacity_sat);
+    let memo = format!(
+        "Dunder channel purchase ({} sat)",
+        verified.data.capacity_sat
+    );
     handle_channel_request(
         state,
         RequestKind::Purchase,
@@ -1186,17 +1172,13 @@ fn compute_terms(
 }
 
 async fn handle_check_status(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {
-    let verified = match verify_wallet_post::<CheckStatusData, _>(
-        state,
-        body,
-        PATH_CHECK_STATUS,
-        |_| Ok(()),
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let verified =
+        match verify_wallet_post::<CheckStatusData, _>(state, body, PATH_CHECK_STATUS, |_| Ok(()))
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
 
     let rows = match state
         .db
@@ -1469,10 +1451,8 @@ fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<By
 
     let mut resp = Response::new(Full::new(bytes));
     *resp.status_mut() = status;
-    resp.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

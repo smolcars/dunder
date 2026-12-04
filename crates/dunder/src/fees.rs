@@ -37,10 +37,16 @@ impl fmt::Display for FeeError {
         match self {
             Self::FeeTooHigh => write!(f, "on-chain fee exceeds configured ceiling"),
             Self::AmountBelowMinimum { min_payment_sat } => {
-                write!(f, "requested amount is below the minimum of {min_payment_sat} sat")
+                write!(
+                    f,
+                    "requested amount is below the minimum of {min_payment_sat} sat"
+                )
             }
             Self::AmountAboveMaximum { max_payment_sat } => {
-                write!(f, "requested amount exceeds the maximum of {max_payment_sat} sat")
+                write!(
+                    f,
+                    "requested amount exceeds the maximum of {max_payment_sat} sat"
+                )
             }
             Self::CapacityBelowMinimum { min_capacity_sat } => {
                 write!(
@@ -54,7 +60,9 @@ impl fmt::Display for FeeError {
                     "requested channel capacity exceeds the maximum of {max_capacity_sat} sat"
                 )
             }
-            Self::ZeroInvoiceAmount => write!(f, "computed invoice amount must be greater than zero"),
+            Self::ZeroInvoiceAmount => {
+                write!(f, "computed invoice amount must be greater than zero")
+            }
             Self::NonPositivePush => write!(f, "pushed amount must be greater than zero"),
             Self::InvalidConfig(msg) => write!(f, "invalid fee configuration: {msg}"),
             Self::Overflow => write!(f, "integer overflow while computing channel terms"),

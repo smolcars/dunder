@@ -22,7 +22,10 @@ impl fmt::Display for EligibilityError {
         match self {
             Self::ProductDisabled(kind) => write!(f, "{kind} product is currently disabled"),
             Self::IncompletePaidRequest => {
-                write!(f, "wallet already has a paid request that is still being completed")
+                write!(
+                    f,
+                    "wallet already has a paid request that is still being completed"
+                )
             }
             Self::PeerNotConnected => {
                 write!(f, "wallet is not connected to Dunder's Lightning node")
@@ -30,9 +33,15 @@ impl fmt::Display for EligibilityError {
             Self::FeeEstimateUnavailable(err) => {
                 write!(f, "failed to estimate on-chain fee: {err}")
             }
-            Self::FeeTooHigh => write!(f, "on-chain fees are currently above the configured ceiling"),
+            Self::FeeTooHigh => write!(
+                f,
+                "on-chain fees are currently above the configured ceiling"
+            ),
             Self::InsufficientBalance => {
-                write!(f, "insufficient on-chain balance to fund the requested channel")
+                write!(
+                    f,
+                    "insufficient on-chain balance to fund the requested channel"
+                )
             }
             Self::Lnd(err) => write!(f, "lnd check failed: {err}"),
             Self::Db(err) => write!(f, "database check failed: {err}"),

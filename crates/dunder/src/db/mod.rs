@@ -170,10 +170,8 @@ impl Db {
         now: i64,
         max_unpaid_requests: u32,
     ) -> Result<InsertRequestOutcome, DbError> {
-        self.call(move |conn| {
-            insert_channel_request_with_cap(conn, &req, now, max_unpaid_requests)
-        })
-        .await
+        self.call(move |conn| insert_channel_request_with_cap(conn, &req, now, max_unpaid_requests))
+            .await
     }
 
     /// Stores the BOLT11 payment request on a `channel_request` row whose `invoice` is still NULL.

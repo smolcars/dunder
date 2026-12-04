@@ -39,18 +39,28 @@ pub enum SignedRequestError {
 impl fmt::Display for SignedRequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MalformedBody => write!(f, "request body must be a valid signed request JSON object"),
+            Self::MalformedBody => {
+                write!(f, "request body must be a valid signed request JSON object")
+            }
             Self::MessageSize => write!(f, "signed message must be non-empty and at most 4 KiB"),
-            Self::SignatureFormat => write!(f, "signature must be non-empty printable ASCII up to 1 KiB"),
+            Self::SignatureFormat => {
+                write!(f, "signature must be non-empty printable ASCII up to 1 KiB")
+            }
             Self::InvalidPubkey => write!(f, "pubkey must be 66 lower-case hexadecimal characters"),
             Self::MalformedMessage => write!(f, "signed message must be a valid JSON object"),
             Self::InvalidEndpoint => write!(f, "signed message is for a different endpoint"),
             Self::InvalidDomain => write!(f, "signed message is for a different domain"),
             Self::TimestampOutOfRange => {
-                write!(f, "signed message timestamp is outside the allowed 30-second window")
+                write!(
+                    f,
+                    "signed message timestamp is outside the allowed 30-second window"
+                )
             }
             Self::InvalidNonce => {
-                write!(f, "signed message nonce must be 16 to 128 printable ASCII characters")
+                write!(
+                    f,
+                    "signed message nonce must be 16 to 128 printable ASCII characters"
+                )
             }
             Self::InvalidData => write!(f, "signed message data is invalid for this endpoint"),
             Self::SignatureMismatch => {
@@ -58,7 +68,10 @@ impl fmt::Display for SignedRequestError {
             }
             Self::Replayed => write!(f, "signed message has already been used"),
             Self::ReplayCacheFull => {
-                write!(f, "server is temporarily unable to accept new signed requests")
+                write!(
+                    f,
+                    "server is temporarily unable to accept new signed requests"
+                )
             }
             Self::PubkeyRateLimited(_) => write!(f, "too many signed requests for this wallet"),
         }
@@ -169,8 +182,8 @@ pub fn parse_signed_request<T: DeserializeOwned>(
     }
 
     // 3. Endpoint data parsing (runs before any lnd call).
-    let parsed_msg: RawSignedMessage<T> = serde_json::from_str(&raw_body.message)
-        .map_err(|_| SignedRequestError::InvalidData)?;
+    let parsed_msg: RawSignedMessage<T> =
+        serde_json::from_str(&raw_body.message).map_err(|_| SignedRequestError::InvalidData)?;
 
     Ok(ParsedSignedRequest {
         message: raw_body.message,
