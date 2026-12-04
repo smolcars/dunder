@@ -16,21 +16,23 @@ use crate::preimage::Preimage;
 
 pub use admin::{
     AcknowledgeChannelOutcome, AcknowledgedChannel, Admin, AdminAction, AdminActionsPage,
-    AdminChannelRequest, AdminOpenAttemptContext, AdminOpenAttemptsPage, AdminOverview,
-    AdminRequestDetail, AdminRequestHtlc, AdminRequestsPage, AdminSession, AdminWriteOutcome,
-    CancelSettlingOutcome, InsertAdminOutcome, MarkAttemptOpenedOutcome, OpenAttemptCursor,
-    RefundPrecheck, RefundRequestOutcome, RemoveAdminOutcome, ReturnToSettledOutcome,
-    SESSION_ABSOLUTE_TIMEOUT_SECS, SESSION_IDLE_TIMEOUT_SECS, SESSION_TOUCH_INTERVAL_SECS,
-    SetChannelOpeningOutcome, acknowledge_channel_in_tx, authenticate_admin_session,
-    cancel_settling_request_in_tx, create_admin_session, delete_admin_session,
-    find_channel_point_recorded_elsewhere, find_channel_points_recorded_elsewhere,
-    get_admin_overview, get_admin_request, get_admin_request_detail, insert_admin,
-    insert_admin_in_tx, is_admin, is_channel_opening_paused,
-    is_channel_point_stored_on_other_attempt, list_admin_actions, list_admin_open_attempts,
-    list_admin_requests, list_admins, list_attempt_acknowledged_channel_points,
-    list_attempt_acknowledged_channels, load_open_attempt_context, load_refund_precheck,
-    mark_attempt_opened_in_tx, refund_request_in_tx, remove_admin, remove_admin_in_tx,
-    return_request_to_settled_in_tx, set_channel_opening_paused_in_tx, with_authenticated_admin_tx,
+    AdminChannelRequest, AdminDailyStats, AdminOpenAttemptContext, AdminOpenAttemptsPage,
+    AdminOverview, AdminRequestDetail, AdminRequestHtlc, AdminRequestsPage, AdminSession,
+    AdminWriteOutcome, CancelSettlingOutcome, DEFAULT_DAILY_STATS_DAYS, DailyKindCounts,
+    DailyStatsDay, InsertAdminOutcome, MAX_DAILY_STATS_DAYS, MarkAttemptOpenedOutcome,
+    OpenAttemptCursor, RefundPrecheck, RefundRequestOutcome, RemoveAdminOutcome,
+    ReturnToSettledOutcome, SECS_PER_DAY, SESSION_ABSOLUTE_TIMEOUT_SECS, SESSION_IDLE_TIMEOUT_SECS,
+    SESSION_TOUCH_INTERVAL_SECS, SetChannelOpeningOutcome, acknowledge_channel_in_tx,
+    authenticate_admin_session, cancel_settling_request_in_tx, create_admin_session,
+    delete_admin_session, find_channel_point_recorded_elsewhere,
+    find_channel_points_recorded_elsewhere, get_admin_daily_stats, get_admin_overview,
+    get_admin_request, get_admin_request_detail, insert_admin, insert_admin_in_tx, is_admin,
+    is_channel_opening_paused, is_channel_point_stored_on_other_attempt, list_admin_actions,
+    list_admin_open_attempts, list_admin_requests, list_admins,
+    list_attempt_acknowledged_channel_points, list_attempt_acknowledged_channels,
+    load_open_attempt_context, load_refund_precheck, mark_attempt_opened_in_tx,
+    refund_request_in_tx, remove_admin, remove_admin_in_tx, return_request_to_settled_in_tx,
+    set_channel_opening_paused_in_tx, with_authenticated_admin_tx,
 };
 pub use migrations::LATEST_SCHEMA_VERSION;
 pub use state::{
@@ -798,6 +800,12 @@ impl Db {
     /// Computes overview counts and owed receive-push totals for the admin dashboard.
     pub async fn get_admin_overview(&self) -> Result<AdminOverview, DbError> {
         self.call(|conn| get_admin_overview(conn)).await
+    }
+
+    /// Computes daily request-creation and channel-open counts over the last `days` UTC days.
+    pub async fn get_admin_daily_stats(&self, days: u32) -> Result<AdminDailyStats, DbError> {
+        self.call(move |conn| get_admin_daily_stats(conn, days, crate::time::unix_now_secs()))
+            .await
     }
 }
 

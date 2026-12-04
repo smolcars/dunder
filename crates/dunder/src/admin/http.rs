@@ -25,10 +25,11 @@ use crate::channels::{
 };
 use crate::db::{
     AcknowledgeChannelOutcome, AcknowledgedChannel, Admin, AdminAction, AdminChannelRequest,
-    AdminOverview, AdminRequestHtlc, AdminSession, AdminWriteOutcome, CancelSettlingOutcome,
-    ChannelOpenAttempt, DbError, InsertAdminOutcome, MarkAttemptOpenedOutcome, OpenAttemptCursor,
-    OpenAttemptState, RefundRequestOutcome, RemoveAdminOutcome, RequestKind, RequestState,
-    ReturnToSettledOutcome, SetChannelOpeningOutcome, acknowledge_channel_in_tx,
+    AdminDailyStats, AdminOverview, AdminRequestHtlc, AdminSession, AdminWriteOutcome,
+    CancelSettlingOutcome, ChannelOpenAttempt, DEFAULT_DAILY_STATS_DAYS, DailyKindCounts,
+    DailyStatsDay, Db, DbError, InsertAdminOutcome, MAX_DAILY_STATS_DAYS, MarkAttemptOpenedOutcome,
+    OpenAttemptCursor, OpenAttemptState, RefundRequestOutcome, RemoveAdminOutcome, RequestKind,
+    RequestState, ReturnToSettledOutcome, SetChannelOpeningOutcome, acknowledge_channel_in_tx,
     cancel_settling_request_in_tx, insert_admin_in_tx, mark_attempt_opened_in_tx,
     refund_request_in_tx, remove_admin_in_tx, return_request_to_settled_in_tx,
     set_channel_opening_paused_in_tx,
@@ -60,6 +61,7 @@ const PATH_PENDING_CHANNELS: &str = "/admin/api/pending-channels";
 const PATH_ADMINS: &str = "/admin/api/admins";
 const PATH_ADMINS_PREFIX: &str = "/admin/api/admins/";
 const PATH_ACTIONS: &str = "/admin/api/actions";
+const PATH_STATS_DAILY: &str = "/admin/api/stats/daily";
 const PATH_CHANNEL_OPENING: &str = "/admin/api/channel-opening";
 
 pub const DEFAULT_PAGE_LIMIT: usize = 50;
@@ -119,6 +121,7 @@ enum SessionRoute<'a> {
     OpenAttemptMarkOpened(&'a str),
     PendingChannels,
     ActionsList,
+    StatsDaily,
     ChannelOpening,
     Admins,
     AdminDelete(&'a str),
@@ -144,6 +147,7 @@ impl<'a> AdminRoute<'a> {
             PATH_OPEN_ATTEMPTS => Self::Session(SessionRoute::OpenAttemptsList),
             PATH_PENDING_CHANNELS => Self::Session(SessionRoute::PendingChannels),
             PATH_ACTIONS => Self::Session(SessionRoute::ActionsList),
+            PATH_STATS_DAILY => Self::Session(SessionRoute::StatsDaily),
             PATH_CHANNEL_OPENING => Self::Session(SessionRoute::ChannelOpening),
             PATH_ADMINS => Self::Session(SessionRoute::Admins),
             _ => {
@@ -225,7 +229,8 @@ impl<'a> AdminRoute<'a> {
                 | SessionRoute::OpenAttemptsList
                 | SessionRoute::OpenAttemptDetail(_)
                 | SessionRoute::PendingChannels
-                | SessionRoute::ActionsList,
+                | SessionRoute::ActionsList
+                | SessionRoute::StatsDaily,
             ) => "GET",
             Self::Session(SessionRoute::Admins) => "GET, POST",
             Self::Session(SessionRoute::AdminDelete(_)) => "DELETE",
@@ -361,7 +366,10 @@ async fn dispatch_authenticated(
 ) -> Response<Full<Bytes>> {
     let takes_query = matches!(
         route,
-        SessionRoute::RequestsList | SessionRoute::OpenAttemptsList | SessionRoute::ActionsList
+        SessionRoute::RequestsList
+            | SessionRoute::OpenAttemptsList
+            | SessionRoute::ActionsList
+            | SessionRoute::StatsDaily
     );
     if !takes_query && let Err(resp) = reject_unexpected_query(req.uri().query()) {
         return resp;
@@ -412,6 +420,7 @@ async fn dispatch_authenticated(
         }
         SessionRoute::PendingChannels => handle_pending_channels(state).await,
         SessionRoute::ActionsList => handle_list_actions(state, req.uri().query()).await,
+        SessionRoute::StatsDaily => handle_daily_stats(state, req.uri().query()).await,
         SessionRoute::ChannelOpening => {
             let body = match read_request_body(req).await {
                 Ok(b) => b,
@@ -476,13 +485,20 @@ async fn require_admin_session(
     headers: &hyper::HeaderMap,
     refresh_last_seen: bool,
 ) -> Result<AuthenticatedAdmin, Response<Full<Bytes>>> {
+    require_admin_session_from_db(&state.db, headers, refresh_last_seen).await
+}
+
+async fn require_admin_session_from_db(
+    db: &Db,
+    headers: &hyper::HeaderMap,
+    refresh_last_seen: bool,
+) -> Result<AuthenticatedAdmin, Response<Full<Bytes>>> {
     let cookie_values = headers.get_all(COOKIE).iter().map(HeaderValue::as_bytes);
     let Some(token_hex) = extract_session_cookie(cookie_values) else {
         return Err(unauthorized_response());
     };
     let token_hash = hash_session_token(token_hex);
-    match state
-        .db
+    match db
         .authenticate_admin_session(token_hash.clone(), refresh_last_seen)
         .await
     {
@@ -2310,6 +2326,117 @@ async fn handle_list_actions(state: &HttpState, query: Option<&str>) -> Response
             status: "OK",
             actions: page.actions.into_iter().map(AdminActionDto::from).collect(),
             next_before_id: page.next_before_id,
+        },
+    )
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DailyKindCountsDto {
+    receive: u64,
+    purchase: u64,
+}
+
+impl From<DailyKindCounts> for DailyKindCountsDto {
+    fn from(c: DailyKindCounts) -> Self {
+        Self {
+            receive: c.receive,
+            purchase: c.purchase,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DailyStatsDayDto {
+    day_start_unix: i64,
+    requests_created: DailyKindCountsDto,
+    channels_opened: DailyKindCountsDto,
+}
+
+impl From<DailyStatsDay> for DailyStatsDayDto {
+    fn from(d: DailyStatsDay) -> Self {
+        Self {
+            day_start_unix: d.day_start_unix,
+            requests_created: DailyKindCountsDto::from(d.requests_created),
+            channels_opened: DailyKindCountsDto::from(d.channels_opened),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DailyStatsResponse {
+    status: &'static str,
+    days: u32,
+    generated_at: i64,
+    daily: Vec<DailyStatsDayDto>,
+}
+
+fn parse_daily_stats_query(query: Option<&str>) -> Option<u32> {
+    let mut days: Option<u32> = None;
+
+    if let Some(q) = query
+        && !q.is_empty()
+    {
+        for pair in q.split('&') {
+            let (name, value) = pair.split_once('=')?;
+            if value.is_empty() {
+                return None;
+            }
+            match name {
+                "days" => {
+                    if days.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    let parsed: u32 = value.parse().ok()?;
+                    if !(1..=MAX_DAILY_STATS_DAYS).contains(&parsed) {
+                        return None;
+                    }
+                    days = Some(parsed);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    Some(days.unwrap_or(DEFAULT_DAILY_STATS_DAYS))
+}
+
+async fn handle_daily_stats(state: &HttpState, query: Option<&str>) -> Response<Full<Bytes>> {
+    let Some(days) = parse_daily_stats_query(query) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Query parameter days must be an integer between 1 and 90.",
+            None,
+        );
+    };
+
+    let stats: AdminDailyStats = match state
+        .admin_daily_stats_cache
+        .get_or_load(days, || async {
+            state.db.get_admin_daily_stats(days).await.map_err(|err| {
+                log::error!("failed to load admin daily stats days={days}: {err}");
+            })
+        })
+        .await
+    {
+        Ok(s) => s,
+        Err(()) => return internal_error_response(),
+    };
+
+    json_response(
+        StatusCode::OK,
+        &DailyStatsResponse {
+            status: "OK",
+            days: stats.days,
+            generated_at: stats.generated_at,
+            daily: stats
+                .daily
+                .into_iter()
+                .map(DailyStatsDayDto::from)
+                .collect(),
         },
     )
 }
@@ -4229,6 +4356,23 @@ mod tests {
                 }],
             })
             .unwrap(),
+            serde_json::to_value(&DailyStatsResponse {
+                status: "OK",
+                days: 1,
+                generated_at: 1_731_628_800,
+                daily: vec![DailyStatsDayDto {
+                    day_start_unix: 1_731_628_800,
+                    requests_created: DailyKindCountsDto {
+                        receive: 2,
+                        purchase: 1,
+                    },
+                    channels_opened: DailyKindCountsDto {
+                        receive: 1,
+                        purchase: 1,
+                    },
+                }],
+            })
+            .unwrap(),
         ];
 
         for payload in payloads {
@@ -4258,6 +4402,15 @@ mod tests {
         assert_eq!(AdminRoute::match_exact("/admin/api/node/"), None);
         assert!(AdminRoute::Session(SessionRoute::Node).allows(&Method::GET));
         assert!(!AdminRoute::Session(SessionRoute::Node).allows(&Method::POST));
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/stats/daily"),
+            Some(AdminRoute::Session(SessionRoute::StatsDaily))
+        );
+        assert_eq!(AdminRoute::match_exact("/admin/api/stats/daily/"), None);
+        assert!(AdminRoute::Session(SessionRoute::StatsDaily).allows(&Method::GET));
+        assert!(!AdminRoute::Session(SessionRoute::StatsDaily).allows(&Method::POST));
+        assert!(!AdminRoute::Session(SessionRoute::StatsDaily).allows(&Method::DELETE));
+        assert!(!AdminRoute::Session(SessionRoute::StatsDaily).allows(&Method::HEAD));
         assert_eq!(
             AdminRoute::match_exact("/admin/api/requests/42"),
             Some(AdminRoute::Session(SessionRoute::RequestDetail("42")))
@@ -4348,6 +4501,7 @@ mod tests {
             "/admin/api/open-attempts/00000000000000000000000000000000/mark-opened",
             "/admin/api/pending-channels",
             "/admin/api/actions",
+            "/admin/api/stats/daily",
             "/admin/api/channel-opening",
             "/admin/api/admins",
             "/admin/api/admins/02aa",
@@ -4748,5 +4902,74 @@ mod tests {
             .unwrap();
         }
         assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn daily_stats_query_parsing_is_strict() {
+        assert_eq!(parse_daily_stats_query(None), Some(30));
+        assert_eq!(parse_daily_stats_query(Some("")), Some(30));
+        assert_eq!(parse_daily_stats_query(Some("days=1")), Some(1));
+        assert_eq!(parse_daily_stats_query(Some("days=7")), Some(7));
+        assert_eq!(parse_daily_stats_query(Some("days=30")), Some(30));
+        assert_eq!(parse_daily_stats_query(Some("days=90")), Some(90));
+
+        for bad in [
+            "days=0",
+            "days=91",
+            "days=abc",
+            "days=-1",
+            "days=+7",
+            "days=7.0",
+            "days=",
+            "days=7&days=30",
+            "days=7&extra=1",
+            "extra=1",
+            "days=%37",
+            "days",
+        ] {
+            assert_eq!(
+                parse_daily_stats_query(Some(bad)),
+                None,
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn daily_stats_route_requires_session_and_rejects_unauthenticated_with_401() {
+        use http_body_util::BodyExt;
+        use hyper::HeaderMap;
+
+        assert_eq!(
+            AdminRoute::match_exact("/admin/api/stats/daily"),
+            Some(AdminRoute::Session(SessionRoute::StatsDaily))
+        );
+
+        let db = Db::open_in_memory().unwrap();
+        let err = match require_admin_session_from_db(&db, &HeaderMap::new(), false).await {
+            Ok(_) => panic!("missing session cookie must fail"),
+            Err(resp) => resp,
+        };
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        let body = err.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "ERROR");
+        assert_eq!(json["code"], "UNAUTHORIZED");
+
+        let mut fake_headers = HeaderMap::new();
+        fake_headers.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!(
+                "{}={}",
+                crate::admin::SESSION_COOKIE_NAME,
+                "ab".repeat(32)
+            ))
+            .unwrap(),
+        );
+        let err = match require_admin_session_from_db(&db, &fake_headers, false).await {
+            Ok(_) => panic!("unknown session cookie must fail"),
+            Err(resp) => resp,
+        };
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
     }
 }
