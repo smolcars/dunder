@@ -2,7 +2,7 @@
 
 Dunder is a Lightning Service Provider (LSP) for [Blixt Wallet](https://blixtwallet.github.io), built on lnd. This repository is a rewrite in Rust of the original TypeScript version, [hsjoberg/dunder-lsp](https://github.com/hsjoberg/dunder-lsp).
 
-**Status: in development (M1 foundations complete).** See [TODO.md](TODO.md) for the work list and [docs/design.md](docs/design.md) for the design.
+**Status: in development (M1 foundations and M2 wallet API complete).** See [TODO.md](TODO.md) for the work list, [docs/design.md](docs/design.md) for the design, and [docs/api.md](docs/api.md) for the wallet API.
 
 ## What it does
 

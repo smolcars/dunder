@@ -106,7 +106,7 @@ The rules above are checked in Rust and again by the database, so a bug in one p
 - The allowed moves for requests and for open attempts.
 - One attempt per request that is not `cancelled`, and one active attempt per wallet.
 - A request's terms, and an attempt's request and terms, cannot change after they are stored.
-- The paid amount and the channel point cannot change once recorded. A channel point is stored only on an `opened` row.
+- The created invoice, the paid amount, and the channel point cannot change once recorded. The invoice cannot be blank, and a channel point is stored only on an `opened` row.
 - A request becomes `opened` only if it has an `opened` attempt with the same channel point.
 - Request, payment-part and open-attempt rows cannot be deleted.
 

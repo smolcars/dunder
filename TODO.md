@@ -23,16 +23,16 @@ Each milestone below is one pull request. Tick items off in the pull request tha
 
 ## M2. Wallet API
 
-- [ ] HTTP server
-- [ ] Signed requests: endpoint, domain, timestamp within 30 seconds, nonce accepted once. Signature checked with lnd's `VerifyMessage`
-- [ ] Rate limits: per wallet pubkey, per client IP behind a trusted proxy, cap on unpaid requests per wallet
-- [ ] CORS on the wallet API only, never on admin
-- [ ] `info`, `service-status` (including B's price and size limits), `estimate-fee` (cached for 30 seconds)
-- [ ] Fee maths for A and B
-- [ ] `register` (A) and `purchase` (B): verify, check, store the request, create the hold invoice, return it
-- [ ] `check-status`, `claim`
-- [ ] docs/api.md: the wallet API, for the Blixt Wallet change
-- [ ] End-to-end: a registered invoice can be paid and is held; a forged or replayed request is rejected
+- [x] HTTP server
+- [x] Signed requests: endpoint, domain, timestamp within 30 seconds, nonce accepted once. Signature checked with lnd's `VerifyMessage`
+- [x] Rate limits: per wallet pubkey, per client IP behind a trusted proxy, cap on unpaid requests per wallet
+- [x] CORS on the wallet API only, never on admin
+- [x] `info`, `service-status` (including B's price and size limits), `estimate-fee` (cached for 30 seconds)
+- [x] Fee maths for A and B
+- [x] `register` (A) and `purchase` (B): verify, check, store the request, create the hold invoice, return it
+- [x] `check-status`
+- [x] docs/api.md: the wallet API, for the Blixt Wallet change
+- [x] End-to-end: a registered invoice can be paid and is held; a forged or replayed request is rejected
 
 ## M3. Payment handling
 
