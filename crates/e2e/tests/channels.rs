@@ -52,10 +52,12 @@ struct TestCtx {
     wallet2_lnd: LndClient,
     wallet3_lnd: LndClient,
     wallet4_lnd: LndClient,
+    router_lnd: LndClient,
     wallet1_pub: String,
     wallet2_pub: String,
     wallet3_pub: String,
     wallet4_pub: String,
+    router_pub: String,
 }
 
 async fn send_payment(
@@ -1190,10 +1192,13 @@ async fn send_two_hop_forward(
 /// Scenario 5 (M5 node policy):
 /// - Good case: a forward from `payer`'s public channel through Dunder to `wallet2`'s
 ///   private zero-conf channel (addressed by its alias SCID) succeeds with policy on.
-/// - Bad case: open a new public channel `dunder -> wallet4` after the channel map is
+/// - Bad case: open a new public channel `dunder -> router` after the channel map is
 ///   cached; a forward from `payer`'s public channel through Dunder to that public
 ///   channel fails at Dunder with `TEMPORARY_CHANNEL_FAILURE` (after a cache-miss reload),
-///   and Dunder's balances do not change.
+///   and Dunder's balances do not change. `router` has no private channel with Dunder:
+///   a peer that has one is treated as a wallet and its public channels are not refused
+///   (lnd may carry the forward over any channel with that peer), so the wallets of the
+///   earlier scenarios cannot be used here.
 /// - Control: restart Dunder with `nodePolicy.rejectPublicToPublicForwards = false`; the
 ///   same public-to-public forward now succeeds, proving the interceptor caused the failure.
 async fn scenario_5_node_policy_forwards(
@@ -1248,9 +1253,9 @@ async fn scenario_5_node_policy_forwards(
     );
     let after_priv_forward = Instant::now();
 
-    // Bad case: open a fresh public channel dunder -> wallet4 (not yet in the 30s cache).
+    // Bad case: open a fresh public channel dunder -> router (not yet in the 30s cache).
     ctx.cluster
-        .open_channel_with_amount("dunder", "wallet4", 100_000)
+        .open_channel_with_amount("dunder", "router", 100_000)
         .await?;
 
     // Wait past the 1s miss-reload cooldown so the first forward on the new public channel
@@ -1262,7 +1267,7 @@ async fn scenario_5_node_policy_forwards(
 
     let pub_out_chan = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let chans = list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet4_pub).await?;
+            let chans = list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.router_pub).await?;
             if let Some(ch) = chans
                 .into_iter()
                 .find(|ch| !ch.private && ch.active && ch.local_balance >= 50_000)
@@ -1281,10 +1286,10 @@ async fn scenario_5_node_policy_forwards(
 
     let rejected_attempt = send_two_hop_forward(
         &mut ctx.payer_lnd,
-        &mut ctx.wallet4_lnd,
+        &mut ctx.router_lnd,
         TwoHopForward {
             dunder_pub: &dunder_pub,
-            recipient_pub: &ctx.wallet4_pub,
+            recipient_pub: &ctx.router_pub,
             in_chan_id: pub_in_chan.chan_id,
             out_chan_id: pub_out_chan.chan_id,
             amount_sat: 10_000,
@@ -1331,10 +1336,10 @@ async fn scenario_5_node_policy_forwards(
 
     let allowed_attempt = send_two_hop_forward(
         &mut ctx.payer_lnd,
-        &mut ctx.wallet4_lnd,
+        &mut ctx.router_lnd,
         TwoHopForward {
             dunder_pub: &dunder_pub,
-            recipient_pub: &ctx.wallet4_pub,
+            recipient_pub: &ctx.router_pub,
             in_chan_id: pub_in_chan.chan_id,
             out_chan_id: pub_out_chan.chan_id,
             amount_sat: 10_000,
@@ -1373,7 +1378,7 @@ async fn setup_test_ctx(cluster: SpawnedCluster, temp_dir: &TempDir) -> DynResul
         .open_channel_with_amount("payer", "dunder", 400_000)
         .await?;
 
-    for alias in ["wallet1", "wallet2", "wallet3", "wallet4"] {
+    for alias in ["wallet1", "wallet2", "wallet3", "wallet4", "router"] {
         cluster.connect_peer(alias, "dunder").await?;
     }
 
@@ -1389,6 +1394,7 @@ async fn setup_test_ctx(cluster: SpawnedCluster, temp_dir: &TempDir) -> DynResul
     let wallet2_pub = pubkey_of("wallet2")?;
     let wallet3_pub = pubkey_of("wallet3")?;
     let wallet4_pub = pubkey_of("wallet4")?;
+    let router_pub = pubkey_of("router")?;
 
     let (mut config, _) = write_dunder_config(&cluster, "dunder", temp_dir.path())?;
     config.on_chain_fee.user_fee_percent = 0;
@@ -1409,6 +1415,7 @@ async fn setup_test_ctx(cluster: SpawnedCluster, temp_dir: &TempDir) -> DynResul
     let wallet2_lnd = clients.get_cloned("wallet2").ok_or("wallet2 client")?;
     let wallet3_lnd = clients.get_cloned("wallet3").ok_or("wallet3 client")?;
     let wallet4_lnd = clients.get_cloned("wallet4").ok_or("wallet4 client")?;
+    let router_lnd = clients.get_cloned("router").ok_or("router client")?;
 
     let initial_onchain = total_onchain_balance_sat(&mut dunder_lnd).await?;
     let (initial_chan_local, initial_chan_commit) =
@@ -1429,16 +1436,18 @@ async fn setup_test_ctx(cluster: SpawnedCluster, temp_dir: &TempDir) -> DynResul
             wallet2_lnd,
             wallet3_lnd,
             wallet4_lnd,
+            router_lnd,
             wallet1_pub,
             wallet2_pub,
             wallet3_pub,
             wallet4_pub,
+            router_pub,
         },
         initial_total_sat,
     ))
 }
 
-/// Runs all M4 channel-opening end-to-end scenarios on one shared 6-node regtest cluster.
+/// Runs all M4 channel-opening end-to-end scenarios on one shared 7-node regtest cluster.
 #[tokio::test]
 async fn channel_opening_lifecycle_reconciliation_and_safety_invariants() {
     let nodes = [
@@ -1448,6 +1457,8 @@ async fn channel_opening_lifecycle_reconciliation_and_safety_invariants() {
         wallet_lnd_node("wallet2"),
         wallet_lnd_node("wallet3"),
         wallet_lnd_node("wallet4"),
+        // A peer that only ever has a public channel with Dunder (scenario 5).
+        NodeConfig::new("router"),
     ];
 
     with_cluster(nodes, |cluster| async move {
