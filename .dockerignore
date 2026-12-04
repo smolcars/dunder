@@ -1,0 +1,24 @@
+# Deny by default so local configs, databases, macaroons, certificates,
+# target/, node_modules/, and .git/ never enter the Docker build context.
+*
+
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/dunder/Cargo.toml
+!crates/dunder/migrations/**
+!crates/dunder/src/**
+!crates/e2e/Cargo.toml
+!dashboard/**
+
+dashboard/node_modules
+dashboard/dist
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db.lock
+**/*.macaroon
+**/*.cert
+**/*.key
+**/.env
+**/.env.*
