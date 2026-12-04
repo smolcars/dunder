@@ -9,6 +9,8 @@ const FIXTURE_LNURL =
 
 const ADMIN_PUBKEY =
   "02c8f5e7a1b3d4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70";
+const ADMIN_BOB_PUBKEY =
+  "03d9e8f7a6b5c4d3e2f109182736455463728190a1b2c3d4e5f60718293a4b5c6d";
 const WALLET_A =
   "02a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0";
 const WALLET_B =
@@ -20,6 +22,7 @@ const ATTEMPT_UNKNOWN_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 const ATTEMPT_CORRUPT_ID = "b2c3d4e5f60718293a4b5c6d7e8f90a1";
 const ATTEMPT_OPENED_ID = "c3d4e5f60718293a4b5c6d7e8f90a1b2";
 const ATTEMPT_CANCELLED_ID = "d4e5f60718293a4b5c6d7e8f90a1b2c3";
+const ATTEMPT_MEMO_ID = "e5f60718293a4b5c6d7e8f90a1b2c3d4";
 
 const CP_BASELINE = `${"1".repeat(64)}:0`;
 const CP_ACKED = `${"2".repeat(64)}:1`;
@@ -29,6 +32,24 @@ const CP_OPENED_B = `${"5".repeat(64)}:1`;
 const CP_PENDING_OPEN = `${"6".repeat(64)}:0`;
 const CP_WAITING_CLOSE = `${"7".repeat(64)}:0`;
 const CP_FORCE_CLOSING = `${"8".repeat(64)}:1`;
+const CP_CLOSED_MATCH = `${"9".repeat(64)}:0`;
+const CP_ATTEMPT_MEMO = `${"a".repeat(64)}:0`;
+
+const MAX_BODY_BYTES = 16 * 1024;
+const UTF8 = new TextEncoder();
+const UTF8_DECODER = new TextDecoder();
+const CONTROL_CHAR_RE = /\p{Cc}/u;
+const CHANNEL_POINT_RE = /^[0-9a-f]{64}:(0|[1-9]\d*)$/;
+const PUBKEY_RE = /^0[23][0-9a-f]{64}$/;
+
+interface FixtureReq {
+  readonly url?: string;
+  readonly method?: string;
+  readonly headers: Readonly<Record<string, string | string[] | undefined>>;
+  readonly socket?: { destroy(): void };
+  on(event: "data", listener: (chunk: Uint8Array | string) => void): void;
+  on(event: "end", listener: () => void): void;
+}
 
 interface HeaderWriter {
   statusCode: number;
@@ -58,18 +79,332 @@ function sendJson(res: HeaderWriter, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
+function sendError(res: HeaderWriter, status: number, code: string, reason: string): void {
+  sendJson(res, status, { status: "ERROR", code, reason });
+}
+
 function parseFixtureQuery(rawUrl: string): URLSearchParams {
   const qIdx = rawUrl.indexOf("?");
   return new URLSearchParams(qIdx === -1 ? "" : rawUrl.slice(qIdx + 1));
 }
 
-function buildFixtureData(now: number, mode: string) {
+function isJsonContentType(raw: string | string[] | undefined): boolean {
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const semi = raw.indexOf(";");
+  const media = (semi === -1 ? raw : raw.slice(0, semi)).trim().toLowerCase();
+  if (media !== "application/json") {
+    return false;
+  }
+  if (semi === -1) {
+    return true;
+  }
+  const param = raw.slice(semi + 1).trim().toLowerCase();
+  return param === "" || param === "charset=utf-8";
+}
+
+function readJsonObjectBody(
+  req: FixtureReq,
+  res: HeaderWriter,
+  allowedKeys: readonly string[],
+  allowEmpty = false,
+): Promise<Record<string, unknown> | null> {
+  return new Promise((resolve) => {
+    if (!isJsonContentType(req.headers["content-type"])) {
+      sendError(res, 415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json.");
+      resolve(null);
+      return;
+    }
+
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    let tooLarge = false;
+    req.on("data", (chunk: Uint8Array | string) => {
+      const bytes = typeof chunk === "string" ? UTF8.encode(chunk) : chunk;
+      total += bytes.byteLength;
+      if (total > MAX_BODY_BYTES) {
+        tooLarge = true;
+      } else {
+        chunks.push(bytes);
+      }
+    });
+    req.on("end", () => {
+      if (tooLarge) {
+        sendError(res, 413, "PAYLOAD_TOO_LARGE", "Request body exceeds 16 KiB limit.");
+        resolve(null);
+        return;
+      }
+      const joined = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        joined.set(c, offset);
+        offset += c.byteLength;
+      }
+      const raw = UTF8_DECODER.decode(joined).trim();
+      if (raw.length === 0) {
+        if (allowEmpty) {
+          resolve({});
+          return;
+        }
+        sendError(res, 400, "INVALID_REQUEST", "Request body must be a JSON object.");
+        resolve(null);
+        return;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        sendError(res, 400, "INVALID_REQUEST", "Malformed JSON body.");
+        resolve(null);
+        return;
+      }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        sendError(res, 400, "INVALID_REQUEST", "Request body must be a JSON object.");
+        resolve(null);
+        return;
+      }
+      const obj = parsed as Record<string, unknown>;
+      const allowed = new Set(allowedKeys);
+      for (const key of Object.keys(obj)) {
+        if (!allowed.has(key)) {
+          sendError(res, 400, "INVALID_REQUEST", `Unknown field "${key}".`);
+          resolve(null);
+          return;
+        }
+      }
+      resolve(obj);
+    });
+  });
+}
+
+function validateRequiredNoteServer(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || CONTROL_CHAR_RE.test(trimmed)) {
+    return null;
+  }
+  if (UTF8.encode(trimmed).length > 500) {
+    return null;
+  }
+  return trimmed;
+}
+
+function validateOptionalNoteServer(raw: unknown): { ok: true; value: string | null } | { ok: false } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== "string" || CONTROL_CHAR_RE.test(raw)) {
+    return { ok: false };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: true, value: null };
+  }
+  if (UTF8.encode(trimmed).length > 500) {
+    return { ok: false };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function validateAdminNameServer(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || CONTROL_CHAR_RE.test(trimmed)) {
+    return null;
+  }
+  if (UTF8.encode(trimmed).length > 100) {
+    return null;
+  }
+  return trimmed;
+}
+
+function isValidChannelPointServer(raw: unknown): raw is string {
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const m = CHANNEL_POINT_RE.exec(raw);
+  if (!m) {
+    return false;
+  }
+  const vout = Number.parseInt(m[1]!, 10);
+  return Number.isSafeInteger(vout) && vout >= 0 && vout <= 0xffffffff;
+}
+
+interface FixtureRequest {
+  id: number;
+  kind: "receive" | "purchase";
+  pubkey: string;
+  paymentHash: string;
+  invoice: string | null;
+  lndAddIndex: number | null;
+  invoiceAmountMsat: number;
+  feeMsat: number;
+  capacitySat: number;
+  pushSat: number;
+  state: "registered" | "settling" | "settled" | "opened" | "cancelled" | "review" | "refunded";
+  amountPaidMsat: number | null;
+  channelPoint: string | null;
+  note: string | null;
+  createdAt: number;
+  expiresAt: number;
+  updatedAt: number;
+  settledAt: number | null;
+  openedAt: number | null;
+}
+
+interface FixtureHtlc {
+  chanId: string;
+  htlcIndex: string;
+  amountMsat: number;
+  expiryHeight: number;
+  resolution: "pending" | "settled" | "failed";
+  offchain: boolean | null;
+}
+
+interface FixtureAttempt {
+  id: string;
+  requestId: number;
+  pubkey: string;
+  state: "reserved" | "sent" | "unknown" | "opened" | "cancelled";
+  capacitySat: number;
+  pushSat: number;
+  zeroConf: boolean;
+  taproot: boolean;
+  baselineOpenChannelPoints: string[] | string;
+  baselineClosedChannelPoints: string[] | string;
+  channelPoint: string | null;
+  failureKind: "rejected" | "ambiguous" | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface FixtureAction {
+  id: number;
+  adminPubkey: string;
+  adminName: string;
+  action:
+    | "pause_channel_opening"
+    | "resume_channel_opening"
+    | "refund_request"
+    | "return_to_settled"
+    | "acknowledge_channel"
+    | "mark_attempt_opened"
+    | "cancel_settling_request";
+  requestId: number | null;
+  attemptId: string | null;
+  channelPoint: string | null;
+  amountMsat: number | null;
+  note: string | null;
+  createdAt: number;
+}
+
+interface FixtureChannel {
+  channelPoint: string | null;
+  list: "open" | "pendingOpen" | "closing" | "closed";
+  capacitySat: number;
+  initiator: "dunder" | "wallet" | "unknown";
+  judgement:
+    | "attemptMemo"
+    | "otherAttemptMemo"
+    | "baseline"
+    | "acknowledged"
+    | "recordedElsewhere"
+    | "unexplained";
+  otherAttemptId: string | null;
+  recordedRequestId: number | null;
+}
+
+interface FixtureAck {
+  channelPoint: string;
+  adminPubkey: string;
+  adminName: string;
+  note: string;
+  createdAt: number;
+}
+
+interface FixtureAdmin {
+  pubkey: string;
+  name: string;
+  createdAt: number;
+}
+
+function createFixtureStore(now: number, mode: string) {
   const isEmpty = mode === "empty";
   const lndDown = mode === "warnings-lnd-down";
+  const showWarnings = mode === "warnings" || mode === "warnings-lnd-down";
 
-  const requests = isEmpty
+  const requests: FixtureRequest[] = isEmpty
     ? []
     : [
+        {
+          id: 51,
+          kind: "purchase",
+          pubkey: WALLET_C,
+          paymentHash: "77".repeat(32),
+          invoice: "lnbc80u1pjqsettledpurchaseexampleinvoice00000000000000000000000000000000",
+          lndAddIndex: 510,
+          invoiceAmountMsat: 8_000_000,
+          feeMsat: 8_000_000,
+          capacitySat: 800_000,
+          pushSat: 0,
+          state: "settled",
+          amountPaidMsat: 8_000_000,
+          channelPoint: null,
+          note: null,
+          createdAt: now - 1_500,
+          expiresAt: now - 900,
+          updatedAt: now - 1_200,
+          settledAt: now - 1_400,
+          openedAt: null,
+        },
+        {
+          id: 50,
+          kind: "receive",
+          pubkey: WALLET_A,
+          paymentHash: "88".repeat(32),
+          invoice: "lnbc1000u1pjqreviewfullonchaininvoice00000000000000000000000000000000000",
+          lndAddIndex: 500,
+          invoiceAmountMsat: 100_000_000,
+          feeMsat: 1_200_000,
+          capacitySat: 1_010_000,
+          pushSat: 98_800,
+          state: "review",
+          amountPaidMsat: 100_000_000,
+          channelPoint: null,
+          note: null,
+          createdAt: now - 2_400,
+          expiresAt: now - 1_800,
+          updatedAt: now - 700,
+          settledAt: now - 2_300,
+          openedAt: null,
+        },
+        {
+          id: 49,
+          kind: "receive",
+          pubkey: WALLET_B,
+          paymentHash: "99".repeat(32),
+          invoice: "lnbc500u1pjqsettlingexampleinvoice00000000000000000000000000000000000000",
+          lndAddIndex: 490,
+          invoiceAmountMsat: 50_000_000,
+          feeMsat: 1_000_000,
+          capacitySat: 1_010_000,
+          pushSat: 49_000,
+          state: "settling",
+          amountPaidMsat: null,
+          channelPoint: null,
+          note: null,
+          createdAt: now - 3_000,
+          expiresAt: now - 2_400,
+          updatedAt: now - 2_900,
+          settledAt: null,
+          openedAt: null,
+        },
         {
           id: 48,
           kind: "receive",
@@ -198,7 +533,93 @@ function buildFixtureData(now: number, mode: string) {
         },
       ];
 
-  const openAttempts = isEmpty
+  const htlcsByRequestId = new Map<number, { receivedMsat: number; htlcs: FixtureHtlc[]; truncated: boolean }>([
+    [
+      50,
+      {
+        receivedMsat: 100_000_000,
+        truncated: false,
+        htlcs: [
+          {
+            chanId: "17592186044416000501",
+            htlcIndex: "0",
+            amountMsat: 60_000_000,
+            expiryHeight: 891_510,
+            resolution: "settled",
+            offchain: true,
+          },
+          {
+            chanId: "17592186044416000502",
+            htlcIndex: "3",
+            amountMsat: 40_000_000,
+            expiryHeight: 891_512,
+            resolution: "settled",
+            offchain: false,
+          },
+        ],
+      },
+    ],
+    [
+      48,
+      {
+        receivedMsat: 70_000_000,
+        truncated: false,
+        htlcs: [
+          {
+            chanId: "17592186044416000001",
+            htlcIndex: "0",
+            amountMsat: 40_000_000,
+            expiryHeight: 891_510,
+            resolution: "settled",
+            offchain: true,
+          },
+          {
+            chanId: "17592186044416000002",
+            htlcIndex: "14",
+            amountMsat: 30_000_000,
+            expiryHeight: 891_512,
+            resolution: "settled",
+            offchain: false,
+          },
+          {
+            chanId: "17592186044416000003",
+            htlcIndex: "7",
+            amountMsat: 30_000_000,
+            expiryHeight: 891_512,
+            resolution: "failed",
+            offchain: true,
+          },
+        ],
+      },
+    ],
+    [
+      47,
+      {
+        receivedMsat: 200_000_000,
+        truncated: true,
+        htlcs: [
+          {
+            chanId: "17592186044416000101",
+            htlcIndex: "0",
+            amountMsat: 50_000_000,
+            expiryHeight: 891_500,
+            resolution: "settled",
+            offchain: true,
+          },
+          {
+            chanId: "17592186044416000102",
+            htlcIndex: "1",
+            amountMsat: 50_000_000,
+            expiryHeight: 891_500,
+            resolution: "pending",
+            offchain: null,
+          },
+        ],
+      },
+    ],
+  ]);
+
+  const openAttempts: FixtureAttempt[] = isEmpty
     ? []
     : [
         {
@@ -217,6 +638,23 @@ function buildFixtureData(now: number, mode: string) {
           error: "lnd RPC OpenChannelSync timed out after 120s",
           createdAt: now - 2_400,
           updatedAt: now - 1_200,
+        },
+        {
+          id: ATTEMPT_MEMO_ID,
+          requestId: 47,
+          pubkey: WALLET_B,
+          state: "cancelled",
+          capacitySat: 1_010_000,
+          pushSat: 197_600,
+          zeroConf: true,
+          taproot: true,
+          baselineOpenChannelPoints: [CP_BASELINE],
+          baselineClosedChannelPoints: [],
+          channelPoint: null,
+          failureKind: "ambiguous",
+          error: "released after timeout; late channel carries this attempt's memo",
+          createdAt: now - 2_900,
+          updatedAt: now - 2_500,
         },
         {
           id: ATTEMPT_CORRUPT_ID,
@@ -271,7 +709,7 @@ function buildFixtureData(now: number, mode: string) {
         },
       ];
 
-  const actions = isEmpty
+  const actions: FixtureAction[] = isEmpty
     ? []
     : [
         {
@@ -348,7 +786,122 @@ function buildFixtureData(now: number, mode: string) {
         },
       ];
 
-  return { requests, openAttempts, actions, isEmpty, lndDown };
+  const acknowledgedByAttemptId = new Map<string, FixtureAck[]>([
+    [
+      ATTEMPT_UNKNOWN_ID,
+      [
+        {
+          channelPoint: CP_ACKED,
+          adminPubkey: ADMIN_PUBKEY,
+          adminName: "Alice",
+          note: "Wallet opened a 50k sat channel to Dunder itself while attempt was unresolved",
+          createdAt: now - 900,
+        },
+      ],
+    ],
+  ]);
+
+  const channelsByAttemptId = new Map<string, FixtureChannel[]>([
+    [
+      ATTEMPT_UNKNOWN_ID,
+      [
+        {
+          channelPoint: CP_UNEXPLAINED,
+          list: "open",
+          capacitySat: 1_010_000,
+          initiator: "dunder",
+          judgement: "unexplained",
+          otherAttemptId: null,
+          recordedRequestId: null,
+        },
+        {
+          channelPoint: CP_CLOSED_MATCH,
+          list: "closed",
+          capacitySat: 1_010_000,
+          initiator: "dunder",
+          judgement: "unexplained",
+          otherAttemptId: null,
+          recordedRequestId: null,
+        },
+        {
+          channelPoint: CP_ACKED,
+          list: "open",
+          capacitySat: 50_000,
+          initiator: "wallet",
+          judgement: "acknowledged",
+          otherAttemptId: null,
+          recordedRequestId: null,
+        },
+        {
+          channelPoint: CP_BASELINE,
+          list: "open",
+          capacitySat: 400_000,
+          initiator: "wallet",
+          judgement: "baseline",
+          otherAttemptId: null,
+          recordedRequestId: null,
+        },
+      ],
+    ],
+    [
+      ATTEMPT_MEMO_ID,
+      [
+        {
+          channelPoint: CP_ATTEMPT_MEMO,
+          list: "open",
+          capacitySat: 1_010_000,
+          initiator: "dunder",
+          judgement: "attemptMemo",
+          otherAttemptId: null,
+          recordedRequestId: null,
+        },
+        {
+          channelPoint: CP_BASELINE,
+          list: "open",
+          capacitySat: 400_000,
+          initiator: "wallet",
+          judgement: "baseline",
+          otherAttemptId: null,
+          recordedRequestId: null,
+        },
+      ],
+    ],
+    [
+      ATTEMPT_CORRUPT_ID,
+      [
+        {
+          channelPoint: CP_OPENED_A,
+          list: "open",
+          capacitySat: 1_010_000,
+          initiator: "dunder",
+          judgement: "recordedElsewhere",
+          otherAttemptId: null,
+          recordedRequestId: 46,
+        },
+      ],
+    ],
+  ]);
+
+  const admins: FixtureAdmin[] = [
+    { pubkey: ADMIN_PUBKEY, name: "Alice", createdAt: now - 30 * 86_400 },
+    { pubkey: ADMIN_BOB_PUBKEY, name: "Bob", createdAt: now - 7 * 86_400 },
+  ];
+
+  return {
+    isEmpty,
+    lndDown,
+    showWarnings,
+    channelOpeningConfigEnabled: !showWarnings,
+    channelOpeningPaused: showWarnings,
+    requests,
+    htlcsByRequestId,
+    openAttempts,
+    actions,
+    acknowledgedByAttemptId,
+    channelsByAttemptId,
+    admins,
+    nextActionId: 19,
+  };
 }
 
 function buildDailyStats(now: number, days: number, isEmpty: boolean) {
@@ -356,10 +909,8 @@ function buildDailyStats(now: number, days: number, isEmpty: boolean) {
   const todayDay = Math.floor(now / secsPerDay);
   const startDay = todayDay - (days - 1);
 
-  // Sparse busy days across a 90-day window (many empty zero days, a few busy spikes,
-  // and non-zero activity today so the "in progress" marker is clearly visible).
   const busyOffsets = new Map<number, { cr: number; cp: number; or: number; op: number }>([
-    [0, { cr: 4, cp: 2, or: 3, op: 1 }], // today (in progress)
+    [0, { cr: 4, cp: 2, or: 3, op: 1 }],
     [1, { cr: 11, cp: 4, or: 10, op: 3 }],
     [3, { cr: 6, cp: 1, or: 6, op: 1 }],
     [6, { cr: 18, cp: 7, or: 16, op: 6 }],
@@ -400,12 +951,58 @@ function buildDailyStats(now: number, days: number, isEmpty: boolean) {
 
 function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
   let loggedOut = mode === "login";
-  // A session keeps its start for as long as it lives: the page takes an answer with
-  // another start for another session and starts again.
-  const sessionCreatedAt = Math.floor(Date.now() / 1000) - 1200;
+  const initialNow = Math.floor(Date.now() / 1000);
+  const sessionCreatedAt = initialNow - 1200;
+  const store = createFixtureStore(initialNow, mode);
+
+  const maybeInjectWriteFault = async (
+    req: FixtureReq,
+    res: HeaderWriter,
+    conflictCode: string,
+    conflictReason: string,
+  ): Promise<boolean> => {
+    if (mode === "write-slow") {
+      await new Promise((r) => setTimeout(r, 400));
+      return false;
+    }
+    if (mode === "write-hang") {
+      return true;
+    }
+    if (mode === "write-drop") {
+      req.socket?.destroy();
+      return true;
+    }
+    if (mode === "write-500") {
+      sendError(res, 500, "INTERNAL_ERROR", "Injected fixture internal error.");
+      return true;
+    }
+    if (mode === "write-lnd-down") {
+      sendError(
+        res,
+        503,
+        "LND_UNAVAILABLE",
+        "lnd did not answer within 20 seconds. Nothing was recorded.",
+      );
+      return true;
+    }
+    if (mode === "write-bad-shape") {
+      sendJson(res, 200, { status: "OK", unexpected: "missing-fields" });
+      return true;
+    }
+    if (mode === "write-401") {
+      loggedOut = true;
+      sendError(res, 401, "UNAUTHORIZED", "Authentication required.");
+      return true;
+    }
+    if (mode === "write-conflict") {
+      sendError(res, 409, conflictCode, conflictReason);
+      return true;
+    }
+    return false;
+  };
 
   return (req, res, next): void => {
-    const httpReq = req as { readonly url?: string; readonly method?: string };
+    const httpReq = req as unknown as FixtureReq;
     const httpRes = res as HeaderWriter;
     const rawUrl = httpReq.url ?? "/";
     const pathname = rawUrl.split("?")[0] ?? "/";
@@ -421,7 +1018,11 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
     const now = Math.floor(Date.now() / 1000);
     const method = httpReq.method ?? "GET";
 
-    if (pathname === "/admin/api/login/start" && method === "POST") {
+    if (pathname === "/admin/api/login/start") {
+      if (method !== "POST") {
+        sendError(httpRes, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        return;
+      }
       sendJson(httpRes, 200, {
         status: "OK",
         lnurl: FIXTURE_LNURL,
@@ -432,26 +1033,27 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
       return;
     }
 
-    if (pathname === "/admin/api/login/complete" && method === "POST") {
-      sendJson(httpRes, 200, {
-        status: "OK",
-        state: "pending",
-      });
+    if (pathname === "/admin/api/login/complete") {
+      if (method !== "POST") {
+        sendError(httpRes, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        return;
+      }
+      sendJson(httpRes, 200, { status: "OK", state: "pending" });
       return;
     }
 
-    if (pathname === "/admin/api/logout" && method === "POST") {
+    if (pathname === "/admin/api/logout") {
+      if (method !== "POST") {
+        sendError(httpRes, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        return;
+      }
       loggedOut = true;
       sendJson(httpRes, 200, { status: "OK" });
       return;
     }
 
     if (loggedOut) {
-      sendJson(httpRes, 401, {
-        status: "ERROR",
-        code: "UNAUTHORIZED",
-        reason: "Authentication required.",
-      });
+      sendError(httpRes, 401, "UNAUTHORIZED", "Authentication required.");
       return;
     }
 
@@ -470,60 +1072,41 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
       return;
     }
 
-    const fx = buildFixtureData(now, mode);
-
     if (pathname === "/admin/api/overview" && method === "GET") {
-      const showWarnings = mode === "warnings" || mode === "warnings-lnd-down";
+      const counts = {
+        registered: 0,
+        settling: 0,
+        settled: 0,
+        opened: 0,
+        cancelled: 0,
+        review: 0,
+        refunded: 0,
+      };
+      let owedPushSat = 0;
+      for (const r of store.requests) {
+        counts[r.state] += 1;
+        if (r.state === "settled" && r.kind === "receive") {
+          owedPushSat += r.pushSat;
+        }
+      }
+      const unknownCount = store.openAttempts.filter((a) => a.state === "unknown").length;
       sendJson(httpRes, 200, {
         status: "OK",
-        channelOpeningEnabled: !showWarnings,
-        channelOpeningConfigEnabled: !showWarnings,
-        channelOpeningPaused: showWarnings,
-        requestsByState: fx.isEmpty
-          ? {
-              registered: 0,
-              settling: 0,
-              settled: 0,
-              opened: 0,
-              cancelled: 0,
-              review: 0,
-              refunded: 0,
-            }
-          : showWarnings
-            ? {
-                registered: 4,
-                settling: 1,
-                settled: 3,
-                opened: 142,
-                cancelled: 19,
-                review: 2,
-                refunded: 1,
-              }
-            : {
-                registered: 2,
-                settling: 0,
-                settled: 0,
-                opened: 142,
-                cancelled: 19,
-                review: 0,
-                refunded: 1,
-              },
-        owed: showWarnings
-          ? { count: 3, receivePushSat: 296400 }
-          : { count: 0, receivePushSat: 0 },
-        reviewCount: showWarnings ? 2 : 0,
-        unknownOpenAttemptCount: showWarnings ? 2 : 0,
+        channelOpeningEnabled:
+          store.channelOpeningConfigEnabled && !store.channelOpeningPaused,
+        channelOpeningConfigEnabled: store.channelOpeningConfigEnabled,
+        channelOpeningPaused: store.channelOpeningPaused,
+        requestsByState: counts,
+        owed: { count: counts.settled, receivePushSat: owedPushSat },
+        reviewCount: counts.review,
+        unknownOpenAttemptCount: unknownCount,
       });
       return;
     }
 
     if (pathname === "/admin/api/node" && method === "GET") {
-      if (fx.lndDown) {
-        sendJson(httpRes, 503, {
-          status: "ERROR",
-          code: "LND_UNAVAILABLE",
-          reason: "Unable to query node status from lnd.",
-        });
+      if (store.lndDown) {
+        sendError(httpRes, 503, "LND_UNAVAILABLE", "Unable to query node status from lnd.");
         return;
       }
       sendJson(httpRes, 200, {
@@ -543,16 +1126,543 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
       return;
     }
 
+    // POST /admin/api/channel-opening
+    if (pathname === "/admin/api/channel-opening") {
+      if (method !== "POST") {
+        sendError(httpRes, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        return;
+      }
+      void (async () => {
+        const body = await readJsonObjectBody(httpReq, httpRes, ["paused", "note"]);
+        if (!body) {
+          return;
+        }
+        if (typeof body["paused"] !== "boolean") {
+          sendError(httpRes, 400, "INVALID_REQUEST", "Field paused must be a boolean.");
+          return;
+        }
+        const noteRes = validateOptionalNoteServer(body["note"]);
+        if (!noteRes.ok) {
+          sendError(httpRes, 400, "INVALID_REQUEST", "Invalid note.");
+          return;
+        }
+        if (
+          await maybeInjectWriteFault(
+            httpReq,
+            httpRes,
+            "RATE_LIMITED",
+            "Injected conflict/refusal for channel-opening.",
+          )
+        ) {
+          return;
+        }
+        const targetPaused = body["paused"];
+        if (mode === "write-unchanged" || store.channelOpeningPaused === targetPaused) {
+          sendJson(httpRes, 200, {
+            status: "OK",
+            channelOpeningEnabled:
+              store.channelOpeningConfigEnabled && !store.channelOpeningPaused,
+            channelOpeningConfigEnabled: store.channelOpeningConfigEnabled,
+            channelOpeningPaused: store.channelOpeningPaused,
+            changed: false,
+            action: null,
+          });
+          return;
+        }
+        store.channelOpeningPaused = targetPaused;
+        const action: FixtureAction = {
+          id: store.nextActionId++,
+          adminPubkey: ADMIN_PUBKEY,
+          adminName: "Alice",
+          action: targetPaused ? "pause_channel_opening" : "resume_channel_opening",
+          requestId: null,
+          attemptId: null,
+          channelPoint: null,
+          amountMsat: null,
+          note: noteRes.value,
+          createdAt: now,
+        };
+        store.actions.unshift(action);
+        sendJson(httpRes, 200, {
+          status: "OK",
+          channelOpeningEnabled:
+            store.channelOpeningConfigEnabled && !store.channelOpeningPaused,
+          channelOpeningConfigEnabled: store.channelOpeningConfigEnabled,
+          channelOpeningPaused: store.channelOpeningPaused,
+          changed: true,
+          action,
+        });
+      })();
+      return;
+    }
+
+    // Request write endpoints
+    const reqActionMatch = /^\/admin\/api\/requests\/([1-9]\d*)\/(refund|return-to-settled|cancel-settling)$/.exec(
+      pathname,
+    );
+    if (reqActionMatch) {
+      if (method !== "POST") {
+        sendError(httpRes, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        return;
+      }
+      const id = Number.parseInt(reqActionMatch[1]!, 10);
+      const kind = reqActionMatch[2]!;
+      void (async () => {
+        const allowed = kind === "refund" ? ["note", "amountMsat"] : ["note"];
+        const body = await readJsonObjectBody(httpReq, httpRes, allowed);
+        if (!body) {
+          return;
+        }
+        const note = validateRequiredNoteServer(body["note"]);
+        if (note === null) {
+          sendError(httpRes, 400, "INVALID_REQUEST", "Note must be 1 to 500 UTF-8 bytes without control characters.");
+          return;
+        }
+        if (kind === "refund") {
+          const amt = body["amountMsat"];
+          if (typeof amt !== "number" || !Number.isSafeInteger(amt) || amt < 0) {
+            sendError(httpRes, 400, "INVALID_REQUEST", "amountMsat must be a non-negative integer.");
+            return;
+          }
+        }
+        const conflictMap: Record<string, [string, string]> = {
+          refund: [
+            "UNEXPLAINED_WALLET_CHANNEL",
+            `Wallet has an unexplained channel ${CP_UNEXPLAINED} since a sent open attempt. Acknowledge it first.`,
+          ],
+          "return-to-settled": [
+            "INSUFFICIENT_SETTLED_AMOUNT",
+            "Settled payment parts (70000000 msat) are less than invoiceAmountMsat (100000000 msat).",
+          ],
+          "cancel-settling": [
+            "INVOICE_EXISTS_ON_LND",
+            "lnd still has the invoice for this request in state ACCEPTED.",
+          ],
+        };
+        const [code, reason] = conflictMap[kind]!;
+        if (await maybeInjectWriteFault(httpReq, httpRes, code, reason)) {
+          return;
+        }
+
+        const reqRow = store.requests.find((r) => r.id === id);
+        if (!reqRow) {
+          sendError(httpRes, 404, "NOT_FOUND", "Request not found.");
+          return;
+        }
+        const htlcInfo = store.htlcsByRequestId.get(id);
+        const receivedMsat = htlcInfo ? htlcInfo.receivedMsat : (reqRow.amountPaidMsat ?? 0);
+        const htlcs = htlcInfo ? htlcInfo.htlcs : [];
+        const hasPending = htlcs.some((h) => h.resolution === "pending");
+        const hasBlockingAttempt = store.openAttempts.some(
+          (a) =>
+            a.requestId === id &&
+            (a.state === "reserved" || a.state === "sent" || a.state === "unknown" || a.state === "opened"),
+        );
+
+        if (kind === "refund") {
+          const amountMsat = body["amountMsat"] as number;
+          if (!(reqRow.state === "review" || (reqRow.state === "settled" && reqRow.kind === "purchase"))) {
+            sendError(httpRes, 409, "REQUEST_NOT_REFUNDABLE", "Request is not refundable in its current state.");
+            return;
+          }
+          if (hasPending) {
+            sendError(httpRes, 409, "PENDING_PAYMENT_PARTS", "One or more payment parts are still pending.");
+            return;
+          }
+          if (hasBlockingAttempt) {
+            sendError(httpRes, 409, "ACTIVE_OPEN_ATTEMPT", "Request has an active or opened channel open attempt.");
+            return;
+          }
+          if (amountMsat > receivedMsat) {
+            sendError(
+              httpRes,
+              409,
+              "REFUND_AMOUNT_EXCEEDS_RECEIVED",
+              `Refund amount (${amountMsat} msat) exceeds receivedMsat (${receivedMsat} msat).`,
+            );
+            return;
+          }
+          reqRow.state = "refunded";
+          reqRow.note = note;
+          reqRow.updatedAt = now;
+          const action: FixtureAction = {
+            id: store.nextActionId++,
+            adminPubkey: ADMIN_PUBKEY,
+            adminName: "Alice",
+            action: "refund_request",
+            requestId: id,
+            attemptId: null,
+            channelPoint: null,
+            amountMsat,
+            note,
+            createdAt: now,
+          };
+          store.actions.unshift(action);
+          sendJson(httpRes, 200, { status: "OK", request: reqRow, receivedMsat, action });
+          return;
+        }
+
+        if (kind === "return-to-settled") {
+          if (reqRow.state !== "review") {
+            sendError(httpRes, 409, "REQUEST_NOT_IN_REVIEW", "Request is not in review.");
+            return;
+          }
+          if (hasPending) {
+            sendError(httpRes, 409, "PENDING_PAYMENT_PARTS", "One or more payment parts are still pending.");
+            return;
+          }
+          if (hasBlockingAttempt) {
+            sendError(httpRes, 409, "ACTIVE_OPEN_ATTEMPT", "Request has an active or opened channel open attempt.");
+            return;
+          }
+          if (receivedMsat < reqRow.invoiceAmountMsat) {
+            sendError(
+              httpRes,
+              409,
+              "INSUFFICIENT_SETTLED_AMOUNT",
+              `Settled parts (${receivedMsat} msat) are less than invoice amount (${reqRow.invoiceAmountMsat} msat).`,
+            );
+            return;
+          }
+          reqRow.state = "settled";
+          reqRow.updatedAt = now;
+          const action: FixtureAction = {
+            id: store.nextActionId++,
+            adminPubkey: ADMIN_PUBKEY,
+            adminName: "Alice",
+            action: "return_to_settled",
+            requestId: id,
+            attemptId: null,
+            channelPoint: null,
+            amountMsat: null,
+            note,
+            createdAt: now,
+          };
+          store.actions.unshift(action);
+          sendJson(httpRes, 200, { status: "OK", request: reqRow, action });
+          return;
+        }
+
+        // cancel-settling
+        if (reqRow.state !== "settling") {
+          sendError(httpRes, 409, "REQUEST_NOT_SETTLING", "Request is not in settling state.");
+          return;
+        }
+        reqRow.state = "cancelled";
+        reqRow.updatedAt = now;
+        const action: FixtureAction = {
+          id: store.nextActionId++,
+          adminPubkey: ADMIN_PUBKEY,
+          adminName: "Alice",
+          action: "cancel_settling_request",
+          requestId: id,
+          attemptId: null,
+          channelPoint: null,
+          amountMsat: null,
+          note,
+          createdAt: now,
+        };
+        store.actions.unshift(action);
+        sendJson(httpRes, 200, { status: "OK", request: reqRow, action });
+      })();
+      return;
+    }
+
+    // Open-attempt write endpoints
+    const attemptActionMatch = /^\/admin\/api\/open-attempts\/([0-9a-f]{32})\/(acknowledge-channel|mark-opened)$/.exec(
+      pathname,
+    );
+    if (attemptActionMatch) {
+      if (method !== "POST") {
+        sendError(httpRes, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        return;
+      }
+      const attemptId = attemptActionMatch[1]!;
+      const kind = attemptActionMatch[2]!;
+      void (async () => {
+        const body = await readJsonObjectBody(httpReq, httpRes, ["channelPoint", "note"]);
+        if (!body) {
+          return;
+        }
+        if (!isValidChannelPointServer(body["channelPoint"])) {
+          sendError(httpRes, 400, "INVALID_REQUEST", "Invalid channelPoint.");
+          return;
+        }
+        const note = validateRequiredNoteServer(body["note"]);
+        if (note === null) {
+          sendError(httpRes, 400, "INVALID_REQUEST", "Note must be 1 to 500 UTF-8 bytes without control characters.");
+          return;
+        }
+        const channelPoint = body["channelPoint"];
+        if (
+          await maybeInjectWriteFault(
+            httpReq,
+            httpRes,
+            kind === "acknowledge-channel" ? "CHANNEL_MATCHES_ATTEMPT" : "CHANNEL_LACKS_ATTEMPT_MEMO",
+            kind === "acknowledge-channel"
+              ? `Channel ${channelPoint} looks like this attempt's own channel.`
+              : `Channel ${channelPoint} is open and does not carry this attempt's memo.`,
+          )
+        ) {
+          return;
+        }
+
+        const attempt = store.openAttempts.find((a) => a.id === attemptId);
+        if (!attempt) {
+          sendError(httpRes, 404, "NOT_FOUND", "Open attempt not found.");
+          return;
+        }
+        const parentReq = store.requests.find((r) => r.id === attempt.requestId);
+        if (!parentReq) {
+          sendError(httpRes, 404, "NOT_FOUND", "Parent request not found.");
+          return;
+        }
+        const attemptAllowed =
+          attempt.state === "unknown" || (attempt.state === "cancelled" && attempt.failureKind !== null);
+        if (!attemptAllowed) {
+          sendError(httpRes, 409, "ATTEMPT_STATE_NOT_ALLOWED", "Attempt state does not allow this action.");
+          return;
+        }
+        if (
+          typeof attempt.baselineOpenChannelPoints === "string" ||
+          typeof attempt.baselineClosedChannelPoints === "string"
+        ) {
+          sendError(httpRes, 409, "CORRUPT_BASELINE", "Stored baselines could not be parsed.");
+          return;
+        }
+        const channels = store.channelsByAttemptId.get(attemptId) ?? [];
+        const ch = channels.find((c) => c.channelPoint === channelPoint);
+        if (!ch) {
+          sendError(httpRes, 409, "CHANNEL_NOT_FOUND_ON_LND", `Channel ${channelPoint} was not found on lnd.`);
+          return;
+        }
+
+        if (kind === "acknowledge-channel") {
+          if (parentReq.state !== "settled" && parentReq.state !== "review") {
+            sendError(httpRes, 409, "REQUEST_ALREADY_FINAL", "Request is already in a final state.");
+            return;
+          }
+          const acks = store.acknowledgedByAttemptId.get(attemptId) ?? [];
+          if (mode === "write-unchanged" || acks.some((a) => a.channelPoint === channelPoint)) {
+            sendJson(httpRes, 200, {
+              status: "OK",
+              attemptId,
+              channelPoint,
+              changed: false,
+              action: null,
+            });
+            return;
+          }
+          if (ch.judgement === "attemptMemo") {
+            sendError(httpRes, 409, "CHANNEL_CARRIES_ATTEMPT_MEMO", "Channel carries this attempt's memo.");
+            return;
+          }
+          if (ch.judgement === "baseline") {
+            sendError(httpRes, 409, "CHANNEL_IN_BASELINE", "Channel is already in this attempt's baseline.");
+            return;
+          }
+          acks.push({
+            channelPoint,
+            adminPubkey: ADMIN_PUBKEY,
+            adminName: "Alice",
+            note,
+            createdAt: now,
+          });
+          store.acknowledgedByAttemptId.set(attemptId, acks);
+          ch.judgement = "acknowledged";
+          const action: FixtureAction = {
+            id: store.nextActionId++,
+            adminPubkey: ADMIN_PUBKEY,
+            adminName: "Alice",
+            action: "acknowledge_channel",
+            requestId: attempt.requestId,
+            attemptId,
+            channelPoint,
+            amountMsat: null,
+            note,
+            createdAt: now,
+          };
+          store.actions.unshift(action);
+          sendJson(httpRes, 200, {
+            status: "OK",
+            attemptId,
+            channelPoint,
+            changed: true,
+            action,
+          });
+          return;
+        }
+
+        // mark-opened
+        if (parentReq.state !== "settled") {
+          sendError(httpRes, 409, "REQUEST_NOT_SETTLED", "Request is not in settled state.");
+          return;
+        }
+        if (ch.judgement === "baseline") {
+          sendError(httpRes, 409, "CHANNEL_IN_BASELINE", "Channel is in baseline.");
+          return;
+        }
+        if (ch.judgement === "acknowledged") {
+          sendError(httpRes, 409, "CHANNEL_ALREADY_ACKNOWLEDGED", "Channel was already acknowledged.");
+          return;
+        }
+        if ((ch.list === "open" || ch.list === "pendingOpen") && ch.judgement !== "attemptMemo") {
+          sendError(httpRes, 409, "CHANNEL_LACKS_ATTEMPT_MEMO", "Open channel lacks this attempt's memo.");
+          return;
+        }
+        if (ch.capacitySat !== attempt.capacitySat) {
+          sendError(httpRes, 409, "CHANNEL_CAPACITY_MISMATCH", "Channel capacity mismatch.");
+          return;
+        }
+        if (ch.initiator === "wallet") {
+          sendError(httpRes, 409, "CHANNEL_OPENED_BY_WALLET", "Channel was opened by the wallet.");
+          return;
+        }
+        attempt.state = "opened";
+        attempt.channelPoint = channelPoint;
+        attempt.updatedAt = now;
+        parentReq.state = "opened";
+        parentReq.channelPoint = channelPoint;
+        parentReq.openedAt = now;
+        parentReq.updatedAt = now;
+        const action: FixtureAction = {
+          id: store.nextActionId++,
+          adminPubkey: ADMIN_PUBKEY,
+          adminName: "Alice",
+          action: "mark_attempt_opened",
+          requestId: attempt.requestId,
+          attemptId,
+          channelPoint,
+          amountMsat: null,
+          note,
+          createdAt: now,
+        };
+        store.actions.unshift(action);
+        sendJson(httpRes, 200, {
+          status: "OK",
+          openAttempt: attempt,
+          request: parentReq,
+          action,
+        });
+      })();
+      return;
+    }
+
+    // Admins list & add
+    if (pathname === "/admin/api/admins") {
+      if (method === "GET") {
+        sendJson(httpRes, 200, { status: "OK", admins: store.admins });
+        return;
+      }
+      if (method === "POST") {
+        void (async () => {
+          const body = await readJsonObjectBody(httpReq, httpRes, ["pubkey", "name"]);
+          if (!body) {
+            return;
+          }
+          const pubkey = body["pubkey"];
+          if (typeof pubkey !== "string" || !PUBKEY_RE.test(pubkey)) {
+            sendError(
+              httpRes,
+              400,
+              "INVALID_REQUEST",
+              "Public key must be 66 lower-case hexadecimal characters starting with 02 or 03.",
+            );
+            return;
+          }
+          const name = validateAdminNameServer(body["name"]);
+          if (name === null) {
+            sendError(
+              httpRes,
+              400,
+              "INVALID_REQUEST",
+              "Admin name must be 1 to 100 UTF-8 bytes with no control characters.",
+            );
+            return;
+          }
+          if (
+            await maybeInjectWriteFault(
+              httpReq,
+              httpRes,
+              "ADMIN_ALREADY_EXISTS",
+              "An admin with this public key already exists.",
+            )
+          ) {
+            return;
+          }
+          if (store.admins.some((a) => a.pubkey === pubkey)) {
+            sendError(
+              httpRes,
+              409,
+              "ADMIN_ALREADY_EXISTS",
+              "An admin with this public key already exists.",
+            );
+            return;
+          }
+          const created: FixtureAdmin = { pubkey, name, createdAt: now };
+          store.admins.push(created);
+          sendJson(httpRes, 200, { status: "OK", admin: created });
+        })();
+        return;
+      }
+      sendError(httpRes, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+      return;
+    }
+
+    // DELETE /admin/api/admins/<pubkey>
+    if (pathname.startsWith("/admin/api/admins/")) {
+      if (method !== "DELETE") {
+        sendError(httpRes, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        return;
+      }
+      const targetPubkey = pathname.slice("/admin/api/admins/".length);
+      void (async () => {
+        const body = await readJsonObjectBody(httpReq, httpRes, [], true);
+        if (!body) {
+          return;
+        }
+        if (!/^[0-9a-f]{66}$/.test(targetPubkey)) {
+          sendError(httpRes, 400, "INVALID_REQUEST", "Invalid admin public key.");
+          return;
+        }
+        if (
+          await maybeInjectWriteFault(
+            httpReq,
+            httpRes,
+            "LAST_ADMIN",
+            "Cannot remove the last admin.",
+          )
+        ) {
+          return;
+        }
+        const idx = store.admins.findIndex((a) => a.pubkey === targetPubkey);
+        if (idx === -1) {
+          sendError(httpRes, 404, "NOT_FOUND", "Admin not found.");
+          return;
+        }
+        if (store.admins.length <= 1) {
+          sendError(httpRes, 409, "LAST_ADMIN", "Cannot remove the last admin.");
+          return;
+        }
+        store.admins.splice(idx, 1);
+        if (targetPubkey === ADMIN_PUBKEY) {
+          loggedOut = true;
+        }
+        sendJson(httpRes, 200, { status: "OK", pubkey: targetPubkey });
+      })();
+      return;
+    }
+
     if (pathname === "/admin/api/requests" && method === "GET") {
       const qs = parseFixtureQuery(rawUrl);
       const stateFilter = qs.get("state");
       const pubkeyFilter = qs.get("pubkey");
       const beforeIdRaw = qs.get("beforeId");
       const limitRaw = qs.get("limit");
-      const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 4;
+      const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
       const beforeId = beforeIdRaw ? Number.parseInt(beforeIdRaw, 10) : null;
 
-      let filtered = fx.requests.slice();
+      let filtered = store.requests.slice();
       if (stateFilter) {
         filtered = filtered.filter((r) => r.state === stateFilter);
       }
@@ -576,86 +1686,24 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
     if (pathname.startsWith("/admin/api/requests/") && method === "GET") {
       const idStr = pathname.slice("/admin/api/requests/".length);
       const id = Number.parseInt(idStr, 10);
-      const reqRow = fx.requests.find((r) => r.id === id);
+      const reqRow = store.requests.find((r) => r.id === id);
       if (!reqRow) {
-        sendJson(httpRes, 404, {
-          status: "ERROR",
-          code: "NOT_FOUND",
-          reason: "Request not found.",
-        });
+        sendError(httpRes, 404, "NOT_FOUND", "Request not found.");
         return;
       }
 
-      if (id === 48) {
-        // Hard case: review request with one part settled on-chain and one part failed.
+      const custom = store.htlcsByRequestId.get(id);
+      if (custom) {
         sendJson(httpRes, 200, {
           status: "OK",
           request: reqRow,
-          receivedMsat: 70_000_000,
-          htlcs: [
-            {
-              chanId: "17592186044416000001",
-              htlcIndex: "0",
-              amountMsat: 40_000_000,
-              expiryHeight: 891_510,
-              resolution: "settled",
-              offchain: true,
-            },
-            {
-              chanId: "17592186044416000002",
-              htlcIndex: "14",
-              amountMsat: 30_000_000,
-              expiryHeight: 891_512,
-              resolution: "settled",
-              offchain: false,
-            },
-            {
-              chanId: "17592186044416000003",
-              htlcIndex: "7",
-              amountMsat: 30_000_000,
-              expiryHeight: 891_512,
-              resolution: "failed",
-              offchain: true,
-            },
-          ],
-          htlcsTruncated: false,
-          openAttempts: fx.openAttempts.filter((a) => a.requestId === 48),
-          openAttemptsTruncated: false,
-          actions: [],
-          actionsTruncated: false,
-        });
-        return;
-      }
-
-      if (id === 47) {
-        // Hard case: request with all three lists truncated.
-        sendJson(httpRes, 200, {
-          status: "OK",
-          request: reqRow,
-          receivedMsat: 200_000_000,
-          htlcs: [
-            {
-              chanId: "17592186044416000101",
-              htlcIndex: "0",
-              amountMsat: 50_000_000,
-              expiryHeight: 891_500,
-              resolution: "settled",
-              offchain: true,
-            },
-            {
-              chanId: "17592186044416000102",
-              htlcIndex: "1",
-              amountMsat: 50_000_000,
-              expiryHeight: 891_500,
-              resolution: "pending",
-              offchain: null,
-            },
-          ],
-          htlcsTruncated: true,
-          openAttempts: fx.openAttempts.filter((a) => a.requestId === 47),
-          openAttemptsTruncated: true,
-          actions: fx.actions.filter((a) => a.requestId === 47),
-          actionsTruncated: true,
+          receivedMsat: custom.receivedMsat,
+          htlcs: custom.htlcs,
+          htlcsTruncated: custom.truncated,
+          openAttempts: store.openAttempts.filter((a) => a.requestId === id),
+          openAttemptsTruncated: id === 47,
+          actions: store.actions.filter((a) => a.requestId === id),
+          actionsTruncated: id === 47,
         });
         return;
       }
@@ -678,9 +1726,9 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
               ]
             : [],
         htlcsTruncated: false,
-        openAttempts: fx.openAttempts.filter((a) => a.requestId === id),
+        openAttempts: store.openAttempts.filter((a) => a.requestId === id),
         openAttemptsTruncated: false,
-        actions: fx.actions.filter((a) => a.requestId === id),
+        actions: store.actions.filter((a) => a.requestId === id),
         actionsTruncated: false,
       });
       return;
@@ -691,9 +1739,9 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
       const stateFilter = qs.get("state");
       const cursor = qs.get("cursor");
       const limitRaw = qs.get("limit");
-      const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 3;
+      const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
 
-      let filtered = fx.openAttempts.slice();
+      let filtered = store.openAttempts.slice();
       if (stateFilter) {
         filtered = filtered.filter((a) => a.state === stateFilter);
       }
@@ -718,112 +1766,71 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
 
     if (pathname.startsWith("/admin/api/open-attempts/") && method === "GET") {
       const id = pathname.slice("/admin/api/open-attempts/".length);
-      const attempt = fx.openAttempts.find((a) => a.id === id);
+      const attempt = store.openAttempts.find((a) => a.id === id);
       if (!attempt) {
-        sendJson(httpRes, 404, {
-          status: "ERROR",
-          code: "NOT_FOUND",
-          reason: "Open attempt not found.",
-        });
+        sendError(httpRes, 404, "NOT_FOUND", "Open attempt not found.");
         return;
       }
-      const parentReq = fx.requests.find((r) => r.id === attempt.requestId);
+      const parentReq = store.requests.find((r) => r.id === attempt.requestId);
       const requestState = parentReq ? parentReq.state : "settled";
-
-      if (id === ATTEMPT_UNKNOWN_ID) {
-        // Hard case: unknown attempt with unexplained channel, acknowledged channel, and lnd-down mode.
-        sendJson(httpRes, 200, {
-          status: "OK",
-          openAttempt: attempt,
-          requestId: attempt.requestId,
-          requestState,
-          baselinesParse: true,
-          acknowledgedChannels: [
-            {
-              channelPoint: CP_ACKED,
-              adminPubkey: ADMIN_PUBKEY,
-              adminName: "Alice",
-              note: "Wallet opened a 50k sat channel to Dunder itself while attempt was unresolved",
-              createdAt: now - 900,
-            },
-          ],
-          lndAvailable: !fx.lndDown,
-          error: fx.lndDown ? "Unable to query wallet channels from lnd." : null,
-          verdict: fx.lndDown
-            ? null
-            : {
-                status: "unexpectedOpenChannel",
-                channelPoint: CP_UNEXPLAINED,
-                reason: `Open or pending-open channel ${CP_UNEXPLAINED} is not in the attempt's open baseline or acknowledged channels.`,
+      const baselinesParse =
+        typeof attempt.baselineOpenChannelPoints !== "string" &&
+        typeof attempt.baselineClosedChannelPoints !== "string";
+      const acks = store.acknowledgedByAttemptId.get(id) ?? [];
+      const channels = store.channelsByAttemptId.get(id) ?? (
+        attempt.channelPoint
+          ? [
+              {
+                channelPoint: attempt.channelPoint,
+                list: "open" as const,
+                capacitySat: attempt.capacitySat,
+                initiator: "dunder" as const,
+                judgement: "attemptMemo" as const,
+                otherAttemptId: null,
+                recordedRequestId: null,
               },
-          channels: fx.lndDown
-            ? []
-            : [
-                {
-                  channelPoint: CP_UNEXPLAINED,
-                  list: "open",
-                  capacitySat: 1_010_000,
-                  initiator: "dunder",
-                  judgement: "unexplained",
-                  otherAttemptId: null,
-                  recordedRequestId: null,
-                },
-                {
-                  channelPoint: CP_ACKED,
-                  list: "open",
-                  capacitySat: 50_000,
-                  initiator: "wallet",
-                  judgement: "acknowledged",
-                  otherAttemptId: null,
-                  recordedRequestId: null,
-                },
-                {
-                  channelPoint: CP_BASELINE,
-                  list: "open",
-                  capacitySat: 400_000,
-                  initiator: "wallet",
-                  judgement: "baseline",
-                  otherAttemptId: null,
-                  recordedRequestId: null,
-                },
-              ],
-        });
-        return;
-      }
+            ]
+          : []
+      );
 
-      if (id === ATTEMPT_CORRUPT_ID) {
-        // Hard case: baseline that does not parse (raw string).
-        sendJson(httpRes, 200, {
-          status: "OK",
-          openAttempt: attempt,
-          requestId: attempt.requestId,
-          requestState,
-          baselinesParse: false,
-          acknowledgedChannels: [],
-          lndAvailable: !fx.lndDown,
-          error: fx.lndDown ? "Unable to query wallet channels from lnd." : null,
-          verdict: fx.lndDown
-            ? null
-            : {
-                status: "corruptBaseline",
-                channelPoint: null,
-                reason: "Stored channel baselines could not be parsed.",
-              },
-          channels: fx.lndDown
-            ? []
-            : [
-                {
-                  channelPoint: CP_OPENED_A,
-                  list: "open",
-                  capacitySat: 1_010_000,
-                  initiator: "dunder",
-                  judgement: "recordedElsewhere",
-                  otherAttemptId: null,
-                  recordedRequestId: 46,
-                },
-              ],
-        });
-        return;
+      let verdict: { status: string; channelPoint: string | null; reason: string | null } | null = null;
+      if (!store.lndDown) {
+        if (!baselinesParse) {
+          verdict = {
+            status: "corruptBaseline",
+            channelPoint: null,
+            reason: "Stored channel baselines could not be parsed.",
+          };
+        } else {
+          const memoCh = channels.find((c) => c.judgement === "attemptMemo");
+          const unexpOpen = channels.find(
+            (c) => c.judgement === "unexplained" && (c.list === "open" || c.list === "pendingOpen"),
+          );
+          const unexpClosed = channels.find(
+            (c) => c.judgement === "unexplained" && (c.list === "closing" || c.list === "closed"),
+          );
+          if (memoCh) {
+            verdict = {
+              status: "matchingMemo",
+              channelPoint: memoCh.channelPoint,
+              reason: `Channel ${memoCh.channelPoint} carries this attempt's memo.`,
+            };
+          } else if (unexpOpen) {
+            verdict = {
+              status: "unexpectedOpenChannel",
+              channelPoint: unexpOpen.channelPoint,
+              reason: `Open or pending-open channel ${unexpOpen.channelPoint} is not in the attempt's open baseline or acknowledged channels.`,
+            };
+          } else if (unexpClosed) {
+            verdict = {
+              status: "unexpectedClosedChannel",
+              channelPoint: unexpClosed.channelPoint,
+              reason: `Closing or closed channel ${unexpClosed.channelPoint} is not in the attempt's baselines or acknowledged channels.`,
+            };
+          } else {
+            verdict = { status: "clean", channelPoint: null, reason: null };
+          }
+        }
       }
 
       sendJson(httpRes, 200, {
@@ -831,40 +1838,18 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
         openAttempt: attempt,
         requestId: attempt.requestId,
         requestState,
-        baselinesParse: true,
-        acknowledgedChannels: [],
-        lndAvailable: !fx.lndDown,
-        error: fx.lndDown ? "Unable to query wallet channels from lnd." : null,
-        verdict: fx.lndDown
-          ? null
-          : {
-              status: attempt.state === "opened" ? "matchingMemo" : "clean",
-              channelPoint: attempt.channelPoint,
-              reason:
-                attempt.state === "opened" && attempt.channelPoint
-                  ? `Open or pending-open channel ${attempt.channelPoint} carries this attempt's memo.`
-                  : null,
-            },
-        channels:
-          fx.lndDown || !attempt.channelPoint
-            ? []
-            : [
-                {
-                  channelPoint: attempt.channelPoint,
-                  list: "open",
-                  capacitySat: attempt.capacitySat,
-                  initiator: "dunder",
-                  judgement: "attemptMemo",
-                  otherAttemptId: null,
-                  recordedRequestId: null,
-                },
-              ],
+        baselinesParse,
+        acknowledgedChannels: acks,
+        lndAvailable: !store.lndDown,
+        error: store.lndDown ? "Unable to query wallet channels from lnd." : null,
+        verdict,
+        channels: store.lndDown ? [] : channels,
       });
       return;
     }
 
     if (pathname === "/admin/api/pending-channels" && method === "GET") {
-      if (fx.lndDown) {
+      if (store.lndDown) {
         sendJson(httpRes, 200, {
           status: "OK",
           lndAvailable: false,
@@ -876,7 +1861,7 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
         });
         return;
       }
-      if (fx.isEmpty) {
+      if (store.isEmpty) {
         sendJson(httpRes, 200, {
           status: "OK",
           lndAvailable: true,
@@ -945,10 +1930,10 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
       const qs = parseFixtureQuery(rawUrl);
       const beforeIdRaw = qs.get("beforeId");
       const limitRaw = qs.get("limit");
-      const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 4;
+      const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
       const beforeId = beforeIdRaw ? Number.parseInt(beforeIdRaw, 10) : null;
 
-      let filtered = fx.actions.slice();
+      let filtered = store.actions.slice();
       if (beforeId !== null) {
         filtered = filtered.filter((a) => a.id < beforeId);
       }
@@ -968,22 +1953,14 @@ function createFixtureMiddleware(mode: string): Connect.NextHandleFunction {
       const daysRaw = qs.get("days");
       const days = daysRaw === null ? 30 : Number.parseInt(daysRaw, 10);
       if (!Number.isInteger(days) || days < 1 || days > 90) {
-        sendJson(httpRes, 400, {
-          status: "ERROR",
-          code: "INVALID_REQUEST",
-          reason: "Query parameter days must be an integer between 1 and 90.",
-        });
+        sendError(httpRes, 400, "INVALID_REQUEST", "Query parameter days must be an integer between 1 and 90.");
         return;
       }
-      sendJson(httpRes, 200, buildDailyStats(now, days, fx.isEmpty));
+      sendJson(httpRes, 200, buildDailyStats(now, days, store.isEmpty));
       return;
     }
 
-    sendJson(httpRes, 404, {
-      status: "ERROR",
-      code: "NOT_FOUND",
-      reason: "Not found.",
-    });
+    sendError(httpRes, 404, "NOT_FOUND", "Not found.");
   };
 }
 
