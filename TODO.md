@@ -107,8 +107,8 @@ This is where funds move. Port the original's logic with care.
 ## M8. Operations and cutover
 
 - [x] Restricted lnd macaroon: list the RPCs Dunder calls (`deploy/lnd-macaroon-permissions.txt`, proven by the end-to-end tests)
-- [x] Update the protos in `lnd_grpc_rust` to lnd v0.21 (`outgoing_requested_node_id`), so the node policy can judge forwards addressed to a node
-- [ ] End-to-end test for node-addressed (`next_node_id`) blinded forwards once lnd or the test harness can construct them (lnd v0.21.8-beta's `AddInvoice` with `is_blinded` only emits `short_channel_id` hops)
+- [x] Update the protos in `lnd_grpc_rust` to lnd v0.21. Decided not to judge forwards addressed to a node (`outgoing_requested_node_id`): no channel list is certain at the moment lnd forwards, and the policy must never fail a wallet's payment; see the known limits under "Node policy" in docs/design.md
+- [ ] If forwards addressed to a node are ever seen passing between public channels: subscribe to lnd's channel events so the channel snapshot is dropped when a channel opens, then apply the rule to the named peer (needs a way to produce such a forward in the end-to-end tests; lnd v0.21's own invoices name channels in blinded paths)
 - [x] HTTP/2 keepalive on both connections to lnd (an option in `lnd_grpc_rust`), so a connection that goes quiet without closing is noticed by Dunder; see "Node policy" in docs/design.md
 - [x] Dockerfile, and a workflow that builds the image and publishes it to the GitHub Container Registry (`ghcr.io`)
 - [x] Deployment guide: `lnd.conf` notes, reverse proxy notes, and how to run Dunder both with Docker (the published image) and without it (the binary under a service manager)

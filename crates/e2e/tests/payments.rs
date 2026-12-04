@@ -1208,6 +1208,12 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         .expect(
             "scenario 6: node-policy interceptor did not recover from frozen lnd connection within 60s",
         );
+        // The deadline above is checked only when the probe is not ready: a probe that
+        // finishes late on a stalled runner would still be returned.
+        assert!(
+            recovered_after <= Duration::from_secs(60),
+            "scenario 6: policy enforced again only after {recovered_after:?}"
+        );
         // The policy cannot refuse again before both connections were replaced: the stream
         // for the interceptor, and the single-call connection for its channel list.
         assert!(

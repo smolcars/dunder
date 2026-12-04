@@ -7,7 +7,6 @@ use lnd_grpc_rust::routerrpc::{
 };
 use tokio::sync::oneshot;
 
-use crate::hex;
 use crate::lnd::{ChannelVisibilityInfo, HtlcInterceptHandler, Lnd, LndError};
 
 /// How long a `ListChannels` snapshot is reused before refreshing.
@@ -16,15 +15,6 @@ pub const CHANNEL_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Minimum interval between `ListChannels` reloads triggered by an unknown channel ID
 /// (or after a failed load). Bounds load even under a flood of forwards naming bogus IDs.
 pub const MISS_RELOAD_MIN_INTERVAL: Duration = Duration::from_secs(1);
-
-/// Oldest channel snapshot on which a forward addressed to a **node** may be refused.
-///
-/// A forward that names a wallet's new private channel names an id the snapshot does not
-/// have, which causes a reload. A forward that names the wallet's node does not: the peer
-/// is already in the snapshot, as public-only if it had only public channels when the
-/// snapshot was taken. So before such a forward is refused the snapshot must be as new as
-/// the reload limit allows; otherwise the channel list is read again first.
-pub const NODE_REJECT_MAX_SNAPSHOT_AGE: Duration = MISS_RELOAD_MIN_INTERVAL;
 
 /// Short per-call deadline for `ListChannels` inside the interceptor, independent of
 /// `lnd.callTimeoutSecs`, so a slow lnd never stalls forwarded HTLCs.
@@ -42,22 +32,16 @@ pub const STREAM_STABLE_DURATION: Duration = Duration::from_secs(30);
 
 /// The value lnd puts in `outgoing_requested_chan_id` for a forward addressed to a node
 /// instead of a channel (a blinded route). It is not a channel id.
+///
+/// Such a forward is always let through, although lnd v0.21 names the node in
+/// `outgoing_requested_node_id`: the snapshot of channels can be older than a peer's first
+/// private channel, a forward that names the node causes no miss that would reload it, and
+/// the policy must never fail a wallet's payment. See "Node policy" in docs/design.md.
 const NODE_ID_FORWARD_SCID: u64 = u64::MAX;
 
 /// True when `id` cannot name a channel: missing (zero) or the node-forward marker.
 fn is_not_a_channel_id(id: u64) -> bool {
     id == 0 || id == NODE_ID_FORWARD_SCID
-}
-
-/// Parses a 33-byte SEC1 compressed secp256k1 public key (`0x02` or `0x03` prefix).
-fn parse_compressed_pubkey(bytes: &[u8]) -> Option<[u8; 33]> {
-    let key: [u8; 33] = bytes.try_into().ok()?;
-    matches!(key[0], 0x02 | 0x03).then_some(key)
-}
-
-fn parse_pubkey_hex(pubkey: &str) -> Option<[u8; 33]> {
-    let bytes = hex::decode(pubkey).ok()?;
-    parse_compressed_pubkey(&bytes)
 }
 
 /// At most one log line about refused forwards per this interval. Anyone can send
@@ -72,138 +56,55 @@ pub enum ForwardDecision {
     Resume,
 }
 
-/// Snapshot of channel and peer visibility built from `ListChannels`.
+/// Pure policy decision for a single forwarded HTLC.
 ///
-/// - `public_by_chan_id`: maps every non-zero id lnd's switch accepts (`chan_id`,
-///   `zero_conf_confirmed_scid`, `alias_scids`) to `true` iff the channel is public **and**
-///   its peer has no private channel with us.
-/// - `public_by_peer`: maps each peer's 33-byte compressed public key (for peers we have
-///   at least one channel with) to `true` iff that peer has **no** private channel with us.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ChannelVisibility {
-    pub public_by_chan_id: HashMap<u64, bool>,
-    pub public_by_peer: HashMap<[u8; 33], bool>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutgoingTarget {
-    Channel(u64),
-    Node([u8; 33]),
-}
-
-fn parse_forward_targets(
+/// Rejects **only** when both channel IDs are present and non-zero, both exist in
+/// `public_by_chan_id`, and both are public (`true`). Lets the forward through in every
+/// other case: missing or zero ID, a forward addressed to a node, ID absent from the map,
+/// or either channel private.
+pub fn decide_forward(
     incoming_chan_id: Option<u64>,
     outgoing_chan_id: Option<u64>,
-    outgoing_node_id: &[u8],
-) -> Option<(u64, OutgoingTarget)> {
-    let in_id = incoming_chan_id?;
-    if is_not_a_channel_id(in_id) {
-        return None;
-    }
-    let out_id = outgoing_chan_id?;
-    if out_id == 0 {
-        return None;
-    }
-    let target = if out_id == NODE_ID_FORWARD_SCID {
-        OutgoingTarget::Node(parse_compressed_pubkey(outgoing_node_id)?)
-    } else {
-        // In lnd v0.21.8-beta (`lnrpc/routerrpc/forward_interceptor.go`), channel-addressed
-        // forwards carry the requested SCID and leave `outgoing_requested_node_id` empty;
-        // judge them strictly by channel ID.
-        OutgoingTarget::Channel(out_id)
-    };
-    Some((in_id, target))
-}
-
-fn decide_parsed(
-    in_id: u64,
-    target: OutgoingTarget,
-    visibility: &ChannelVisibility,
+    public_by_chan_id: &HashMap<u64, bool>,
 ) -> ForwardDecision {
-    if visibility.public_by_chan_id.get(&in_id) != Some(&true) {
+    let (Some(in_id), Some(out_id)) = (incoming_chan_id, outgoing_chan_id) else {
+        return ForwardDecision::Resume;
+    };
+    if is_not_a_channel_id(in_id) || is_not_a_channel_id(out_id) {
         return ForwardDecision::Resume;
     }
-    let outgoing_public = match target {
-        OutgoingTarget::Channel(out_id) => visibility.public_by_chan_id.get(&out_id),
-        OutgoingTarget::Node(node_id) => visibility.public_by_peer.get(&node_id),
-    };
-    if outgoing_public == Some(&true) {
+    if public_by_chan_id.get(&in_id) == Some(&true) && public_by_chan_id.get(&out_id) == Some(&true)
+    {
         ForwardDecision::Reject
     } else {
         ForwardDecision::Resume
     }
 }
 
-/// Pure policy decision for a single forwarded HTLC.
+/// Builds a map from every non-zero id lnd's switch accepts for a channel to whether that
+/// channel counts as public for the policy.
 ///
-/// For a channel-addressed forward (`outgoing_chan_id` is a real non-zero channel id),
-/// rejects **only** when both channel IDs exist in `visibility.public_by_chan_id` and both
-/// count as public (`true`), ignoring `outgoing_node_id`.
-///
-/// For a node-addressed forward (`outgoing_chan_id == Some(u64::MAX)`), rejects **only**
-/// when the incoming channel exists in `visibility.public_by_chan_id` as public (`true`)
-/// **and** `outgoing_node_id` is a well-formed 33-byte compressed public key that exists in
-/// `visibility.public_by_peer` as public-only (`true`, meaning we have at least one channel
-/// with that peer and none of them is private).
-///
-/// Lets the forward through in every other case: missing or zero ID, empty or malformed
-/// node ID, unknown channel or peer, or either side private.
-pub fn decide_forward(
-    incoming_chan_id: Option<u64>,
-    outgoing_chan_id: Option<u64>,
-    outgoing_node_id: &[u8],
-    visibility: &ChannelVisibility,
-) -> ForwardDecision {
-    let Some((in_id, target)) =
-        parse_forward_targets(incoming_chan_id, outgoing_chan_id, outgoing_node_id)
-    else {
-        return ForwardDecision::Resume;
-    };
-    decide_parsed(in_id, target, visibility)
-}
-
-/// Builds channel and peer visibility maps from `ListChannels`.
-///
-/// A channel or peer counts as public only when it is public **and the peer has no private
+/// A channel counts as public only when it is public **and its peer has no private
 /// channel with us**. The id in a forward names the peer more than the channel: lnd sends
 /// the forward over any channel it has with the peer of the requested one
 /// (`htlcswitch/switch.go`, non-strict forwarding). So a forward that names a peer's public
-/// channel or node ID may be carried by that peer's private channel, and refusing it could
-/// fail a wallet's payment. A peer with any private channel is treated as a wallet.
+/// channel may be carried by that peer's private channel, and refusing it could fail a
+/// wallet's payment. A peer with any private channel is treated as a wallet.
 ///
 /// Covers `chan_id`, `zero_conf_confirmed_scid` and every entry in `alias_scids`: the ids
 /// our own lnd assigned. Zero values are skipped. If two channels ever share an id, the
 /// entry is public only when both are, so a doubt lets the forward through.
-pub fn build_channel_visibility(channels: &[ChannelVisibilityInfo]) -> ChannelVisibility {
-    let mut peers_with_private_pubkey: HashSet<[u8; 33]> = HashSet::new();
-    let mut peers_with_private_raw: HashSet<&str> = HashSet::new();
+pub fn build_channel_visibility_map(channels: &[ChannelVisibilityInfo]) -> HashMap<u64, bool> {
+    let peers_with_private_channel: HashSet<&str> = channels
+        .iter()
+        .filter(|ch| ch.private)
+        .map(|ch| ch.remote_pubkey.as_str())
+        .collect();
+
+    let mut map = HashMap::new();
     for ch in channels {
-        if ch.private {
-            if let Some(pk) = parse_pubkey_hex(&ch.remote_pubkey) {
-                peers_with_private_pubkey.insert(pk);
-            } else {
-                peers_with_private_raw.insert(ch.remote_pubkey.as_str());
-            }
-        }
-    }
-
-    let mut public_by_chan_id = HashMap::new();
-    let mut public_by_peer = HashMap::new();
-    for ch in channels {
-        let parsed_pk = parse_pubkey_hex(&ch.remote_pubkey);
-        let peer_has_private = match parsed_pk {
-            Some(pk) => peers_with_private_pubkey.contains(&pk),
-            None => peers_with_private_raw.contains(ch.remote_pubkey.as_str()),
-        };
-        let is_public = !ch.private && !peer_has_private;
-
-        if let Some(pk) = parsed_pk {
-            public_by_peer
-                .entry(pk)
-                .and_modify(|existing: &mut bool| *existing = *existing && is_public)
-                .or_insert(is_public);
-        }
-
+        let is_public =
+            !ch.private && !peers_with_private_channel.contains(ch.remote_pubkey.as_str());
         for id in [ch.chan_id, ch.zero_conf_confirmed_scid]
             .into_iter()
             .chain(ch.alias_scids.iter().copied())
@@ -211,17 +112,12 @@ pub fn build_channel_visibility(channels: &[ChannelVisibilityInfo]) -> ChannelVi
             if id == 0 {
                 continue;
             }
-            public_by_chan_id
-                .entry(id)
+            map.entry(id)
                 .and_modify(|existing| *existing = *existing && is_public)
                 .or_insert(is_public);
         }
     }
-
-    ChannelVisibility {
-        public_by_chan_id,
-        public_by_peer,
-    }
+    map
 }
 
 /// Returns true when lnd offered an HTLC whose incoming channel has already force-closed
@@ -237,14 +133,8 @@ pub fn is_on_chain_htlc(auto_fail_height: i32, incoming_expiry: u32) -> bool {
     auto_fail_height > 0 && u32::try_from(auto_fail_height).ok() == Some(incoming_expiry)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CachePlan {
-    Decided(ForwardDecision),
-    Reload,
-}
-
 struct ChannelVisibilityCache {
-    visibility: ChannelVisibility,
+    public_by_chan_id: HashMap<u64, bool>,
     loaded_at: Option<Instant>,
     last_reload_at: Option<Instant>,
     last_load_error_logged: bool,
@@ -253,7 +143,7 @@ struct ChannelVisibilityCache {
 impl ChannelVisibilityCache {
     fn new() -> Self {
         Self {
-            visibility: ChannelVisibility::default(),
+            public_by_chan_id: HashMap::new(),
             loaded_at: None,
             last_reload_at: None,
             last_load_error_logged: false,
@@ -270,7 +160,7 @@ impl ChannelVisibilityCache {
         self.last_reload_at = Some(Instant::now());
         match result {
             Ok(channels) => {
-                self.visibility = build_channel_visibility(&channels);
+                self.public_by_chan_id = build_channel_visibility_map(&channels);
                 self.loaded_at = Some(Instant::now());
                 self.last_load_error_logged = false;
                 true
@@ -287,65 +177,46 @@ impl ChannelVisibilityCache {
         }
     }
 
-    /// What the snapshot alone says about a forward at time `now`: a decision, or that the
-    /// channel list has to be read again before deciding.
-    fn plan(&self, in_id: u64, target: OutgoingTarget, now: Instant) -> CachePlan {
-        let Some(age) = self
-            .loaded_at
-            .map(|t| now.saturating_duration_since(t))
-            .filter(|age| *age < CHANNEL_CACHE_TTL)
-        else {
-            return CachePlan::Reload;
-        };
-
-        let in_vis = self.visibility.public_by_chan_id.get(&in_id);
-        let out_vis = match target {
-            OutgoingTarget::Channel(out_id) => self.visibility.public_by_chan_id.get(&out_id),
-            OutgoingTarget::Node(node_id) => self.visibility.public_by_peer.get(&node_id),
-        };
-
-        match (in_vis, out_vis) {
-            (Some(false), _) | (_, Some(false)) => CachePlan::Decided(ForwardDecision::Resume),
-            (Some(true), Some(true)) => match target {
-                OutgoingTarget::Channel(_) => CachePlan::Decided(ForwardDecision::Reject),
-                // See `NODE_REJECT_MAX_SNAPSHOT_AGE`: the peer may have got its first
-                // private channel since the snapshot was taken.
-                OutgoingTarget::Node(_) if age < NODE_REJECT_MAX_SNAPSHOT_AGE => {
-                    CachePlan::Decided(ForwardDecision::Reject)
-                }
-                OutgoingTarget::Node(_) => CachePlan::Reload,
-            },
-            // At least one channel or peer is missing from the snapshot (e.g. a channel
-            // opened since the last load) and neither side is known private.
-            _ => CachePlan::Reload,
-        }
-    }
-
     async fn decide(
         &mut self,
         lnd: &Lnd,
         incoming_chan_id: Option<u64>,
         outgoing_chan_id: Option<u64>,
-        outgoing_node_id: &[u8],
-    ) -> (ForwardDecision, Option<OutgoingTarget>) {
-        let Some((in_id, target)) =
-            parse_forward_targets(incoming_chan_id, outgoing_chan_id, outgoing_node_id)
-        else {
-            return (ForwardDecision::Resume, None);
+    ) -> ForwardDecision {
+        let (Some(in_id), Some(out_id)) = (incoming_chan_id, outgoing_chan_id) else {
+            return ForwardDecision::Resume;
         };
+        if is_not_a_channel_id(in_id) || is_not_a_channel_id(out_id) {
+            return ForwardDecision::Resume;
+        }
 
-        let decision = match self.plan(in_id, target, Instant::now()) {
-            CachePlan::Decided(decision) => decision,
-            // Reload once if the rate limit allows; otherwise let the forward through.
-            CachePlan::Reload => {
-                if !self.can_reload() || !self.reload(lnd).await {
-                    ForwardDecision::Resume
-                } else {
-                    decide_parsed(in_id, target, &self.visibility)
-                }
+        let cache_fresh = self
+            .loaded_at
+            .is_some_and(|t| t.elapsed() < CHANNEL_CACHE_TTL);
+
+        if !cache_fresh {
+            if !self.can_reload() || !self.reload(lnd).await {
+                return ForwardDecision::Resume;
             }
-        };
-        (decision, Some(target))
+            return decide_forward(Some(in_id), Some(out_id), &self.public_by_chan_id);
+        }
+
+        match (
+            self.public_by_chan_id.get(&in_id),
+            self.public_by_chan_id.get(&out_id),
+        ) {
+            (Some(false), _) | (_, Some(false)) => ForwardDecision::Resume,
+            (Some(true), Some(true)) => ForwardDecision::Reject,
+            _ => {
+                // At least one channel ID is missing from the cache (e.g. a channel opened
+                // since the last load) and neither is known private. Reload once if the
+                // rate limit allows; otherwise let the forward through.
+                if !self.can_reload() || !self.reload(lnd).await {
+                    return ForwardDecision::Resume;
+                }
+                decide_forward(Some(in_id), Some(out_id), &self.public_by_chan_id)
+            }
+        }
     }
 }
 
@@ -364,7 +235,7 @@ impl RejectLog {
         }
     }
 
-    fn record(&mut self, incoming_chan_id: u64, outgoing: OutgoingTarget) {
+    fn record(&mut self, incoming_chan_id: u64, outgoing_chan_id: u64) {
         if self
             .last_logged_at
             .is_some_and(|t| t.elapsed() < REJECT_LOG_INTERVAL)
@@ -372,21 +243,10 @@ impl RejectLog {
             self.unlogged = self.unlogged.saturating_add(1);
             return;
         }
-        match outgoing {
-            OutgoingTarget::Channel(outgoing_chan_id) => {
-                log::info!(
-                    "rejecting public-to-public HTLC forward incoming_chan_id={incoming_chan_id} outgoing_chan_id={outgoing_chan_id} ({} more rejected since the last such line)",
-                    self.unlogged
-                );
-            }
-            OutgoingTarget::Node(node_id) => {
-                log::info!(
-                    "rejecting public-to-public HTLC forward incoming_chan_id={incoming_chan_id} outgoing_node_id={} ({} more rejected since the last such line)",
-                    hex::encode(&node_id),
-                    self.unlogged
-                );
-            }
-        }
+        log::info!(
+            "rejecting public-to-public HTLC forward incoming_chan_id={incoming_chan_id} outgoing_chan_id={outgoing_chan_id} ({} more rejected since the last such line)",
+            self.unlogged
+        );
         self.last_logged_at = Some(Instant::now());
         self.unlogged = 0;
     }
@@ -414,20 +274,11 @@ async fn handle_request(
 
     let incoming_chan_id = Some(circuit_key.chan_id);
     let outgoing_chan_id = Some(req.outgoing_requested_chan_id);
-    let (decision, target) = cache
-        .decide(
-            lnd,
-            incoming_chan_id,
-            outgoing_chan_id,
-            &req.outgoing_requested_node_id,
-        )
-        .await;
+    let decision = cache.decide(lnd, incoming_chan_id, outgoing_chan_id).await;
 
     match decision {
         ForwardDecision::Reject => {
-            if let Some(target) = target {
-                reject_log.record(circuit_key.chan_id, target);
-            }
+            reject_log.record(circuit_key.chan_id, req.outgoing_requested_chan_id);
             Some(ForwardHtlcInterceptResponse {
                 incoming_circuit_key: Some(circuit_key),
                 action: ResolveHoldForwardAction::Fail as i32,
@@ -560,224 +411,80 @@ pub async fn run_worker(lnd: Lnd, mut shutdown_rx: oneshot::Receiver<()>) {
 mod tests {
     use super::*;
 
-    fn sample_pubkey(prefix: u8, fill: u8) -> [u8; 33] {
-        let mut key = [fill; 33];
-        key[0] = prefix;
-        key
-    }
-
     #[test]
     fn decide_forward_rejects_only_known_public_to_public() {
-        let mut visibility = ChannelVisibility::default();
-        visibility.public_by_chan_id.insert(101, true);
-        visibility.public_by_chan_id.insert(102, true);
-        visibility.public_by_chan_id.insert(201, false);
-        visibility.public_by_chan_id.insert(202, false);
+        let mut map = HashMap::new();
+        map.insert(101, true);
+        map.insert(102, true);
+        map.insert(201, false);
+        map.insert(202, false);
         // Even if zero or the node-forward marker somehow appeared in the map, they must
-        // always resume when no valid node id is supplied.
-        visibility.public_by_chan_id.insert(0, true);
-        visibility.public_by_chan_id.insert(u64::MAX, true);
-
-        let public_peer = sample_pubkey(0x02, 0x11);
-        let private_peer = sample_pubkey(0x03, 0x22);
-        visibility.public_by_peer.insert(public_peer, true);
-        visibility.public_by_peer.insert(private_peer, false);
+        // always resume.
+        map.insert(0, true);
+        map.insert(u64::MAX, true);
 
         assert_eq!(
-            decide_forward(Some(101), Some(102), &[], &visibility),
+            decide_forward(Some(101), Some(102), &map),
             ForwardDecision::Reject
-        );
-        // A channel-addressed forward is judged strictly by channel ID even if
-        // outgoing_node_id is populated.
-        assert_eq!(
-            decide_forward(Some(101), Some(102), &private_peer, &visibility),
-            ForwardDecision::Reject
-        );
-        assert_eq!(
-            decide_forward(Some(101), Some(201), &public_peer, &visibility),
-            ForwardDecision::Resume
         );
 
         // Any private side resumes.
         assert_eq!(
-            decide_forward(Some(101), Some(201), &[], &visibility),
+            decide_forward(Some(101), Some(201), &map),
             ForwardDecision::Resume
         );
         assert_eq!(
-            decide_forward(Some(201), Some(101), &[], &visibility),
+            decide_forward(Some(201), Some(101), &map),
             ForwardDecision::Resume
         );
         assert_eq!(
-            decide_forward(Some(201), Some(202), &[], &visibility),
+            decide_forward(Some(201), Some(202), &map),
             ForwardDecision::Resume
         );
 
-        // Unknown, missing, zero, or sentinel (without node id) IDs resume.
+        // Unknown, missing, zero, or sentinel (node-ID forward) IDs resume.
         assert_eq!(
-            decide_forward(Some(101), Some(999), &[], &visibility),
+            decide_forward(Some(101), Some(999), &map),
             ForwardDecision::Resume
         );
         assert_eq!(
-            decide_forward(Some(999), Some(102), &[], &visibility),
+            decide_forward(Some(999), Some(102), &map),
             ForwardDecision::Resume
         );
         assert_eq!(
-            decide_forward(Some(101), Some(u64::MAX), &[], &visibility),
+            decide_forward(Some(101), Some(u64::MAX), &map),
             ForwardDecision::Resume
         );
         assert_eq!(
-            decide_forward(None, Some(102), &[], &visibility),
+            decide_forward(None, Some(102), &map),
             ForwardDecision::Resume
         );
         assert_eq!(
-            decide_forward(Some(101), None, &[], &visibility),
+            decide_forward(Some(101), None, &map),
             ForwardDecision::Resume
         );
         assert_eq!(
-            decide_forward(Some(0), Some(102), &[], &visibility),
+            decide_forward(Some(0), Some(102), &map),
             ForwardDecision::Resume
         );
         assert_eq!(
-            decide_forward(Some(101), Some(0), &[], &visibility),
-            ForwardDecision::Resume
-        );
-        // Zero outgoing channel ID with a node ID still resumes.
-        assert_eq!(
-            decide_forward(Some(101), Some(0), &public_peer, &visibility),
+            decide_forward(Some(101), Some(0), &map),
             ForwardDecision::Resume
         );
     }
 
     #[test]
-    fn decide_forward_handles_node_addressed_forwards() {
-        let public_in_peer = sample_pubkey(0x02, 0x01);
-        let public_out_peer = sample_pubkey(0x03, 0x02);
-        let mixed_peer = sample_pubkey(0x02, 0x03);
-        let private_only_peer = sample_pubkey(0x03, 0x04);
-        let unknown_peer = sample_pubkey(0x02, 0x05);
-
+    fn build_channel_visibility_map_indexes_zero_conf_aliases_and_confirmed_scid() {
         let channels = vec![
             ChannelVisibilityInfo {
-                remote_pubkey: hex::encode(&public_in_peer),
-                private: false,
-                chan_id: 101,
-                zero_conf_confirmed_scid: 0,
-                alias_scids: vec![],
-            },
-            ChannelVisibilityInfo {
-                remote_pubkey: hex::encode(&public_out_peer),
-                private: false,
-                chan_id: 102,
-                zero_conf_confirmed_scid: 0,
-                alias_scids: vec![],
-            },
-            // Peer with one public and one private channel: treated as a wallet.
-            ChannelVisibilityInfo {
-                remote_pubkey: hex::encode(&mixed_peer),
-                private: false,
-                chan_id: 201,
-                zero_conf_confirmed_scid: 0,
-                alias_scids: vec![],
-            },
-            ChannelVisibilityInfo {
-                remote_pubkey: hex::encode(&mixed_peer),
-                private: true,
-                chan_id: 202,
-                zero_conf_confirmed_scid: 0,
-                alias_scids: vec![],
-            },
-            ChannelVisibilityInfo {
-                remote_pubkey: hex::encode(&private_only_peer),
-                private: true,
-                chan_id: 301,
-                zero_conf_confirmed_scid: 0,
-                alias_scids: vec![],
-            },
-        ];
-        let visibility = build_channel_visibility(&channels);
-
-        // Node-addressed from public channel to public-only peer -> refused.
-        assert_eq!(
-            decide_forward(Some(101), Some(u64::MAX), &public_out_peer, &visibility),
-            ForwardDecision::Reject
-        );
-
-        // From private channel (or peer with a private channel) to public-only peer -> through.
-        assert_eq!(
-            decide_forward(Some(301), Some(u64::MAX), &public_out_peer, &visibility),
-            ForwardDecision::Resume
-        );
-        assert_eq!(
-            decide_forward(Some(201), Some(u64::MAX), &public_out_peer, &visibility),
-            ForwardDecision::Resume
-        );
-        assert_eq!(
-            decide_forward(Some(202), Some(u64::MAX), &public_out_peer, &visibility),
-            ForwardDecision::Resume
-        );
-
-        // From public channel to a peer with one private and one public channel -> through.
-        assert_eq!(
-            decide_forward(Some(101), Some(u64::MAX), &mixed_peer, &visibility),
-            ForwardDecision::Resume
-        );
-        // From public channel to a private-only peer -> through.
-        assert_eq!(
-            decide_forward(Some(101), Some(u64::MAX), &private_only_peer, &visibility),
-            ForwardDecision::Resume
-        );
-
-        // Unknown node (no channel with us) or unknown incoming channel -> through.
-        assert_eq!(
-            decide_forward(Some(101), Some(u64::MAX), &unknown_peer, &visibility),
-            ForwardDecision::Resume
-        );
-        assert_eq!(
-            decide_forward(Some(999), Some(u64::MAX), &public_out_peer, &visibility),
-            ForwardDecision::Resume
-        );
-
-        // Empty, wrong-length, or invalid-prefix node ID -> through.
-        assert_eq!(
-            decide_forward(Some(101), Some(u64::MAX), &[], &visibility),
-            ForwardDecision::Resume
-        );
-        assert_eq!(
-            decide_forward(Some(101), Some(u64::MAX), &[0x02; 32], &visibility),
-            ForwardDecision::Resume
-        );
-        assert_eq!(
-            decide_forward(Some(101), Some(u64::MAX), &[0x02; 34], &visibility),
-            ForwardDecision::Resume
-        );
-        assert_eq!(
-            decide_forward(Some(101), Some(u64::MAX), &[0x04; 33], &visibility),
-            ForwardDecision::Resume
-        );
-
-        // Channel-addressed forward on the same visibility snapshot -> unchanged.
-        assert_eq!(
-            decide_forward(Some(101), Some(102), &[], &visibility),
-            ForwardDecision::Reject
-        );
-        assert_eq!(
-            decide_forward(Some(101), Some(201), &[], &visibility),
-            ForwardDecision::Resume
-        );
-    }
-
-    #[test]
-    fn build_channel_visibility_indexes_zero_conf_aliases_and_confirmed_scid() {
-        let channels = vec![
-            ChannelVisibilityInfo {
-                remote_pubkey: hex::encode(&sample_pubkey(0x02, 0xaa)),
+                remote_pubkey: "routing-peer".to_string(),
                 private: false,
                 chan_id: 1_000_001,
                 zero_conf_confirmed_scid: 0,
                 alias_scids: vec![],
             },
             ChannelVisibilityInfo {
-                remote_pubkey: hex::encode(&sample_pubkey(0x03, 0xbb)),
+                remote_pubkey: "wallet".to_string(),
                 private: true,
                 chan_id: 16_000_000_001,
                 zero_conf_confirmed_scid: 850_000_001,
@@ -785,25 +492,19 @@ mod tests {
             },
         ];
 
-        let visibility = build_channel_visibility(&channels);
-        assert!(!visibility.public_by_chan_id.contains_key(&0));
-        assert_eq!(visibility.public_by_chan_id.get(&1_000_001), Some(&true));
+        let map = build_channel_visibility_map(&channels);
+        assert!(!map.contains_key(&0));
+        assert_eq!(map.get(&1_000_001), Some(&true));
         // Private zero-conf channel is found by every one of its IDs and aliases.
-        assert_eq!(
-            visibility.public_by_chan_id.get(&16_000_000_001),
-            Some(&false)
-        );
-        assert_eq!(visibility.public_by_chan_id.get(&850_000_001), Some(&false));
-        assert_eq!(
-            visibility.public_by_chan_id.get(&16_000_000_002),
-            Some(&false)
-        );
+        assert_eq!(map.get(&16_000_000_001), Some(&false));
+        assert_eq!(map.get(&850_000_001), Some(&false));
+        assert_eq!(map.get(&16_000_000_002), Some(&false));
 
         // Forwarding from the public channel to any alias or confirmed SCID of the private
         // zero-conf channel must be resumed.
         for wallet_id in [16_000_000_001, 850_000_001, 16_000_000_002] {
             assert_eq!(
-                decide_forward(Some(1_000_001), Some(wallet_id), &[], &visibility),
+                decide_forward(Some(1_000_001), Some(wallet_id), &map),
                 ForwardDecision::Resume
             );
         }
@@ -833,18 +534,18 @@ mod tests {
                 alias_scids: vec![],
             },
         ];
-        let visibility = build_channel_visibility(&channels);
+        let map = build_channel_visibility_map(&channels);
 
         assert_eq!(
-            decide_forward(Some(1), Some(2), &[], &visibility),
+            decide_forward(Some(1), Some(2), &map),
             ForwardDecision::Reject
         );
         assert_eq!(
-            decide_forward(Some(1), Some(3), &[], &visibility),
+            decide_forward(Some(1), Some(3), &map),
             ForwardDecision::Resume
         );
         assert_eq!(
-            decide_forward(Some(3), Some(2), &[], &visibility),
+            decide_forward(Some(3), Some(2), &map),
             ForwardDecision::Resume
         );
     }
@@ -858,49 +559,5 @@ mod tests {
         // Zero / negative values are never treated as on-chain.
         assert!(!is_on_chain_htlc(0, 0));
         assert!(!is_on_chain_htlc(-1, 100));
-    }
-
-    #[test]
-    fn node_addressed_forward_is_refused_only_on_a_snapshot_just_loaded() {
-        let peer = sample_pubkey(0x02, 0x11);
-        let loaded_at = Instant::now();
-        let mut cache = ChannelVisibilityCache::new();
-        cache.visibility.public_by_chan_id.insert(101, true);
-        cache.visibility.public_by_chan_id.insert(102, true);
-        cache.visibility.public_by_peer.insert(peer, true);
-        cache.loaded_at = Some(loaded_at);
-
-        let just_loaded = loaded_at + NODE_REJECT_MAX_SNAPSHOT_AGE - Duration::from_millis(1);
-        let older = loaded_at + NODE_REJECT_MAX_SNAPSHOT_AGE;
-
-        // The peer may have got its first private channel since the snapshot was taken, and
-        // a forward that names the peer's node causes no miss: read the list again first.
-        assert_eq!(
-            cache.plan(101, OutgoingTarget::Node(peer), just_loaded),
-            CachePlan::Decided(ForwardDecision::Reject)
-        );
-        assert_eq!(
-            cache.plan(101, OutgoingTarget::Node(peer), older),
-            CachePlan::Reload
-        );
-        // A forward that names a channel is refused on any snapshot within the TTL, as before.
-        assert_eq!(
-            cache.plan(101, OutgoingTarget::Channel(102), older),
-            CachePlan::Decided(ForwardDecision::Reject)
-        );
-        assert_eq!(
-            cache.plan(
-                101,
-                OutgoingTarget::Channel(102),
-                loaded_at + CHANNEL_CACHE_TTL
-            ),
-            CachePlan::Reload
-        );
-        // A peer known to have a private channel is let through without a reload.
-        cache.visibility.public_by_peer.insert(peer, false);
-        assert_eq!(
-            cache.plan(101, OutgoingTarget::Node(peer), older),
-            CachePlan::Decided(ForwardDecision::Resume)
-        );
     }
 }
