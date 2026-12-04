@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 
 struct ProxiedConn {
     handle: JoinHandle<()>,
-    freeze_tx: oneshot::Sender<oneshot::Sender<()>>,
+    freeze_tx: oneshot::Sender<oneshot::Sender<Instant>>,
 }
 
 /// Transparent loopback TCP forwarder placed in front of Dunder's lnd gRPC port so tests
@@ -63,7 +63,7 @@ impl TcpProxy {
                 };
                 accepted_for_task.fetch_add(1, Ordering::Release);
                 let upstream = upstream.clone();
-                let (freeze_tx, freeze_rx) = oneshot::channel::<oneshot::Sender<()>>();
+                let (freeze_tx, freeze_rx) = oneshot::channel::<oneshot::Sender<Instant>>();
                 let handle = tokio::spawn(async move {
                     let Ok(mut server) = TcpStream::connect(&upstream).await else {
                         return;
@@ -75,8 +75,9 @@ impl TcpProxy {
                             // so lnd releases the old interceptor stream, while keeping
                             // Dunder's socket open and silent (no FIN/RST) until this task
                             // is aborted on proxy shutdown.
+                            let stopped_at = Instant::now();
                             drop(server);
-                            let _ = ack_tx.send(());
+                            let _ = ack_tx.send(stopped_at);
                             std::future::pending::<()>().await;
                             drop(client);
                         }
@@ -112,8 +113,10 @@ impl TcpProxy {
     /// directions and closes the upstream side toward lnd, while holding Dunder's side
     /// open and silent until [`Self::stop`] or [`Self::drop_connections`]. New
     /// connections accepted afterwards are forwarded normally. Returns how many live
-    /// connections were frozen.
-    async fn freeze_connections(&self) -> usize {
+    /// connections were frozen and when the first of them stopped forwarding (the time
+    /// of the call if there was none).
+    async fn freeze_connections(&self) -> (usize, Instant) {
+        let called_at = Instant::now();
         let conns: Vec<ProxiedConn> = {
             let mut guard = self
                 .active_conns
@@ -135,15 +138,19 @@ impl TcpProxy {
                 parked.push(conn.handle);
             }
         }
+        let mut first_stopped_at = None;
         for ack_rx in acks {
-            let _ = ack_rx.await;
+            if let Ok(stopped_at) = ack_rx.await {
+                first_stopped_at =
+                    Some(first_stopped_at.map_or(stopped_at, |t: Instant| t.min(stopped_at)));
+            }
         }
         let mut frozen_guard = self
             .frozen_handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         frozen_guard.extend(parked);
-        frozen
+        (frozen, first_stopped_at.unwrap_or(called_at))
     }
 
     /// Aborts every forwarded (active and frozen) TCP connection and waits for all tasks
@@ -1126,10 +1133,10 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
 
         // 2. Freeze all proxy connections (Dunder's sockets stay open and silent).
         let conns_before_freeze = lnd_proxy.accepted_connections();
-        // Taken before the freeze, so the time measured below is never shorter than the time
-        // the connections were frozen.
-        let freeze_started = Instant::now();
-        let frozen_count = lnd_proxy.freeze_connections().await;
+        // `freeze_started` is when the first connection stopped forwarding, as the proxy
+        // itself recorded it: the 60 s below run from the freeze, however long this task
+        // waits before or after it.
+        let (frozen_count, freeze_started) = lnd_proxy.freeze_connections().await;
         // Both of Dunder's connections must be among the frozen ones: the one for single
         // calls and the one for streams. (If they ever shared a connection, one recovery
         // would look like two.)
