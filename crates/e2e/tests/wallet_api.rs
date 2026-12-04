@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use dunder::{App, AppHandle};
 use dunder_e2e::{
-    TempDir, dunder_lnd_node, sign_wallet_request, with_cluster, write_dunder_config,
+    AcceptAction, AutoChannelAcceptor, TempDir, dunder_lnd_node, sign_wallet_request,
+    wallet_lnd_node, with_cluster, write_dunder_config,
 };
 use lnd_grpc_rust::LndClient;
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
@@ -49,7 +50,7 @@ async fn lnd_invoice_count(
 async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
     let nodes = [
         dunder_lnd_node("dunder"),
-        NodeConfig::new("wallet"),
+        wallet_lnd_node("wallet"),
         NodeConfig::new("payer"),
     ];
 
@@ -94,6 +95,10 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
         let mut dunder_lnd = clients.get_cloned("dunder").expect("dunder client");
         let mut wallet_lnd = clients.get_cloned("wallet").expect("wallet client");
         let mut payer_lnd = clients.get_cloned("payer").expect("payer client");
+        let wallet_acceptor =
+            AutoChannelAcceptor::start(wallet_lnd.clone(), AcceptAction::Accept)
+                .await
+                .expect("start wallet channel acceptor");
 
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
@@ -548,33 +553,35 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
         .expect("timed out waiting for payment to settle");
         assert_eq!(pay_status, Some(PaymentStatus::Succeeded as i32));
 
-        // Wait for Dunder's DB row to advance from `settling` to `settled`.
+        // Wait for Dunder's DB row to advance through `settled` to `opened` with a channel point.
         let reg_hash_for_poll = reg_payment_hash.clone();
-        let amount_paid_msat = tokio::time::timeout(Duration::from_secs(10), async {
+        let (amount_paid_msat, opened_channel_point) = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let hash = reg_hash_for_poll.clone();
-                let (state, paid): (String, Option<i64>) = app
+                let (state, paid, cp): (String, Option<i64>, Option<String>) = app
                     .db()
                     .call(move |conn| {
                         Ok(conn.query_row(
-                            "SELECT state, amount_paid_msat FROM channel_request WHERE payment_hash = ?1",
+                            "SELECT state, amount_paid_msat, channel_point FROM channel_request WHERE payment_hash = ?1",
                             [hash],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )?)
                     })
                     .await
                     .expect("query state");
-                if state == "settled" {
-                    return paid;
+                if state == "opened" {
+                    return (paid, cp);
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await
-        .expect("timed out waiting for request row to reach settled");
+        .expect("timed out waiting for request row to reach opened");
         assert_eq!(amount_paid_msat, Some(reg_invoice_amount_msat));
+        let opened_channel_point =
+            opened_channel_point.expect("opened request must store channel_point");
 
-        // Verify check-status reports `settled` for the paid request and never exposes preimage.
+        // Verify check-status reports `opened` with the channel point and never exposes preimage.
         let check_body = sign_wallet_request(
             &mut wallet_lnd,
             &wallet_pubkey,
@@ -599,16 +606,17 @@ async fn wallet_api_register_purchase_settle_and_reject_bad_requests() {
             .find(|item| item["paymentHash"] == reg_payment_hash)
             .expect("registered request present in check-status");
         assert_eq!(reg_item["kind"], "receive");
-        assert_eq!(reg_item["state"], "settled");
+        assert_eq!(reg_item["state"], "opened");
         assert_eq!(reg_item["invoiceAmountMsat"], reg_invoice_amount_msat);
         assert_eq!(reg_item["feeMsat"], (reg_fee_sat * 1000) as i64);
         assert_eq!(reg_item["capacitySat"], reg_capacity_sat);
         assert_eq!(reg_item["pushSat"], reg_push_sat);
         assert_eq!(reg_item["expiresAt"], reg_expires_at);
         assert_eq!(reg_item["paymentRequest"], reg_payment_request);
-        assert!(reg_item["channelPoint"].is_null());
+        assert_eq!(reg_item["channelPoint"], opened_channel_point);
         assert!(reg_item.get("preimage").is_none());
 
+        wallet_acceptor.stop().await;
         app.shutdown().await.expect("clean dunder shutdown");
         cluster
     })

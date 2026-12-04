@@ -9,8 +9,9 @@ workspace = true
 
 [dependencies]
 dunder = { path = "../dunder" }
+futures-core = "0.3"
 lnd_grpc_rust = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 serde_json = { workspace = true }
 spawn-lnd = "0.2.0"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

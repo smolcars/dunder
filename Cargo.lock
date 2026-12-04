@@ -433,6 +433,7 @@ name = "dunder-e2e"
 version = "0.1.0"
 dependencies = [
  "dunder",
+ "futures-core",
  "lnd_grpc_rust",
  "reqwest",
  "serde_json",

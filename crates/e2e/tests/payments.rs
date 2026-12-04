@@ -5,7 +5,8 @@ use dunder::db::HtlcResolution;
 use dunder::lnd::{InvoiceLookup, Lnd, LndHtlcState, LndInvoiceState};
 use dunder::{App, AppHandle};
 use dunder_e2e::{
-    TempDir, dunder_lnd_node, sign_wallet_request, with_cluster, write_dunder_config,
+    AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, dunder_lnd_node,
+    sign_wallet_request, wallet_lnd_node, with_cluster, write_dunder_config,
 };
 use lnd_grpc_rust::LndClient;
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
@@ -64,39 +65,57 @@ async fn send_payment_to_completion(
     Ok(None)
 }
 
-async fn wait_for_settled_and_final(
+async fn wait_for_final_htlcs(
     app: &AppHandle,
     payment_hash: &str,
     expected_amount_msat: i64,
-) -> Result<Vec<(u64, u64, i64, HtlcResolution)>, Box<dyn std::error::Error + Send + Sync>> {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    require_opened: bool,
+) -> Result<
+    (String, Option<String>, Vec<(u64, u64, i64, HtlcResolution)>),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let hash = payment_hash.to_string();
             let snapshot = app
                 .db()
                 .call(move |conn| {
-                    let (id, state, amount_paid_msat): (i64, String, Option<i64>) = conn.query_row(
-                        "SELECT id, state, amount_paid_msat FROM channel_request WHERE payment_hash = ?1",
+                    let (id, state, amount_paid_msat, channel_point): (
+                        i64,
+                        String,
+                        Option<i64>,
+                        Option<String>,
+                    ) = conn.query_row(
+                        "SELECT id, state, amount_paid_msat, channel_point FROM channel_request WHERE payment_hash = ?1",
                         [hash],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )?;
                     let htlcs = dunder::db::list_request_htlcs(conn, id)?;
-                    Ok((state, amount_paid_msat, htlcs))
+                    Ok((state, amount_paid_msat, channel_point, htlcs))
                 })
                 .await?;
 
-            let (state, amount_paid_msat, htlcs) = snapshot;
-            if state == "settled"
+            let (state, amount_paid_msat, channel_point, htlcs) = snapshot;
+            let state_ok = if require_opened {
+                state == "opened"
+            } else {
+                state == "settled" || state == "opened"
+            };
+            if state_ok
                 && amount_paid_msat == Some(expected_amount_msat)
                 && !htlcs.is_empty()
                 && htlcs
                     .iter()
                     .all(|h| h.resolution == HtlcResolution::Settled)
             {
-                return Ok(htlcs
-                    .into_iter()
-                    .map(|h| (h.chan_id, h.htlc_index, h.amount_msat, h.resolution))
-                    .collect());
+                return Ok((
+                    state,
+                    channel_point,
+                    htlcs
+                        .into_iter()
+                        .map(|h| (h.chan_id, h.htlc_index, h.amount_msat, h.resolution))
+                        .collect(),
+                ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -152,8 +171,8 @@ async fn wait_for_cancelled(
 async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
     let nodes = [
         dunder_lnd_node("dunder"),
-        NodeConfig::new("wallet1"),
-        NodeConfig::new("wallet2"),
+        wallet_lnd_node("wallet1"),
+        wallet_lnd_node("wallet2"),
         NodeConfig::new("payer"),
     ];
 
@@ -161,9 +180,9 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         let temp_dir = TempDir::new("payments").expect("create temp dir");
 
         cluster
-            .fund_nodes(["dunder", "payer"])
+            .fund_nodes_with_amount(["dunder", "dunder", "payer"], 0.1)
             .await
-            .expect("fund dunder and payer");
+            .expect("fund dunder (2 UTXOs) and payer");
         cluster
             .open_channel_with_amount("payer", "dunder", 500_000)
             .await
@@ -206,6 +225,16 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         let mut wallet1_lnd = clients.get_cloned("wallet1").expect("wallet1 client");
         let mut wallet2_lnd = clients.get_cloned("wallet2").expect("wallet2 client");
         let payer_lnd = clients.get_cloned("payer").expect("payer client");
+
+        // Hold wallet1's channel open during scenario 2 so reg1 stays in `settled` while
+        // scenario 2 verifies INCOMPLETE_PAID_REQUEST; then release it to complete opening.
+        let mut wallet1_acceptor = ManualChannelAcceptor::start(wallet1_lnd.clone())
+            .await
+            .expect("start wallet1 manual channel acceptor");
+        let wallet2_acceptor =
+            AutoChannelAcceptor::start(wallet2_lnd.clone(), AcceptAction::Accept)
+                .await
+                .expect("start wallet2 auto channel acceptor");
 
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
@@ -283,16 +312,23 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
         assert_eq!(pay1_status, Some(PaymentStatus::Succeeded as i32));
         let pay1_settled_elapsed = pay1_started.elapsed();
 
-        let htlcs1 = wait_for_settled_and_final(&app, &reg1_hash, amount1_msat)
+        let (state1, _, htlcs1) = wait_for_final_htlcs(&app, &reg1_hash, amount1_msat, false)
             .await
             .expect("scenario 1 settled and final");
         let pay1_final_elapsed = pay1_started.elapsed();
         eprintln!(
-            "scenario 1: payment succeeded in {:?}, settled+final in {:?}, parts={:?}",
+            "scenario 1: payment succeeded in {:?}, settled+final in {:?}, state={state1}, parts={:?}",
             pay1_settled_elapsed, pay1_final_elapsed, htlcs1
         );
+        assert_eq!(state1, "settled");
         let htlc1_sum: i64 = htlcs1.iter().map(|(_, _, amt, _)| *amt).sum();
         assert_eq!(htlc1_sum, amount1_msat);
+
+        // Wait until Dunder's channel opener has started opening wallet1's channel (held by acceptor).
+        let held_open_req = tokio::time::timeout(Duration::from_secs(10), wallet1_acceptor.next_request())
+            .await
+            .expect("timed out waiting for wallet1 channel open request")
+            .expect("wallet1 channel open request");
 
         let balance_after_1 = channel_local_balance_with_peer_sat(&mut dunder_lnd, &payer_pubkey)
             .await
@@ -368,6 +404,17 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             .await
             .expect("read balance after scenario 2");
         assert_eq!(balance_after_2, balance_after_1);
+
+        // Now accept wallet1's held channel open and confirm it finishes opening cleanly.
+        wallet1_acceptor
+            .respond(&held_open_req, AcceptAction::Accept)
+            .await
+            .expect("accept wallet1 channel");
+        let (opened_state1, cp1, _) = wait_for_final_htlcs(&app, &reg1_hash, amount1_msat, true)
+            .await
+            .expect("scenario 1 channel opened");
+        assert_eq!(opened_state1, "opened");
+        assert!(cp1.is_some());
 
         // --- Scenario 3: Wallet offline, payer refunded ---
         let amount3_sat = 50_000u64;
@@ -605,9 +652,11 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             .expect("scenario 4 SendPaymentV2");
         assert_eq!(pay4_status, Some(PaymentStatus::Succeeded as i32));
 
-        let htlcs4 = wait_for_settled_and_final(&app, &reg4_hash, amount4_msat)
+        let (state4, cp4, htlcs4) = wait_for_final_htlcs(&app, &reg4_hash, amount4_msat, true)
             .await
-            .expect("scenario 4 settled and final");
+            .expect("scenario 4 settled, final, and opened");
+        assert_eq!(state4, "opened");
+        assert!(cp4.is_some());
         let htlc4_sum: i64 = htlcs4.iter().map(|(_, _, amt, _)| *amt).sum();
         assert_eq!(htlc4_sum, amount4_msat);
 
@@ -620,7 +669,7 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
             "dunder channel balance must rise by exactly the two settled invoice amounts"
         );
 
-        // Confirm check-status for wallet2 reflects settled (reg4), registered (open), and cancelled (reg3).
+        // Confirm check-status for wallet2 reflects opened (reg4), registered (open), and cancelled (reg3).
         let status2_body = sign_wallet_request(
             &mut wallet2_lnd,
             &wallet2_pubkey,
@@ -650,10 +699,12 @@ async fn payment_lifecycle_settle_refuse_cancel_and_restart_recovery() {
                 .expect("state string")
                 .to_string()
         };
-        assert_eq!(state_of(&reg4_hash), "settled");
+        assert_eq!(state_of(&reg4_hash), "opened");
         assert_eq!(state_of(&open_hash), "registered");
         assert_eq!(state_of(&reg3_hash), "cancelled");
 
+        wallet1_acceptor.stop().await;
+        wallet2_acceptor.stop().await;
         app.shutdown().await.expect("clean final shutdown");
         cluster
     })

@@ -1,0 +1,1194 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use dunder::channels::{ChannelTimings, attempt_memo};
+use dunder::config::Config;
+use dunder::db::{Db, FailureKind, HtlcResolution, OpenAttemptState};
+use dunder::{App, AppHandle};
+use dunder_e2e::{
+    AcceptAction, AutoChannelAcceptor, ManualChannelAcceptor, TempDir, dunder_lnd_node,
+    sign_wallet_request, wallet_lnd_node, with_cluster, write_dunder_config,
+};
+use lnd_grpc_rust::LndClient;
+use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
+use lnd_grpc_rust::lnrpc::{
+    Channel, CommitmentType, DisconnectPeerRequest, Invoice, ListChannelsRequest, ListPeersRequest,
+    PendingChannelsRequest, WalletBalanceRequest,
+};
+use lnd_grpc_rust::routerrpc::SendPaymentRequest;
+use reqwest::Client;
+use serde_json::{Value, json};
+use spawn_lnd::{NodeConfig, SpawnedCluster};
+
+type DynResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn test_channel_timings() -> ChannelTimings {
+    ChannelTimings {
+        rejected_release_delay_secs: 2,
+        ambiguous_release_delay_secs: 3,
+        backoff_base_secs: 4,
+        backoff_cap_secs: 16,
+        backoff_lookback_secs: 3_600,
+        open_call_deadline: Duration::from_secs(30),
+        poll_interval: Duration::from_millis(200),
+        unknown_recheck_interval: Duration::from_millis(200),
+    }
+}
+
+struct TestCtx {
+    cluster: SpawnedCluster,
+    config: Config,
+    timings: ChannelTimings,
+    http: Client,
+    dunder_lnd: LndClient,
+    payer_lnd: LndClient,
+    wallet1_lnd: LndClient,
+    wallet2_lnd: LndClient,
+    wallet3_lnd: LndClient,
+    wallet4_lnd: LndClient,
+    wallet1_pub: String,
+    wallet2_pub: String,
+    wallet3_pub: String,
+    wallet4_pub: String,
+}
+
+async fn send_payment(
+    mut payer_lnd: LndClient,
+    payment_request: String,
+    max_parts: u32,
+    max_shard_size_msat: u64,
+) -> Result<Option<i32>, lnd_grpc_rust::LndClientError> {
+    let mut stream = payer_lnd
+        .router()
+        .send_payment_v2(SendPaymentRequest {
+            payment_request,
+            timeout_seconds: 60,
+            fee_limit_sat: 10_000,
+            max_parts,
+            max_shard_size_msat,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+
+    while let Some(update) = stream.message().await? {
+        if update.status == PaymentStatus::Succeeded as i32
+            || update.status == PaymentStatus::Failed as i32
+        {
+            if update.status == PaymentStatus::Failed as i32 {
+                eprintln!("send_payment failed: reason={}", update.failure_reason);
+            }
+            return Ok(Some(update.status));
+        }
+    }
+    Ok(None)
+}
+
+async fn list_channels_with_peer(
+    client: &mut LndClient,
+    peer_pubkey: &str,
+) -> Result<Vec<Channel>, lnd_grpc_rust::LndClientError> {
+    let resp = client
+        .lightning()
+        .list_channels(ListChannelsRequest {
+            active_only: false,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    Ok(resp
+        .channels
+        .into_iter()
+        .filter(|ch| ch.remote_pubkey == peer_pubkey)
+        .collect())
+}
+
+async fn wait_for_channel_count(
+    client: &mut LndClient,
+    peer_pubkey: &str,
+    expected: usize,
+) -> DynResult<Vec<Channel>> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let chans = list_channels_with_peer(client, peer_pubkey).await?;
+            if chans.len() == expected {
+                return Ok::<_, lnd_grpc_rust::LndClientError>(chans);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?
+    .map_err(Into::into)
+}
+
+async fn total_onchain_balance_sat(
+    client: &mut LndClient,
+) -> Result<i64, lnd_grpc_rust::LndClientError> {
+    let wb = client
+        .lightning()
+        .wallet_balance(WalletBalanceRequest {
+            account: "default".to_string(),
+            min_confs: 1,
+        })
+        .await?
+        .into_inner();
+    Ok(wb.total_balance)
+}
+
+async fn total_all_channels_local_and_commit_sat(
+    client: &mut LndClient,
+) -> Result<(i64, i64), lnd_grpc_rust::LndClientError> {
+    let resp = client
+        .lightning()
+        .list_channels(ListChannelsRequest {
+            active_only: false,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let local: i64 = resp.channels.iter().map(|c| c.local_balance).sum();
+    let commit_and_anchors: i64 = resp
+        .channels
+        .iter()
+        .map(|c| {
+            if c.initiator {
+                c.capacity - c.local_balance - c.remote_balance
+            } else {
+                0
+            }
+        })
+        .sum();
+    Ok((local, commit_and_anchors))
+}
+
+async fn wait_for_request_opened(
+    app: &AppHandle,
+    payment_hash: &str,
+    timeout: Duration,
+) -> DynResult<(i64, String, String)> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let hash = payment_hash.to_string();
+            let row = app
+                .db()
+                .call(move |conn| {
+                    let (req_id, state, cp): (i64, String, Option<String>) = conn.query_row(
+                        "SELECT id, state, channel_point FROM channel_request WHERE payment_hash = ?1",
+                        [hash],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )?;
+                    let attempt_id: Option<String> = conn
+                        .query_row(
+                            "SELECT id FROM channel_open_attempt WHERE request_id = ?1 AND state = 'opened'",
+                            [req_id],
+                            |row| row.get(0),
+                        )
+                        .ok();
+                    Ok((req_id, state, cp, attempt_id))
+                })
+                .await?;
+            if row.1 == "opened"
+                && let (Some(cp), Some(attempt_id)) = (row.2, row.3)
+            {
+                return Ok((row.0, cp, attempt_id));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?
+}
+
+async fn post_claim(
+    http: &Client,
+    base_url: &str,
+    wallet_lnd: &mut LndClient,
+    wallet_pubkey: &str,
+) -> DynResult<Value> {
+    let body = sign_wallet_request(wallet_lnd, wallet_pubkey, "/api/v1/claim", json!({})).await?;
+    let resp = http
+        .post(format!("{base_url}/api/v1/claim"))
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+    let json: Value = resp.json().await?;
+    assert_eq!(json["status"], "OK");
+    Ok(json)
+}
+
+async fn register_receive(
+    http: &Client,
+    base_url: &str,
+    wallet_lnd: &mut LndClient,
+    wallet_pubkey: &str,
+    amount_sat: u64,
+    description: &str,
+) -> DynResult<Value> {
+    let body = sign_wallet_request(
+        wallet_lnd,
+        wallet_pubkey,
+        "/api/v1/register",
+        json!({ "amountSat": amount_sat, "description": description }),
+    )
+    .await?;
+    let resp = http
+        .post(format!("{base_url}/api/v1/register"))
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+    let json: Value = resp.json().await?;
+    assert_eq!(json["status"], "OK");
+    Ok(json)
+}
+
+fn json_str(val: &Value, key: &str) -> DynResult<String> {
+    val[key]
+        .as_str()
+        .map(ToString::to_string)
+        .ok_or_else(|| format!("missing string key {key:?} in {val}").into())
+}
+
+async fn scenario_1_max_amount_and_idempotency(
+    ctx: &mut TestCtx,
+    mut app: AppHandle,
+) -> DynResult<AppHandle> {
+    let started = Instant::now();
+    let w1_acceptor =
+        AutoChannelAcceptor::start(ctx.wallet1_lnd.clone(), AcceptAction::Accept).await?;
+    let base_url = format!("http://{}", app.listen_addr());
+
+    let reg1 = register_receive(
+        &ctx.http,
+        &base_url,
+        &mut ctx.wallet1_lnd,
+        &ctx.wallet1_pub,
+        200_000,
+        "scenario 1 max amount",
+    )
+    .await?;
+    assert_eq!(reg1["capacitySat"], 210_000);
+    assert_eq!(reg1["pushSat"], 200_000);
+    assert_eq!(reg1["feeSat"], 0);
+    let reg1_payreq = json_str(&reg1, "paymentRequest")?;
+    let reg1_hash = json_str(&reg1, "paymentHash")?;
+
+    let pay1 = send_payment(ctx.payer_lnd.clone(), reg1_payreq, 1, 0).await?;
+    assert_eq!(pay1, Some(PaymentStatus::Succeeded as i32));
+
+    let (_req1_id, cp1, attempt1_id) =
+        wait_for_request_opened(&app, &reg1_hash, Duration::from_secs(20)).await?;
+
+    // Wait until both Dunder and wallet1 report the zero-conf channel as active
+    // (`OpenChannelSync` returns on `ChanPending`, just before `channel_ready` completes).
+    let (ch1, w1_ch) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let d = list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet1_pub).await?;
+            let w = list_channels_with_peer(&mut ctx.wallet1_lnd, &app.node_info().identity_pubkey)
+                .await?;
+            if d.len() == 1 && w.len() == 1 && d[0].active && w[0].active {
+                return Ok::<_, lnd_grpc_rust::LndClientError>((d[0].clone(), w[0].clone()));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+
+    assert_eq!(ch1.channel_point, cp1);
+    assert!(ch1.private, "opened channel must be private");
+    assert_eq!(ch1.capacity, 210_000);
+    assert_eq!(ch1.remote_balance, 200_000);
+    assert_eq!(ch1.commitment_type, CommitmentType::SimpleTaproot as i32);
+    assert_eq!(ch1.memo, attempt_memo(&attempt1_id));
+    assert!(ch1.active, "zero-conf channel must be active immediately");
+    assert!(
+        ch1.local_balance > 0 && ch1.local_balance < 10_000,
+        "Dunder's side should be 10,000 sat minus commit fee and anchors, got local_balance={} commit_fee={}",
+        ch1.local_balance,
+        ch1.commit_fee
+    );
+    assert_eq!(w1_ch.local_balance, 200_000);
+
+    // Prove the tightest-margin zero-conf channel is immediately usable in both directions.
+    // On a brand-new zero-conf channel, lnd adds the channel edge to the local routing graph
+    // asynchronously just after `active = true`, so retry briefly until the edge is visible.
+    let probe_inv = ctx
+        .dunder_lnd
+        .lightning()
+        .add_invoice(Invoice {
+            value: 5_000,
+            memo: "usability probe".to_string(),
+            private: true,
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .payment_request;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if send_payment(ctx.wallet1_lnd.clone(), probe_inv.clone(), 1, 0).await?
+                == Some(PaymentStatus::Succeeded as i32)
+            {
+                return Ok::<_, lnd_grpc_rust::LndClientError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await??;
+
+    let return_inv = ctx
+        .wallet1_lnd
+        .lightning()
+        .add_invoice(Invoice {
+            value: 5_000,
+            memo: "usability probe return".to_string(),
+            private: true,
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .payment_request;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if send_payment(ctx.dunder_lnd.clone(), return_inv.clone(), 1, 0).await?
+                == Some(PaymentStatus::Succeeded as i32)
+            {
+                return Ok::<_, lnd_grpc_rust::LndClientError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await??;
+
+    // Bad case: `/claim` after open returns owed: null; restart opens no second channel
+    // and leaves Dunder's on-chain balance unchanged.
+    let claim1 = post_claim(&ctx.http, &base_url, &mut ctx.wallet1_lnd, &ctx.wallet1_pub).await?;
+    assert!(claim1["owed"].is_null());
+
+    let onchain_before_restart = total_onchain_balance_sat(&mut ctx.dunder_lnd).await?;
+    app.shutdown().await?;
+    app = App::start_with_timings(ctx.config.clone(), ctx.timings).await?;
+    let restarted_url = format!("http://{}", app.listen_addr());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let claim1_after = post_claim(
+        &ctx.http,
+        &restarted_url,
+        &mut ctx.wallet1_lnd,
+        &ctx.wallet1_pub,
+    )
+    .await?;
+    assert!(claim1_after["owed"].is_null());
+    assert_eq!(
+        list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet1_pub)
+            .await?
+            .len(),
+        1
+    );
+    assert_eq!(
+        total_onchain_balance_sat(&mut ctx.dunder_lnd).await?,
+        onchain_before_restart
+    );
+
+    w1_acceptor.stop().await;
+    eprintln!("scenario 1 done in {:?}", started.elapsed());
+    Ok(app)
+}
+
+async fn scenario_2_mpp_product_b_and_unpaid_cancelled_claim(
+    ctx: &mut TestCtx,
+    app: &AppHandle,
+) -> DynResult<()> {
+    let started = Instant::now();
+    let base_url = format!("http://{}", app.listen_addr());
+    let w2_acceptor =
+        AutoChannelAcceptor::start(ctx.wallet2_lnd.clone(), AcceptAction::Accept).await?;
+    let w3_acceptor =
+        AutoChannelAcceptor::start(ctx.wallet3_lnd.clone(), AcceptAction::Accept).await?;
+
+    // 2a. Product A, multi-part payment (150k sat split across shards <= 60k sat).
+    let reg2 = register_receive(
+        &ctx.http,
+        &base_url,
+        &mut ctx.wallet2_lnd,
+        &ctx.wallet2_pub,
+        150_000,
+        "scenario 2 mpp",
+    )
+    .await?;
+    let reg2_payreq = json_str(&reg2, "paymentRequest")?;
+    let reg2_hash = json_str(&reg2, "paymentHash")?;
+
+    let pay2 = send_payment(ctx.payer_lnd.clone(), reg2_payreq, 4, 60_000_000).await?;
+    assert_eq!(pay2, Some(PaymentStatus::Succeeded as i32));
+
+    let (req2_id, cp2, attempt2_id) =
+        wait_for_request_opened(app, &reg2_hash, Duration::from_secs(20)).await?;
+    let req2_htlcs = app.db().list_request_htlcs(req2_id).await?;
+    assert!(
+        req2_htlcs.len() >= 2,
+        "expected multi-part payment (>= 2 HTLCs), got {}",
+        req2_htlcs.len()
+    );
+    assert!(
+        req2_htlcs
+            .iter()
+            .all(|h| h.resolution == HtlcResolution::Settled)
+    );
+    let w2_chans = wait_for_channel_count(&mut ctx.dunder_lnd, &ctx.wallet2_pub, 1).await?;
+    assert_eq!(w2_chans.len(), 1);
+    assert_eq!(w2_chans[0].channel_point, cp2);
+    assert_eq!(w2_chans[0].capacity, 210_000);
+    assert_eq!(w2_chans[0].remote_balance, 150_000);
+    assert_eq!(w2_chans[0].memo, attempt_memo(&attempt2_id));
+
+    // 2b. Product B (purchase 100k sat channel, push = 0).
+    let pur_body = sign_wallet_request(
+        &mut ctx.wallet3_lnd,
+        &ctx.wallet3_pub,
+        "/api/v1/purchase",
+        json!({ "capacitySat": 100_000 }),
+    )
+    .await?;
+    let pur_resp = ctx
+        .http
+        .post(format!("{base_url}/api/v1/purchase"))
+        .json(&pur_body)
+        .send()
+        .await?;
+    assert_eq!(pur_resp.status(), 200);
+    let pur_json: Value = pur_resp.json().await?;
+    assert_eq!(pur_json["capacitySat"], 100_000);
+    assert_eq!(pur_json["pushSat"], 0);
+    assert_eq!(pur_json["feeSat"], 1_500);
+    let pur_payreq = json_str(&pur_json, "paymentRequest")?;
+    let pur_hash = json_str(&pur_json, "paymentHash")?;
+
+    let pay_pur = send_payment(ctx.payer_lnd.clone(), pur_payreq, 1, 0).await?;
+    assert_eq!(pay_pur, Some(PaymentStatus::Succeeded as i32));
+
+    let (_req_b_id, cp_b, attempt_b_id) =
+        wait_for_request_opened(app, &pur_hash, Duration::from_secs(20)).await?;
+    let w3_chans = wait_for_channel_count(&mut ctx.dunder_lnd, &ctx.wallet3_pub, 1).await?;
+    assert_eq!(w3_chans.len(), 1);
+    assert_eq!(w3_chans[0].channel_point, cp_b);
+    assert_eq!(w3_chans[0].capacity, 100_000);
+    assert_eq!(w3_chans[0].remote_balance, 0);
+    assert_eq!(w3_chans[0].memo, attempt_memo(&attempt_b_id));
+
+    // 2c. Bad case: unpaid and cancelled requests call `/claim` -> owed: null, no channel.
+    let _unpaid = register_receive(
+        &ctx.http,
+        &base_url,
+        &mut ctx.wallet4_lnd,
+        &ctx.wallet4_pub,
+        50_000,
+        "unpaid",
+    )
+    .await?;
+    let claim_unpaid =
+        post_claim(&ctx.http, &base_url, &mut ctx.wallet4_lnd, &ctx.wallet4_pub).await?;
+    assert!(claim_unpaid["owed"].is_null());
+
+    let will_cancel = register_receive(
+        &ctx.http,
+        &base_url,
+        &mut ctx.wallet4_lnd,
+        &ctx.wallet4_pub,
+        50_000,
+        "cancelled",
+    )
+    .await?;
+    let cancel_payreq = json_str(&will_cancel, "paymentRequest")?;
+    let cancel_hash = json_str(&will_cancel, "paymentHash")?;
+
+    ctx.dunder_lnd
+        .lightning()
+        .disconnect_peer(DisconnectPeerRequest {
+            pub_key: ctx.wallet4_pub.clone(),
+        })
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let peers = ctx
+                .dunder_lnd
+                .lightning()
+                .list_peers(ListPeersRequest { latest_error: true })
+                .await?
+                .into_inner()
+                .peers;
+            if !peers.iter().any(|p| p.pub_key == ctx.wallet4_pub) {
+                return Ok::<_, lnd_grpc_rust::LndClientError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+
+    let cancel_pay = send_payment(ctx.payer_lnd.clone(), cancel_payreq, 1, 0).await?;
+    assert_eq!(cancel_pay, Some(PaymentStatus::Failed as i32));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let h = cancel_hash.clone();
+            let st: String = app
+                .db()
+                .call(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT state FROM channel_request WHERE payment_hash = ?1",
+                        [h],
+                        |row| row.get(0),
+                    )?)
+                })
+                .await?;
+            if st == "cancelled" {
+                return Ok::<_, dunder::db::DbError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+
+    ctx.cluster.connect_peer("wallet4", "dunder").await?;
+    let claim_cancelled =
+        post_claim(&ctx.http, &base_url, &mut ctx.wallet4_lnd, &ctx.wallet4_pub).await?;
+    assert!(claim_cancelled["owed"].is_null());
+    assert!(
+        list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet4_pub)
+            .await?
+            .is_empty()
+    );
+
+    w2_acceptor.stop().await;
+    w3_acceptor.stop().await;
+    eprintln!("scenario 2 done in {:?}", started.elapsed());
+    Ok(())
+}
+
+async fn scenario_3_wallet_rejects_backoff_then_accepts(
+    ctx: &mut TestCtx,
+    app: &AppHandle,
+) -> DynResult<()> {
+    let started = Instant::now();
+    let base_url = format!("http://{}", app.listen_addr());
+    let w4_acceptor = AutoChannelAcceptor::start(
+        ctx.wallet4_lnd.clone(),
+        AcceptAction::Reject("wallet rejected channel".to_string()),
+    )
+    .await?;
+
+    let onchain_before_s3 = total_onchain_balance_sat(&mut ctx.dunder_lnd).await?;
+    let reg3 = register_receive(
+        &ctx.http,
+        &base_url,
+        &mut ctx.wallet4_lnd,
+        &ctx.wallet4_pub,
+        40_000,
+        "scenario 3 reject then accept",
+    )
+    .await?;
+    let reg3_payreq = json_str(&reg3, "paymentRequest")?;
+    let reg3_hash = json_str(&reg3, "paymentHash")?;
+
+    let pay3 = send_payment(ctx.payer_lnd.clone(), reg3_payreq, 1, 0).await?;
+    assert_eq!(pay3, Some(PaymentStatus::Succeeded as i32));
+
+    let req3_id: i64 = app
+        .db()
+        .call({
+            let h = reg3_hash.clone();
+            move |conn| {
+                Ok(conn.query_row(
+                    "SELECT id FROM channel_request WHERE payment_hash = ?1",
+                    [h],
+                    |row| row.get(0),
+                )?)
+            }
+        })
+        .await?;
+
+    let first_attempt_id = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let found: Option<(String, String, Option<String>)> = app
+                .db()
+                .call(move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT id, state, failure_kind FROM channel_open_attempt WHERE request_id = ?1 LIMIT 1",
+                            [req3_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .ok())
+                })
+                .await?;
+            if let Some((id, state, fk)) = found
+                && (state == "unknown" || state == "cancelled")
+            {
+                assert_eq!(fk.as_deref(), Some("rejected"));
+                return Ok::<_, dunder::db::DbError>(id);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+
+    // Wait for `unknown -> cancelled` after the shortened 2s rejected release delay.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let aid = first_attempt_id.clone();
+            let st: String = app
+                .db()
+                .call(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT state FROM channel_open_attempt WHERE id = ?1",
+                        [aid],
+                        |row| row.get(0),
+                    )?)
+                })
+                .await?;
+            if st == "cancelled" {
+                return Ok::<_, dunder::db::DbError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+
+    // `/claim` reports `retryAfter` with a future `retryAtUnix`.
+    let claim_backoff =
+        post_claim(&ctx.http, &base_url, &mut ctx.wallet4_lnd, &ctx.wallet4_pub).await?;
+    let owed_backoff = &claim_backoff["owed"];
+    assert_eq!(owed_backoff["requestId"], req3_id);
+    assert_eq!(owed_backoff["status"], "retryAfter");
+    let retry_at = owed_backoff["retryAtUnix"]
+        .as_i64()
+        .ok_or("missing retryAtUnix")?;
+    assert!(retry_at > dunder::time::unix_now_secs());
+
+    // Switch acceptor to Accept and confirm backoff holds off a retry.
+    w4_acceptor.set_action(AcceptAction::Accept);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let attempt_count_during_backoff: i64 = app
+        .db()
+        .call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM channel_open_attempt WHERE request_id = ?1",
+                [req3_id],
+                |row| row.get(0),
+            )?)
+        })
+        .await?;
+    assert_eq!(
+        attempt_count_during_backoff, 1,
+        "backoff must prevent creating a second attempt before retryAtUnix"
+    );
+
+    // After backoff expires, second attempt opens exactly one channel.
+    let (_, cp3, attempt3_id) =
+        wait_for_request_opened(app, &reg3_hash, Duration::from_secs(15)).await?;
+    assert_ne!(attempt3_id, first_attempt_id);
+
+    let w4_chans = wait_for_channel_count(&mut ctx.dunder_lnd, &ctx.wallet4_pub, 1).await?;
+    assert_eq!(w4_chans.len(), 1);
+    assert_eq!(w4_chans[0].channel_point, cp3);
+    assert_eq!(w4_chans[0].capacity, 210_000);
+    assert_eq!(w4_chans[0].remote_balance, 40_000);
+    assert_eq!(w4_chans[0].memo, attempt_memo(&attempt3_id));
+
+    let onchain_after_s3 = total_onchain_balance_sat(&mut ctx.dunder_lnd).await?;
+    let s3_drop = onchain_before_s3 - onchain_after_s3;
+    assert!(
+        s3_drop >= 210_000 && s3_drop <= 210_000 + ctx.config.on_chain_fee.max_fee_sat as i64,
+        "Dunder's balance must drop once by one channel + fee, dropped by {s3_drop}"
+    );
+
+    w4_acceptor.stop().await;
+    eprintln!("scenario 3 done in {:?}", started.elapsed());
+    Ok(())
+}
+
+async fn scenario_4a_stop_mid_open_then_accept(
+    ctx: &mut TestCtx,
+    mut app: AppHandle,
+) -> DynResult<AppHandle> {
+    let started = Instant::now();
+    let base_url = format!("http://{}", app.listen_addr());
+    let mut w3_manual = ManualChannelAcceptor::start(ctx.wallet3_lnd.clone()).await?;
+
+    let reg4a = register_receive(
+        &ctx.http,
+        &base_url,
+        &mut ctx.wallet3_lnd,
+        &ctx.wallet3_pub,
+        30_000,
+        "scenario 4a mid-open accept",
+    )
+    .await?;
+    let reg4a_payreq = json_str(&reg4a, "paymentRequest")?;
+    let reg4a_hash = json_str(&reg4a, "paymentHash")?;
+
+    let pay4a = send_payment(ctx.payer_lnd.clone(), reg4a_payreq, 1, 0).await?;
+    assert_eq!(pay4a, Some(PaymentStatus::Succeeded as i32));
+
+    let held_4a = tokio::time::timeout(Duration::from_secs(15), w3_manual.next_request())
+        .await?
+        .ok_or("missing held channel request 4a")?;
+
+    let (req4a_id, sent_4a_id): (i64, String) = app
+        .db()
+        .call({
+            let h = reg4a_hash.clone();
+            move |conn| {
+                let req_id: i64 = conn.query_row(
+                    "SELECT id FROM channel_request WHERE payment_hash = ?1",
+                    [h],
+                    |row| row.get(0),
+                )?;
+                let (aid, st): (String, String) = conn.query_row(
+                    "SELECT id, state FROM channel_open_attempt WHERE request_id = ?1",
+                    [req_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(st, "sent");
+                Ok((req_id, aid))
+            }
+        })
+        .await?;
+
+    // Stop Dunder while wallet3 is STILL holding the funding handshake.
+    app.shutdown().await?;
+    {
+        let check_db = Db::open(&ctx.config.database_path).await?;
+        let aid = sent_4a_id.clone();
+        let st: String = check_db
+            .call(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT state FROM channel_open_attempt WHERE id = ?1",
+                    [aid],
+                    |row| row.get(0),
+                )?)
+            })
+            .await?;
+        assert_eq!(st, "sent");
+        check_db.close().await;
+    }
+
+    // Wallet3 accepts while Dunder is down: lnd completes the open with our memo.
+    w3_manual
+        .respond(&held_4a, AcceptAction::Accept)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let expected_4a_memo = attempt_memo(&sent_4a_id);
+    let observed_4a_cp = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let chans = list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet3_pub).await?;
+            if let Some(ch) = chans.into_iter().find(|c| c.memo == expected_4a_memo) {
+                return Ok::<_, lnd_grpc_rust::LndClientError>(ch.channel_point);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+
+    // Restart Dunder: startup reconcile moves `sent -> unknown (ambiguous)`, immediately
+    // matches the channel by memo, and finalizes WITHOUT opening a second channel.
+    app = App::start_with_timings(ctx.config.clone(), ctx.timings).await?;
+    let (_, cp4a, attempt4a_id) =
+        wait_for_request_opened(&app, &reg4a_hash, Duration::from_secs(15)).await?;
+    assert_eq!(attempt4a_id, sent_4a_id);
+    assert_eq!(cp4a, observed_4a_cp);
+
+    let count_4a_attempts: i64 = app
+        .db()
+        .call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM channel_open_attempt WHERE request_id = ?1",
+                [req4a_id],
+                |row| row.get(0),
+            )?)
+        })
+        .await?;
+    assert_eq!(count_4a_attempts, 1);
+    assert_eq!(
+        list_channels_with_peer(&mut ctx.dunder_lnd, &ctx.wallet3_pub)
+            .await?
+            .len(),
+        2
+    );
+
+    w3_manual.stop().await;
+    eprintln!("scenario 4a done in {:?}", started.elapsed());
+    Ok(app)
+}
+
+async fn scenario_4b_stop_mid_open_then_reject(
+    ctx: &mut TestCtx,
+    mut app: AppHandle,
+) -> DynResult<AppHandle> {
+    let started = Instant::now();
+    let base_url = format!("http://{}", app.listen_addr());
+    let mut w2_manual = ManualChannelAcceptor::start(ctx.wallet2_lnd.clone()).await?;
+
+    let reg4b = register_receive(
+        &ctx.http,
+        &base_url,
+        &mut ctx.wallet2_lnd,
+        &ctx.wallet2_pub,
+        30_000,
+        "scenario 4b mid-open reject",
+    )
+    .await?;
+    let reg4b_payreq = json_str(&reg4b, "paymentRequest")?;
+    let reg4b_hash = json_str(&reg4b, "paymentHash")?;
+
+    let pay4b = send_payment(ctx.payer_lnd.clone(), reg4b_payreq, 1, 0).await?;
+    assert_eq!(pay4b, Some(PaymentStatus::Succeeded as i32));
+
+    let held_4b = tokio::time::timeout(Duration::from_secs(15), w2_manual.next_request())
+        .await?
+        .ok_or("missing held channel request 4b")?;
+
+    let (req4b_id, sent_4b_id): (i64, String) = app
+        .db()
+        .call({
+            let h = reg4b_hash.clone();
+            move |conn| {
+                let req_id: i64 = conn.query_row(
+                    "SELECT id FROM channel_request WHERE payment_hash = ?1",
+                    [h],
+                    |row| row.get(0),
+                )?;
+                let (aid, st): (String, String) = conn.query_row(
+                    "SELECT id, state FROM channel_open_attempt WHERE request_id = ?1",
+                    [req_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(st, "sent");
+                Ok((req_id, aid))
+            }
+        })
+        .await?;
+
+    // Stop Dunder, then reject the held request, then allow future opens.
+    app.shutdown().await?;
+    w2_manual
+        .respond(
+            &held_4b,
+            AcceptAction::Reject("rejected while dunder stopped".to_string()),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    w2_manual.stop().await;
+    let w2_auto = AutoChannelAcceptor::start(ctx.wallet2_lnd.clone(), AcceptAction::Accept).await?;
+
+    // Restart Dunder: `sent -> unknown (ambiguous)` -> release after shortened 3s ambiguous
+    // delay (clean non-empty baseline) -> backoff -> retry opens 1 channel.
+    app = App::start_with_timings(ctx.config.clone(), ctx.timings).await?;
+    let (_, _cp4b, attempt4b_id) =
+        wait_for_request_opened(&app, &reg4b_hash, Duration::from_secs(20)).await?;
+    assert_ne!(attempt4b_id, sent_4b_id);
+
+    let attempts_4b: Vec<(String, OpenAttemptState, Option<FailureKind>)> = app
+        .db()
+        .call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, state, failure_kind FROM channel_open_attempt
+                 WHERE request_id = ?1 ORDER BY created_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([req4b_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (id, st, fk) = r?;
+                let parsed_st = OpenAttemptState::parse(&st)
+                    .ok_or_else(|| dunder::db::DbError::CorruptData(st.clone()))?;
+                let parsed_fk = fk
+                    .as_deref()
+                    .map(|s| {
+                        FailureKind::parse(s)
+                            .ok_or_else(|| dunder::db::DbError::CorruptData(s.to_string()))
+                    })
+                    .transpose()?;
+                out.push((id, parsed_st, parsed_fk));
+            }
+            Ok(out)
+        })
+        .await?;
+    assert_eq!(attempts_4b.len(), 2);
+    let first_4b = attempts_4b
+        .iter()
+        .find(|(id, _, _)| *id == sent_4b_id)
+        .ok_or("original attempt missing")?;
+    assert_eq!(first_4b.1, OpenAttemptState::Cancelled);
+    assert_eq!(first_4b.2, Some(FailureKind::Ambiguous));
+
+    assert_eq!(
+        wait_for_channel_count(&mut ctx.dunder_lnd, &ctx.wallet2_pub, 2)
+            .await?
+            .len(),
+        2
+    );
+
+    w2_auto.stop().await;
+    eprintln!("scenario 4b done in {:?}", started.elapsed());
+    Ok(app)
+}
+
+async fn verify_global_financial_invariants(
+    ctx: &mut TestCtx,
+    app: &AppHandle,
+    initial_total_sat: i64,
+) -> DynResult<()> {
+    let wallet_pubs = [
+        ctx.wallet1_pub.as_str(),
+        ctx.wallet2_pub.as_str(),
+        ctx.wallet3_pub.as_str(),
+        ctx.wallet4_pub.as_str(),
+    ];
+    let all_dunder_chans = ctx
+        .dunder_lnd
+        .lightning()
+        .list_channels(ListChannelsRequest {
+            active_only: false,
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .channels;
+    let pending = ctx
+        .dunder_lnd
+        .lightning()
+        .pending_channels(PendingChannelsRequest {
+            include_raw_tx: false,
+        })
+        .await?
+        .into_inner();
+    assert!(
+        pending.pending_open_channels.is_empty(),
+        "all zero-conf test channels should be active, not pending"
+    );
+
+    let wallet_chans: HashMap<String, &Channel> = all_dunder_chans
+        .iter()
+        .filter(|c| wallet_pubs.contains(&c.remote_pubkey.as_str()))
+        .map(|c| (c.channel_point.clone(), c))
+        .collect();
+
+    let opened_rows: Vec<(i64, String, i64, i64, i64, i64)> = app
+        .db()
+        .call(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, channel_point, invoice_amount_msat, amount_paid_msat, capacity_sat, push_sat
+                 FROM channel_request
+                 WHERE state = 'opened'",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await?;
+
+    assert_eq!(wallet_chans.len(), opened_rows.len());
+    assert_eq!(opened_rows.len(), 6);
+
+    let mut total_paid_sat: i64 = 0;
+    let mut total_pushed_sat: i64 = 0;
+    for (req_id, cp, inv_msat, paid_msat, cap_sat, push_sat) in &opened_rows {
+        let ch = wallet_chans
+            .get(cp)
+            .ok_or("opened request channel_point missing on lnd")?;
+        assert_eq!(ch.capacity, *cap_sat);
+        assert_eq!(ch.remote_balance, *push_sat);
+        assert!(*paid_msat >= *inv_msat);
+        let htlcs = app.db().list_request_htlcs(*req_id).await?;
+        assert!(!htlcs.is_empty());
+        assert!(
+            htlcs
+                .iter()
+                .all(|h| h.resolution == HtlcResolution::Settled)
+        );
+        let sum_msat: i64 = htlcs.iter().map(|h| h.amount_msat).sum();
+        assert!(sum_msat >= *inv_msat);
+        total_paid_sat += paid_msat / 1_000;
+        total_pushed_sat += *push_sat;
+    }
+
+    let final_onchain = total_onchain_balance_sat(&mut ctx.dunder_lnd).await?;
+    let (final_chan_local, final_chan_commit) =
+        total_all_channels_local_and_commit_sat(&mut ctx.dunder_lnd).await?;
+    let final_total_sat = final_onchain + final_chan_local + final_chan_commit;
+
+    let expected_before_funding_fees = initial_total_sat + total_paid_sat - total_pushed_sat;
+    let implied_funding_fees = expected_before_funding_fees - final_total_sat;
+    assert!(
+        implied_funding_fees > 0
+            && implied_funding_fees
+                <= (opened_rows.len() as i64) * (ctx.config.on_chain_fee.max_fee_sat as i64),
+        "unexpected balance drift: initial={initial_total_sat} paid={total_paid_sat} pushed={total_pushed_sat} final={final_total_sat} implied_funding_fees={implied_funding_fees}"
+    );
+    eprintln!(
+        "financial invariant verified: opened={}, implied_funding_fees={} sat",
+        opened_rows.len(),
+        implied_funding_fees
+    );
+    Ok(())
+}
+
+async fn setup_test_ctx(cluster: SpawnedCluster, temp_dir: &TempDir) -> DynResult<(TestCtx, i64)> {
+    cluster
+        .fund_nodes_with_amount(
+            [
+                "dunder", "dunder", "dunder", "dunder", "dunder", "dunder", "dunder", "dunder",
+                "payer", "payer",
+            ],
+            0.05,
+        )
+        .await?;
+
+    cluster
+        .open_channel_with_amount("payer", "dunder", 400_000)
+        .await?;
+    cluster
+        .open_channel_with_amount("payer", "dunder", 400_000)
+        .await?;
+
+    for alias in ["wallet1", "wallet2", "wallet3", "wallet4"] {
+        cluster.connect_peer(alias, "dunder").await?;
+    }
+
+    let pubkey_of = |alias: &str| -> DynResult<String> {
+        Ok(cluster
+            .node(alias)
+            .ok_or_else(|| format!("missing node {alias}"))?
+            .lnd()
+            .public_key
+            .clone())
+    };
+    let wallet1_pub = pubkey_of("wallet1")?;
+    let wallet2_pub = pubkey_of("wallet2")?;
+    let wallet3_pub = pubkey_of("wallet3")?;
+    let wallet4_pub = pubkey_of("wallet4")?;
+
+    let (mut config, _) = write_dunder_config(&cluster, "dunder", temp_dir.path())?;
+    config.on_chain_fee.user_fee_percent = 0;
+    config.receive.max_payment_sat = 200_000;
+    config.receive.extra_channel_capacity_sat = 10_000;
+    config.purchase.min_channel_capacity_sat = 50_000;
+    config.purchase.max_channel_capacity_sat = 500_000;
+    config.purchase.base_fee_sat = 1_000;
+    config.purchase.fee_rate_ppm = 5_000;
+    config.channel.opening_enabled = true;
+    config.channel.zero_conf = true;
+    config.channel.taproot = true;
+
+    let clients = cluster.connect_nodes().await?;
+    let mut dunder_lnd = clients.get_cloned("dunder").ok_or("dunder client")?;
+    let payer_lnd = clients.get_cloned("payer").ok_or("payer client")?;
+    let wallet1_lnd = clients.get_cloned("wallet1").ok_or("wallet1 client")?;
+    let wallet2_lnd = clients.get_cloned("wallet2").ok_or("wallet2 client")?;
+    let wallet3_lnd = clients.get_cloned("wallet3").ok_or("wallet3 client")?;
+    let wallet4_lnd = clients.get_cloned("wallet4").ok_or("wallet4 client")?;
+
+    let initial_onchain = total_onchain_balance_sat(&mut dunder_lnd).await?;
+    let (initial_chan_local, initial_chan_commit) =
+        total_all_channels_local_and_commit_sat(&mut dunder_lnd).await?;
+    let initial_total_sat = initial_onchain + initial_chan_local + initial_chan_commit;
+
+    let http = Client::builder().timeout(Duration::from_secs(20)).build()?;
+
+    Ok((
+        TestCtx {
+            cluster,
+            config,
+            timings: test_channel_timings(),
+            http,
+            dunder_lnd,
+            payer_lnd,
+            wallet1_lnd,
+            wallet2_lnd,
+            wallet3_lnd,
+            wallet4_lnd,
+            wallet1_pub,
+            wallet2_pub,
+            wallet3_pub,
+            wallet4_pub,
+        },
+        initial_total_sat,
+    ))
+}
+
+/// Runs all M4 channel-opening end-to-end scenarios on one shared 6-node regtest cluster.
+#[tokio::test]
+async fn channel_opening_lifecycle_reconciliation_and_safety_invariants() {
+    let nodes = [
+        dunder_lnd_node("dunder"),
+        NodeConfig::new("payer"),
+        wallet_lnd_node("wallet1"),
+        wallet_lnd_node("wallet2"),
+        wallet_lnd_node("wallet3"),
+        wallet_lnd_node("wallet4"),
+    ];
+
+    with_cluster(nodes, |cluster| async move {
+        let started = Instant::now();
+        let temp_dir = TempDir::new("channels").expect("create temp dir");
+        let (mut ctx, initial_total_sat) = Box::pin(setup_test_ctx(cluster, &temp_dir))
+            .await
+            .expect("setup e2e cluster");
+
+        let app = Box::pin(App::start_with_timings(ctx.config.clone(), ctx.timings))
+            .await
+            .expect("start dunder");
+        let app = Box::pin(scenario_1_max_amount_and_idempotency(&mut ctx, app))
+            .await
+            .expect("scenario 1");
+        Box::pin(scenario_2_mpp_product_b_and_unpaid_cancelled_claim(
+            &mut ctx, &app,
+        ))
+        .await
+        .expect("scenario 2");
+        Box::pin(scenario_3_wallet_rejects_backoff_then_accepts(
+            &mut ctx, &app,
+        ))
+        .await
+        .expect("scenario 3");
+        let app = Box::pin(scenario_4a_stop_mid_open_then_accept(&mut ctx, app))
+            .await
+            .expect("scenario 4a");
+        let app = Box::pin(scenario_4b_stop_mid_open_then_reject(&mut ctx, app))
+            .await
+            .expect("scenario 4b");
+        Box::pin(verify_global_financial_invariants(
+            &mut ctx,
+            &app,
+            initial_total_sat,
+        ))
+        .await
+        .expect("financial invariants");
+
+        app.shutdown().await.expect("final shutdown");
+        eprintln!(
+            "all M4 channel e2e scenarios passed in {:?}",
+            started.elapsed()
+        );
+        ctx.cluster
+    })
+    .await;
+}
