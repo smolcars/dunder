@@ -119,7 +119,7 @@ All must pass, or the invoice is cancelled and the payer refunded:
 - The product (A or B) is switched on.
 - The wallet is connected to Dunder's node.
 - The current on-chain fee estimate is within the configured ceilings.
-- The on-chain balance, minus lnd's anchor reserve and minus what is already committed to other unopened requests, covers this channel and its fee.
+- The on-chain balance of lnd's `default` account, minus lnd's anchor reserve and minus what is already committed to other unopened requests (`settling`, `settled`, or `review`, each budgeting its channel size, the configured on-chain fee ceiling, and lnd's 10,000 sat per-channel anchor reserve), covers this channel, its estimated fee, and another 10,000 sat anchor reserve.
 - The wallet has no other request that is paid but not yet opened, and no pending channel with Dunder.
 - Every part of the payment has enough blocks left before it expires for lnd to claim it on-chain if needed.
 

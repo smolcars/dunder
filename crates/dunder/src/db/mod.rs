@@ -195,13 +195,13 @@ impl Db {
             .await
     }
 
-    /// Returns the total `capacity_sat` committed to `settling` or `settled` requests,
-    /// optionally excluding one request id.
-    pub async fn committed_capacity_sat(
+    /// Returns the total `capacity_sat` and count of requests currently in `settling`,
+    /// `settled`, or `review`, optionally excluding one request id.
+    pub async fn committed_requests(
         &self,
         exclude_request_id: Option<i64>,
-    ) -> Result<u64, DbError> {
-        self.call(move |conn| committed_capacity_sat(conn, exclude_request_id))
+    ) -> Result<CommittedRequests, DbError> {
+        self.call(move |conn| committed_requests(conn, exclude_request_id))
             .await
     }
 
@@ -513,29 +513,45 @@ pub fn list_wallet_requests(
     Ok(out)
 }
 
-/// Sums `capacity_sat` over all requests currently in `settling` or `settled`,
+/// Aggregate capacity and count of unopened requests that still reserve on-chain funds
+/// (`settling`, `settled`, and `review`, since a `review` request can return to `settled`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedRequests {
+    pub capacity_sat: u64,
+    pub count: u64,
+}
+
+/// Sums `capacity_sat` and counts all requests currently in `settling`, `settled`, or `review`,
 /// optionally excluding `exclude_request_id`.
-pub fn committed_capacity_sat(
+pub fn committed_requests(
     conn: &Connection,
     exclude_request_id: Option<i64>,
-) -> Result<u64, DbError> {
-    let total: i64 = match exclude_request_id {
+) -> Result<CommittedRequests, DbError> {
+    let (total_capacity, count): (i64, i64) = match exclude_request_id {
         Some(exclude_id) => conn.query_row(
-            "SELECT COALESCE(SUM(capacity_sat), 0) FROM channel_request
-             WHERE state IN ('settling', 'settled') AND id != ?1",
+            "SELECT COALESCE(SUM(capacity_sat), 0), COUNT(*) FROM channel_request
+             WHERE state IN ('settling', 'settled', 'review') AND id != ?1",
             params![exclude_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?,
         None => conn.query_row(
-            "SELECT COALESCE(SUM(capacity_sat), 0) FROM channel_request
-             WHERE state IN ('settling', 'settled')",
+            "SELECT COALESCE(SUM(capacity_sat), 0), COUNT(*) FROM channel_request
+             WHERE state IN ('settling', 'settled', 'review')",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?,
     };
 
-    u64::try_from(total)
-        .map_err(|_| DbError::CorruptData(format!("negative committed capacity sum: {total}")))
+    let capacity_sat = u64::try_from(total_capacity).map_err(|_| {
+        DbError::CorruptData(format!("negative committed capacity sum: {total_capacity}"))
+    })?;
+    let count = u64::try_from(count)
+        .map_err(|_| DbError::CorruptData(format!("negative committed request count: {count}")))?;
+
+    Ok(CommittedRequests {
+        capacity_sat,
+        count,
+    })
 }
 
 /// Returns true if `pubkey` has any request in `settling`, `settled`, or `review`,
@@ -1585,13 +1601,39 @@ mod tests {
                 insert_request_in_state(conn, RequestKind::Receive, RequestState::Registered, 3);
             let _ = insert_request_in_state(conn, RequestKind::Receive, RequestState::Opened, 4);
             let _ = insert_request_in_state(conn, RequestKind::Receive, RequestState::Cancelled, 5);
-            let _ = insert_request_in_state(conn, RequestKind::Receive, RequestState::Review, 6);
+            let (review_id, _) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Review, 6);
             let _ = insert_request_in_state(conn, RequestKind::Purchase, RequestState::Refunded, 7);
 
-            // Only settling (200k) + settled (200k) count toward committed capacity.
-            assert_eq!(committed_capacity_sat(conn, None)?, 400_000);
-            assert_eq!(committed_capacity_sat(conn, Some(settling_id))?, 200_000);
-            assert_eq!(committed_capacity_sat(conn, Some(settled_id))?, 200_000);
+            // settling (200k) + settled (200k) + review (200k) all count toward committed funds.
+            assert_eq!(
+                committed_requests(conn, None)?,
+                CommittedRequests {
+                    capacity_sat: 600_000,
+                    count: 3,
+                }
+            );
+            assert_eq!(
+                committed_requests(conn, Some(settling_id))?,
+                CommittedRequests {
+                    capacity_sat: 400_000,
+                    count: 2,
+                }
+            );
+            assert_eq!(
+                committed_requests(conn, Some(settled_id))?,
+                CommittedRequests {
+                    capacity_sat: 400_000,
+                    count: 2,
+                }
+            );
+            assert_eq!(
+                committed_requests(conn, Some(review_id))?,
+                CommittedRequests {
+                    capacity_sat: 400_000,
+                    count: 2,
+                }
+            );
 
             // Wallet with settled request is blocked from inserting another request.
             let mut blocked = sample_request_seq(RequestKind::Receive, 50);

@@ -332,10 +332,12 @@ impl Lnd {
         })
     }
 
+    /// Queries the confirmed balance of lnd's `default` account (the only account
+    /// channel funding spends from) along with the wallet's anchor-channel reserve.
     pub async fn wallet_balance(&self) -> Result<WalletBalance, LndError> {
         let mut client = self.client.clone();
         let req = WalletBalanceRequest {
-            account: String::new(),
+            account: "default".to_string(),
             min_confs: 1,
         };
         let resp = self

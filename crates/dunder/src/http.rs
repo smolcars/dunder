@@ -1089,38 +1089,25 @@ async fn handle_channel_request(
         _ => return internal_error_response(),
     };
 
-    let estimate = match state.lnd.estimate_fee(target_capacity_sat, 1).await {
+    let estimate = match eligibility::check_request_eligibility(
+        &state.config,
+        &state.db,
+        &state.lnd,
+        kind,
+        &pubkey,
+        target_capacity_sat,
+        None,
+    )
+    .await
+    {
         Ok(est) => est,
-        Err(err) => {
-            log::warn!("{kind} EstimateFee for {target_capacity_sat} sat failed: {err}");
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "SERVICE_UNAVAILABLE",
-                "Product is temporarily unavailable.",
-                None,
-            );
-        }
+        Err(err) => return eligibility_error_response(err),
     };
 
     let terms = match compute_terms(&state.config, &input, estimate) {
         Ok(t) => t,
         Err(err) => return fee_error_response(err),
     };
-
-    if let Err(err) = eligibility::check_request_eligibility(
-        &state.config,
-        &state.db,
-        &state.lnd,
-        kind,
-        &pubkey,
-        &terms,
-        Some(estimate),
-        None,
-    )
-    .await
-    {
-        return eligibility_error_response(err);
-    }
 
     // Generate the 32-byte preimage and its SHA-256 payment hash.
     let preimage = match Preimage::generate() {

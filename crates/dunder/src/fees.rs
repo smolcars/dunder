@@ -242,24 +242,57 @@ pub fn compute_purchase_terms(
     })
 }
 
-/// Pure on-chain balance sufficiency check:
-/// `confirmed_balance_sat - anchor_reserve_sat - committed_capacity_sat >= required_capacity_sat + estimated_fee_sat`.
+/// Per-channel on-chain anchor reserve required by lnd (10,000 sat).
+/// `WalletBalance.reserved_balance_anchor_chan` only covers channels that already exist,
+/// so each unopened or newly requested channel must budget another 10,000 sat.
+pub const NEW_CHANNEL_ANCHOR_RESERVE_SAT: u64 = 10_000;
+
+/// Inputs to the conservative on-chain balance sufficiency check [`has_sufficient_balance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BalanceCheck {
+    pub confirmed_balance_sat: u64,
+    pub anchor_reserve_sat: u64,
+    pub committed_capacity_sat: u64,
+    pub committed_request_count: u64,
+    pub max_fee_sat: u64,
+    pub required_capacity_sat: u64,
+    pub estimated_fee_sat: u64,
+}
+
+/// Pure conservative on-chain balance sufficiency check:
+/// `confirmed_balance - anchor_reserve - committed >= capacity_sat + estimated_fee_sat + NEW_CHANNEL_ANCHOR_RESERVE_SAT`
 ///
-/// Any underflow on the left or overflow on the right returns `false` ("not enough") and never wraps.
-pub fn has_sufficient_balance(
-    confirmed_balance_sat: u64,
-    anchor_reserve_sat: u64,
-    committed_capacity_sat: u64,
-    required_capacity_sat: u64,
-    estimated_fee_sat: u64,
-) -> bool {
-    let Some(available) = confirmed_balance_sat
-        .checked_sub(anchor_reserve_sat)
-        .and_then(|v| v.checked_sub(committed_capacity_sat))
+/// where `committed` sums `(capacity_sat + max_fee_sat + NEW_CHANNEL_ANCHOR_RESERVE_SAT)` across
+/// other requests in `settling`, `settled`, or `review`. Any underflow or overflow returns `false`
+/// ("not enough") and never wraps.
+pub fn has_sufficient_balance(input: BalanceCheck) -> bool {
+    let Some(per_committed_overhead) = input
+        .max_fee_sat
+        .checked_add(NEW_CHANNEL_ANCHOR_RESERVE_SAT)
     else {
         return false;
     };
-    let Some(required) = required_capacity_sat.checked_add(estimated_fee_sat) else {
+    let Some(committed_overhead) = input
+        .committed_request_count
+        .checked_mul(per_committed_overhead)
+    else {
+        return false;
+    };
+    let Some(committed_total) = input.committed_capacity_sat.checked_add(committed_overhead) else {
+        return false;
+    };
+    let Some(available) = input
+        .confirmed_balance_sat
+        .checked_sub(input.anchor_reserve_sat)
+        .and_then(|v| v.checked_sub(committed_total))
+    else {
+        return false;
+    };
+    let Some(required) = input
+        .required_capacity_sat
+        .checked_add(input.estimated_fee_sat)
+        .and_then(|v| v.checked_add(NEW_CHANNEL_ANCHOR_RESERVE_SAT))
+    else {
         return false;
     };
     available >= required
@@ -504,20 +537,101 @@ mod tests {
     }
 
     #[test]
-    fn balance_check_never_underflows_or_overflows() {
-        // Exact boundary passes.
-        assert!(has_sufficient_balance(
-            1_000_000, 100_000, 200_000, 695_000, 5_000
-        ));
+    fn balance_check_budgets_anchor_reserves_committed_fees_and_never_wraps() {
+        // Two committed requests of 100k each with max_fee_sat = 40k:
+        // committed = 200_000 + 2 * (40_000 + 10_000) = 300_000.
+        // Required for new channel: 500_000 + 5_000 + 10_000 = 515_000.
+        // With anchor_reserve = 20_000, exact minimum confirmed balance = 20_000 + 300_000 + 515_000 = 835_000.
+        let base = BalanceCheck {
+            confirmed_balance_sat: 835_000,
+            anchor_reserve_sat: 20_000,
+            committed_capacity_sat: 200_000,
+            committed_request_count: 2,
+            max_fee_sat: 40_000,
+            required_capacity_sat: 500_000,
+            estimated_fee_sat: 5_000,
+        };
+        assert!(has_sufficient_balance(base));
+
         // 1 sat short fails.
-        assert!(!has_sufficient_balance(
-            999_999, 100_000, 200_000, 695_000, 5_000
-        ));
+        assert!(!has_sufficient_balance(BalanceCheck {
+            confirmed_balance_sat: 834_999,
+            ..base
+        }));
+
+        // Even with zero committed requests, the new channel still budgets NEW_CHANNEL_ANCHOR_RESERVE_SAT.
+        assert!(has_sufficient_balance(BalanceCheck {
+            confirmed_balance_sat: 100_000 + 2_000 + NEW_CHANNEL_ANCHOR_RESERVE_SAT,
+            anchor_reserve_sat: 0,
+            committed_capacity_sat: 0,
+            committed_request_count: 0,
+            max_fee_sat: 40_000,
+            required_capacity_sat: 100_000,
+            estimated_fee_sat: 2_000,
+        }));
+        assert!(!has_sufficient_balance(BalanceCheck {
+            confirmed_balance_sat: 100_000 + 2_000 + NEW_CHANNEL_ANCHOR_RESERVE_SAT - 1,
+            anchor_reserve_sat: 0,
+            committed_capacity_sat: 0,
+            committed_request_count: 0,
+            max_fee_sat: 40_000,
+            required_capacity_sat: 100_000,
+            estimated_fee_sat: 2_000,
+        }));
+
         // Anchor reserve exceeds confirmed balance -> underflow returns false.
-        assert!(!has_sufficient_balance(50_000, 100_000, 0, 1, 0));
+        assert!(!has_sufficient_balance(BalanceCheck {
+            confirmed_balance_sat: 50_000,
+            anchor_reserve_sat: 100_000,
+            committed_capacity_sat: 0,
+            committed_request_count: 0,
+            max_fee_sat: 0,
+            required_capacity_sat: 1,
+            estimated_fee_sat: 0,
+        }));
+
         // Committed exceeds remaining balance -> underflow returns false.
-        assert!(!has_sufficient_balance(150_000, 100_000, 50_001, 0, 0));
-        // Required capacity + fee overflows u64 -> returns false.
-        assert!(!has_sufficient_balance(u64::MAX, 0, 0, u64::MAX, 1));
+        assert!(!has_sufficient_balance(BalanceCheck {
+            confirmed_balance_sat: 150_000,
+            anchor_reserve_sat: 100_000,
+            committed_capacity_sat: 50_001,
+            committed_request_count: 0,
+            max_fee_sat: 0,
+            required_capacity_sat: 0,
+            estimated_fee_sat: 0,
+        }));
+
+        // Overflow in committed overhead multiplication returns false.
+        assert!(!has_sufficient_balance(BalanceCheck {
+            confirmed_balance_sat: u64::MAX,
+            anchor_reserve_sat: 0,
+            committed_capacity_sat: 0,
+            committed_request_count: u64::MAX,
+            max_fee_sat: 40_000,
+            required_capacity_sat: 0,
+            estimated_fee_sat: 0,
+        }));
+
+        // Overflow in per-committed overhead addition returns false.
+        assert!(!has_sufficient_balance(BalanceCheck {
+            confirmed_balance_sat: u64::MAX,
+            anchor_reserve_sat: 0,
+            committed_capacity_sat: 0,
+            committed_request_count: 1,
+            max_fee_sat: u64::MAX,
+            required_capacity_sat: 0,
+            estimated_fee_sat: 0,
+        }));
+
+        // Overflow in required side (capacity + fee + NEW_CHANNEL_ANCHOR_RESERVE_SAT) returns false.
+        assert!(!has_sufficient_balance(BalanceCheck {
+            confirmed_balance_sat: u64::MAX,
+            anchor_reserve_sat: 0,
+            committed_capacity_sat: 0,
+            committed_request_count: 0,
+            max_fee_sat: 0,
+            required_capacity_sat: u64::MAX - 5_000,
+            estimated_fee_sat: 0,
+        }));
     }
 }
