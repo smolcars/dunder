@@ -416,8 +416,12 @@ name = "dunder"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.2.17",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "lnd_grpc_rust",
  "log",
+ "openssl",
  "rusqlite",
  "serde",
  "serde_json",
@@ -429,6 +433,8 @@ name = "dunder-e2e"
 version = "0.1.0"
 dependencies = [
  "dunder",
+ "lnd_grpc_rust",
+ "reqwest",
  "serde_json",
  "spawn-lnd",
  "tokio",

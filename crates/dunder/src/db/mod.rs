@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::preimage::Preimage;
 
 pub use migrations::LATEST_SCHEMA_VERSION;
 pub use state::{FailureKind, OpenAttemptState, RequestKind, RequestState};
@@ -159,6 +161,62 @@ impl Db {
         });
         f(&mut guard)
     }
+
+    /// Atomically checks the wallet's paid-but-unopened and unpaid-request limits and
+    /// inserts a new `registered` request inside a `BEGIN IMMEDIATE` transaction.
+    pub async fn insert_channel_request_with_cap(
+        &self,
+        req: NewChannelRequest,
+        now: i64,
+        max_unpaid_requests: u32,
+    ) -> Result<InsertRequestOutcome, DbError> {
+        self.call(move |conn| {
+            insert_channel_request_with_cap(conn, &req, now, max_unpaid_requests)
+        })
+        .await
+    }
+
+    /// Stores the BOLT11 payment request on a `channel_request` row whose `invoice` is still NULL.
+    pub async fn set_request_invoice(
+        &self,
+        request_id: i64,
+        invoice: String,
+        now: i64,
+    ) -> Result<bool, DbError> {
+        self.call(move |conn| set_request_invoice(conn, request_id, &invoice, now))
+            .await
+    }
+
+    /// Returns a wallet's own requests, newest first, up to `limit` rows (without preimages).
+    pub async fn list_wallet_requests(
+        &self,
+        pubkey: String,
+        limit: usize,
+    ) -> Result<Vec<WalletRequestSummary>, DbError> {
+        self.call(move |conn| list_wallet_requests(conn, &pubkey, limit))
+            .await
+    }
+
+    /// Returns the total `capacity_sat` committed to `settling` or `settled` requests,
+    /// optionally excluding one request id.
+    pub async fn committed_capacity_sat(
+        &self,
+        exclude_request_id: Option<i64>,
+    ) -> Result<u64, DbError> {
+        self.call(move |conn| committed_capacity_sat(conn, exclude_request_id))
+            .await
+    }
+
+    /// Returns true if `pubkey` has any request in `settling`, `settled`, or `review`,
+    /// optionally excluding one request id.
+    pub async fn has_incomplete_paid_request(
+        &self,
+        pubkey: String,
+        exclude_request_id: Option<i64>,
+    ) -> Result<bool, DbError> {
+        self.call(move |conn| has_incomplete_paid_request(conn, &pubkey, exclude_request_id))
+            .await
+    }
 }
 
 fn prepare_database_file(path: &Path) -> Result<(), DbError> {
@@ -262,7 +320,7 @@ pub struct NewChannelRequest {
     pub kind: RequestKind,
     pub pubkey: String,
     pub payment_hash: String,
-    pub preimage: String,
+    pub preimage: Preimage,
     pub invoice: Option<String>,
     pub invoice_amount_msat: i64,
     pub fee_msat: i64,
@@ -278,7 +336,7 @@ impl fmt::Debug for NewChannelRequest {
             .field("kind", &self.kind)
             .field("pubkey", &self.pubkey)
             .field("payment_hash", &self.payment_hash)
-            .field("preimage", &"[REDACTED]")
+            .field("preimage", &self.preimage)
             .field("invoice_present", &self.invoice.is_some())
             .field("invoice_amount_msat", &self.invoice_amount_msat)
             .field("fee_msat", &self.fee_msat)
@@ -290,8 +348,32 @@ impl fmt::Debug for NewChannelRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertRequestOutcome {
+    Inserted(i64),
+    TooManyUnpaidRequests,
+    IncompletePaidRequest,
+}
+
+/// Non-secret summary of a wallet's channel request (returned by `check-status`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletRequestSummary {
+    pub payment_hash: String,
+    pub kind: RequestKind,
+    pub state: RequestState,
+    pub invoice_amount_msat: i64,
+    pub fee_msat: i64,
+    pub capacity_sat: i64,
+    pub push_sat: i64,
+    pub channel_point: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub payment_request: Option<String>,
+}
+
 /// Inserts a new request in the `registered` state and returns its row id.
 pub fn insert_channel_request(conn: &Connection, req: &NewChannelRequest) -> Result<i64, DbError> {
+    let preimage_hex = req.preimage.to_hex();
     conn.execute(
         "INSERT INTO channel_request (
             kind, pubkey, payment_hash, preimage, invoice,
@@ -302,7 +384,7 @@ pub fn insert_channel_request(conn: &Connection, req: &NewChannelRequest) -> Res
             req.kind.as_str(),
             req.pubkey,
             req.payment_hash,
-            req.preimage,
+            preimage_hex,
             req.invoice,
             req.invoice_amount_msat,
             req.fee_msat,
@@ -314,6 +396,181 @@ pub fn insert_channel_request(conn: &Connection, req: &NewChannelRequest) -> Res
         ],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Atomically enforces per-wallet caps (`max_unpaid_requests` and no in-flight paid request)
+/// and inserts a new `registered` row inside a `BEGIN IMMEDIATE` transaction.
+pub fn insert_channel_request_with_cap(
+    conn: &mut Connection,
+    req: &NewChannelRequest,
+    now: i64,
+    max_unpaid_requests: u32,
+) -> Result<InsertRequestOutcome, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    if has_incomplete_paid_request(&tx, &req.pubkey, None)? {
+        return Ok(InsertRequestOutcome::IncompletePaidRequest);
+    }
+
+    let unpaid_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM channel_request
+         WHERE pubkey = ?1 AND state = 'registered' AND expires_at > ?2",
+        params![req.pubkey, now],
+        |row| row.get(0),
+    )?;
+    if unpaid_count >= i64::from(max_unpaid_requests) {
+        return Ok(InsertRequestOutcome::TooManyUnpaidRequests);
+    }
+
+    let id = insert_channel_request(&tx, req)?;
+    tx.commit()?;
+    Ok(InsertRequestOutcome::Inserted(id))
+}
+
+/// Records the BOLT11 invoice on a request row once (returns `false` if the row does not exist
+/// or already has an invoice).
+pub fn set_request_invoice(
+    conn: &Connection,
+    request_id: i64,
+    invoice: &str,
+    now: i64,
+) -> Result<bool, DbError> {
+    let updated = conn.execute(
+        "UPDATE channel_request
+         SET invoice = ?1, updated_at = ?2
+         WHERE id = ?3 AND invoice IS NULL",
+        params![invoice, now, request_id],
+    )?;
+    Ok(updated == 1)
+}
+
+/// Returns a wallet's own channel requests, newest first, up to `limit` rows.
+/// Never queries or returns the payment preimage.
+pub fn list_wallet_requests(
+    conn: &Connection,
+    pubkey: &str,
+    limit: usize,
+) -> Result<Vec<WalletRequestSummary>, DbError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(
+        "SELECT payment_hash, kind, state, invoice_amount_msat, fee_msat,
+                capacity_sat, push_sat, channel_point, created_at, expires_at, invoice
+         FROM channel_request
+         WHERE pubkey = ?1
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?2",
+    )?;
+
+    let rows = stmt.query_map(params![pubkey, limit_i64], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, i64>(8)?,
+            row.get::<_, i64>(9)?,
+            row.get::<_, Option<String>>(10)?,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            payment_hash,
+            kind_str,
+            state_str,
+            invoice_amount_msat,
+            fee_msat,
+            capacity_sat,
+            push_sat,
+            channel_point,
+            created_at,
+            expires_at,
+            payment_request,
+        ) = row?;
+
+        let kind = RequestKind::parse(&kind_str)
+            .ok_or_else(|| DbError::CorruptData(format!("unknown request kind {kind_str:?}")))?;
+        let state = RequestState::parse(&state_str)
+            .ok_or_else(|| DbError::CorruptData(format!("unknown request state {state_str:?}")))?;
+
+        out.push(WalletRequestSummary {
+            payment_hash,
+            kind,
+            state,
+            invoice_amount_msat,
+            fee_msat,
+            capacity_sat,
+            push_sat,
+            channel_point,
+            created_at,
+            expires_at,
+            payment_request,
+        });
+    }
+    Ok(out)
+}
+
+/// Sums `capacity_sat` over all requests currently in `settling` or `settled`,
+/// optionally excluding `exclude_request_id`.
+pub fn committed_capacity_sat(
+    conn: &Connection,
+    exclude_request_id: Option<i64>,
+) -> Result<u64, DbError> {
+    let total: i64 = match exclude_request_id {
+        Some(exclude_id) => conn.query_row(
+            "SELECT COALESCE(SUM(capacity_sat), 0) FROM channel_request
+             WHERE state IN ('settling', 'settled') AND id != ?1",
+            params![exclude_id],
+            |row| row.get(0),
+        )?,
+        None => conn.query_row(
+            "SELECT COALESCE(SUM(capacity_sat), 0) FROM channel_request
+             WHERE state IN ('settling', 'settled')",
+            [],
+            |row| row.get(0),
+        )?,
+    };
+
+    u64::try_from(total)
+        .map_err(|_| DbError::CorruptData(format!("negative committed capacity sum: {total}")))
+}
+
+/// Returns true if `pubkey` has any request in `settling`, `settled`, or `review`,
+/// optionally excluding `exclude_request_id`.
+pub fn has_incomplete_paid_request(
+    conn: &Connection,
+    pubkey: &str,
+    exclude_request_id: Option<i64>,
+) -> Result<bool, DbError> {
+    let found: Option<i64> = match exclude_request_id {
+        Some(exclude_id) => conn
+            .query_row(
+                "SELECT 1 FROM channel_request
+                 WHERE pubkey = ?1
+                   AND state IN ('settling', 'settled', 'review')
+                   AND id != ?2
+                 LIMIT 1",
+                params![pubkey, exclude_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT 1 FROM channel_request
+                 WHERE pubkey = ?1
+                   AND state IN ('settling', 'settled', 'review')
+                 LIMIT 1",
+                params![pubkey],
+                |row| row.get(0),
+            )
+            .optional()?,
+    };
+    Ok(found.is_some())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -554,6 +811,13 @@ mod tests {
         format!("02{}", std::iter::repeat_n(seed, 64).collect::<String>())
     }
 
+    fn sample_preimage(seq: u32) -> Preimage {
+        let mut bytes = [0u8; 32];
+        bytes[28..32].copy_from_slice(&seq.to_be_bytes());
+        bytes[0] = 0x5a;
+        Preimage::from_bytes(bytes)
+    }
+
     fn sample_request_seq(kind: RequestKind, seq: u32) -> NewChannelRequest {
         let hex_chars = b"0123456789abcdef";
         let seed = hex_chars[(seq as usize) % 16] as char;
@@ -565,7 +829,7 @@ mod tests {
             kind,
             pubkey: sample_pubkey(seed),
             payment_hash: format!("{seq:064x}"),
-            preimage: format!("{:064x}", u64::from(seq) + 1_000_000),
+            preimage: sample_preimage(seq),
             invoice: Some("lnbc1test".to_string()),
             invoice_amount_msat,
             fee_msat,
@@ -1181,5 +1445,196 @@ mod tests {
         assert_eq!(tightened_mode, 0o600);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invoice_column_is_set_once_and_non_empty() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            let mut req = sample_request_seq(RequestKind::Receive, 1);
+            req.invoice = None;
+            let id = insert_channel_request(conn, &req)?;
+
+            // Empty/whitespace invoice is rejected by CHECK constraint.
+            assert!(
+                conn.execute(
+                    "UPDATE channel_request SET invoice = '   ' WHERE id = ?1",
+                    params![id],
+                )
+                .is_err()
+            );
+
+            // Setting invoice from NULL succeeds once.
+            assert!(set_request_invoice(conn, id, "lnbc1first", 1_700_000_010)?);
+
+            // Helper returns false once already set.
+            assert!(!set_request_invoice(
+                conn,
+                id,
+                "lnbc1second",
+                1_700_000_020
+            )?);
+
+            // Raw SQL attempts to overwrite or clear invoice are blocked by trigger.
+            assert!(
+                conn.execute(
+                    "UPDATE channel_request SET invoice = 'lnbc1rewritten' WHERE id = ?1",
+                    params![id],
+                )
+                .is_err()
+            );
+            assert!(
+                conn.execute(
+                    "UPDATE channel_request SET invoice = NULL WHERE id = ?1",
+                    params![id],
+                )
+                .is_err()
+            );
+
+            let stored: Option<String> = conn.query_row(
+                "SELECT invoice FROM channel_request WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(stored.as_deref(), Some("lnbc1first"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn unpaid_request_cap_holds_under_concurrent_writers() {
+        let dir = std::env::temp_dir().join(format!(
+            "dunder-db-cap-{}",
+            crate::random::random_hex::<8>().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("dunder.db");
+
+        // Initialize schema once.
+        let init_db = Db::open_sync(&db_path).unwrap();
+        drop(init_db);
+
+        let pubkey = sample_pubkey('a');
+        let now = 1_700_000_100;
+        let max_unpaid: u32 = 3;
+        let threads: u32 = 12;
+
+        // Open separate SQLite connections across OS threads to exercise real
+        // BEGIN IMMEDIATE serialization under concurrent write contention.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads as usize));
+        let mut handles = Vec::new();
+        for seq in 1..=threads {
+            let path = db_path.clone();
+            let pubkey = pubkey.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut conn = Connection::open(&path).unwrap();
+                conn.busy_timeout(BUSY_TIMEOUT).unwrap();
+                conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;")
+                    .unwrap();
+
+                let mut req = sample_request_seq(RequestKind::Receive, seq);
+                req.pubkey = pubkey;
+                req.invoice = None;
+                req.created_at = now;
+                req.expires_at = now + 600;
+
+                barrier.wait();
+                insert_channel_request_with_cap(&mut conn, &req, now, max_unpaid).unwrap()
+            }));
+        }
+
+        let mut inserted = 0usize;
+        let mut capped = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                InsertRequestOutcome::Inserted(_) => inserted += 1,
+                InsertRequestOutcome::TooManyUnpaidRequests => capped += 1,
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+        assert_eq!(inserted, max_unpaid as usize);
+        assert_eq!(capped, (threads - max_unpaid) as usize);
+
+        // Once those requests expire, a new request is accepted again.
+        let db = Db::open_sync(&db_path).unwrap();
+        db.with_conn(|conn| {
+            let mut expired_later = sample_request_seq(RequestKind::Receive, 99);
+            expired_later.pubkey = pubkey.clone();
+            expired_later.invoice = None;
+            expired_later.created_at = now + 601;
+            expired_later.expires_at = now + 1201;
+            let outcome =
+                insert_channel_request_with_cap(conn, &expired_later, now + 601, max_unpaid)?;
+            assert!(matches!(outcome, InsertRequestOutcome::Inserted(_)));
+            Ok(())
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn committed_capacity_and_wallet_queries_respect_states_and_owner() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            let (settling_id, _) =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Settling, 1);
+            let (settled_id, settled_req) =
+                insert_request_in_state(conn, RequestKind::Purchase, RequestState::Settled, 2);
+            let _ =
+                insert_request_in_state(conn, RequestKind::Receive, RequestState::Registered, 3);
+            let _ = insert_request_in_state(conn, RequestKind::Receive, RequestState::Opened, 4);
+            let _ = insert_request_in_state(conn, RequestKind::Receive, RequestState::Cancelled, 5);
+            let _ = insert_request_in_state(conn, RequestKind::Receive, RequestState::Review, 6);
+            let _ = insert_request_in_state(conn, RequestKind::Purchase, RequestState::Refunded, 7);
+
+            // Only settling (200k) + settled (200k) count toward committed capacity.
+            assert_eq!(committed_capacity_sat(conn, None)?, 400_000);
+            assert_eq!(committed_capacity_sat(conn, Some(settling_id))?, 200_000);
+            assert_eq!(committed_capacity_sat(conn, Some(settled_id))?, 200_000);
+
+            // Wallet with settled request is blocked from inserting another request.
+            let mut blocked = sample_request_seq(RequestKind::Receive, 50);
+            blocked.pubkey = settled_req.pubkey.clone();
+            blocked.invoice = None;
+            assert_eq!(
+                insert_channel_request_with_cap(conn, &blocked, 1_700_000_010, 5)?,
+                InsertRequestOutcome::IncompletePaidRequest
+            );
+            assert!(has_incomplete_paid_request(
+                conn,
+                &settled_req.pubkey,
+                None
+            )?);
+            assert!(!has_incomplete_paid_request(
+                conn,
+                &settled_req.pubkey,
+                Some(settled_id)
+            )?);
+
+            // list_wallet_requests returns only that wallet's rows, newest first, up to limit.
+            let owner = sample_pubkey('e');
+            let other = sample_pubkey('d');
+            for seq in 100..105u32 {
+                let mut req = sample_request_seq(RequestKind::Receive, seq);
+                req.pubkey = owner.clone();
+                req.created_at = 1_700_000_000 + i64::from(seq);
+                insert_channel_request(conn, &req)?;
+            }
+            let mut other_req = sample_request_seq(RequestKind::Purchase, 200);
+            other_req.pubkey = other;
+            insert_channel_request(conn, &other_req)?;
+
+            let listed = list_wallet_requests(conn, &owner, 3)?;
+            assert_eq!(listed.len(), 3);
+            assert_eq!(listed[0].created_at, 1_700_000_104);
+            assert_eq!(listed[1].created_at, 1_700_000_103);
+            assert_eq!(listed[2].created_at, 1_700_000_102);
+
+            Ok(())
+        })
+        .unwrap();
     }
 }

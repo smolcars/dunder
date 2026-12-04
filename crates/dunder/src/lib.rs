@@ -3,6 +3,7 @@ pub mod db;
 pub mod hex;
 pub mod lnd;
 pub mod logging;
+pub mod preimage;
 pub mod random;
 pub mod time;
 
