@@ -260,6 +260,11 @@ impl Config {
         logging::parse_level(&self.log_level).unwrap_or(LevelFilter::Info)
     }
 
+    /// Returns the lower-case `host` (with `:port`, if any) of `publicDomain`.
+    pub fn public_domain_host(&self) -> Option<String> {
+        extract_http_origin_host(&self.public_domain)
+    }
+
     /// Validates all fields and returns every detected error together.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let mut errors = Vec::new();
@@ -515,13 +520,15 @@ fn is_valid_host_port(value: &str) -> bool {
 }
 
 fn is_valid_http_origin(value: &str) -> bool {
-    let rest = if let Some(r) = value.strip_prefix("https://") {
-        r
-    } else if let Some(r) = value.strip_prefix("http://") {
-        r
-    } else {
-        return false;
-    };
+    extract_http_origin_host(value).is_some()
+}
+
+/// Extracts the lower-case authority (`host` or `host:port`) from a validated
+/// `http://` or `https://` origin URL.
+pub(crate) fn extract_http_origin_host(value: &str) -> Option<String> {
+    let rest = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))?;
 
     if rest.is_empty()
         || rest.chars().any(char::is_whitespace)
@@ -529,28 +536,27 @@ fn is_valid_http_origin(value: &str) -> bool {
         || rest.contains('?')
         || rest.contains('#')
     {
-        return false;
+        return None;
     }
 
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() {
-        return false;
+        return None;
     }
 
     if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((ipv6, after_close)) = after_open.split_once(']') else {
-            return false;
-        };
+        let (ipv6, after_close) = after_open.split_once(']')?;
         if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
+            return None;
         }
         if after_close.is_empty() {
-            return true;
+            return Some(authority.to_ascii_lowercase());
         }
-        let Some(port_str) = after_close.strip_prefix(':') else {
-            return false;
-        };
-        return matches!(port_str.parse::<u16>(), Ok(p) if p > 0);
+        let port_str = after_close.strip_prefix(':')?;
+        if !matches!(port_str.parse::<u16>(), Ok(p) if p > 0) {
+            return None;
+        }
+        return Some(authority.to_ascii_lowercase());
     }
 
     let (host, port_opt) = match authority.split_once(':') {
@@ -565,12 +571,15 @@ fn is_valid_http_origin(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
     {
-        return false;
+        return None;
     }
 
     match port_opt {
-        None => true,
-        Some(p) => matches!(p.parse::<u16>(), Ok(port) if port > 0),
+        None => Some(authority.to_ascii_lowercase()),
+        Some(p) if matches!(p.parse::<u16>(), Ok(port) if port > 0) => {
+            Some(authority.to_ascii_lowercase())
+        }
+        Some(_) => None,
     }
 }
 

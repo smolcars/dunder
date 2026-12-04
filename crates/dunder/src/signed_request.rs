@@ -1,0 +1,520 @@
+use std::fmt;
+use std::time::Instant;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::hex;
+use crate::rate_limit::{FixedWindowLimiter, RateLimitExceeded, ReplayCache, ReplayError};
+
+/// Maximum UTF-8 byte length of the signed `message` JSON string (4 KiB).
+pub const MAX_MESSAGE_BYTES: usize = 4 * 1024;
+/// Maximum byte length of the zbase32 `signature` string (1 KiB).
+pub const MAX_SIGNATURE_BYTES: usize = 1024;
+/// Maximum allowed clock skew between `message.timestamp` and server time (30 seconds).
+pub const MAX_TIMESTAMP_SKEW_SECS: i64 = 30;
+/// Minimum length of `message.nonce` in bytes.
+pub const MIN_NONCE_LEN: usize = 16;
+/// Maximum length of `message.nonce` in bytes.
+pub const MAX_NONCE_LEN: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignedRequestError {
+    MalformedBody,
+    MessageSize,
+    SignatureFormat,
+    InvalidPubkey,
+    MalformedMessage,
+    InvalidEndpoint,
+    InvalidDomain,
+    TimestampOutOfRange,
+    InvalidNonce,
+    InvalidData,
+    SignatureMismatch,
+    Replayed,
+    ReplayCacheFull,
+    PubkeyRateLimited(RateLimitExceeded),
+}
+
+impl fmt::Display for SignedRequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MalformedBody => write!(f, "request body must be a valid signed request JSON object"),
+            Self::MessageSize => write!(f, "signed message must be non-empty and at most 4 KiB"),
+            Self::SignatureFormat => write!(f, "signature must be non-empty printable ASCII up to 1 KiB"),
+            Self::InvalidPubkey => write!(f, "pubkey must be 66 lower-case hexadecimal characters"),
+            Self::MalformedMessage => write!(f, "signed message must be a valid JSON object"),
+            Self::InvalidEndpoint => write!(f, "signed message is for a different endpoint"),
+            Self::InvalidDomain => write!(f, "signed message is for a different domain"),
+            Self::TimestampOutOfRange => {
+                write!(f, "signed message timestamp is outside the allowed 30-second window")
+            }
+            Self::InvalidNonce => {
+                write!(f, "signed message nonce must be 16 to 128 printable ASCII characters")
+            }
+            Self::InvalidData => write!(f, "signed message data is invalid for this endpoint"),
+            Self::SignatureMismatch => {
+                write!(f, "signature does not match the provided public key")
+            }
+            Self::Replayed => write!(f, "signed message has already been used"),
+            Self::ReplayCacheFull => {
+                write!(f, "server is temporarily unable to accept new signed requests")
+            }
+            Self::PubkeyRateLimited(_) => write!(f, "too many signed requests for this wallet"),
+        }
+    }
+}
+
+impl std::error::Error for SignedRequestError {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSignedBody {
+    message: String,
+    signature: String,
+    pubkey: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSignedMessageHeader {
+    endpoint: String,
+    domain: String,
+    timestamp: i64,
+    nonce: String,
+    #[allow(dead_code)]
+    data: serde::de::IgnoredAny,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSignedMessage<T> {
+    #[allow(dead_code)]
+    endpoint: String,
+    #[allow(dead_code)]
+    domain: String,
+    #[allow(dead_code)]
+    timestamp: i64,
+    #[allow(dead_code)]
+    nonce: String,
+    data: T,
+}
+
+/// Signed request that has passed all cheap pre-lnd checks (steps 1-3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSignedRequest<T> {
+    pub message: String,
+    pub signature: String,
+    pub pubkey: String,
+    pub data: T,
+}
+
+/// Fully authenticated signed request (steps 1-6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSignedRequest<T> {
+    pub pubkey: String,
+    pub data: T,
+}
+
+/// Parses and validates a signed request body before any lnd call (steps 1-3):
+///
+/// 1. Outer shape, unknown/duplicate fields, `message`/`signature` sizes, 66-hex `pubkey`.
+/// 2. Inner message `endpoint`, `domain` (lower-case), `timestamp` (±30 s), `nonce` (16..=128 printable ASCII).
+/// 3. Endpoint `data` deserialization (with `deny_unknown_fields` and duplicate-key rejection).
+pub fn parse_signed_request<T: DeserializeOwned>(
+    body: &[u8],
+    expected_endpoint: &str,
+    expected_domain: &str,
+    now_secs: i64,
+) -> Result<ParsedSignedRequest<T>, SignedRequestError> {
+    // 1. Shape and sizes.
+    let raw_body: RawSignedBody =
+        serde_json::from_slice(body).map_err(|_| SignedRequestError::MalformedBody)?;
+
+    if raw_body.message.is_empty() || raw_body.message.len() > MAX_MESSAGE_BYTES {
+        return Err(SignedRequestError::MessageSize);
+    }
+    if raw_body.signature.is_empty()
+        || raw_body.signature.len() > MAX_SIGNATURE_BYTES
+        || !raw_body
+            .signature
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return Err(SignedRequestError::SignatureFormat);
+    }
+    if !hex::is_lower_hex(&raw_body.pubkey, 66) {
+        return Err(SignedRequestError::InvalidPubkey);
+    }
+
+    // 2. Endpoint, domain, timestamp, and nonce.
+    let header: RawSignedMessageHeader = serde_json::from_str(&raw_body.message)
+        .map_err(|_| SignedRequestError::MalformedMessage)?;
+
+    if header.endpoint != expected_endpoint {
+        return Err(SignedRequestError::InvalidEndpoint);
+    }
+    if header.domain.to_ascii_lowercase() != expected_domain {
+        return Err(SignedRequestError::InvalidDomain);
+    }
+    let skew = (i128::from(now_secs) - i128::from(header.timestamp)).abs();
+    if skew > i128::from(MAX_TIMESTAMP_SKEW_SECS) {
+        return Err(SignedRequestError::TimestampOutOfRange);
+    }
+    if header.nonce.len() < MIN_NONCE_LEN
+        || header.nonce.len() > MAX_NONCE_LEN
+        || !header.nonce.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
+        return Err(SignedRequestError::InvalidNonce);
+    }
+
+    // 3. Endpoint data parsing (runs before any lnd call).
+    let parsed_msg: RawSignedMessage<T> = serde_json::from_str(&raw_body.message)
+        .map_err(|_| SignedRequestError::InvalidData)?;
+
+    Ok(ParsedSignedRequest {
+        message: raw_body.message,
+        signature: raw_body.signature,
+        pubkey: raw_body.pubkey,
+        data: parsed_msg.data,
+    })
+}
+
+/// Computes the replay-protection digest `sha256(pubkey || 0x00 || message)`.
+pub fn replay_digest(pubkey: &str, message: &str) -> [u8; 32] {
+    let mut hasher = openssl::sha::Sha256::new();
+    hasher.update(pubkey.as_bytes());
+    hasher.update(&[0x00]);
+    hasher.update(message.as_bytes());
+    hasher.finish()
+}
+
+/// Completes signed-request verification after lnd `VerifyMessage` returns `recovered_pubkey`
+/// (steps 4b, 5, and 6):
+///
+/// 4b. The recovered pubkey must equal the claimed `pubkey` (lnd's `valid` flag is ignored).
+/// 5. Atomically checks and inserts the replay digest (`sha256(pubkey || 0x00 || message)`).
+/// 6. Enforces the per-pubkey rate limit.
+pub fn complete_verification<T>(
+    parsed: ParsedSignedRequest<T>,
+    recovered_pubkey: &str,
+    replay_cache: &ReplayCache,
+    pubkey_limiter: &FixedWindowLimiter<String>,
+    now: Instant,
+) -> Result<VerifiedSignedRequest<T>, SignedRequestError> {
+    if recovered_pubkey.is_empty() || recovered_pubkey != parsed.pubkey {
+        return Err(SignedRequestError::SignatureMismatch);
+    }
+
+    let digest = replay_digest(&parsed.pubkey, &parsed.message);
+    match replay_cache.check_and_insert_at(digest, now) {
+        Ok(()) => {}
+        Err(ReplayError::Replayed) => return Err(SignedRequestError::Replayed),
+        Err(ReplayError::TableFull) => return Err(SignedRequestError::ReplayCacheFull),
+    }
+
+    pubkey_limiter
+        .check_at(parsed.pubkey.clone(), now)
+        .map_err(SignedRequestError::PubkeyRateLimited)?;
+
+    Ok(VerifiedSignedRequest {
+        pubkey: parsed.pubkey,
+        data: parsed.data,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde::Deserialize;
+
+    use super::*;
+
+    const TEST_DOMAIN: &str = "dunder.example.com";
+    const TEST_ENDPOINT: &str = "/api/v1/register";
+    const NOW: i64 = 1_731_628_800;
+
+    fn sample_pubkey() -> String {
+        format!("02{}", "a".repeat(64))
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct TestData {
+        amount_sat: u64,
+        #[serde(default)]
+        description: Option<String>,
+    }
+
+    fn make_body(message: &str, signature: &str, pubkey: &str) -> Vec<u8> {
+        serde_json::json!({
+            "message": message,
+            "signature": signature,
+            "pubkey": pubkey,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn make_message(endpoint: &str, domain: &str, timestamp: i64, nonce: &str) -> String {
+        serde_json::json!({
+            "endpoint": endpoint,
+            "domain": domain,
+            "timestamp": timestamp,
+            "nonce": nonce,
+            "data": { "amountSat": 100_000 }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn accepts_valid_message_at_timestamp_boundaries() {
+        let pk = sample_pubkey();
+        for ts in [NOW - 30, NOW, NOW + 30] {
+            let msg = make_message(TEST_ENDPOINT, "Dunder.Example.COM", ts, "0123456789abcdef");
+            let body = make_body(&msg, "zbase32signature", &pk);
+            let parsed =
+                parse_signed_request::<TestData>(&body, TEST_ENDPOINT, TEST_DOMAIN, NOW).unwrap();
+            assert_eq!(parsed.pubkey, pk);
+            assert_eq!(parsed.data.amount_sat, 100_000);
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_endpoint_domain_and_timestamp() {
+        let pk = sample_pubkey();
+        let nonce = "0123456789abcdef";
+
+        let wrong_ep = make_body(
+            &make_message("/api/v1/purchase", TEST_DOMAIN, NOW, nonce),
+            "sig",
+            &pk,
+        );
+        assert_eq!(
+            parse_signed_request::<TestData>(&wrong_ep, TEST_ENDPOINT, TEST_DOMAIN, NOW),
+            Err(SignedRequestError::InvalidEndpoint)
+        );
+
+        let wrong_domain = make_body(
+            &make_message(TEST_ENDPOINT, "other.example.com", NOW, nonce),
+            "sig",
+            &pk,
+        );
+        assert_eq!(
+            parse_signed_request::<TestData>(&wrong_domain, TEST_ENDPOINT, TEST_DOMAIN, NOW),
+            Err(SignedRequestError::InvalidDomain)
+        );
+
+        // 31 s old and 31 s ahead are both rejected.
+        for bad_ts in [NOW - 31, NOW + 31, i64::MIN, i64::MAX] {
+            let stale = make_body(
+                &make_message(TEST_ENDPOINT, TEST_DOMAIN, bad_ts, nonce),
+                "sig",
+                &pk,
+            );
+            assert_eq!(
+                parse_signed_request::<TestData>(&stale, TEST_ENDPOINT, TEST_DOMAIN, NOW),
+                Err(SignedRequestError::TimestampOutOfRange)
+            );
+        }
+
+        // Short nonce (< 16) and control char in nonce are rejected.
+        for bad_nonce in ["short", "0123456789abcde", "0123456789abcde\n"] {
+            let body = make_body(
+                &make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, bad_nonce),
+                "sig",
+                &pk,
+            );
+            assert_eq!(
+                parse_signed_request::<TestData>(&body, TEST_ENDPOINT, TEST_DOMAIN, NOW),
+                Err(SignedRequestError::InvalidNonce)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_fields_duplicate_keys_and_oversize_message() {
+        let pk = sample_pubkey();
+
+        // Unknown field on outer body.
+        let outer_extra = serde_json::json!({
+            "message": make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "0123456789abcdef"),
+            "signature": "sig",
+            "pubkey": pk,
+            "extra": true
+        })
+        .to_string();
+        assert_eq!(
+            parse_signed_request::<TestData>(
+                outer_extra.as_bytes(),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW
+            ),
+            Err(SignedRequestError::MalformedBody)
+        );
+
+        // Unknown field on inner message.
+        let inner_extra = serde_json::json!({
+            "endpoint": TEST_ENDPOINT,
+            "domain": TEST_DOMAIN,
+            "timestamp": NOW,
+            "nonce": "0123456789abcdef",
+            "data": { "amountSat": 100_000 },
+            "extra": 1
+        })
+        .to_string();
+        assert_eq!(
+            parse_signed_request::<TestData>(
+                &make_body(&inner_extra, "sig", &pk),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW
+            ),
+            Err(SignedRequestError::MalformedMessage)
+        );
+
+        // Unknown field inside data.
+        let data_extra = serde_json::json!({
+            "endpoint": TEST_ENDPOINT,
+            "domain": TEST_DOMAIN,
+            "timestamp": NOW,
+            "nonce": "0123456789abcdef",
+            "data": { "amountSat": 100_000, "extra": 1 }
+        })
+        .to_string();
+        assert_eq!(
+            parse_signed_request::<TestData>(
+                &make_body(&data_extra, "sig", &pk),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW
+            ),
+            Err(SignedRequestError::InvalidData)
+        );
+
+        // Duplicate key in outer body.
+        let valid_msg = make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "0123456789abcdef");
+        let escaped_msg = serde_json::to_string(&valid_msg).unwrap();
+        let dup_outer = format!(
+            r#"{{"message":{escaped_msg},"signature":"sig","pubkey":"{pk}","pubkey":"{pk}"}}"#
+        );
+        assert_eq!(
+            parse_signed_request::<TestData>(dup_outer.as_bytes(), TEST_ENDPOINT, TEST_DOMAIN, NOW),
+            Err(SignedRequestError::MalformedBody)
+        );
+
+        // Duplicate key in inner message.
+        let dup_inner = format!(
+            r#"{{"endpoint":"{TEST_ENDPOINT}","domain":"{TEST_DOMAIN}","timestamp":{NOW},"timestamp":{NOW},"nonce":"0123456789abcdef","data":{{"amountSat":100000}}}}"#
+        );
+        assert_eq!(
+            parse_signed_request::<TestData>(
+                &make_body(&dup_inner, "sig", &pk),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW
+            ),
+            Err(SignedRequestError::MalformedMessage)
+        );
+
+        // Duplicate key in data (including optional field).
+        let dup_data = format!(
+            r#"{{"endpoint":"{TEST_ENDPOINT}","domain":"{TEST_DOMAIN}","timestamp":{NOW},"nonce":"0123456789abcdef","data":{{"amountSat":100000,"amountSat":200000}}}}"#
+        );
+        assert_eq!(
+            parse_signed_request::<TestData>(
+                &make_body(&dup_data, "sig", &pk),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW
+            ),
+            Err(SignedRequestError::InvalidData)
+        );
+        let dup_opt_data = format!(
+            r#"{{"endpoint":"{TEST_ENDPOINT}","domain":"{TEST_DOMAIN}","timestamp":{NOW},"nonce":"0123456789abcdef","data":{{"amountSat":100000,"description":"a","description":"b"}}}}"#
+        );
+        assert_eq!(
+            parse_signed_request::<TestData>(
+                &make_body(&dup_opt_data, "sig", &pk),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW
+            ),
+            Err(SignedRequestError::InvalidData)
+        );
+
+        // Oversize message (> 4 KiB).
+        let big_msg = "x".repeat(MAX_MESSAGE_BYTES + 1);
+        assert_eq!(
+            parse_signed_request::<TestData>(
+                &make_body(&big_msg, "sig", &pk),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW
+            ),
+            Err(SignedRequestError::MessageSize)
+        );
+
+        // Uppercase pubkey rejected.
+        let upper_pk = format!("02{}", "A".repeat(64));
+        assert_eq!(
+            parse_signed_request::<TestData>(
+                &make_body(&valid_msg, "sig", &upper_pk),
+                TEST_ENDPOINT,
+                TEST_DOMAIN,
+                NOW
+            ),
+            Err(SignedRequestError::InvalidPubkey)
+        );
+    }
+
+    #[test]
+    fn rejects_mismatched_recovered_pubkey_replay_and_full_replay_table() {
+        let pk = sample_pubkey();
+        let other_pk = format!("03{}", "b".repeat(64));
+        let replay = ReplayCache::new(Duration::from_secs(62), 1);
+        let limiter = FixedWindowLimiter::new(30, Duration::from_secs(60), 100);
+        let t0 = Instant::now();
+
+        let msg1 = make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "nonce-0000000001");
+        let parsed1 = parse_signed_request::<TestData>(
+            &make_body(&msg1, "sig1", &pk),
+            TEST_ENDPOINT,
+            TEST_DOMAIN,
+            NOW,
+        )
+        .unwrap();
+
+        // Recovered pubkey differs from claimed pubkey -> rejected (and NOT recorded in replay table).
+        assert_eq!(
+            complete_verification(parsed1.clone(), &other_pk, &replay, &limiter, t0),
+            Err(SignedRequestError::SignatureMismatch)
+        );
+
+        // Matching pubkey succeeds once.
+        let verified = complete_verification(parsed1.clone(), &pk, &replay, &limiter, t0).unwrap();
+        assert_eq!(verified.pubkey, pk);
+
+        // Exact same message replayed -> rejected.
+        assert_eq!(
+            complete_verification(parsed1, &pk, &replay, &limiter, t0 + Duration::from_secs(1)),
+            Err(SignedRequestError::Replayed)
+        );
+
+        // Replay table has capacity 1 and is full with an unexpired digest -> refuses new message.
+        let msg2 = make_message(TEST_ENDPOINT, TEST_DOMAIN, NOW, "nonce-0000000002");
+        let parsed2 = parse_signed_request::<TestData>(
+            &make_body(&msg2, "sig2", &pk),
+            TEST_ENDPOINT,
+            TEST_DOMAIN,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            complete_verification(parsed2, &pk, &replay, &limiter, t0 + Duration::from_secs(2)),
+            Err(SignedRequestError::ReplayCacheFull)
+        );
+    }
+}
