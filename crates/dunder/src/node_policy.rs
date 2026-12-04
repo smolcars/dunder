@@ -829,4 +829,38 @@ mod tests {
         assert!(!is_on_chain_htlc(0, 0));
         assert!(!is_on_chain_htlc(-1, 100));
     }
+
+    #[test]
+    fn classifies_keepalive_and_lnd_stream_errors() {
+        // Keepalive timeout before headers (Unavailable, 14) and after headers (Unknown, 2)
+        // both carry a local transport error (`from_lnd: false`).
+        assert_eq!(
+            classify_stream_result(&Err(LndError::Rpc {
+                method: "HtlcInterceptor",
+                code: 14,
+                message: "transport error".to_string(),
+                from_lnd: false,
+            })),
+            StreamEndKind::TransportError(14)
+        );
+        assert_eq!(
+            classify_stream_result(&Err(LndError::Rpc {
+                method: "HtlcInterceptor",
+                code: 2,
+                message: "error reading a body from connection".to_string(),
+                from_lnd: false,
+            })),
+            StreamEndKind::TransportError(2)
+        );
+        assert_eq!(
+            classify_stream_result(&Err(LndError::Rpc {
+                method: "HtlcInterceptor",
+                code: 2,
+                message: "interceptor already exists".to_string(),
+                from_lnd: true,
+            })),
+            StreamEndKind::AlreadyExists
+        );
+        assert_eq!(classify_stream_result(&Ok(())), StreamEndKind::Ended);
+    }
 }
