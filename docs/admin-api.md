@@ -31,12 +31,14 @@ Dunder serves plain HTTP and must run behind a TLS-terminating reverse proxy lis
 - Only the SHA-256 hash of the 32-byte random token is stored in SQLite (`admin_session.token_hash`).
 - Idle timeout: **30 minutes** since `last_seen_at`. `last_seen_at` is refreshed only by requests known to come from Dunder's own origin: a non-`GET` request (which passed the `Origin` check) or a `GET` request with `Sec-Fetch-Site: same-origin` (written at most once per minute so ordinary reads do not write to SQLite on every request). Authenticated `GET` requests with `Sec-Fetch-Site: none` or without `Sec-Fetch-Site` are served while the session is valid, but do not count as activity — a non-browser client must send `Sec-Fetch-Site: same-origin` on `GET` requests or it will be logged out after the 30-minute idle timeout.
 - Absolute timeout: **12 hours** since `created_at` (`expires_at`).
-- Every authenticated request verifies that the session's admin still exists in the `admin` table, and every admin write re-verifies the session inside the same `BEGIN IMMEDIATE` write transaction so a session revoked while a request body is in flight commits nothing. Removing an admin deletes their sessions immediately (`ON DELETE CASCADE`).
+- Every authenticated request verifies that the session's admin still exists in the `admin` table, and every admin write re-verifies the session inside the same `BEGIN IMMEDIATE` write transaction, with the time read after the write lock is held, so a session that was revoked or timed out while the request was in flight commits nothing. Removing an admin deletes their sessions immediately (`ON DELETE CASCADE`).
 - Expired session rows are swept whenever sessions are created, touched, expired, or logged out.
 
 ## Login endpoints
 
-Starting a login keeps **no server state**: `k1` is derived as `HMAC-SHA256(secret, token || expiresAt)` using a random 32-byte in-memory secret generated at startup, with a **5-minute** lifetime. Only a wallet callback carrying a valid secp256k1 signature from a configured admin inserts an entry into the in-memory approval map (capped at **1,000** entries, dropped **5 minutes** after approval).
+Starting a login keeps **no server state**. Dunder makes a random 32-byte secret at startup and holds it in memory only. `k1` carries its own expiry (**5 minutes** ahead) and a tag computed with that secret, and `token` is derived from `k1` with the same secret, so Dunder can recognise both later without having stored them. Only a wallet callback for a `k1` that Dunder issued and that has not expired, with a valid secp256k1 signature from a configured admin, adds an entry to the in-memory approval map (capped at **1,000** entries; an entry is dropped when its `k1` expires).
+
+A restart of Dunder ends every login in progress: the new process has a new secret.
 
 ### `POST /admin/api/login/start`
 
@@ -52,13 +54,13 @@ Response (`200 OK`):
   "lnurl": "lnurl1...",
   "k1": "64-char-lowercase-hex",
   "token": "64-char-lowercase-hex",
-  "expiresAt": 1731629100,
   "expiresInSecs": 300
 }
 ```
 
 - `lnurl` encodes `https://<publicDomain host>/admin/api/login?tag=login&k1=<k1>&action=login` using Bech32 (LUD-01).
-- `token` is a random 32-byte secret returned only here; the browser sends both `token` and `expiresAt` to `POST /admin/api/login/complete`.
+- `token` is a 32-byte secret returned only here. The browser sends `token` and `k1` to `POST /admin/api/login/complete`.
+- `expiresInSecs` is how long the challenge lives, for a countdown. The expiry inside `k1` is on Dunder's own clock and means nothing to a client.
 
 ### `GET /admin/api/login`
 
@@ -72,7 +74,7 @@ Query parameters:
 - `key`: 66 hex characters (compressed secp256k1 public key).
 - `action` (optional): if present, must be `login`.
 
-Each `k1` approves at most one login and cannot be used again while active or marked used.
+`k1` must be one that this Dunder process issued and that has not expired. Each `k1` approves at most one login and cannot be approved again.
 
 Response (`200 OK`):
 
@@ -91,7 +93,7 @@ Error response (`400 Bad Request`):
 }
 ```
 
-When the signature is valid but `key` is not in the `admin` table, Dunder logs the key at `info` level and returns it in `reason`. Every other client-side refusal (malformed query, invalid signature, already-approved or used `k1`, approval map full) returns the same generic reason (`"Invalid LNURL-auth request."`).
+When the signature is valid but `key` is not in the `admin` table, Dunder logs the key at `info` level and returns it in `reason`. Every other client-side refusal (malformed query, a `k1` that was not issued by this process or has expired, invalid signature, already-approved or used `k1`, approval map full) returns the same generic reason (`"Invalid LNURL-auth request."`). A `k1` that was not issued or has expired is refused before the signature is checked, so in that case a key that is not an admin gets the generic reason too.
 
 ### `POST /admin/api/login/complete`
 
@@ -102,7 +104,7 @@ Request body:
 ```json
 {
   "token": "64-char-lowercase-hex",
-  "expiresAt": 1731629100
+  "k1": "64-char-lowercase-hex"
 }
 ```
 
@@ -115,7 +117,7 @@ Response (`200 OK`) while awaiting wallet approval:
 }
 ```
 
-Response (`200 OK`) once approved (sets the `__Host-dunder_session` cookie with a fresh random token and marks `k1` used until `expiresAt`):
+Response (`200 OK`) once approved (sets the `__Host-dunder_session` cookie with a fresh random token and marks `k1` used until it expires):
 
 ```json
 {
@@ -131,7 +133,7 @@ Response (`200 OK`) once approved (sets the `__Host-dunder_session` cookie with 
 }
 ```
 
-Invalid tokens, expired or out-of-range `expiresAt` values, and already-completed logins return `401` (`INVALID_LOGIN_TOKEN`).
+`401` (`INVALID_LOGIN_TOKEN`) is returned when `k1` was not issued by this Dunder process (this includes every login started before a restart), when `k1` has expired, when `token` does not belong to `k1`, and when the login was already completed. On `401` the client stops polling and starts a new login. `pending` is only ever returned for a live `k1` with its own token.
 
 ### `POST /admin/api/logout`
 
@@ -433,7 +435,7 @@ Response (`200 OK`):
 | --- | --- | --- |
 | `400` | `INVALID_REQUEST` | Malformed JSON, unknown or duplicate fields, invalid query parameter, invalid pubkey/name/id. |
 | `401` | `UNAUTHORIZED` | Missing, invalid, expired, or revoked admin session cookie. |
-| `401` | `INVALID_LOGIN_TOKEN` | Invalid, expired, out-of-range, or already-used login token / `expiresAt` on `/admin/api/login/complete`. |
+| `401` | `INVALID_LOGIN_TOKEN` | `k1` not issued by this process or expired, `token` not belonging to `k1`, or login already completed, on `/admin/api/login/complete`. |
 | `403` | `ADMIN_API_DISABLED` | `publicDomain` is not configured with `https://`, so the admin API is off. |
 | `403` | `FORBIDDEN` | Missing or mismatched `Origin` header on a non-`GET` admin endpoint, or disallowed `Sec-Fetch-Site` on an authenticated endpoint. |
 | `403` | `HTTPS_REQUIRED` | `/admin/api/` request did not arrive from a trusted proxy with `X-Forwarded-Proto: https`. |

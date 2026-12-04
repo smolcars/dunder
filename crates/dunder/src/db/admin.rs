@@ -302,7 +302,12 @@ fn session_is_active_at(session: &AdminSession, now: i64) -> bool {
 
 /// Executes an admin write inside a single `BEGIN IMMEDIATE` transaction after re-verifying
 /// that `token_hash` still names an active session belonging to an existing admin within
-/// both timeouts at `now`.
+/// both timeouts.
+///
+/// `clock` is read after the write transaction is held, so time spent waiting for the
+/// database (the queue of jobs, another writer's lock) counts against the session: a write
+/// that was queued before a timeout and gets the lock after it is refused. The same time is
+/// passed to `write` for the rows it stamps.
 ///
 /// If the session was deleted, its admin was removed, or either timeout elapsed while the
 /// request was in flight, the closure is not called, nothing is written, and
@@ -310,20 +315,21 @@ fn session_is_active_at(session: &AdminSession, now: i64) -> bool {
 pub fn with_authenticated_admin_tx<T, F>(
     conn: &mut Connection,
     token_hash: &str,
-    now: i64,
+    clock: &dyn Fn() -> i64,
     write: F,
 ) -> Result<AdminWriteOutcome<T>, DbError>
 where
-    F: FnOnce(&Transaction<'_>, &AdminSession) -> Result<T, DbError>,
+    F: FnOnce(&Transaction<'_>, &AdminSession, i64) -> Result<T, DbError>,
 {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock();
     let Some(session) = load_admin_session(&tx, token_hash)? else {
         return Ok(AdminWriteOutcome::Unauthorized);
     };
     if !session_is_active_at(&session, now) {
         return Ok(AdminWriteOutcome::Unauthorized);
     }
-    let result = write(&tx, &session)?;
+    let result = write(&tx, &session, now)?;
     tx.commit()?;
     Ok(AdminWriteOutcome::Done(result))
 }
@@ -1112,9 +1118,10 @@ mod tests {
             assert!(create_admin_session(conn, &tok_a, &admin_a, t0)?.is_some());
 
             // 1. Valid session commits the write.
-            let ok = with_authenticated_admin_tx(conn, &tok_a, t0 + 5, |tx, session| {
+            let ok = with_authenticated_admin_tx(conn, &tok_a, &|| t0 + 5, |tx, session, now| {
                 assert_eq!(session.pubkey, admin_a);
-                insert_admin_in_tx(tx, &admin_b, "Bob", t0 + 5)
+                assert_eq!(now, t0 + 5);
+                insert_admin_in_tx(tx, &admin_b, "Bob", now)
             })?;
             assert!(matches!(
                 ok,
@@ -1125,10 +1132,11 @@ mod tests {
             // 2. Session deleted between early check and write -> refused, nothing written.
             assert!(delete_admin_session(conn, &tok_a, t0 + 6)?);
             let mut ran = false;
-            let after_logout = with_authenticated_admin_tx(conn, &tok_a, t0 + 7, |tx, _| {
-                ran = true;
-                insert_admin_in_tx(tx, &admin_c, "Charlie", t0 + 7)
-            })?;
+            let after_logout =
+                with_authenticated_admin_tx(conn, &tok_a, &|| t0 + 7, |tx, _, now| {
+                    ran = true;
+                    insert_admin_in_tx(tx, &admin_c, "Charlie", now)
+                })?;
             assert_eq!(after_logout, AdminWriteOutcome::Unauthorized);
             assert!(!ran);
             assert!(!is_admin(conn, &admin_c)?);
@@ -1139,10 +1147,11 @@ mod tests {
                 remove_admin(conn, &admin_b, true)?,
                 RemoveAdminOutcome::Removed
             );
-            let after_remove = with_authenticated_admin_tx(conn, &tok_b, t0 + 11, |tx, _| {
-                ran = true;
-                insert_admin_in_tx(tx, &admin_c, "Charlie", t0 + 11)
-            })?;
+            let after_remove =
+                with_authenticated_admin_tx(conn, &tok_b, &|| t0 + 11, |tx, _, now| {
+                    ran = true;
+                    insert_admin_in_tx(tx, &admin_c, "Charlie", now)
+                })?;
             assert_eq!(after_remove, AdminWriteOutcome::Unauthorized);
             assert!(!ran);
             assert!(!is_admin(conn, &admin_c)?);
@@ -1153,10 +1162,10 @@ mod tests {
             let idle_expired = with_authenticated_admin_tx(
                 conn,
                 &tok_a,
-                t0 + 20 + SESSION_IDLE_TIMEOUT_SECS,
-                |tx, _| {
+                &|| t0 + 20 + SESSION_IDLE_TIMEOUT_SECS,
+                |tx, _, now| {
                     ran = true;
-                    insert_admin_in_tx(tx, &admin_c, "Charlie", t0 + 20 + SESSION_IDLE_TIMEOUT_SECS)
+                    insert_admin_in_tx(tx, &admin_c, "Charlie", now)
                 },
             )?;
             assert_eq!(idle_expired, AdminWriteOutcome::Unauthorized);
@@ -1173,15 +1182,10 @@ mod tests {
             let abs_expired = with_authenticated_admin_tx(
                 conn,
                 &tok_a,
-                t0 + 20 + SESSION_ABSOLUTE_TIMEOUT_SECS,
-                |tx, _| {
+                &|| t0 + 20 + SESSION_ABSOLUTE_TIMEOUT_SECS,
+                |tx, _, now| {
                     ran = true;
-                    insert_admin_in_tx(
-                        tx,
-                        &admin_d,
-                        "Dave",
-                        t0 + 20 + SESSION_ABSOLUTE_TIMEOUT_SECS,
-                    )
+                    insert_admin_in_tx(tx, &admin_d, "Dave", now)
                 },
             )?;
             assert_eq!(abs_expired, AdminWriteOutcome::Unauthorized);
@@ -1191,6 +1195,58 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// The session's timeouts are judged at the moment the write lock is held, not when the
+    /// request was accepted: a write that waited for the database past a timeout is refused.
+    #[test]
+    fn authenticated_admin_write_reads_the_clock_once_it_holds_the_write_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "dunder-db-admin-clock-{}",
+            crate::random::random_hex::<8>().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("dunder.db");
+        let db = Db::open_sync(&db_path).unwrap();
+
+        let admin_a = sample_pk('a');
+        let admin_b = sample_pk('b');
+        let tok = sample_hash('1');
+        let t0: i64 = 1_731_628_800;
+        let clock_calls = std::cell::Cell::new(0u32);
+
+        db.with_conn(|conn| {
+            insert_admin(conn, &admin_a, "Alice", t0)?;
+            assert!(create_admin_session(conn, &tok, &admin_a, t0)?.is_some());
+
+            // The clock is asked while no other connection can start a write, and the time
+            // it gives then (the idle timeout has just passed) is the one that decides.
+            let clock = || {
+                clock_calls.set(clock_calls.get() + 1);
+                let other = Connection::open(&db_path).unwrap();
+                other.busy_timeout(std::time::Duration::ZERO).unwrap();
+                let err = other.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+                assert_eq!(
+                    err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+                t0 + SESSION_IDLE_TIMEOUT_SECS
+            };
+            let mut ran = false;
+            let outcome = with_authenticated_admin_tx(conn, &tok, &clock, |tx, _, now| {
+                ran = true;
+                insert_admin_in_tx(tx, &admin_b, "Bob", now)
+            })?;
+            assert_eq!(outcome, AdminWriteOutcome::Unauthorized);
+            assert!(!ran);
+            assert_eq!(clock_calls.get(), 1);
+            assert!(!is_admin(conn, &admin_b)?);
+            Ok(())
+        })
+        .unwrap();
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

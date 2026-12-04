@@ -723,9 +723,6 @@ async fn run_admin_api_scenario(
     assert_eq!(bad_start["status"], "OK");
     let bad_k1 = bad_start["k1"].as_str().ok_or("missing bad k1")?;
     let bad_token = bad_start["token"].as_str().ok_or("missing bad token")?;
-    let bad_expires_at = bad_start["expiresAt"]
-        .as_i64()
-        .ok_or("missing bad expiresAt")?;
     let bad_sig = sign_k1_der_hex(&stranger_priv, bad_k1)?;
 
     let stranger_cb = http
@@ -751,7 +748,7 @@ async fn run_admin_api_scenario(
         .post(format!("{base_url}/admin/api/login/complete"))
         .header("origin", origin)
         .header("x-forwarded-proto", "https")
-        .json(&json!({ "token": bad_token, "expiresAt": bad_expires_at }))
+        .json(&json!({ "token": bad_token, "k1": bad_k1 }))
         .send()
         .await?;
     assert_eq!(stranger_complete.status(), 200);
@@ -780,13 +777,26 @@ async fn run_admin_api_scenario(
     let lnurl = start_json["lnurl"].as_str().ok_or("missing lnurl")?;
     let k1 = start_json["k1"].as_str().ok_or("missing k1")?;
     let token = start_json["token"].as_str().ok_or("missing token")?;
-    let expires_at = start_json["expiresAt"]
-        .as_i64()
-        .ok_or("missing expiresAt")?;
     assert!(lnurl.starts_with("lnurl1"));
     assert_eq!(k1.len(), 64);
     assert_eq!(token.len(), 64);
     assert_eq!(start_json["expiresInSecs"], 300);
+
+    // Bad case: the admin's valid signature over a k1 that this Dunder did not issue (here
+    // the real one with its last byte changed) is refused, with the generic reason.
+    let last_digit = if k1.ends_with('0') { '1' } else { '0' };
+    let foreign_k1 = format!("{}{last_digit}", &k1[..63]);
+    let foreign_sig = sign_k1_der_hex(&admin_priv, &foreign_k1)?;
+    let foreign_cb_resp = http
+        .get(format!(
+            "{base_url}/admin/api/login?tag=login&k1={foreign_k1}&action=login&sig={foreign_sig}&key={admin_pubkey}"
+        ))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await?;
+    assert_eq!(foreign_cb_resp.status(), 400);
+    let foreign_cb_json: Value = foreign_cb_resp.json().await?;
+    assert_eq!(foreign_cb_json["status"], "ERROR");
 
     // Wallet callback with admin's secp256k1 signature succeeds once.
     let admin_sig = sign_k1_der_hex(&admin_priv, k1)?;
@@ -824,13 +834,26 @@ async fn run_admin_api_scenario(
     assert_eq!(bad_sig_cb_resp.status(), 400);
     let bad_sig_cb_json: Value = bad_sig_cb_resp.json().await?;
     assert_eq!(bad_sig_cb_json["reason"], replay_cb_json["reason"]);
+    assert_eq!(foreign_cb_json["reason"], replay_cb_json["reason"]);
+
+    // Bad case: someone who saw the QR code knows the approved k1 but not its token. The
+    // token of another login is refused and does not use up the approval.
+    let wrong_token_resp = http
+        .post(format!("{base_url}/admin/api/login/complete"))
+        .header("origin", origin)
+        .header("x-forwarded-proto", "https")
+        .json(&json!({ "token": bad_token, "k1": k1 }))
+        .send()
+        .await?;
+    assert_eq!(wrong_token_resp.status(), 401);
+    assert!(wrong_token_resp.headers().get("set-cookie").is_none());
 
     // Complete login over HTTPS via trusted proxy -> sets __Host- Secure HttpOnly SameSite=Strict cookie.
     let complete_resp = http
         .post(format!("{base_url}/admin/api/login/complete"))
         .header("origin", origin)
         .header("x-forwarded-proto", "https")
-        .json(&json!({ "token": token, "expiresAt": expires_at }))
+        .json(&json!({ "token": token, "k1": k1 }))
         .send()
         .await?;
     assert_eq!(complete_resp.status(), 200);
@@ -862,7 +885,7 @@ async fn run_admin_api_scenario(
         .post(format!("{base_url}/admin/api/login/complete"))
         .header("origin", origin)
         .header("x-forwarded-proto", "https")
-        .json(&json!({ "token": token, "expiresAt": expires_at }))
+        .json(&json!({ "token": token, "k1": k1 }))
         .send()
         .await?;
     assert_eq!(reuse_tok_resp.status(), 401);
@@ -1109,7 +1132,6 @@ async fn run_admin_api_scenario(
         .await?;
     let k1_2 = start2["k1"].as_str().ok_or("missing k1_2")?;
     let tok_2 = start2["token"].as_str().ok_or("missing tok_2")?;
-    let exp_2 = start2["expiresAt"].as_i64().ok_or("missing exp_2")?;
     let sig_2 = sign_k1_der_hex(&admin_priv, k1_2)?;
     let cb2 = http
         .get(format!(
@@ -1123,7 +1145,7 @@ async fn run_admin_api_scenario(
         .post(format!("{base_url}/admin/api/login/complete"))
         .header("origin", origin)
         .header("x-forwarded-proto", "https")
-        .json(&json!({ "token": tok_2, "expiresAt": exp_2 }))
+        .json(&json!({ "token": tok_2, "k1": k1_2 }))
         .send()
         .await?;
     assert_eq!(comp2.status(), 200);

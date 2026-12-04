@@ -533,19 +533,23 @@ impl Db {
 
     /// Executes an admin write inside a single `BEGIN IMMEDIATE` transaction after
     /// re-verifying that `token_hash` still names an active session belonging to an
-    /// existing admin within both timeouts at `now`.
+    /// existing admin within both timeouts. The time is read once the write transaction is
+    /// held and is passed to `write`.
     pub async fn with_authenticated_admin_tx<T, F>(
         &self,
         token_hash: String,
-        now: i64,
         write: F,
     ) -> Result<AdminWriteOutcome<T>, DbError>
     where
         T: Send + 'static,
-        F: FnOnce(&rusqlite::Transaction<'_>, &AdminSession) -> Result<T, DbError> + Send + 'static,
+        F: FnOnce(&rusqlite::Transaction<'_>, &AdminSession, i64) -> Result<T, DbError>
+            + Send
+            + 'static,
     {
-        self.call(move |conn| with_authenticated_admin_tx(conn, &token_hash, now, write))
-            .await
+        self.call(move |conn| {
+            with_authenticated_admin_tx(conn, &token_hash, &crate::time::unix_now_secs, write)
+        })
+        .await
     }
 
     /// Creates a new admin session for `pubkey` (if still an admin) and sweeps expired sessions.

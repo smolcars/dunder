@@ -8,8 +8,8 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::admin::auth::{
-    CompleteLoginOutcome, CrossSiteError, FetchSiteDecision, MAX_LOGIN_APPROVALS,
-    RecordApprovalError, build_clear_session_cookie_header, build_session_cookie_header,
+    CompleteLoginOutcome, CrossSiteError, FetchSiteDecision, LOGIN_NONCE_LEN, MAX_LOGIN_APPROVALS,
+    RecordApprovalOutcome, build_clear_session_cookie_header, build_session_cookie_header,
     check_authenticated_fetch_site, check_same_origin, extract_session_cookie, hash_session_token,
     is_https_via_trusted_proxy, validate_admin_name,
 };
@@ -420,8 +420,7 @@ struct LoginStartResponse {
     lnurl: String,
     k1: String,
     token: String,
-    expires_at: i64,
-    expires_in_secs: i64,
+    expires_in_secs: u64,
 }
 
 async fn handle_login_start(state: &HttpState, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -436,14 +435,14 @@ async fn handle_login_start(state: &HttpState, req: Request<Incoming>) -> Respon
         return resp;
     }
 
-    let token_bytes = match random::random_bytes::<32>() {
+    let nonce = match random::random_bytes::<LOGIN_NONCE_LEN>() {
         Ok(bytes) => bytes,
         Err(err) => {
-            log::error!("failed to generate random LNURL-auth browser token: {err}");
+            log::error!("failed to generate random LNURL-auth nonce: {err}");
             return internal_error_response();
         }
     };
-    let challenge = match state.login_approvals.start_challenge(&token_bytes) {
+    let challenge = match state.login_approvals.start_challenge(&nonce) {
         Ok(c) => c,
         Err(err) => {
             log::error!("failed to derive LNURL-auth challenge: {err}");
@@ -451,7 +450,7 @@ async fn handle_login_start(state: &HttpState, req: Request<Incoming>) -> Respon
         }
     };
     let k1 = hex::encode(&challenge.k1);
-    let token = hex::encode(&token_bytes);
+    let token = hex::encode(&challenge.token);
 
     let callback_url = format!(
         "{}/admin/api/login?tag=login&k1={k1}&action=login",
@@ -472,7 +471,6 @@ async fn handle_login_start(state: &HttpState, req: Request<Incoming>) -> Respon
             lnurl: lnurl_encoded,
             k1,
             token,
-            expires_at: challenge.expires_at,
             expires_in_secs: state.login_approvals.ttl_secs(),
         },
     )
@@ -573,6 +571,18 @@ async fn handle_login_callback(state: &HttpState, query: Option<&str>) -> Respon
         return lud04_error(StatusCode::BAD_REQUEST, LUD04_REFUSAL_REASON);
     };
 
+    // A `k1` this process did not issue, or one that has expired, is refused before the
+    // signature and the database are looked at: no approval could be completed for it,
+    // and the wallet must not be told the login worked.
+    match state.login_approvals.is_live_challenge(&parsed.k1_bytes) {
+        Ok(true) => {}
+        Ok(false) => return lud04_error(StatusCode::BAD_REQUEST, LUD04_REFUSAL_REASON),
+        Err(err) => {
+            log::error!("failed to check LNURL-auth challenge: {err}");
+            return lud04_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error.");
+        }
+    }
+
     if !lnurl::verify_lnurl_auth_signature(&parsed.k1_bytes, &parsed.key_bytes, &parsed.sig_der) {
         return lud04_error(StatusCode::BAD_REQUEST, LUD04_REFUSAL_REASON);
     }
@@ -595,26 +605,35 @@ async fn handle_login_callback(state: &HttpState, query: Option<&str>) -> Respon
         }
     }
 
-    if let Err(err) = state
+    match state
         .login_approvals
-        .record_approval(parsed.k1_bytes, parsed.key_hex)
+        .record_approval(&parsed.k1_bytes, parsed.key_hex)
     {
-        if err == RecordApprovalError::CapacityReached {
+        Ok(RecordApprovalOutcome::Recorded) => {
+            json_response(StatusCode::OK, &Lud04OkResponse { status: "OK" })
+        }
+        Ok(RecordApprovalOutcome::CapacityReached) => {
             log::warn!(
                 "admin LNURL-auth approval map is full (cap {MAX_LOGIN_APPROVALS}); refusing new approval"
             );
+            lud04_error(StatusCode::BAD_REQUEST, LUD04_REFUSAL_REASON)
         }
-        return lud04_error(StatusCode::BAD_REQUEST, LUD04_REFUSAL_REASON);
+        Ok(
+            RecordApprovalOutcome::NotIssuedOrExpired
+            | RecordApprovalOutcome::AlreadyUsedOrApproved,
+        ) => lud04_error(StatusCode::BAD_REQUEST, LUD04_REFUSAL_REASON),
+        Err(err) => {
+            log::error!("failed to check LNURL-auth challenge: {err}");
+            lud04_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error.")
+        }
     }
-
-    json_response(StatusCode::OK, &Lud04OkResponse { status: "OK" })
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LoginCompleteBody {
     token: String,
-    expires_at: i64,
+    k1: String,
 }
 
 #[derive(Serialize)]
@@ -666,20 +685,20 @@ async fn handle_login_complete(state: &HttpState, req: Request<Incoming>) -> Res
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "INVALID_REQUEST",
-                "Request body must be a JSON object with token and expiresAt fields.",
+                "Request body must be a JSON object with token and k1 fields.",
                 None,
             );
         }
     };
 
-    let Some(token_bytes) = decode_32_byte_lower_hex(&parsed.token) else {
+    let (Some(token_bytes), Some(k1_bytes)) = (
+        decode_32_byte_lower_hex(&parsed.token),
+        decode_32_byte_lower_hex(&parsed.k1),
+    ) else {
         return invalid_login_token_response();
     };
 
-    let approved_pubkey = match state
-        .login_approvals
-        .complete(&token_bytes, parsed.expires_at)
-    {
+    let approved_pubkey = match state.login_approvals.complete(&token_bytes, &k1_bytes) {
         Ok(CompleteLoginOutcome::Pending) => {
             return json_response(
                 StatusCode::OK,
@@ -1617,10 +1636,9 @@ async fn handle_add_admin(
 
     let pubkey = parsed.pubkey.clone();
     let name = trimmed_name.to_string();
-    let now = time::unix_now_secs();
     match state
         .db
-        .with_authenticated_admin_tx(auth.token_hash.clone(), now, move |tx, _| {
+        .with_authenticated_admin_tx(auth.token_hash.clone(), move |tx, _, now| {
             insert_admin_in_tx(tx, &pubkey, &name, now)
         })
         .await
@@ -1676,10 +1694,9 @@ async fn handle_delete_admin(
     }
 
     let target = target_pubkey.to_string();
-    let now = time::unix_now_secs();
     match state
         .db
-        .with_authenticated_admin_tx(auth.token_hash.clone(), now, move |tx, _| {
+        .with_authenticated_admin_tx(auth.token_hash.clone(), move |tx, _, _| {
             remove_admin_in_tx(tx, &target, true)
         })
         .await
