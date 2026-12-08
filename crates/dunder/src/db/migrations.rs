@@ -5,13 +5,16 @@ use super::DbError;
 struct Migration {
     version: i64,
     name: &'static str,
-    sql: &'static str,
+    sql: &'static [&'static str],
 }
 
 const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     name: "001_initial",
-    sql: include_str!("../../migrations/001_initial.sql"),
+    sql: &[
+        include_str!("../../migrations/001_initial.sql"),
+        ::lightning_box::SCHEMA_SQL,
+    ],
 }];
 
 pub const LATEST_SCHEMA_VERSION: i64 = match MIGRATIONS.last() {
@@ -69,7 +72,9 @@ pub fn apply_all(conn: &mut Connection) -> Result<(), DbError> {
             migration.name,
             migration.version
         );
-        tx.execute_batch(migration.sql)?;
+        for script in migration.sql {
+            tx.execute_batch(script)?;
+        }
         tx.pragma_update(None, "user_version", migration.version)?;
     }
 

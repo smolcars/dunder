@@ -420,6 +420,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lightning-box",
  "lnd_grpc_rust",
  "log",
  "openssl",

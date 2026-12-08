@@ -13,6 +13,7 @@ getrandom = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["http1", "server", "server-graceful", "tokio"] }
+lightning-box = { path = "../lightning-box" }
 lnd_grpc_rust = { workspace = true }
 log = { workspace = true }
 openssl = { workspace = true }

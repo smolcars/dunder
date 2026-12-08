@@ -66,6 +66,7 @@ Start from [config.example.json](../config.example.json). Every section is summa
 - `lnd.grpcAddress`, `lnd.tlsCertPath`, `lnd.macaroonPath`, `lnd.publicNodeAddress`: how Dunder connects to `lnd` and the `host:port` advertised to wallets in `/api/v1/info`.
 - `limits.trustedProxies`: IP address(es) or CIDR(s) of your reverse proxy (e.g. `["127.0.0.1"]` for a local proxy, `["172.30.0.2"]` with [deploy/compose.yaml](../deploy/compose.yaml), or Docker's bridge address with `docker run -p`; see [Running with Docker](#4-running-with-docker)).
 - `dashboard` (optional): set `"dashboard": { "dir": "/usr/share/dunder/dashboard" }` to serve the web dashboard at `/admin/`. Omit it to disable the static dashboard.
+- `lightningBox` (optional): Lightning Addresses (`enabled`, optional bare lower-case `domain` defaulting to the host of `publicDomain`, and `reservedAliases`). Omit it or set `"enabled": false` to leave all Lightning Box routes off (`404`).
 
 **Settings that guard funds (review before going live):**
 

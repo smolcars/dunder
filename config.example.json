@@ -47,5 +47,9 @@
   },
   "nodePolicy": {
     "rejectPublicToPublicForwards": true
+  },
+  "lightningBox": {
+    "enabled": true,
+    "reservedAliases": ["satoshi", "admin", "support"]
   }
 }

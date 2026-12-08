@@ -97,6 +97,7 @@ Dunder reads one JSON file. [config.example.json](config.example.json) lists eve
 | `limits` | Rate limits per wallet and per IP address, the cap on unpaid requests, and the list of trusted proxies. |
 | `nodePolicy` | Whether Dunder rejects forwards between two public channels. |
 | `dashboard` | Optional. Directory of built static files (`dir`) served at `/admin/`. Omit to disable serving the web dashboard. |
+| `lightningBox` | Optional. Lightning Addresses (`enabled`, optional bare `domain` defaulting to `publicDomain`'s host, and `reservedAliases`). Omit or set `enabled: false` to disable. |
 
 Run one Dunder per database. A running Dunder locks its database, and a second one refuses to start.
 

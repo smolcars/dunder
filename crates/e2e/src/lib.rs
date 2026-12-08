@@ -1722,6 +1722,7 @@ pub async fn write_dunder_config(
             reject_public_to_public_forwards: true,
         },
         dashboard: None,
+        lightning_box: None,
     };
 
     let json = serde_json::to_string_pretty(&config)?;
