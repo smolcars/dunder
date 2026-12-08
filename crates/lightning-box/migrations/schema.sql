@@ -44,7 +44,7 @@ CREATE TABLE box_setting (
         CHECK (id = 1),
     paused INTEGER NOT NULL
         CHECK (paused IN (0, 1)),
-    withdrawals_paused INTEGER NOT NULL DEFAULT 0
+    withdrawals_paused INTEGER NOT NULL
         CHECK (withdrawals_paused IN (0, 1)),
     updated_at INTEGER NOT NULL
 ) STRICT;
@@ -231,15 +231,16 @@ CREATE UNIQUE INDEX idx_box_admin_action_one_fail_per_withdrawal
     ON box_admin_action(withdrawal_id)
     WHERE action = 'fail_withdrawal';
 
--- A user with a payment cannot be deleted. The foreign key alone does not say that: it is
--- checked when a statement ends, so INSERT OR REPLACE could swap in another user under the
--- same id, and that user would own the payments. REPLACE runs this trigger because Dunder
--- opens the database with recursive_triggers on.
+-- A user with a payment or a withdrawal cannot be deleted. The foreign key alone does not
+-- say that: it is checked when a statement ends, so INSERT OR REPLACE could swap in another
+-- user under the same id, and that user would own the payments and withdrawals. REPLACE runs
+-- this trigger because Dunder opens the database with recursive_triggers on.
 CREATE TRIGGER trg_box_user_before_delete
 BEFORE DELETE ON box_user
 BEGIN
-    SELECT RAISE(ABORT, 'box_user with a payment cannot be deleted')
-    WHERE EXISTS (SELECT 1 FROM box_payment WHERE user_id = OLD.id);
+    SELECT RAISE(ABORT, 'box_user with a payment or withdrawal cannot be deleted')
+    WHERE EXISTS (SELECT 1 FROM box_payment WHERE user_id = OLD.id)
+       OR EXISTS (SELECT 1 FROM box_withdrawal WHERE user_id = OLD.id);
 END;
 
 CREATE TRIGGER trg_box_payment_before_insert

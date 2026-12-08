@@ -850,7 +850,25 @@ pub(crate) async fn handle_withdraw(state: &HttpState, body: &[u8]) -> Response<
         return withdrawals_paused_response();
     }
 
-    // 3. Validate raw payment request text before passing it to lnd's `DecodePayReq`.
+    // 3. A wallet with no balance has nothing to withdraw, and is answered without a call
+    //    to lnd.
+    let user_id = user.id;
+    let balance_msat = match state
+        .db
+        .call(move |conn| Ok(store::get_user_balance_msat(conn, user_id)?))
+        .await
+    {
+        Ok(bal) => bal,
+        Err(err) => {
+            log::error!("failed to read balance for user_id={user_id} during withdraw: {err}");
+            return internal_error_response();
+        }
+    };
+    if balance_msat <= 0 {
+        return withdrawal_invoice_error_response(WithdrawalInvoiceError::ExceedsBalance);
+    }
+
+    // 4. Validate raw payment request text before passing it to lnd's `DecodePayReq`.
     let payment_request = verified.data.payment_request;
     if !is_valid_withdrawal_payment_request_text(&payment_request) {
         return error_response(
@@ -888,20 +906,8 @@ pub(crate) async fn handle_withdraw(state: &HttpState, body: &[u8]) -> Response<
         }
     };
 
-    // 4. Validate all invoice fields against the design's rules and current balance.
-    let user_id = user.id;
-    let balance_msat = match state
-        .db
-        .call(move |conn| Ok(store::get_user_balance_msat(conn, user_id)?))
-        .await
-    {
-        Ok(bal) => bal,
-        Err(err) => {
-            log::error!("failed to read balance for user_id={user_id} during withdraw: {err}");
-            return internal_error_response();
-        }
-    };
-
+    // 5. Validate all invoice fields against the design's rules and the balance read above.
+    //    The balance is checked again when the row is stored.
     let validated = match validate_withdrawal_invoice(
         &decoded,
         &user.pubkey,
@@ -912,7 +918,7 @@ pub(crate) async fn handle_withdraw(state: &HttpState, body: &[u8]) -> Response<
         Err(err) => return withdrawal_invoice_error_response(err),
     };
 
-    // 5. No withdrawal exists with this payment hash, and lnd knows no payment for it.
+    // 6. No withdrawal exists with this payment hash, and lnd knows no payment for it.
     let hash_for_db = validated.payment_hash.clone();
     match state
         .db
@@ -961,7 +967,9 @@ pub(crate) async fn handle_withdraw(state: &HttpState, body: &[u8]) -> Response<
         }
     }
 
-    // 6. Atomically re-check pause, one-in-progress, hash uniqueness, and balance, then insert.
+    // 7. Atomically re-check pause, one-in-progress, hash uniqueness, and balance, then insert.
+    //    The worker is woken inside the database job, which runs to its end even when this
+    //    request is dropped: a stored row that nobody woke the worker for would wait.
     let new_withdrawal = NewBoxWithdrawal {
         user_id: user.id,
         payment_hash: validated.payment_hash,
@@ -970,25 +978,29 @@ pub(crate) async fn handle_withdraw(state: &HttpState, body: &[u8]) -> Response<
         expires_at: validated.expires_at,
         created_at: time::unix_now_secs(),
     };
+    let wake = Arc::clone(&lb.withdrawal_wake);
     match state
         .db
-        .call(move |conn| Ok(store::insert_withdrawal(conn, &new_withdrawal)?))
+        .call(move |conn| {
+            let outcome = store::insert_withdrawal(conn, &new_withdrawal)?;
+            if matches!(outcome, InsertWithdrawalOutcome::Inserted(_)) {
+                wake.notify_one();
+            }
+            Ok(outcome)
+        })
         .await
     {
-        Ok(InsertWithdrawalOutcome::Inserted(w)) => {
-            lb.withdrawal_wake.notify_one();
-            json_response(
-                StatusCode::OK,
-                &BoxWithdrawResponse {
-                    status: "OK",
-                    withdrawal: BoxWithdrawalCreatedView {
-                        id: w.id,
-                        amount_msat: w.amount_msat,
-                        state: w.state.as_str(),
-                    },
+        Ok(InsertWithdrawalOutcome::Inserted(w)) => json_response(
+            StatusCode::OK,
+            &BoxWithdrawResponse {
+                status: "OK",
+                withdrawal: BoxWithdrawalCreatedView {
+                    id: w.id,
+                    amount_msat: w.amount_msat,
+                    state: w.state.as_str(),
                 },
-            )
-        }
+            },
+        ),
         Ok(InsertWithdrawalOutcome::Paused) => withdrawals_paused_response(),
         Ok(InsertWithdrawalOutcome::WithdrawalInProgress) => error_response(
             StatusCode::CONFLICT,

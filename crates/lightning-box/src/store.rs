@@ -2796,6 +2796,34 @@ mod tests {
             conn.execute("DELETE FROM box_user WHERE id = ?1", params![alice.id])
                 .is_err()
         );
+        // A user with a withdrawal and no payment row cannot be replaced by another under the
+        // same id either. The balance rule is taken away so that such a row can be written.
+        let mut only_withdrawal = open_test_db();
+        let carol = create_user(&mut only_withdrawal, "carol", 'c');
+        assert!(
+            only_withdrawal
+                .execute_batch("DROP TRIGGER trg_box_withdrawal_before_insert;")
+                .is_ok()
+        );
+        assert!(
+            only_withdrawal
+                .execute(
+                    "INSERT INTO box_withdrawal (user_id, payment_hash, payment_request,
+                        amount_msat, state, expires_at, created_at, updated_at)
+                     VALUES (?1, ?2, 'lnbc1', 1000, 'reserved', 1700000600, 1700000000, 1700000000)",
+                    params![carol.id, "ab".repeat(32)]
+                )
+                .is_ok()
+        );
+        assert!(
+            only_withdrawal
+                .execute(
+                    "INSERT OR REPLACE INTO box_user (id, alias, pubkey, pay_id, created_at)
+                     VALUES (?1, 'mallory', ?2, ?3, 1700000000)",
+                    params![carol.id, pubkey("03", 'f'), "f".repeat(32)]
+                )
+                .is_err()
+        );
 
         // 6. Failure reasons from disallowed states & `admin` requiring its box_admin_action row.
         // `not_sent` from `unknown` -> refused.
