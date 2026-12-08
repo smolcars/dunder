@@ -387,6 +387,13 @@ async fn run_single_payout(
                 row.id,
                 row.payment_hash
             );
+            // Back off briefly before releasing the in-flight mark so a persistent DB error
+            // cannot spin in a tight loop.
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => {}
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
             return;
         }
     }
