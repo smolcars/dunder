@@ -487,7 +487,13 @@ describe("Lightning Box API target verification and error classification", () =>
       action: SAMPLE_BOX_ACTION,
     });
     try {
-      const outcome = await failBoxWithdrawal(9, "restarted lnd and checked history", ADMIN_PUBKEY);
+      const outcome = await failBoxWithdrawal(
+        9,
+        true,
+        true,
+        "restarted lnd and checked history",
+        ADMIN_PUBKEY,
+      );
       assert.equal(outcome.kind, "unknown");
     } finally {
       restore2();
@@ -591,6 +597,117 @@ describe("Lightning Box API target verification and error classification", () =>
         amountMsat: 45_000,
         note: "On-chain claim confirmed 12 blocks deep minus sweep fee",
       });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it("sends exact JSON body for failBoxWithdrawal as given and rejects mismatched answers", async () => {
+    const original = globalThis.fetch;
+    let capturedUrl = "";
+    let capturedBody: unknown = null;
+    let capturedAdmin: string | null = null;
+    const captureFetch = (status: number, body: unknown) => {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        capturedUrl = String(input);
+        capturedBody = init?.body ? JSON.parse(String(init.body)) : null;
+        const headers = new Headers(init?.headers);
+        capturedAdmin = headers.get("Dunder-Acting-Admin");
+        return new Response(JSON.stringify(body), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+    };
+
+    try {
+      // Sends exact statements and note when both are true
+      captureFetch(200, {
+        status: "OK",
+        withdrawal: SAMPLE_BOX_WITHDRAWAL_FAILED,
+        balanceMsat: 50_000,
+        action: SAMPLE_BOX_ACTION,
+      });
+      const ok = await failBoxWithdrawal(
+        9,
+        true,
+        true,
+        "Restarted lnd at 12:00 UTC",
+        ADMIN_PUBKEY,
+      );
+      assert.equal(ok.kind, "done");
+      assert.equal(capturedUrl, "/admin/api/box/withdrawals/9/fail");
+      assert.equal(capturedAdmin, ADMIN_PUBKEY);
+      assert.deepEqual(capturedBody, {
+        lndRestarted: true,
+        paymentHistoryIntact: true,
+        note: "Restarted lnd at 12:00 UTC",
+      });
+
+      // Sends false as given instead of fabricating true
+      captureFetch(400, {
+        status: "ERROR",
+        code: "INVALID_REQUEST",
+        reason: "Both statements must be true.",
+      });
+      const refused = await failBoxWithdrawal(
+        9,
+        false,
+        true,
+        "Not restarted yet",
+        ADMIN_PUBKEY,
+      );
+      assert.equal(refused.kind, "refused");
+      assert.deepEqual(capturedBody, {
+        lndRestarted: false,
+        paymentHistoryIntact: true,
+        note: "Not restarted yet",
+      });
+
+      // Rejects 200 answer for another withdrawal or with a statement not recorded as true
+      const badAnswers = [
+        {
+          status: "OK",
+          withdrawal: { ...SAMPLE_BOX_WITHDRAWAL_FAILED, id: 99 },
+          balanceMsat: 50_000,
+          action: SAMPLE_BOX_ACTION,
+        },
+        {
+          status: "OK",
+          withdrawal: SAMPLE_BOX_WITHDRAWAL_FAILED,
+          balanceMsat: 50_000,
+          action: { ...SAMPLE_BOX_ACTION, withdrawalId: 99 },
+        },
+        {
+          status: "OK",
+          withdrawal: SAMPLE_BOX_WITHDRAWAL_FAILED,
+          balanceMsat: 50_000,
+          action: { ...SAMPLE_BOX_ACTION, lndRestarted: false },
+        },
+        {
+          status: "OK",
+          withdrawal: SAMPLE_BOX_WITHDRAWAL_FAILED,
+          balanceMsat: 50_000,
+          action: { ...SAMPLE_BOX_ACTION, paymentHistoryIntact: false },
+        },
+        {
+          status: "OK",
+          withdrawal: SAMPLE_BOX_WITHDRAWAL_FAILED,
+          balanceMsat: 50_000,
+          action: { ...SAMPLE_BOX_ACTION, lndRestarted: null },
+        },
+      ];
+      for (const bad of badAnswers) {
+        captureFetch(200, bad);
+        const outcome = await failBoxWithdrawal(
+          9,
+          true,
+          true,
+          "Restarted lnd at 12:00 UTC",
+          ADMIN_PUBKEY,
+        );
+        assert.equal(outcome.kind, "unknown");
+      }
     } finally {
       globalThis.fetch = original;
     }

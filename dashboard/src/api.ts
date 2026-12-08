@@ -2637,6 +2637,8 @@ export function creditBoxPayment(
 
 export function failBoxWithdrawal(
   id: number,
+  lndRestarted: boolean,
+  paymentHistoryIntact: boolean,
   note: string,
   actingAdmin: string,
 ): Promise<WriteOutcome<FailBoxWithdrawalResponse>> {
@@ -2654,7 +2656,7 @@ export function failBoxWithdrawal(
     responseShapes.failBoxWithdrawal,
     {
       method: "POST",
-      body: { lndRestarted: true, paymentHistoryIntact: true, note },
+      body: { lndRestarted, paymentHistoryIntact, note },
       actingAdmin,
       matchesExpected: (data) =>
         data.withdrawal.id === id &&
