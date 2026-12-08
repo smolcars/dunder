@@ -1933,9 +1933,9 @@ pub fn set_user_blocked_in_tx(
 /// Removes a `box_user` row (freeing their alias) inside an existing write transaction,
 /// recording a `remove_user` action row with text copies of the user's pubkey and alias.
 ///
-/// Refused while the user has any `box_payment` other than `expired` ones or any
-/// `box_withdrawal`. Any `expired` payment rows of that user are deleted in the same
-/// transaction before deleting the user.
+/// Refused while the user has any `box_payment` or `box_withdrawal` row. An `expired` payment
+/// row counts too: it is the record that its invoice is still to be deleted from lnd, and
+/// the payment worker deletes the row once that is done.
 pub fn remove_user_in_tx(
     tx: &Transaction<'_>,
     admin_pubkey: &str,
@@ -1948,29 +1948,13 @@ pub fn remove_user_in_tx(
         return Ok(RemoveUserOutcome::NotFound);
     };
 
-    let has_non_expired_payment: bool = tx
-        .query_row(
-            "SELECT 1 FROM box_payment
-             WHERE user_id = ?1 AND state != 'expired'
-             LIMIT 1",
-            params![user.id],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if has_non_expired_payment {
-        return Ok(RemoveUserOutcome::HasPaymentsOrWithdrawals);
-    }
-
-    let has_withdrawal: bool = tx
-        .query_row(
-            "SELECT 1 FROM box_withdrawal WHERE user_id = ?1 LIMIT 1",
-            params![user.id],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if has_withdrawal {
+    let has_records: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM box_payment WHERE user_id = ?1)
+             OR EXISTS (SELECT 1 FROM box_withdrawal WHERE user_id = ?1)",
+        params![user.id],
+        |row| row.get(0),
+    )?;
+    if has_records {
         return Ok(RemoveUserOutcome::HasPaymentsOrWithdrawals);
     }
 
@@ -1992,10 +1976,6 @@ pub fn remove_user_in_tx(
         },
     )?;
 
-    tx.execute(
-        "DELETE FROM box_payment WHERE user_id = ?1 AND state = 'expired'",
-        params![user.id],
-    )?;
     let deleted = tx.execute("DELETE FROM box_user WHERE id = ?1", params![user.id])?;
     if deleted != 1 {
         return Err(StoreError::CorruptData(format!(
@@ -4316,7 +4296,7 @@ mod tests {
         assert!(
             conn.execute(
                 "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
-                 VALUES ('fail_withdrawal', ?1, 0, 1, ?2, 'ops', 1700000140)",
+                 VALUES ('fail_withdrawal', ?1, 0, 1, ?2, 'ops', 1700004200)",
                 params![w1.id, admin_pk]
             )
             .is_err()
@@ -4324,7 +4304,17 @@ mod tests {
         assert!(
             conn.execute(
                 "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
-                 VALUES ('fail_withdrawal', ?1, 1, NULL, ?2, 'ops', 1700000140)",
+                 VALUES ('fail_withdrawal', ?1, 1, NULL, ?2, 'ops', 1700004200)",
+                params![w1.id, admin_pk]
+            )
+            .is_err()
+        );
+        // The action is refused until the invoice (expires_at 1_700_003_600) has been expired
+        // for 10 minutes.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 1, 1, ?2, 'ops', 1700004199)",
                 params![w1.id, admin_pk]
             )
             .is_err()
@@ -4333,14 +4323,14 @@ mod tests {
         assert!(
             conn.execute(
                 "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
-                 VALUES ('fail_withdrawal', ?1, 1, 1, ?2, 'ops', 1700000140)",
+                 VALUES ('fail_withdrawal', ?1, 1, 1, ?2, 'ops', 1700004200)",
                 params![w1.id, admin_pk]
             )
             .is_ok()
         );
         assert!(
             conn.execute(
-                "UPDATE box_withdrawal SET state = 'failed', failure = 'admin', updated_at = 1700000141 WHERE id = ?1",
+                "UPDATE box_withdrawal SET state = 'failed', failure = 'admin', updated_at = 1700004201 WHERE id = ?1",
                 params![w1.id]
             )
             .is_ok()
@@ -4889,12 +4879,25 @@ mod tests {
             RemoveUserOutcome::HasPaymentsOrWithdrawals
         );
 
-        // Expire alice's payment -> now alice has ONLY expired payments -> remove succeeds,
-        // deletes the expired payment and box_user row, frees the alias, and keeps text copies in action.
+        // An expired payment still refuses: its row is the record that the invoice is to be
+        // deleted from lnd. Once the worker has deleted the row, the user can be removed; the
+        // action row keeps the public key and alias as text, and the alias is free again.
         assert_eq!(
             expire_payment(&conn, p_alice.id, false, 1_700_000_610).ok(),
             Some(true)
         );
+        assert_eq!(
+            run_tx(&mut conn, |tx| remove_user_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                alice.id,
+                None,
+                1_700_000_615,
+            )),
+            RemoveUserOutcome::HasPaymentsOrWithdrawals
+        );
+        assert_eq!(delete_expired_payment(&conn, p_alice.id).ok(), Some(true));
         let removed = run_tx(&mut conn, |tx| {
             remove_user_in_tx(
                 tx,
@@ -4914,7 +4917,6 @@ mod tests {
                     && action.note.as_deref() == Some("cleanup")
         ));
         assert_eq!(get_user_by_id(&conn, alice.id), Ok(None));
-        assert_eq!(get_payment(&conn, p_alice.id).ok(), Some(None));
         // Alias "alice" is now free for a new registration.
         let alias_alice = match Alias::parse("alice") {
             Ok(a) => a,

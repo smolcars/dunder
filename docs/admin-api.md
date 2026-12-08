@@ -1218,7 +1218,7 @@ Returns `404` (`NOT_FOUND`) if user `<id>` does not exist.
 
 ### `POST /admin/api/box/users/<id>/remove`
 
-Removes user `<id>` from `box_user`, freeing their alias, and closes any active WebSocket connection after commit. Refused with `409` (`USER_HAS_RECORDS`) while the user has any `box_payment` other than `expired` ones or any `box_withdrawal`; any `expired` payments of that user are deleted in the same transaction. The `remove_user` action row records text copies of the user's public key and alias.
+Removes user `<id>` from `box_user`, freeing their alias, and closes any active WebSocket connection after commit. Refused with `409` (`USER_HAS_RECORDS`) while the user has any `box_payment` or `box_withdrawal` row. An `expired` payment row counts too; Dunder deletes those by itself a day after they expired, once `lnd` no longer has the invoice, so block the user first and remove them when the rows are gone. The `remove_user` action row records text copies of the user's public key and alias.
 
 Request body:
 
@@ -1240,7 +1240,7 @@ Response (`200 OK`):
 }
 ```
 
-Returns `404` (`NOT_FOUND`) if user `<id>` does not exist, or `409` (`USER_HAS_RECORDS`) if the user has non-expired payments or any withdrawal.
+Returns `404` (`NOT_FOUND`) if user `<id>` does not exist, or `409` (`USER_HAS_RECORDS`) if the user has any payment or withdrawal row.
 
 ### `POST /admin/api/box/payments/<id>/credit`
 
@@ -1355,7 +1355,7 @@ Response (`200 OK`):
 | `409` | `REQUEST_NOT_SETTLING` | `cancel-settling` attempted on a request whose state is not `settling`. |
 | `409` | `INVOICE_EXISTS_ON_LND` | `cancel-settling` refused because lnd still has the request's invoice (the payment worker handles it). |
 | `409` | `INVOICE_TOO_LARGE` | `cancel-settling` refused because lnd has the request's invoice but it is too large for Dunder to read. Nothing was written. |
-| `409` | `USER_HAS_RECORDS` | `POST /admin/api/box/users/<id>/remove` refused because the user has a non-expired custodial payment or a withdrawal on record. |
+| `409` | `USER_HAS_RECORDS` | `POST /admin/api/box/users/<id>/remove` refused because the user has a custodial payment or a withdrawal on record. |
 | `409` | `PAYMENT_NOT_IN_REVIEW` | `POST /admin/api/box/payments/<id>/credit` attempted on a custodial payment whose state is not `review`. |
 | `409` | `CREDIT_AMOUNT_EXCEEDS_SETTLED` | `POST /admin/api/box/payments/<id>/credit` attempted with `amountMsat` greater than the sum of the payment's `settled` HTLC parts. |
 | `409` | `WITHDRAWAL_NOT_UNKNOWN` | `POST /admin/api/box/withdrawals/<id>/fail` attempted on a withdrawal whose state is not `unknown`. |

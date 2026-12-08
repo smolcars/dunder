@@ -575,11 +575,14 @@ BEGIN
           0
       );
 
-    SELECT RAISE(ABORT, 'fail_withdrawal action requires withdrawal in unknown state')
+    -- 600 seconds after the invoice expired: before that lnd could still start the payment.
+    SELECT RAISE(ABORT, 'fail_withdrawal action requires an unknown withdrawal whose invoice expired 10 minutes ago')
     WHERE NEW.action = 'fail_withdrawal'
       AND NOT EXISTS (
           SELECT 1 FROM box_withdrawal
-          WHERE id = NEW.withdrawal_id AND state = 'unknown'
+          WHERE id = NEW.withdrawal_id
+            AND state = 'unknown'
+            AND expires_at <= NEW.created_at - 600
       );
 END;
 
