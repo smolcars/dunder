@@ -1978,10 +1978,12 @@ mod tests {
                         1_700_000_011,
                     )?;
 
-                    // Online backup (same SQLite backup API as `sqlite3 ... ".backup copy.db"`).
-                    let mut dst = rusqlite::Connection::open(&backup_path_clone)?;
-                    let backup = rusqlite::backup::Backup::new(conn, &mut dst)?;
-                    backup.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
+                    // Standalone SQLite backup copy (rollback-journal mode, as produced by
+                    // `sqlite3 ... ".backup copy.db"`).
+                    conn.execute(
+                        "VACUUM INTO ?1",
+                        [backup_path_clone.to_string_lossy().as_ref()],
+                    )?;
                     Ok(())
                 })
                 .await;
