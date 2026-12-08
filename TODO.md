@@ -147,7 +147,7 @@ Lightning Addresses for wallets, in the same process as the LSP. The design is i
 - [x] Second lnd permissions file for the custodial inbox, starting with `AddInvoice`; the custodial end-to-end tests run on a macaroon baked from both files
 - [x] One worker advances payments from lnd's invoice state, records the settled parts, waits for each to be final, credits or sends to `review`, and keeps resolving the pending parts of a payment in `review`
 - [x] Balance in `status` and in the `ready` and `balance` messages
-- [ ] End-to-end: a payment to an offline wallet is credited once final; an invoice over the balance limit is refused; Dunder restarts between payment and credit
+- [x] End-to-end: a payment to an offline wallet is credited once final; an invoice over the balance limit is refused; Dunder restarts between payment and credit
 
 ### LB4. Custodial inbox: withdrawing
 
