@@ -4,16 +4,17 @@
 --
 -- These tables reference no table of the `dunder` crate.
 
--- SQLite's text functions stop at a NUL character, so each text CHECK also compares the
--- length in bytes: a valid value followed by a NUL and more text is refused.
+-- SQLite's length() and GLOB stop at a NUL character, so each text CHECK also looks for one
+-- with instr(): a valid value followed by a NUL and more text is refused. (Comparing the
+-- length in bytes would do the same in UTF-8 only; a database can also be UTF-16.)
 CREATE TABLE box_user (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     alias TEXT NOT NULL UNIQUE
         CHECK (length(alias) BETWEEN 4 AND 16 AND alias = lower(alias) AND alias NOT GLOB '*[^0-9a-z]*'
-               AND length(CAST(alias AS BLOB)) = length(alias)),
+               AND instr(alias, char(0)) = 0),
     pubkey TEXT NOT NULL UNIQUE
         CHECK (length(pubkey) = 66 AND pubkey = lower(pubkey) AND pubkey NOT GLOB '*[^0-9a-f]*'
-               AND length(CAST(pubkey AS BLOB)) = 66),
+               AND instr(pubkey, char(0)) = 0),
     blocked INTEGER NOT NULL DEFAULT 0
         CHECK (blocked IN (0, 1)),
     created_at INTEGER NOT NULL
