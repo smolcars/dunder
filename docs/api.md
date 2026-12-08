@@ -409,7 +409,7 @@ Before upgrading, Dunder applies the per-IP rate limit (`429 RATE_LIMITED`), ref
 | Authentication deadline | 10 seconds after upgrade to send the signed challenge response. |
 | Unauthenticated capacity | At most 256 concurrent connections, at most 4 per client IP (IPv6 bucketed by `/64`). |
 | Authenticated capacity | Configured `lightningBox.maxConnections` (default 10,000). One connection per wallet public key; a new authenticated connection replaces the old one, closing the old connection (`1001`) and failing its waiting payers immediately. |
-| Keepalive & idle timeout | Dunder sends a Ping every 30 seconds and closes (`1001`) when no complete WebSocket frame has arrived for 70 seconds. After authentication a client Ping is answered with a Pong; when several Pings arrive together only the latest is answered. |
+| Keepalive & idle timeout | Dunder sends a Ping every 30 seconds and closes (`1001`) when no complete WebSocket frame has arrived for 70 seconds. A client Ping is answered with a Pong; when several Pings arrive together only the latest is answered. |
 | Outbound queue & write timeout | At most 32 queued messages per connection; a full queue or a write taking longer than 10 seconds closes the connection. |
 | Pending LNURL-pay questions | At most 16 concurrent questions per wallet; each times out after 20 seconds. |
 
@@ -424,7 +424,7 @@ Before upgrading, Dunder applies the per-IP rate limit (`429 RATE_LIMITED`), ref
    }
    ```
 
-   `challenge` is 32 random bytes encoded as 64 lower-case hex characters, unique to this connection. Nothing else is sent before authentication succeeds: a client Ping sent before then gets no Pong.
+   `challenge` is 32 random bytes encoded as 64 lower-case hex characters, unique to this connection. Apart from a Pong answering a client Ping, nothing else is sent before authentication succeeds.
 
 2. Within 10 seconds the wallet sends one text frame containing a standard [signed request](#signed-requests) with `endpoint: "/api/v1/box/connect"`, `domain` matching Dunder's configured `publicDomain`, a fresh `timestamp` and `nonce`, and `data`:
 
@@ -576,7 +576,7 @@ An otherwise valid response whose `id` is unknown on this connection, or whose k
 
 ### `GET /.well-known/lnurlp/<name>`
 
-Public LNURL-pay step 1 (LUD-06 / LUD-16). Makes no lnd calls. Receives the per-IP rate limit and wallet API CORS headers (including `OPTIONS` preflight). Every answer, also an error, carries `Cache-Control: no-store`. Exact raw path matching applies: no trailing slash and no percent-decoding.
+Public LNURL-pay step 1 (LUD-06 / LUD-16). Makes no lnd calls. Receives the per-IP rate limit and wallet API CORS headers (including `OPTIONS` preflight). Every LNURL answer, also `{"status":"ERROR"}`, carries `Cache-Control: no-store`. Exact raw path matching applies: no trailing slash and no percent-decoding.
 
 `<name>` is either a Lightning Address alias (4–16 ASCII letters/digits, lower-cased with ASCII rules) or a 66-character lower-case hex public key of a registered wallet.
 
@@ -603,7 +603,7 @@ Response (`200 OK`) when the wallet is connected and answers within 20 seconds:
 
 ### `GET /api/v1/box/pay/<pay id>/<mode>`
 
-Public LNURL-pay step 2 (LUD-06 / LUD-09 / LUD-12 / LUD-18). Makes no lnd calls. Receives the per-IP rate limit and wallet API CORS headers. Every answer, also an error, carries `Cache-Control: no-store`: an invoice is for one payer.
+Public LNURL-pay step 2 (LUD-06 / LUD-09 / LUD-12 / LUD-18). Makes no lnd calls. Receives the per-IP rate limit and wallet API CORS headers. Every LNURL answer, also `{"status":"ERROR"}`, carries `Cache-Control: no-store`: an invoice is for one payer.
 
 - `<pay id>`: 32 lower-case hex characters (paths with any other shape return `404 NOT_FOUND`).
 - `<mode>`: `"wallet"` or `"custodial"` (any other segment returns `404 NOT_FOUND`). `"custodial"` currently returns an LNURL error until the custodial inbox is implemented.
