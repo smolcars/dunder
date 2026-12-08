@@ -715,8 +715,12 @@ impl fmt::Debug for Lnd {
 }
 
 impl Lnd {
-    pub async fn connect(config: &LndConfig) -> Result<Self, LndError> {
-        Self::connect_with_macaroon(config, None).await
+    /// Not an `async fn` on purpose: it hands back the future of
+    /// [`Self::connect_with_macaroon`] itself. As an `async fn` that awaited it, Dunder's
+    /// start-up overflowed the stack of the channel-opening end-to-end scenario in a debug
+    /// build.
+    pub fn connect(config: &LndConfig) -> impl Future<Output = Result<Self, LndError>> {
+        Self::connect_with_macaroon(config, None)
     }
 
     /// Connects to lnd using `config`, optionally substituting a different macaroon file
