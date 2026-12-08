@@ -861,19 +861,37 @@ pub fn expire_payment(
     Ok(changed == 1)
 }
 
-/// Deletes `expired` `box_payment` rows whose `updated_at <= cutoff_secs`.
-pub fn delete_old_expired_payments(
-    conn: &mut Connection,
+/// Lists up to `limit` `expired` payments whose `updated_at <= cutoff_secs`, oldest first,
+/// as `(id, payment_hash)`: the rows that are due to be deleted.
+pub fn list_expired_payments_before(
+    conn: &Connection,
     cutoff_secs: i64,
-) -> Result<usize, StoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let deleted = tx.execute(
-        "DELETE FROM box_payment
-         WHERE state = 'expired' AND updated_at <= ?1",
-        params![cutoff_secs],
+    limit: u32,
+) -> Result<Vec<(i64, String)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, payment_hash
+         FROM box_payment
+         WHERE state = 'expired' AND updated_at <= ?1
+         ORDER BY updated_at ASC, id ASC
+         LIMIT ?2",
     )?;
-    tx.commit()?;
-    Ok(deleted)
+    let rows = stmt.query_map(params![cutoff_secs, limit], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Deletes one `expired` `box_payment` row.
+pub fn delete_expired_payment(conn: &Connection, payment_id: i64) -> Result<bool, StoreError> {
+    let deleted = conn.execute(
+        "DELETE FROM box_payment WHERE id = ?1 AND state = 'expired'",
+        params![payment_id],
+    )?;
+    Ok(deleted == 1)
 }
 
 #[cfg(test)]
@@ -1369,16 +1387,20 @@ mod tests {
             expire_payment(&conn, p_unpaid.id, true, 1_700_000_500),
             Ok(true)
         ));
-        assert!(
-            delete_old_expired_payments(&mut conn, 1_700_000_499)
-                .ok()
-                .is_some_and(|n| n > 0)
-        );
-        assert!(matches!(get_payment(&conn, p_unpaid.id), Ok(Some(_))));
-        assert_eq!(
-            delete_old_expired_payments(&mut conn, 1_700_000_500).ok(),
-            Some(1)
-        );
+        let due_early = match list_expired_payments_before(&conn, 1_700_000_499, 100) {
+            Ok(rows) => rows,
+            Err(err) => panic!("list expired: {err}"),
+        };
+        assert!(!due_early.is_empty());
+        assert!(due_early.iter().all(|(id, _)| *id != p_unpaid.id));
+        assert!(matches!(
+            list_expired_payments_before(&conn, 1_700_000_500, 100),
+            Ok(ref rows) if rows.iter().any(|(id, _)| *id == p_unpaid.id)
+        ));
+        assert!(matches!(
+            delete_expired_payment(&conn, p_unpaid.id),
+            Ok(true)
+        ));
         assert!(matches!(get_payment(&conn, p_unpaid.id), Ok(None)));
     }
 

@@ -85,15 +85,12 @@ CREATE TABLE box_payment (
 ) STRICT;
 
 CREATE INDEX idx_box_payment_user_id_state ON box_payment(user_id, state);
-CREATE INDEX idx_box_payment_state ON box_payment(state);
+-- With credited_msat, so that the sum over all credited payments, which every new custodial
+-- invoice needs, is read from the index alone.
+CREATE INDEX idx_box_payment_state ON box_payment(state, credited_msat);
 CREATE INDEX idx_box_payment_expired_updated_at
     ON box_payment(updated_at)
     WHERE state = 'expired';
--- Lets the sum over all credited payments, which every new custodial invoice needs, be
--- read from the index alone.
-CREATE INDEX idx_box_payment_credited_msat
-    ON box_payment(credited_msat)
-    WHERE state = 'credited';
 
 CREATE TABLE box_payment_htlc (
     payment_id INTEGER NOT NULL

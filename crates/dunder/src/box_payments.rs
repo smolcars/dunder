@@ -25,6 +25,9 @@ pub const DEFAULT_CUSTODIAL_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// when their 24 hours are over although nothing else is happening.
 const IDLE_PASS_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// How many old `expired` rows one pass deletes at most; each costs a call to lnd.
+const EXPIRED_DELETE_BATCH: u32 = 100;
+
 /// Extra seconds added to `lnd.callTimeoutSecs` before expiring an `unpaid` custodial
 /// payment that lnd has no invoice for.
 const NOT_FOUND_EXPIRY_MARGIN_SECS: u64 = 5;
@@ -218,26 +221,73 @@ async fn run_pass(
         }
     }
 
-    let cutoff = time::unix_now_secs().saturating_sub(EXPIRED_PAYMENT_RETENTION_SECS);
-    match db
-        .call(move |conn| Ok(store::delete_old_expired_payments(conn, cutoff)?))
-        .await
-    {
-        Ok(0) => {}
-        Ok(deleted) => {
-            log::debug!(
-                "deleted {deleted} expired lightning box payment row(s) older than 24 hours"
-            );
-        }
-        Err(DbError::Closed) => return PassOutcome::DbClosed,
-        Err(err) => {
-            log::warn!("failed to prune old expired lightning box payments: {err}");
-        }
+    if let Err(DbError::Closed) = delete_old_expired_payments(db, lnd).await {
+        return PassOutcome::DbClosed;
     }
 
     PassOutcome::Completed {
         has_work: !active.is_empty() || had_error,
     }
+}
+
+/// Deletes `expired` rows that are older than 24 hours, a bounded number per pass. A row
+/// goes only once lnd has no invoice for it: the worker deletes a cancelled invoice when it
+/// expires the row, but that call can fail or be cut off by a shutdown, and the row is the
+/// only record that the invoice is still to be removed. So it is tried again here, and a row
+/// whose invoice is still in lnd stays for the next pass.
+async fn delete_old_expired_payments(db: &Db, lnd: &Lnd) -> Result<(), DbError> {
+    let cutoff = time::unix_now_secs().saturating_sub(EXPIRED_PAYMENT_RETENTION_SECS);
+    let due = match db
+        .call(move |conn| {
+            Ok(store::list_expired_payments_before(
+                conn,
+                cutoff,
+                EXPIRED_DELETE_BATCH,
+            )?)
+        })
+        .await
+    {
+        Ok(rows) => rows,
+        Err(DbError::Closed) => return Err(DbError::Closed),
+        Err(err) => {
+            log::warn!("failed to list old expired lightning box payments: {err}");
+            return Ok(());
+        }
+    };
+
+    for (payment_id, payment_hash) in due {
+        let Some(hash_bytes) = hex::decode(&payment_hash)
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        else {
+            log::error!("corrupt payment_hash on expired box_payment_id={payment_id}");
+            continue;
+        };
+        let invoice_gone = match lnd.lookup_invoice(&hash_bytes).await {
+            Ok(InvoiceLookup::NotFound) => true,
+            Ok(InvoiceLookup::Found(inv)) if inv.state == LndInvoiceState::Cancelled => {
+                lnd.delete_canceled_invoice(&payment_hash).await.is_ok()
+            }
+            _ => false,
+        };
+        if !invoice_gone {
+            log::debug!(
+                "keeping expired box_payment_id={payment_id} payment_hash={payment_hash}: its invoice is still in lnd"
+            );
+            continue;
+        }
+        match db
+            .call(move |conn| Ok(store::delete_expired_payment(conn, payment_id)?))
+            .await
+        {
+            Ok(_) => {}
+            Err(DbError::Closed) => return Err(DbError::Closed),
+            Err(err) => {
+                log::warn!("failed to delete expired box_payment_id={payment_id}: {err}");
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn advance_payment(

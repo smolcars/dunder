@@ -1586,15 +1586,15 @@ async fn lightning_box_custodial_receiving_restart_and_limits() {
         // Dunder deletes its expired invoice from lnd, so that public invoice requests do
         // not fill lnd's database.
         let gone_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let hash3: [u8; 32] = must_some(
+            must(dunder::hex::decode(&hash3_hex), "decode hash3")
+                .try_into()
+                .ok(),
+            "hash3 length",
+        );
         loop {
-            let found = dunder_lnd
-                .lightning()
-                .lookup_invoice(PaymentHash {
-                    r_hash: must(dunder::hex::decode(&hash3_hex), "decode hash3"),
-                    ..Default::default()
-                })
-                .await;
-            if found.is_err() {
+            let found = must(app.lnd().lookup_invoice(&hash3).await, "look up invoice 3");
+            if found == dunder::lnd::InvoiceLookup::NotFound {
                 break;
             }
             assert!(

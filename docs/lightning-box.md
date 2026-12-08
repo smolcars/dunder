@@ -136,7 +136,7 @@ Limits checked in step 2. They decide whether a new invoice is made; they are no
 
 A withdrawal that is not yet `paid` does not make room, because it can still fail. An `unpaid` payment counts until lnd has shown that its invoice can no longer be paid, not until its expiry time, because lnd cancels an expired invoice a little after that time. Unpaid invoices are left out of the total over all users on purpose: the invoice request is public, and if they counted, a few requests could close the custodial inbox for everyone.
 
-The invoice request is public and each one creates an invoice in lnd, so custodial invoice requests have a rate limit of their own per client IP, `custodial.invoicesPerIpPerMinute` (default 10), on top of the general one. lnd keeps cancelled invoices, and the LSP needs it to (see [deployment.md](deployment.md)), so Dunder deletes its own: when a payment becomes `expired` because lnd cancelled its invoice, Dunder asks lnd to delete that one invoice (`DeleteCanceledInvoice`, which refuses an invoice in any other state). The row is written first. If the deletion fails the invoice stays in lnd, which costs space and nothing else.
+The invoice request is public and each one creates an invoice in lnd, so custodial invoice requests have a rate limit of their own per client IP, `custodial.invoicesPerIpPerMinute` (default 10), on top of the general one. lnd keeps cancelled invoices, and the LSP needs it to (see [deployment.md](deployment.md)), so Dunder deletes its own: when a payment becomes `expired` because lnd cancelled its invoice, Dunder asks lnd to delete that one invoice (`DeleteCanceledInvoice`, which refuses an invoice in any other state). The row is written first. If the deletion fails or Dunder stops before it, the `expired` row is the record that it is still to be done: the row is deleted after its 24 hours only once lnd has no invoice for it, and until then each pass tries again.
 
 Dunder takes no fee on a custodial payment.
 
@@ -170,7 +170,7 @@ One function advances a payment, as for a channel request: it reads the stored s
 - The parts are recorded once, when Dunder first sees the invoice settled. lnd refuses a later payment to a settled invoice and sends it back, with one exception: an HTLC that carries the preimage itself (a keysend payment) can still be settled. Such a payment is not credited if it arrives after the parts were recorded.
 - The row stores the invoice's lnd add index with the payment request, so the open invoices can be listed from the smallest one, as the LSP does. An invoice that has grown too large for Dunder to read (lnd keeps every HTLC ever sent to an invoice, and the read limit is 64 MiB) leaves its payment where it is and is logged; nothing is credited from an invoice Dunder cannot read.
 
-`expired` rows are deleted after 24 hours; no other row of these tables can be deleted.
+`expired` rows are deleted after 24 hours, once lnd has no invoice for them; no other row of these tables can be deleted.
 
 ### Balance
 
