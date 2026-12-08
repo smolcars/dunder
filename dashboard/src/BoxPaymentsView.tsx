@@ -23,7 +23,7 @@ import { RequestGuard } from "./stale.ts";
 import { SubmissionTracker } from "./submissionToken.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
 import type { PendingUnknownOutcome, UnknownOutcomeStore } from "./unknownOutcomes.ts";
-import { validateOptionalNote } from "./validation.ts";
+import { validateRequiredNote } from "./validation.ts";
 import {
   POSSIBLE_DUPLICATE_SEND_NOTE,
   formatUnknownOutcomeMessage,
@@ -74,7 +74,7 @@ interface CreditPayload {
   readonly userId: number;
   readonly settledSumMsat: number;
   readonly amountMsat: number;
-  readonly note: string | null;
+  readonly note: string;
   readonly actingAdmin: AdminIdentity;
 }
 
@@ -342,7 +342,7 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
     }
     const draft = currentForm.draft;
     const amountCheck = validateCreditAmountMsat(draft.amountMsatInput, draft.settledSumMsat);
-    const noteCheck = validateOptionalNote(draft.note);
+    const noteCheck = validateRequiredNote(draft.note);
 
     let hasError = false;
     if (!amountCheck.ok) {
@@ -594,10 +594,10 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
 
                       <NoteField
                         id="box-credit-note"
-                        label="Note (optional)"
+                        label="Note (required)"
                         value={editing().draft.note}
-                        required={false}
-                        placeholder="Optional note (e.g. on-chain claim confirmed 12 blocks deep minus sweep fee)"
+                        required={true}
+                        placeholder="Why this amount is being credited (e.g. on-chain claim depth and sweep fee)"
                         error={noteError()}
                         disabled={false}
                         onInput={handleNoteInput}
@@ -664,13 +664,7 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
                         {formatInteger(payload().settledSumMsat)} msat)
                       </dd>
                       <dt>Note</dt>
-                      <dd class="wrap-text">
-                        {payload().note !== null ? (
-                          payload().note
-                        ) : (
-                          <span class="muted">(none)</span>
-                        )}
-                      </dd>
+                      <dd class="wrap-text">{payload().note}</dd>
                     </dl>
 
                     <ActingAdminLine admin={payload().actingAdmin} />

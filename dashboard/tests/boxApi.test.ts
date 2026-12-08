@@ -474,7 +474,7 @@ describe("Lightning Box API target verification and error classification", () =>
       action: { ...SAMPLE_BOX_ACTION, action: "credit_payment", paymentId: 15, amountMsat: 45_000 },
     });
     try {
-      const outcome = await creditBoxPayment(15, 45_000, null, ADMIN_PUBKEY);
+      const outcome = await creditBoxPayment(15, 45_000, "on-chain sweep minus fee", ADMIN_PUBKEY);
       assert.equal(outcome.kind, "unknown");
     } finally {
       restore1();
@@ -487,7 +487,7 @@ describe("Lightning Box API target verification and error classification", () =>
       action: SAMPLE_BOX_ACTION,
     });
     try {
-      const outcome = await failBoxWithdrawal(9, null, ADMIN_PUBKEY);
+      const outcome = await failBoxWithdrawal(9, "restarted lnd and checked history", ADMIN_PUBKEY);
       assert.equal(outcome.kind, "unknown");
     } finally {
       restore2();
@@ -545,6 +545,54 @@ describe("Lightning Box API target verification and error classification", () =>
       assert.equal(outcome.kind, "unknown");
     } finally {
       restore6();
+    }
+  });
+
+  it("sends exact JSON body for creditBoxPayment", async () => {
+    const original = globalThis.fetch;
+    let capturedUrl = "";
+    let capturedBody: unknown = null;
+    let capturedAdmin: string | null = null;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = String(input);
+      capturedBody = init?.body ? JSON.parse(String(init.body)) : null;
+      const headers = new Headers(init?.headers);
+      capturedAdmin = headers.get("Dunder-Acting-Admin");
+      return new Response(
+        JSON.stringify({
+          status: "OK",
+          payment: SAMPLE_BOX_PAYMENT_CREDITED,
+          balanceMsat: 45_000,
+          action: {
+            ...SAMPLE_BOX_ACTION,
+            action: "credit_payment",
+            paymentId: 15,
+            withdrawalId: null,
+            amountMsat: 45_000,
+            lndRestarted: null,
+            paymentHistoryIntact: null,
+            note: "On-chain claim confirmed 12 blocks deep minus sweep fee",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    try {
+      const outcome = await creditBoxPayment(
+        15,
+        45_000,
+        "On-chain claim confirmed 12 blocks deep minus sweep fee",
+        ADMIN_PUBKEY,
+      );
+      assert.equal(outcome.kind, "done");
+      assert.equal(capturedUrl, "/admin/api/box/payments/15/credit");
+      assert.equal(capturedAdmin, ADMIN_PUBKEY);
+      assert.deepEqual(capturedBody, {
+        amountMsat: 45_000,
+        note: "On-chain claim confirmed 12 blocks deep minus sweep fee",
+      });
+    } finally {
+      globalThis.fetch = original;
     }
   });
 

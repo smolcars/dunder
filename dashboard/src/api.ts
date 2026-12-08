@@ -2595,7 +2595,7 @@ export function removeBoxUser(
 export function creditBoxPayment(
   id: number,
   amountMsat: number,
-  note: string | null,
+  note: string,
   actingAdmin: string,
 ): Promise<WriteOutcome<CreditBoxPaymentResponse>> {
   if (!Number.isSafeInteger(id) || id < 1) {
@@ -2616,13 +2616,12 @@ export function creditBoxPayment(
       reason: "Credit amount must be a non-negative integer in millisatoshi.",
     });
   }
-  const body: Record<string, unknown> = note === null ? { amountMsat } : { amountMsat, note };
   return apiWrite<CreditBoxPaymentResponse>(
     `/admin/api/box/payments/${id}/credit`,
     responseShapes.creditBoxPayment,
     {
       method: "POST",
-      body,
+      body: { amountMsat, note },
       actingAdmin,
       matchesExpected: (data) =>
         data.payment.id === id &&
@@ -2638,7 +2637,7 @@ export function creditBoxPayment(
 
 export function failBoxWithdrawal(
   id: number,
-  note: string | null,
+  note: string,
   actingAdmin: string,
 ): Promise<WriteOutcome<FailBoxWithdrawalResponse>> {
   if (!Number.isSafeInteger(id) || id < 1) {
@@ -2650,16 +2649,12 @@ export function failBoxWithdrawal(
       reason: "Invalid withdrawal id.",
     });
   }
-  const body: Record<string, unknown> =
-    note === null
-      ? { lndRestarted: true, paymentHistoryIntact: true }
-      : { lndRestarted: true, paymentHistoryIntact: true, note };
   return apiWrite<FailBoxWithdrawalResponse>(
     `/admin/api/box/withdrawals/${id}/fail`,
     responseShapes.failBoxWithdrawal,
     {
       method: "POST",
-      body,
+      body: { lndRestarted: true, paymentHistoryIntact: true, note },
       actingAdmin,
       matchesExpected: (data) =>
         data.withdrawal.id === id &&

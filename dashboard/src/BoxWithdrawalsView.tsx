@@ -28,7 +28,7 @@ import { RequestGuard } from "./stale.ts";
 import { SubmissionTracker } from "./submissionToken.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
 import type { PendingUnknownOutcome, UnknownOutcomeStore } from "./unknownOutcomes.ts";
-import { validateOptionalNote } from "./validation.ts";
+import { validateRequiredNote } from "./validation.ts";
 import {
   POSSIBLE_DUPLICATE_SEND_NOTE,
   formatUnknownOutcomeMessage,
@@ -83,7 +83,7 @@ interface FailWithdrawalPayload {
   readonly paymentHash: string;
   readonly amountMsat: number;
   readonly unknownSince: number | null;
-  readonly note: string | null;
+  readonly note: string;
   readonly actingAdmin: AdminIdentity;
 }
 
@@ -351,7 +351,7 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
     if (!draft.lndRestarted || !draft.paymentHistoryIntact) {
       return;
     }
-    const noteCheck = validateOptionalNote(draft.note);
+    const noteCheck = validateRequiredNote(draft.note);
     if (!noteCheck.ok) {
       setNoteError(noteCheck.error);
       return;
@@ -622,10 +622,10 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
 
                       <NoteField
                         id="box-fail-withdrawal-note"
-                        label="Note (optional)"
+                        label="Note (required)"
                         value={editing().draft.note}
-                        required={false}
-                        placeholder="Optional note (e.g. when lnd was restarted and verified)"
+                        required={true}
+                        placeholder="When lnd was restarted and how the payment history was checked"
                         error={noteError()}
                         disabled={false}
                         onInput={handleNoteInput}
@@ -706,13 +706,7 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
                         intact: <strong>Yes</strong>
                       </dd>
                       <dt>Note</dt>
-                      <dd class="wrap-text">
-                        {payload().note !== null ? (
-                          payload().note
-                        ) : (
-                          <span class="muted">(none)</span>
-                        )}
-                      </dd>
+                      <dd class="wrap-text">{payload().note}</dd>
                     </dl>
 
                     <ActingAdminLine admin={payload().actingAdmin} />
