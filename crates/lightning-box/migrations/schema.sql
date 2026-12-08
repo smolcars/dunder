@@ -44,11 +44,13 @@ CREATE TABLE box_setting (
         CHECK (id = 1),
     paused INTEGER NOT NULL
         CHECK (paused IN (0, 1)),
+    withdrawals_paused INTEGER NOT NULL DEFAULT 0
+        CHECK (withdrawals_paused IN (0, 1)),
     updated_at INTEGER NOT NULL
 ) STRICT;
 
-INSERT INTO box_setting (id, paused, updated_at)
-VALUES (1, 0, 0);
+INSERT INTO box_setting (id, paused, withdrawals_paused, updated_at)
+VALUES (1, 0, 0, 0);
 
 CREATE TRIGGER trg_box_setting_no_delete
 BEFORE DELETE ON box_setting
@@ -122,16 +124,73 @@ CREATE TABLE box_payment_htlc (
 CREATE INDEX idx_box_payment_htlc_payment_id_resolution
     ON box_payment_htlc(payment_id, resolution);
 
+CREATE TABLE box_withdrawal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL
+        REFERENCES box_user(id),
+    payment_hash TEXT NOT NULL UNIQUE
+        CHECK (length(payment_hash) = 64 AND payment_hash = lower(payment_hash)
+               AND payment_hash NOT GLOB '*[^0-9a-f]*' AND instr(payment_hash, char(0)) = 0),
+    payment_request TEXT NOT NULL
+        CHECK (length(payment_request) BETWEEN 1 AND 2048
+               AND payment_request = lower(payment_request)
+               AND payment_request NOT GLOB '*[^0-9a-z]*'
+               AND instr(payment_request, char(0)) = 0),
+    amount_msat INTEGER NOT NULL
+        CHECK (amount_msat > 0),
+    state TEXT NOT NULL
+        CHECK (state IN ('reserved', 'sent', 'unknown', 'paid', 'failed')),
+    failure TEXT NULL
+        CHECK (failure IS NULL OR failure IN ('not_sent', 'lnd_failed', 'admin')),
+    lnd_failure_reason TEXT NULL
+        CHECK (lnd_failure_reason IS NULL OR lnd_failure_reason IN (
+            'FAILURE_REASON_TIMEOUT',
+            'FAILURE_REASON_NO_ROUTE',
+            'FAILURE_REASON_ERROR',
+            'FAILURE_REASON_INCORRECT_PAYMENT_DETAILS',
+            'FAILURE_REASON_INSUFFICIENT_BALANCE',
+            'FAILURE_REASON_CANCELED'
+        )),
+    expires_at INTEGER NOT NULL,
+    unknown_since INTEGER NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+
+    CHECK ((state = 'failed') = (failure IS NOT NULL)),
+    CHECK ((failure IS 'lnd_failed') = (lnd_failure_reason IS NOT NULL)),
+    CHECK (state != 'unknown' OR unknown_since IS NOT NULL),
+    CHECK (state NOT IN ('reserved', 'sent') OR unknown_since IS NULL),
+    CHECK (failure IS NOT 'not_sent' OR unknown_since IS NULL),
+    CHECK (failure IS NOT 'admin' OR unknown_since IS NOT NULL)
+) STRICT;
+
+-- At most one withdrawal per user in progress (`reserved`, `sent`, or `unknown`).
+CREATE UNIQUE INDEX idx_box_withdrawal_one_active_per_user
+    ON box_withdrawal(user_id)
+    WHERE state IN ('reserved', 'sent', 'unknown');
+CREATE INDEX idx_box_withdrawal_user_id_state
+    ON box_withdrawal(user_id, state);
+CREATE INDEX idx_box_withdrawal_user_id_id
+    ON box_withdrawal(user_id, id DESC);
+CREATE INDEX idx_box_withdrawal_state
+    ON box_withdrawal(state);
+
 -- Append-only audit log of money-affecting Lightning Box admin actions.
 -- Admin pubkey and name are copied as text (no FK to dunder's admin table).
 CREATE TABLE box_admin_action (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     action TEXT NOT NULL
-        CHECK (action IN ('credit_payment')),
+        CHECK (action IN ('credit_payment', 'fail_withdrawal')),
     payment_id INTEGER NULL
         REFERENCES box_payment(id),
+    withdrawal_id INTEGER NULL
+        REFERENCES box_withdrawal(id),
     amount_msat INTEGER NULL
         CHECK (amount_msat IS NULL OR amount_msat >= 0),
+    lnd_restarted INTEGER NULL
+        CHECK (lnd_restarted IS NULL OR lnd_restarted = 1),
+    history_intact INTEGER NULL
+        CHECK (history_intact IS NULL OR history_intact = 1),
     admin_pubkey TEXT NOT NULL
         CHECK (length(admin_pubkey) = 66 AND admin_pubkey = lower(admin_pubkey)
                AND admin_pubkey NOT GLOB '*[^0-9a-f]*' AND instr(admin_pubkey, char(0)) = 0),
@@ -140,9 +199,22 @@ CREATE TABLE box_admin_action (
     created_at INTEGER NOT NULL,
 
     CHECK (
-        action = 'credit_payment'
-        AND payment_id IS NOT NULL
-        AND amount_msat IS NOT NULL
+        (
+            action = 'credit_payment'
+            AND payment_id IS NOT NULL
+            AND withdrawal_id IS NULL
+            AND amount_msat IS NOT NULL
+            AND lnd_restarted IS NULL
+            AND history_intact IS NULL
+        )
+        OR (
+            action = 'fail_withdrawal'
+            AND payment_id IS NULL
+            AND withdrawal_id IS NOT NULL
+            AND amount_msat IS NULL
+            AND lnd_restarted IS 1
+            AND history_intact IS 1
+        )
     )
 ) STRICT;
 
@@ -152,6 +224,12 @@ CREATE INDEX idx_box_admin_action_payment_id
 CREATE UNIQUE INDEX idx_box_admin_action_one_credit_per_payment
     ON box_admin_action(payment_id)
     WHERE action = 'credit_payment';
+CREATE INDEX idx_box_admin_action_withdrawal_id
+    ON box_admin_action(withdrawal_id, id DESC)
+    WHERE withdrawal_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_box_admin_action_one_fail_per_withdrawal
+    ON box_admin_action(withdrawal_id)
+    WHERE action = 'fail_withdrawal';
 
 -- A user with a payment cannot be deleted. The foreign key alone does not say that: it is
 -- checked when a statement ends, so INSERT OR REPLACE could swap in another user under the
@@ -304,6 +382,112 @@ BEGIN
     SELECT RAISE(ABORT, 'box_payment_htlc rows cannot be deleted');
 END;
 
+CREATE TRIGGER trg_box_withdrawal_before_insert
+BEFORE INSERT ON box_withdrawal
+BEGIN
+    SELECT RAISE(ABORT, 'box_withdrawal must start in reserved state')
+    WHERE NEW.state != 'reserved';
+
+    SELECT RAISE(ABORT, 'box_withdrawal cannot be inserted while withdrawals are paused')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM box_setting
+        WHERE id = 1 AND withdrawals_paused = 0
+    );
+
+    SELECT RAISE(ABORT, 'box_withdrawal amount_msat exceeds user balance')
+    WHERE NEW.amount_msat > (
+        COALESCE(
+            (SELECT SUM(credited_msat) FROM box_payment
+             WHERE user_id = NEW.user_id AND state = 'credited'),
+            0
+        )
+        - COALESCE(
+            (SELECT SUM(amount_msat) FROM box_withdrawal
+             WHERE user_id = NEW.user_id AND state IN ('reserved', 'sent', 'unknown', 'paid')),
+            0
+        )
+    );
+END;
+
+-- Identity and terms of a withdrawal never change; unknown_since is set only on the
+-- first move to unknown and never changes thereafter; final rows never change.
+CREATE TRIGGER trg_box_withdrawal_terms_are_fixed
+BEFORE UPDATE ON box_withdrawal
+BEGIN
+    SELECT RAISE(ABORT, 'final box_withdrawal cannot be modified')
+    WHERE OLD.state IN ('paid', 'failed');
+
+    -- Compared on every update rather than with UPDATE OF: SQLite's rowid aliases
+    -- (rowid, oid, _rowid_) would otherwise change `id` without firing the trigger.
+    SELECT RAISE(ABORT, 'box_withdrawal identity and terms cannot change')
+    WHERE NEW.id IS NOT OLD.id
+       OR NEW.user_id IS NOT OLD.user_id
+       OR NEW.payment_hash IS NOT OLD.payment_hash
+       OR NEW.payment_request IS NOT OLD.payment_request
+       OR NEW.amount_msat IS NOT OLD.amount_msat
+       OR NEW.expires_at IS NOT OLD.expires_at
+       OR NEW.created_at IS NOT OLD.created_at;
+
+    SELECT RAISE(ABORT, 'box_withdrawal unknown_since cannot change once set')
+    WHERE OLD.unknown_since IS NOT NULL
+      AND NEW.unknown_since IS NOT OLD.unknown_since;
+
+    SELECT RAISE(ABORT, 'box_withdrawal unknown_since can only be set when moving to unknown')
+    WHERE OLD.unknown_since IS NULL
+      AND NEW.unknown_since IS NOT NULL
+      AND NEW.state != 'unknown';
+END;
+
+CREATE TRIGGER trg_box_withdrawal_state_transition
+BEFORE UPDATE OF state ON box_withdrawal
+BEGIN
+    SELECT RAISE(ABORT, 'disallowed box_withdrawal state transition')
+    WHERE NOT (
+        (OLD.state = 'reserved' AND NEW.state IN ('sent', 'failed'))
+        OR (OLD.state = 'sent' AND NEW.state IN ('paid', 'failed', 'unknown'))
+        OR (OLD.state = 'unknown' AND NEW.state IN ('paid', 'failed'))
+    );
+
+    SELECT RAISE(ABORT, 'box_withdrawal cannot move to sent while withdrawals are paused')
+    WHERE NEW.state = 'sent'
+      AND NOT EXISTS (
+          SELECT 1 FROM box_setting
+          WHERE id = 1 AND withdrawals_paused = 0
+      );
+
+    SELECT RAISE(ABORT, 'not_sent failure is only allowed from reserved state')
+    WHERE NEW.state = 'failed'
+      AND NEW.failure = 'not_sent'
+      AND OLD.state != 'reserved';
+
+    SELECT RAISE(ABORT, 'lnd_failed failure is only allowed from sent or unknown state')
+    WHERE NEW.state = 'failed'
+      AND NEW.failure = 'lnd_failed'
+      AND OLD.state NOT IN ('sent', 'unknown');
+
+    SELECT RAISE(ABORT, 'admin failure is only allowed from unknown state')
+    WHERE NEW.state = 'failed'
+      AND NEW.failure = 'admin'
+      AND OLD.state != 'unknown';
+
+    SELECT RAISE(ABORT, 'admin failure requires a matching fail_withdrawal action')
+    WHERE NEW.state = 'failed'
+      AND NEW.failure = 'admin'
+      AND NOT EXISTS (
+          SELECT 1 FROM box_admin_action
+          WHERE withdrawal_id = OLD.id
+            AND action = 'fail_withdrawal'
+            AND lnd_restarted = 1
+            AND history_intact = 1
+      );
+END;
+
+CREATE TRIGGER trg_box_withdrawal_no_delete
+BEFORE DELETE ON box_withdrawal
+BEGIN
+    SELECT RAISE(ABORT, 'box_withdrawal rows cannot be deleted');
+END;
+
 CREATE TRIGGER trg_box_admin_action_before_insert
 BEFORE INSERT ON box_admin_action
 BEGIN
@@ -328,6 +512,13 @@ BEGIN
           (SELECT SUM(amount_msat) FROM box_payment_htlc
            WHERE payment_id = NEW.payment_id AND resolution = 'settled'),
           0
+      );
+
+    SELECT RAISE(ABORT, 'fail_withdrawal action requires withdrawal in unknown state')
+    WHERE NEW.action = 'fail_withdrawal'
+      AND NOT EXISTS (
+          SELECT 1 FROM box_withdrawal
+          WHERE id = NEW.withdrawal_id AND state = 'unknown'
       );
 END;
 

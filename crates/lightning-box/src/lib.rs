@@ -3,6 +3,7 @@ pub mod custodial;
 pub mod hub;
 pub mod protocol;
 pub mod store;
+pub mod withdrawal;
 pub mod ws;
 
 pub use alias::{Alias, AliasError, MAX_ALIAS_LEN, MIN_ALIAS_LEN};
@@ -14,7 +15,17 @@ pub use custodial::{
 };
 pub use store::{
     ApplyBoxResolutionsOutcome, BoxUser, CustodialLimits, CustodialStateSummary,
-    InsertPaymentOutcome, InsertUserOutcome, NewBoxPayment, StoreError,
+    InsertPaymentOutcome, InsertUserOutcome, InsertWithdrawalOutcome, MarkSentOutcome,
+    NewBoxPayment, NewBoxWithdrawal, StoreError,
+};
+pub use withdrawal::{
+    BoxWithdrawal, BoxWithdrawalFailure, BoxWithdrawalState, DecodedPayReq, DecodedPayReqFeature,
+    FEATURE_AMP_OPTIONAL, FEATURE_AMP_REQUIRED, LndPaymentFailureReason, LndWithdrawalReport,
+    MAX_WITHDRAWAL_CLTV_DELTA, MAX_WITHDRAWAL_EXPIRY_SECS, MAX_WITHDRAWAL_PAYMENT_REQUEST_LEN,
+    MIN_WITHDRAWAL_EXPIRY_SECS, MIN_WITHDRAWAL_SEND_EXPIRY_SECS, ObservedLndPayment,
+    ObservedLndPaymentStatus, ValidatedWithdrawalInvoice, WithdrawalInvoiceError,
+    WithdrawalOutcome, decide_withdrawal_outcome, is_valid_withdrawal_payment_request_text,
+    validate_withdrawal_invoice,
 };
 
 /// Lightning Box SQL schema, applied as part of Dunder's database migration.
