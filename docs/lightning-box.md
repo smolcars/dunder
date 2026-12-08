@@ -256,6 +256,8 @@ The wallet learns the result from its own node, which receives the payment, and 
 - Credit a payment in `review`, once none of its parts is pending.
 - Record as `failed` a withdrawal that lnd has no payment for, once its invoice has been expired for 10 minutes, stating in the request that lnd was restarted since and that its payment history is intact.
 
+The last two change what Dunder owes, so each needs a note saying why, as the LSP's refund does; the database refuses the action row without one. On the others the note is optional.
+
 An admin can never mark a withdrawal `paid`, and cannot fail one that lnd has a payment for: lnd's record decides those, and the worker reads it. All Lightning Box admin routes are documented in [admin-api.md](admin-api.md#lightning-box).
 
 ## lnd permissions

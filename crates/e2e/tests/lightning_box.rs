@@ -3048,7 +3048,7 @@ async fn run_admin_scenario_1_fail_withdrawal(
             ctx.http,
             &base_url,
             &fail_path,
-            json!({ "lndRestarted": false, "paymentHistoryIntact": true }),
+            json!({ "lndRestarted": false, "paymentHistoryIntact": true, "note": "e2e" }),
         )
         .await;
     assert_eq!(status, 400, "missing lndRestarted body={body}");
@@ -3059,10 +3059,22 @@ async fn run_admin_scenario_1_fail_withdrawal(
             ctx.http,
             &base_url,
             &fail_path,
-            json!({ "lndRestarted": true, "paymentHistoryIntact": false }),
+            json!({ "lndRestarted": true, "paymentHistoryIntact": false, "note": "e2e" }),
         )
         .await;
     assert_eq!(status, 400, "missing paymentHistoryIntact body={body}");
+    assert_eq!(body["code"], "INVALID_REQUEST");
+
+    // And without a note saying why.
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            &fail_path,
+            json!({ "lndRestarted": true, "paymentHistoryIntact": true }),
+        )
+        .await;
+    assert_eq!(status, 400, "missing note body={body}");
     assert_eq!(body["code"], "INVALID_REQUEST");
 
     // Refused while lnd has the in-flight payment (409 LND_HAS_PAYMENT).
@@ -3071,7 +3083,7 @@ async fn run_admin_scenario_1_fail_withdrawal(
             ctx.http,
             &base_url,
             &fail_path,
-            json!({ "lndRestarted": true, "paymentHistoryIntact": true }),
+            json!({ "lndRestarted": true, "paymentHistoryIntact": true, "note": "e2e" }),
         )
         .await;
     assert_eq!(status, 409, "inflight lnd payment body={body}");
@@ -3129,7 +3141,7 @@ async fn run_admin_scenario_1_fail_withdrawal(
             ctx.http,
             &base_url,
             &format!("/admin/api/box/withdrawals/{w_fresh_id}/fail"),
-            json!({ "lndRestarted": true, "paymentHistoryIntact": true }),
+            json!({ "lndRestarted": true, "paymentHistoryIntact": true, "note": "e2e" }),
         )
         .await;
     assert_eq!(status, 409, "not expired 10m body={body}");
@@ -3191,7 +3203,7 @@ async fn run_admin_scenario_1_fail_withdrawal(
             .post(format!("{base_url}{old_fail_path}"))
             .header("x-forwarded-proto", "https")
             .header("origin", &admin.origin)
-            .json(&json!({ "lndRestarted": true, "paymentHistoryIntact": true }))
+            .json(&json!({ "lndRestarted": true, "paymentHistoryIntact": true, "note": "e2e" }))
             .send()
             .await,
         "unauthenticated fail-withdrawal",
@@ -3205,7 +3217,7 @@ async fn run_admin_scenario_1_fail_withdrawal(
             .header("x-forwarded-proto", "https")
             .header("origin", &admin.origin)
             .header("cookie", &admin.cookie)
-            .json(&json!({ "lndRestarted": true, "paymentHistoryIntact": true }))
+            .json(&json!({ "lndRestarted": true, "paymentHistoryIntact": true, "note": "e2e" }))
             .send()
             .await,
         "missing acting-admin fail-withdrawal",
@@ -3273,7 +3285,7 @@ async fn run_admin_scenario_1_fail_withdrawal(
             ctx.http,
             &base_url,
             &old_fail_path,
-            json!({ "lndRestarted": true, "paymentHistoryIntact": true }),
+            json!({ "lndRestarted": true, "paymentHistoryIntact": true, "note": "e2e" }),
         )
         .await;
     assert_eq!(status, 409, "second fail-withdrawal body={body}");

@@ -272,6 +272,7 @@ CREATE TABLE box_admin_action (
             AND amount_msat IS NOT NULL
             AND lnd_restarted IS NULL
             AND history_intact IS NULL
+            AND note IS NOT NULL
         )
         OR (
             action = 'fail_withdrawal'
@@ -282,6 +283,7 @@ CREATE TABLE box_admin_action (
             AND amount_msat IS NULL
             AND lnd_restarted IS 1
             AND history_intact IS 1
+            AND note IS NOT NULL
         )
     )
 ) STRICT;

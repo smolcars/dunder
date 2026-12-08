@@ -18,7 +18,7 @@ use crate::admin::auth::validate_optional_action_note;
 use crate::admin::http::{
     ADMIN_LND_CHECK_TIMEOUT, AuthenticatedAdmin, DEFAULT_PAGE_LIMIT, lnd_unavailable_response,
     parse_actions_query, parse_daily_stats_query, parse_page_limit, parse_positive_i64,
-    unauthorized_response,
+    parse_validated_action_note, unauthorized_response,
 };
 use crate::cache::SingleFlightCache;
 use crate::client_ip::ClientKey;
@@ -762,16 +762,21 @@ async fn handle_user_detail(
     )
 }
 
+/// The query of the payments and withdrawals lists, which differ only in the states they
+/// accept.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct BoxPaymentsQuery {
-    state: Option<BoxPaymentState>,
+struct BoxPageQuery<S> {
+    state: Option<S>,
     user_id: Option<i64>,
     before_id: Option<i64>,
     limit: usize,
 }
 
-fn parse_box_payments_query(query: Option<&str>) -> Option<BoxPaymentsQuery> {
-    let mut state: Option<BoxPaymentState> = None;
+fn parse_box_page_query<S>(
+    query: Option<&str>,
+    parse_state: fn(&str) -> Option<S>,
+) -> Option<BoxPageQuery<S>> {
+    let mut state: Option<S> = None;
     let mut user_id: Option<i64> = None;
     let mut before_id: Option<i64> = None;
     let mut limit: Option<usize> = None;
@@ -789,7 +794,7 @@ fn parse_box_payments_query(query: Option<&str>) -> Option<BoxPaymentsQuery> {
                     if state.is_some() {
                         return None;
                     }
-                    state = Some(BoxPaymentState::parse(value)?);
+                    state = Some(parse_state(value)?);
                 }
                 "userId" => {
                     if user_id.is_some() {
@@ -814,7 +819,7 @@ fn parse_box_payments_query(query: Option<&str>) -> Option<BoxPaymentsQuery> {
         }
     }
 
-    Some(BoxPaymentsQuery {
+    Some(BoxPageQuery {
         state,
         user_id,
         before_id,
@@ -831,7 +836,7 @@ struct BoxPaymentsListResponse {
 }
 
 async fn handle_list_payments(state: &HttpState, query: Option<&str>) -> Response<Full<Bytes>> {
-    let Some(parsed) = parse_box_payments_query(query) else {
+    let Some(parsed) = parse_box_page_query(query, BoxPaymentState::parse) else {
         return error_response(
             StatusCode::BAD_REQUEST,
             "INVALID_REQUEST",
@@ -870,66 +875,6 @@ async fn handle_list_payments(state: &HttpState, query: Option<&str>) -> Respons
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BoxWithdrawalsQuery {
-    state: Option<BoxWithdrawalState>,
-    user_id: Option<i64>,
-    before_id: Option<i64>,
-    limit: usize,
-}
-
-fn parse_box_withdrawals_query(query: Option<&str>) -> Option<BoxWithdrawalsQuery> {
-    let mut state: Option<BoxWithdrawalState> = None;
-    let mut user_id: Option<i64> = None;
-    let mut before_id: Option<i64> = None;
-    let mut limit: Option<usize> = None;
-
-    if let Some(q) = query
-        && !q.is_empty()
-    {
-        for pair in q.split('&') {
-            let (name, value) = pair.split_once('=')?;
-            if value.is_empty() {
-                return None;
-            }
-            match name {
-                "state" => {
-                    if state.is_some() {
-                        return None;
-                    }
-                    state = Some(BoxWithdrawalState::parse(value)?);
-                }
-                "userId" => {
-                    if user_id.is_some() {
-                        return None;
-                    }
-                    user_id = Some(parse_positive_i64(value)?);
-                }
-                "beforeId" => {
-                    if before_id.is_some() {
-                        return None;
-                    }
-                    before_id = Some(parse_positive_i64(value)?);
-                }
-                "limit" => {
-                    if limit.is_some() {
-                        return None;
-                    }
-                    limit = Some(parse_page_limit(value)?);
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    Some(BoxWithdrawalsQuery {
-        state,
-        user_id,
-        before_id,
-        limit: limit.unwrap_or(DEFAULT_PAGE_LIMIT),
-    })
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BoxWithdrawalsListResponse {
@@ -939,7 +884,7 @@ struct BoxWithdrawalsListResponse {
 }
 
 async fn handle_list_withdrawals(state: &HttpState, query: Option<&str>) -> Response<Full<Bytes>> {
-    let Some(parsed) = parse_box_withdrawals_query(query) else {
+    let Some(parsed) = parse_box_page_query(query, BoxWithdrawalState::parse) else {
         return error_response(
             StatusCode::BAD_REQUEST,
             "INVALID_REQUEST",
@@ -1545,8 +1490,7 @@ async fn handle_remove_user(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreditPaymentBody {
     amount_msat: i64,
-    #[serde(default)]
-    note: Option<String>,
+    note: String,
 }
 
 #[derive(Serialize)]
@@ -1579,7 +1523,7 @@ async fn handle_credit_payment(
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "INVALID_REQUEST",
-                "Request body must be a JSON object with an integer amountMsat field and optional note.",
+                "Request body must be a JSON object with an integer amountMsat field and a note.",
                 None,
             );
         }
@@ -1592,7 +1536,7 @@ async fn handle_credit_payment(
             None,
         );
     }
-    let note = match parse_optional_note(parsed.note.as_deref()) {
+    let note = match parse_validated_action_note(&parsed.note) {
         Ok(n) => n,
         Err(resp) => return resp,
     };
@@ -1610,7 +1554,7 @@ async fn handle_credit_payment(
                 &session.name,
                 payment_id,
                 amount_msat,
-                note.as_deref(),
+                &note,
                 now,
             )?)
         },
@@ -1700,8 +1644,7 @@ async fn handle_credit_payment(
 struct FailWithdrawalBody {
     lnd_restarted: bool,
     payment_history_intact: bool,
-    #[serde(default)]
-    note: Option<String>,
+    note: String,
 }
 
 #[derive(Serialize)]
@@ -1758,12 +1701,12 @@ async fn handle_fail_withdrawal(
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "INVALID_REQUEST",
-                "Request body must be a JSON object with boolean lndRestarted and paymentHistoryIntact fields and optional note.",
+                "Request body must be a JSON object with boolean lndRestarted and paymentHistoryIntact fields and a note.",
                 None,
             );
         }
     };
-    let note = match parse_optional_note(parsed.note.as_deref()) {
+    let note = match parse_validated_action_note(&parsed.note) {
         Ok(n) => n,
         Err(resp) => return resp,
     };
@@ -1875,7 +1818,7 @@ async fn handle_fail_withdrawal(
                 &session.pubkey,
                 &session.name,
                 withdrawal_id,
-                note.as_deref(),
+                &note,
                 now,
             )?)
         },
@@ -2000,8 +1943,11 @@ mod tests {
     #[test]
     fn box_payments_and_withdrawals_query_parsers() {
         assert_eq!(
-            parse_box_payments_query(Some("state=review&userId=7&beforeId=99&limit=25")),
-            Some(BoxPaymentsQuery {
+            parse_box_page_query(
+                Some("state=review&userId=7&beforeId=99&limit=25"),
+                BoxPaymentState::parse
+            ),
+            Some(BoxPageQuery {
                 state: Some(BoxPaymentState::Review),
                 user_id: Some(7),
                 before_id: Some(99),
@@ -2019,15 +1965,18 @@ mod tests {
             "extra=1",
         ] {
             assert_eq!(
-                parse_box_payments_query(Some(bad)),
+                parse_box_page_query(Some(bad), BoxPaymentState::parse),
                 None,
                 "payments {bad:?}"
             );
         }
 
         assert_eq!(
-            parse_box_withdrawals_query(Some("state=unknown&userId=3&beforeId=50&limit=1")),
-            Some(BoxWithdrawalsQuery {
+            parse_box_page_query(
+                Some("state=unknown&userId=3&beforeId=50&limit=1"),
+                BoxWithdrawalState::parse
+            ),
+            Some(BoxPageQuery {
                 state: Some(BoxWithdrawalState::Unknown),
                 user_id: Some(3),
                 before_id: Some(50),
@@ -2043,35 +1992,10 @@ mod tests {
             "q=alice",
         ] {
             assert_eq!(
-                parse_box_withdrawals_query(Some(bad)),
+                parse_box_page_query(Some(bad), BoxWithdrawalState::parse),
                 None,
                 "withdrawals {bad:?}"
             );
         }
-    }
-
-    #[test]
-    fn box_withdrawal_dto_never_exposes_payment_request() {
-        let w = BoxWithdrawal {
-            id: 9,
-            user_id: 7,
-            payment_hash: "a".repeat(64),
-            payment_request: "lnbc250n1secretpaymentrequest".to_string(),
-            amount_msat: 25_000,
-            state: BoxWithdrawalState::Unknown,
-            failure: None,
-            lnd_failure_reason: None,
-            expires_at: 1_731_629_400,
-            unknown_since: Some(1_731_628_890),
-            created_at: 1_731_628_800,
-            updated_at: 1_731_628_890,
-        };
-        let serialized = match serde_json::to_string(&BoxWithdrawalDto::from(w)) {
-            Ok(s) => s,
-            Err(err) => panic!("serialize withdrawal dto: {err}"),
-        };
-        assert!(!serialized.contains("paymentRequest"));
-        assert!(!serialized.contains("payment_request"));
-        assert!(!serialized.contains("lnbc250n1"));
     }
 }

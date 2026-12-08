@@ -2814,7 +2814,7 @@ fn parse_request_id_param(id_str: &str) -> Result<i64, Response<Full<Bytes>>> {
     })
 }
 
-fn parse_validated_action_note(note: &str) -> Result<String, Response<Full<Bytes>>> {
+pub(super) fn parse_validated_action_note(note: &str) -> Result<String, Response<Full<Bytes>>> {
     validate_action_note(note)
         .map(str::to_string)
         .ok_or_else(|| {

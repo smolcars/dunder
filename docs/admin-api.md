@@ -1256,7 +1256,7 @@ Request body:
 ```
 
 - `amountMsat` is required and must be a non-negative integer (`400 INVALID_REQUEST` otherwise).
-- `note` is optional.
+- `note` is required: the reason for the amount, kept with the action row. Non-empty after trimming, at most 500 bytes, no control characters (`400 INVALID_REQUEST` otherwise), as for the LSP's refund.
 
 Preconditions checked inside the write transaction (and enforced by database triggers):
 
@@ -1298,7 +1298,7 @@ The two statements are the admin's word for what Dunder cannot check. Each has o
 
 Checked in this order:
 
-1. Both `lndRestarted` and `paymentHistoryIntact` must be `true`. Otherwise `400` (`INVALID_REQUEST`) without looking at the database or lnd.
+1. Both `lndRestarted` and `paymentHistoryIntact` must be `true`, and `note` must be given (non-empty after trimming, at most 500 bytes, no control characters). Otherwise `400` (`INVALID_REQUEST`) without looking at the database or lnd.
 2. The withdrawal must exist (`404 NOT_FOUND`), be in state `unknown` (`409 WITHDRAWAL_NOT_UNKNOWN`), and its invoice must have been expired for at least 10 minutes (`expiresAt + 600 <= now`, otherwise `409 WITHDRAWAL_NOT_EXPIRED_LONG_ENOUGH`).
 3. Dunder asks lnd via `TrackPaymentV2` within 20 seconds:
    - lnd answers `NOT_FOUND` (no such payment): allowed to proceed.

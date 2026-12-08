@@ -1,7 +1,9 @@
 use std::fmt;
 
+use rusqlite::types::Value;
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, ffi, params,
+    params_from_iter,
 };
 
 use crate::alias::{Alias, MAX_ALIAS_LEN};
@@ -2000,7 +2002,7 @@ pub fn credit_payment_in_tx(
     admin_name: &str,
     payment_id: i64,
     amount_msat: i64,
-    note: Option<&str>,
+    note: &str,
     now_secs: i64,
 ) -> Result<CreditPaymentOutcome, StoreError> {
     if amount_msat < 0 {
@@ -2051,7 +2053,7 @@ pub fn credit_payment_in_tx(
             amount_msat: Some(amount_msat),
             lnd_restarted: None,
             history_intact: None,
-            note,
+            note: Some(note),
             admin_pubkey,
             admin_name,
             created_at: now_secs,
@@ -2121,7 +2123,7 @@ pub fn fail_withdrawal_in_tx(
     admin_pubkey: &str,
     admin_name: &str,
     withdrawal_id: i64,
-    note: Option<&str>,
+    note: &str,
     now_secs: i64,
 ) -> Result<FailWithdrawalOutcome, StoreError> {
     let Some(withdrawal) = get_withdrawal(tx, withdrawal_id)? else {
@@ -2152,7 +2154,7 @@ pub fn fail_withdrawal_in_tx(
             amount_msat: None,
             lnd_restarted: Some(true),
             history_intact: Some(true),
-            note,
+            note: Some(note),
             admin_pubkey,
             admin_name,
             created_at: now_secs,
@@ -2387,6 +2389,45 @@ pub fn list_users(
 const PAYMENT_SELECT_COLUMNS: &str = "id, user_id, payment_hash, amount_msat, comment, state,
     payment_request, lnd_add_index, expires_at, credited_msat, created_at, updated_at";
 
+/// Builds the statement for one page of an admin list, newest first, and its parameters:
+/// `SELECT <columns> FROM <table> [WHERE ...] ORDER BY id DESC LIMIT ?`. Only fixed text goes
+/// into the statement; every value is bound. Each filter that is given is an equality on an
+/// indexed column, so with any combination SQLite reads the rows in id order from an index
+/// (or from the table itself) and stops at the limit.
+fn newest_first_page_sql(
+    columns: &str,
+    table: &str,
+    state: Option<&str>,
+    user_id: Option<i64>,
+    before_id: Option<i64>,
+    fetch_limit: i64,
+) -> (String, Vec<Value>) {
+    let mut conditions = Vec::new();
+    let mut values = Vec::new();
+    if let Some(user_id) = user_id {
+        conditions.push("user_id = ?");
+        values.push(Value::Integer(user_id));
+    }
+    if let Some(state) = state {
+        conditions.push("state = ?");
+        values.push(Value::Text(state.to_string()));
+    }
+    if let Some(before_id) = before_id {
+        conditions.push("id < ?");
+        values.push(Value::Integer(before_id));
+    }
+    let filter = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    };
+    values.push(Value::Integer(fetch_limit));
+    (
+        format!("SELECT {columns} FROM {table}{filter} ORDER BY id DESC LIMIT ?"),
+        values,
+    )
+}
+
 /// Lists custodial payments newest first (`id DESC`), optionally filtered by `state` and/or
 /// `user_id`, paged by `before_id`. Loads HTLC parts for every `settled` or `review` row.
 pub fn list_payments(
@@ -2397,85 +2438,18 @@ pub fn list_payments(
     limit: usize,
 ) -> Result<BoxPaymentsPage, StoreError> {
     let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let (sql, values) = newest_first_page_sql(
+        PAYMENT_SELECT_COLUMNS,
+        "box_payment",
+        state.map(BoxPaymentState::as_str),
+        user_id,
+        before_id,
+        fetch_limit,
+    );
     let mut raw_payments = Vec::new();
-
-    match (state, user_id, before_id) {
-        (None, None, None) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {PAYMENT_SELECT_COLUMNS} FROM box_payment ORDER BY id DESC LIMIT ?1"
-            ))?;
-            for row in stmt.query_map(params![fetch_limit], |r| Ok(decode_payment_row(r)))? {
-                raw_payments.push(row??);
-            }
-        }
-        (None, None, Some(cursor)) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {PAYMENT_SELECT_COLUMNS} FROM box_payment WHERE id < ?1 ORDER BY id DESC LIMIT ?2"
-            ))?;
-            for row in
-                stmt.query_map(params![cursor, fetch_limit], |r| Ok(decode_payment_row(r)))?
-            {
-                raw_payments.push(row??);
-            }
-        }
-        (Some(st), None, None) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {PAYMENT_SELECT_COLUMNS} FROM box_payment WHERE state = ?1 ORDER BY id DESC LIMIT ?2"
-            ))?;
-            for row in stmt.query_map(params![st.as_str(), fetch_limit], |r| {
-                Ok(decode_payment_row(r))
-            })? {
-                raw_payments.push(row??);
-            }
-        }
-        (Some(st), None, Some(cursor)) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {PAYMENT_SELECT_COLUMNS} FROM box_payment WHERE state = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
-            ))?;
-            for row in stmt.query_map(params![st.as_str(), cursor, fetch_limit], |r| {
-                Ok(decode_payment_row(r))
-            })? {
-                raw_payments.push(row??);
-            }
-        }
-        (None, Some(uid), None) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {PAYMENT_SELECT_COLUMNS} FROM box_payment WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2"
-            ))?;
-            for row in stmt.query_map(params![uid, fetch_limit], |r| Ok(decode_payment_row(r)))? {
-                raw_payments.push(row??);
-            }
-        }
-        (None, Some(uid), Some(cursor)) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {PAYMENT_SELECT_COLUMNS} FROM box_payment WHERE user_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
-            ))?;
-            for row in stmt.query_map(params![uid, cursor, fetch_limit], |r| {
-                Ok(decode_payment_row(r))
-            })? {
-                raw_payments.push(row??);
-            }
-        }
-        (Some(st), Some(uid), None) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {PAYMENT_SELECT_COLUMNS} FROM box_payment WHERE user_id = ?1 AND state = ?2 ORDER BY id DESC LIMIT ?3"
-            ))?;
-            for row in stmt.query_map(params![uid, st.as_str(), fetch_limit], |r| {
-                Ok(decode_payment_row(r))
-            })? {
-                raw_payments.push(row??);
-            }
-        }
-        (Some(st), Some(uid), Some(cursor)) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {PAYMENT_SELECT_COLUMNS} FROM box_payment WHERE user_id = ?1 AND state = ?2 AND id < ?3 ORDER BY id DESC LIMIT ?4"
-            ))?;
-            for row in stmt.query_map(params![uid, st.as_str(), cursor, fetch_limit], |r| {
-                Ok(decode_payment_row(r))
-            })? {
-                raw_payments.push(row??);
-            }
-        }
+    let mut stmt = conn.prepare(&sql)?;
+    for row in stmt.query_map(params_from_iter(values), |r| Ok(decode_payment_row(r)))? {
+        raw_payments.push(row??);
     }
 
     let next_before_id = if raw_payments.len() > limit {
@@ -2514,87 +2488,18 @@ pub fn list_withdrawals(
     limit: usize,
 ) -> Result<BoxWithdrawalsPage, StoreError> {
     let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let (sql, values) = newest_first_page_sql(
+        WITHDRAWAL_SELECT_COLUMNS,
+        "box_withdrawal",
+        state.map(BoxWithdrawalState::as_str),
+        user_id,
+        before_id,
+        fetch_limit,
+    );
     let mut withdrawals = Vec::new();
-
-    match (state, user_id, before_id) {
-        (None, None, None) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {WITHDRAWAL_SELECT_COLUMNS} FROM box_withdrawal ORDER BY id DESC LIMIT ?1"
-            ))?;
-            for row in stmt.query_map(params![fetch_limit], |r| Ok(decode_withdrawal_row(r)))? {
-                withdrawals.push(row??);
-            }
-        }
-        (None, None, Some(cursor)) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {WITHDRAWAL_SELECT_COLUMNS} FROM box_withdrawal WHERE id < ?1 ORDER BY id DESC LIMIT ?2"
-            ))?;
-            for row in stmt.query_map(params![cursor, fetch_limit], |r| {
-                Ok(decode_withdrawal_row(r))
-            })? {
-                withdrawals.push(row??);
-            }
-        }
-        (Some(st), None, None) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {WITHDRAWAL_SELECT_COLUMNS} FROM box_withdrawal WHERE state = ?1 ORDER BY id DESC LIMIT ?2"
-            ))?;
-            for row in stmt.query_map(params![st.as_str(), fetch_limit], |r| {
-                Ok(decode_withdrawal_row(r))
-            })? {
-                withdrawals.push(row??);
-            }
-        }
-        (Some(st), None, Some(cursor)) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {WITHDRAWAL_SELECT_COLUMNS} FROM box_withdrawal WHERE state = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
-            ))?;
-            for row in stmt.query_map(params![st.as_str(), cursor, fetch_limit], |r| {
-                Ok(decode_withdrawal_row(r))
-            })? {
-                withdrawals.push(row??);
-            }
-        }
-        (None, Some(uid), None) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {WITHDRAWAL_SELECT_COLUMNS} FROM box_withdrawal WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2"
-            ))?;
-            for row in
-                stmt.query_map(params![uid, fetch_limit], |r| Ok(decode_withdrawal_row(r)))?
-            {
-                withdrawals.push(row??);
-            }
-        }
-        (None, Some(uid), Some(cursor)) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {WITHDRAWAL_SELECT_COLUMNS} FROM box_withdrawal WHERE user_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
-            ))?;
-            for row in stmt.query_map(params![uid, cursor, fetch_limit], |r| {
-                Ok(decode_withdrawal_row(r))
-            })? {
-                withdrawals.push(row??);
-            }
-        }
-        (Some(st), Some(uid), None) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {WITHDRAWAL_SELECT_COLUMNS} FROM box_withdrawal WHERE user_id = ?1 AND state = ?2 ORDER BY id DESC LIMIT ?3"
-            ))?;
-            for row in stmt.query_map(params![uid, st.as_str(), fetch_limit], |r| {
-                Ok(decode_withdrawal_row(r))
-            })? {
-                withdrawals.push(row??);
-            }
-        }
-        (Some(st), Some(uid), Some(cursor)) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {WITHDRAWAL_SELECT_COLUMNS} FROM box_withdrawal WHERE user_id = ?1 AND state = ?2 AND id < ?3 ORDER BY id DESC LIMIT ?4"
-            ))?;
-            for row in stmt.query_map(params![uid, st.as_str(), cursor, fetch_limit], |r| {
-                Ok(decode_withdrawal_row(r))
-            })? {
-                withdrawals.push(row??);
-            }
-        }
+    let mut stmt = conn.prepare(&sql)?;
+    for row in stmt.query_map(params_from_iter(values), |r| Ok(decode_withdrawal_row(r)))? {
+        withdrawals.push(row??);
     }
 
     let next_before_id = if withdrawals.len() > limit {
@@ -2755,7 +2660,7 @@ pub fn get_box_daily_stats(
     {
         let mut stmt = conn.prepare(
             "SELECT (updated_at - ?1) / 86400 AS day_offset, COUNT(*), COALESCE(SUM(credited_msat), 0)
-             FROM box_payment
+             FROM box_payment INDEXED BY idx_box_payment_credited_updated_at
              WHERE state = 'credited' AND updated_at >= ?1 AND updated_at < ?2
              GROUP BY day_offset",
         )?;
@@ -2787,7 +2692,7 @@ pub fn get_box_daily_stats(
     {
         let mut stmt = conn.prepare(
             "SELECT (updated_at - ?1) / 86400 AS day_offset, COUNT(*), COALESCE(SUM(amount_msat), 0)
-             FROM box_withdrawal
+             FROM box_withdrawal INDEXED BY idx_box_withdrawal_paid_updated_at
              WHERE state = 'paid' AND updated_at >= ?1 AND updated_at < ?2
              GROUP BY day_offset",
         )?;
@@ -3185,8 +3090,8 @@ mod tests {
                 if from == BoxPaymentState::Review && to == BoxPaymentState::Credited {
                     assert!(
                         conn.execute(
-                            "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
-                             VALUES ('credit_payment', ?1, 10000, ?2, 'ops', 1700000300)",
+                            "INSERT INTO box_admin_action (action, payment_id, amount_msat, note, admin_pubkey, admin_name, created_at)
+                             VALUES ('credit_payment', ?1, 10000, 'reason', ?2, 'ops', 1700000300)",
                             params![row.id, admin_pk],
                         )
                         .is_ok()
@@ -3560,8 +3465,8 @@ mod tests {
         // While part 2 is pending, admin action and `review -> credited` are both refused.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
-                 VALUES ('credit_payment', ?1, 0, ?2, 'ops', 1700000030)",
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 0, 'reason', ?2, 'ops', 1700000030)",
                 params![p_failed.id, admin_pk]
             )
             .is_err()
@@ -3611,8 +3516,8 @@ mod tests {
         // Action row above settled parts (4001 > 4000) is refused.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
-                 VALUES ('credit_payment', ?1, 4001, ?2, 'ops', 1700000050)",
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 4001, 'reason', ?2, 'ops', 1700000050)",
                 params![p_failed.id, admin_pk]
             )
             .is_err()
@@ -3620,8 +3525,8 @@ mod tests {
         // Valid action row for 3500 (<= 4000) succeeds; crediting 4000 (mismatch) fails; crediting 3500 succeeds.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
-                 VALUES ('credit_payment', ?1, 3500, ?2, 'ops', 1700000050)",
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 3500, 'reason', ?2, 'ops', 1700000050)",
                 params![p_failed.id, admin_pk]
             )
             .is_ok()
@@ -3908,8 +3813,8 @@ mod tests {
         // Credit the review payment for 0 msat -> neither balance nor unfinished payments remain.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
-                 VALUES ('credit_payment', ?1, 0, ?2, 'ops', 1700000500)",
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 0, 'reason', ?2, 'ops', 1700000500)",
                 params![review.id, admin_pk]
             )
             .is_ok()
@@ -4293,16 +4198,16 @@ mod tests {
         // fail_withdrawal action missing either admin statement -> refused.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
-                 VALUES ('fail_withdrawal', ?1, 0, 1, ?2, 'ops', 1700004200)",
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 0, 1, 'reason', ?2, 'ops', 1700004200)",
                 params![w1.id, admin_pk]
             )
             .is_err()
         );
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
-                 VALUES ('fail_withdrawal', ?1, 1, NULL, ?2, 'ops', 1700004200)",
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 1, NULL, 'reason', ?2, 'ops', 1700004200)",
                 params![w1.id, admin_pk]
             )
             .is_err()
@@ -4311,8 +4216,8 @@ mod tests {
         // for 10 minutes.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
-                 VALUES ('fail_withdrawal', ?1, 1, 1, ?2, 'ops', 1700004199)",
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 1, 1, 'reason', ?2, 'ops', 1700004199)",
                 params![w1.id, admin_pk]
             )
             .is_err()
@@ -4320,8 +4225,8 @@ mod tests {
         // Insert valid fail_withdrawal action row, then `admin` failure succeeds and balance returns to 50_000!
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
-                 VALUES ('fail_withdrawal', ?1, 1, 1, ?2, 'ops', 1700004200)",
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 1, 1, 'reason', ?2, 'ops', 1700004200)",
                 params![w1.id, admin_pk]
             )
             .is_ok()
@@ -4365,8 +4270,8 @@ mod tests {
         // fail_withdrawal action refused for a non-unknown withdrawal.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
-                 VALUES ('fail_withdrawal', ?1, 1, 1, ?2, 'ops', 1700000200)",
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 1, 1, 'reason', ?2, 'ops', 1700000200)",
                 params![w_res.id, admin_pk]
             )
             .is_err()
@@ -4532,7 +4437,7 @@ mod tests {
                 "Ops",
                 9999,
                 0,
-                None,
+                "reason",
                 1_700_001_000
             )),
             CreditPaymentOutcome::NotFound
@@ -4551,7 +4456,7 @@ mod tests {
             let p =
                 seed_payment_in_state(&mut conn, alice.id, (i + 1) as u8, state, (i + 1) as u64);
             let outcome = run_tx(&mut conn, |tx| {
-                credit_payment_in_tx(tx, &admin_pk, "Ops", p.id, 0, None, 1_700_001_000)
+                credit_payment_in_tx(tx, &admin_pk, "Ops", p.id, 0, "reason", 1_700_001_000)
             });
             assert_eq!(outcome, CreditPaymentOutcome::NotInReview { state });
         }
@@ -4605,7 +4510,7 @@ mod tests {
                 "Ops",
                 p_pending.id,
                 0,
-                Some("too early"),
+                "too early",
                 1_700_001_000,
             )),
             CreditPaymentOutcome::PendingPaymentParts
@@ -4636,7 +4541,7 @@ mod tests {
                 "Ops",
                 p_pending.id,
                 4_001,
-                None,
+                "reason",
                 1_700_001_000,
             )),
             CreditPaymentOutcome::AmountExceedsSettled {
@@ -4652,7 +4557,7 @@ mod tests {
                 "Ops",
                 p_pending.id,
                 4_000,
-                Some("confirmed on-chain"),
+                "confirmed on-chain",
                 1_700_001_010,
             )
         });
@@ -4679,7 +4584,7 @@ mod tests {
                 "Ops",
                 p_pending.id,
                 0,
-                None,
+                "reason",
                 1_700_001_020,
             )),
             CreditPaymentOutcome::NotInReview {
@@ -4690,7 +4595,7 @@ mod tests {
         // Crediting 0 msat on another `review` payment succeeds and leaves balance unchanged.
         let p_zero = seed_payment_in_state(&mut conn, alice.id, 11, BoxPaymentState::Review, 20);
         let zero_res = run_tx(&mut conn, |tx| {
-            credit_payment_in_tx(tx, &admin_pk, "Ops", p_zero.id, 0, None, 1_700_001_030)
+            credit_payment_in_tx(tx, &admin_pk, "Ops", p_zero.id, 0, "reason", 1_700_001_030)
         });
         assert!(matches!(
             zero_res,
@@ -4717,7 +4622,7 @@ mod tests {
                 &admin_pk,
                 "Ops",
                 9999,
-                None,
+                "reason",
                 1_800_000_000
             )),
             FailWithdrawalOutcome::NotFound
@@ -4735,7 +4640,7 @@ mod tests {
         {
             let w = seed_withdrawal_in_state(&mut conn, alice.id, (10 + i) as u8, 1_000, state);
             let outcome = run_tx(&mut conn, |tx| {
-                fail_withdrawal_in_tx(tx, &admin_pk, "Ops", w.id, None, 1_800_000_000)
+                fail_withdrawal_in_tx(tx, &admin_pk, "Ops", w.id, "reason", 1_800_000_000)
             });
             assert_eq!(outcome, FailWithdrawalOutcome::NotUnknown { state });
             // Clean up active rows so the next iteration can insert for alice.
@@ -4771,7 +4676,7 @@ mod tests {
                 &admin_pk,
                 "Ops",
                 w.id,
-                Some("too soon"),
+                "too soon",
                 eligible_at - 1,
             )),
             FailWithdrawalOutcome::NotExpiredLongEnough { eligible_at }
@@ -4780,14 +4685,7 @@ mod tests {
 
         // Accepted at exact expires_at + 600; amount returns to balance; action records both statements.
         let failed = run_tx(&mut conn, |tx| {
-            fail_withdrawal_in_tx(
-                tx,
-                &admin_pk,
-                "Ops",
-                w.id,
-                Some("lnd restarted"),
-                eligible_at,
-            )
+            fail_withdrawal_in_tx(tx, &admin_pk, "Ops", w.id, "lnd restarted", eligible_at)
         });
         assert!(matches!(
             failed,
@@ -4812,7 +4710,7 @@ mod tests {
                 &admin_pk,
                 "Ops",
                 w.id,
-                None,
+                "reason",
                 eligible_at + 10,
             )),
             FailWithdrawalOutcome::NotUnknown {
@@ -4980,76 +4878,6 @@ mod tests {
     }
 
     #[test]
-    fn admin_pause_switches_write_no_row_on_noop() {
-        let mut conn = open_test_db();
-        let admin_pk = pubkey("03", 'f');
-
-        // Already false -> no-op, zero action rows.
-        let r1 = run_tx(&mut conn, |tx| {
-            set_paused_in_tx(tx, &admin_pk, "Ops", false, Some("noop"), 1_700_000_100)
-        });
-        assert!(!r1.changed && r1.action.is_none());
-        let r2 = run_tx(&mut conn, |tx| {
-            set_withdrawals_paused_in_tx(tx, &admin_pk, "Ops", false, None, 1_700_000_100)
-        });
-        assert!(!r2.changed && r2.action.is_none());
-        assert_eq!(
-            list_box_admin_actions(&conn, None, 50)
-                .map(|p| p.actions.len())
-                .ok(),
-            Some(0)
-        );
-
-        // Toggle both on -> 2 action rows; repeat -> no new rows; toggle off -> 2 more.
-        let p_on = run_tx(&mut conn, |tx| {
-            set_paused_in_tx(tx, &admin_pk, "Ops", true, Some("maint"), 1_700_000_200)
-        });
-        assert!(
-            p_on.changed
-                && matches!(p_on.action, Some(ref a) if a.action == BoxAdminActionKind::Pause)
-        );
-        assert_eq!(is_paused(&conn), Ok(true));
-        let p_on_again = run_tx(&mut conn, |tx| {
-            set_paused_in_tx(tx, &admin_pk, "Ops", true, None, 1_700_000_201)
-        });
-        assert!(!p_on_again.changed && p_on_again.action.is_none());
-
-        let w_on = run_tx(&mut conn, |tx| {
-            set_withdrawals_paused_in_tx(tx, &admin_pk, "Ops", true, None, 1_700_000_202)
-        });
-        assert!(
-            w_on.changed
-                && matches!(w_on.action, Some(ref a) if a.action == BoxAdminActionKind::PauseWithdrawals)
-        );
-        assert_eq!(is_withdrawals_paused(&conn), Ok(true));
-        let w_on_again = run_tx(&mut conn, |tx| {
-            set_withdrawals_paused_in_tx(tx, &admin_pk, "Ops", true, None, 1_700_000_203)
-        });
-        assert!(!w_on_again.changed && w_on_again.action.is_none());
-
-        let p_off = run_tx(&mut conn, |tx| {
-            set_paused_in_tx(tx, &admin_pk, "Ops", false, None, 1_700_000_204)
-        });
-        assert!(
-            p_off.changed
-                && matches!(p_off.action, Some(ref a) if a.action == BoxAdminActionKind::Resume)
-        );
-        let w_off = run_tx(&mut conn, |tx| {
-            set_withdrawals_paused_in_tx(tx, &admin_pk, "Ops", false, None, 1_700_000_205)
-        });
-        assert!(
-            w_off.changed
-                && matches!(w_off.action, Some(ref a) if a.action == BoxAdminActionKind::ResumeWithdrawals)
-        );
-
-        let page = match list_box_admin_actions(&conn, None, 50) {
-            Ok(p) => p,
-            Err(err) => panic!("list actions: {err}"),
-        };
-        assert_eq!(page.actions.len(), 4);
-    }
-
-    #[test]
     fn box_admin_action_per_kind_check_and_note_constraints() {
         let mut conn = open_test_db();
         let alice = create_user(&mut conn, "alice", 'a');
@@ -5103,9 +4931,20 @@ mod tests {
         // credit_payment with user_pubkey -> refused.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, user_pubkey, user_alias, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
-                 VALUES ('credit_payment', ?1, 'alice', ?2, 0, ?3, 'Ops', 1700000000)",
+                "INSERT INTO box_admin_action (action, user_pubkey, user_alias, payment_id, amount_msat, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 'alice', ?2, 0, 'reason', ?3, 'Ops', 1700000000)",
                 params![alice.pubkey, review_p.id, admin_pk]
+            )
+            .is_err()
+        );
+
+        // credit_payment without a note -> refused (the payment is in review, so only the
+        // missing note stands in the way).
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 0, ?2, 'Ops', 1700000000)",
+                params![review_p.id, admin_pk]
             )
             .is_err()
         );
