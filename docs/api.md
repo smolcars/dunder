@@ -408,8 +408,9 @@ Validation rules (checked in order):
 
 1. Standard signed-request verification; the wallet's public key must belong to a registered Lightning Box user (`403 NOT_REGISTERED` otherwise).
 2. `lightningBox.custodial.withdrawalsEnabled` must be `true` (`503 WITHDRAWALS_DISABLED`) and withdrawals must not be paused at runtime (`503 WITHDRAWALS_PAUSED`).
-3. `paymentRequest` must be 1 to 2,048 lower-case ASCII letters and digits (`a-z0-9`) and decode cleanly with lnd `DecodePayReq` (`400 INVALID_INVOICE`).
-4. Decoded invoice checks:
+3. The wallet must have a balance (`400 EXCEEDS_BALANCE` when it is zero; lnd is not asked anything).
+4. `paymentRequest` must be 1 to 2,048 lower-case ASCII letters and digits (`a-z0-9`) and decode cleanly with lnd `DecodePayReq` (`400 INVALID_INVOICE`).
+5. Decoded invoice checks:
    - destination equals the wallet's own public key (`400 WRONG_DESTINATION`);
    - payment address is present (`400 MISSING_PAYMENT_ADDRESS`);
    - no blinded paths (`400 BLINDED_PATH_NOT_SUPPORTED`);
@@ -418,8 +419,8 @@ Validation rules (checked in order):
    - amount is present and greater than zero (`400 MISSING_AMOUNT`) and at most the wallet's current withdrawable balance (`400 EXCEEDS_BALANCE`);
    - expiry (`timestamp + expiry`) is at least 2 minutes and at most 24 hours from now (`400 EXPIRY_OUT_OF_RANGE`);
    - final CLTV delta is between 1 and 300 blocks (`400 CLTV_DELTA_TOO_HIGH`).
-5. The invoice's payment hash has not been used for a withdrawal before (`409 DUPLICATE_PAYMENT_HASH`), and lnd has no payment on record for that hash (`TrackPaymentV2` returns `NOT_FOUND`; an existing payment returns `409 PAYMENT_HASH_ALREADY_USED`, and any other lnd error returns `503 SERVICE_UNAVAILABLE`).
-6. Atomically checks withdrawals pause, that no other withdrawal is in progress for this user (`409 WITHDRAWAL_IN_PROGRESS`), hash uniqueness, and balance, then stores the withdrawal in `reserved` state and wakes the background payout worker. The HTTP handler never calls `SendPaymentV2`.
+6. The invoice's payment hash has not been used for a withdrawal before (`409 DUPLICATE_PAYMENT_HASH`), and lnd has no payment on record for that hash (`TrackPaymentV2` returns `NOT_FOUND`; an existing payment returns `409 PAYMENT_HASH_ALREADY_USED`, and any other lnd error returns `503 SERVICE_UNAVAILABLE`).
+7. Atomically checks withdrawals pause, that no other withdrawal is in progress for this user (`409 WITHDRAWAL_IN_PROGRESS`), hash uniqueness, and balance, then stores the withdrawal in `reserved` state and wakes the background payout worker. The HTTP handler never calls `SendPaymentV2`.
 
 Response (`200 OK`):
 

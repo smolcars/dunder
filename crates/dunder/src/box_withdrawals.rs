@@ -28,6 +28,10 @@ const MAX_IN_FLIGHT_PAYOUTS: usize = 4;
 /// database failed to list them.
 const DISPATCH_RETRY_DELAY: Duration = Duration::from_secs(1);
 
+/// How long a payment call that is waiting for lnd's answer goes on waiting after a shutdown
+/// request: long enough for lnd to have recorded the payment, and for most payouts to end.
+const SHUTDOWN_SEND_GRACE: Duration = Duration::from_secs(3);
+
 /// Maximum time shutdown waits for active payout tasks to stop waiting on `SendPaymentV2`
 /// and finish any in-progress SQLite write before aborting stragglers.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -365,9 +369,15 @@ async fn run_single_payout(
     }
 
     // `SendPaymentV2` is called at most once per withdrawal, only after `mark_sent` committed.
+    // A shutdown does not cut the call off at once: a call dropped before lnd has recorded
+    // the payment leaves a row that only an admin can close.
     let report = tokio::select! {
         biased;
-        _ = wait_for_shutdown(&mut shutdown) => {
+        report = lnd.send_payment(&row.payment_request) => report,
+        () = async {
+            wait_for_shutdown(&mut shutdown).await;
+            tokio::time::sleep(SHUTDOWN_SEND_GRACE).await;
+        } => {
             log::info!(
                 "box_withdrawal_id={} payment_hash={} leaving sent withdrawal for next start on shutdown",
                 row.id,
@@ -375,7 +385,6 @@ async fn run_single_payout(
             );
             return;
         }
-        report = lnd.send_payment(&row.payment_request) => report,
     };
 
     let mut sent_row = row;

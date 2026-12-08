@@ -270,7 +270,7 @@ Forwarding needs nothing beyond what Dunder already uses. The custodial inbox ad
 - **A wallet that connects or disconnects between a payer's two requests** makes that payer start again.
 - **Whether an alias exists is public.** LNURL-pay and registration both reveal it.
 - **A balance is paid only to the user's own node over a route without fees, in one part.** In practice that means a channel between Dunder and the wallet that can carry the whole amount; a user without one can withdraw less, or waits until there is one.
-- **A withdrawal whose payment lnd has no record of waits for an admin**, and for a restart of lnd. That happens when Dunder crashes or loses its connection to lnd in the moment between marking the withdrawal as sent and lnd recording the payment, and also when lnd refuses the call before recording anything. Dunder checks what it can before accepting a withdrawal so that lnd has no reason to refuse.
+- **A withdrawal whose payment lnd has no record of waits for an admin**, and for a restart of lnd. That happens when Dunder crashes or loses its connection to lnd in the moment between marking the withdrawal as sent and lnd recording the payment, and also when lnd refuses the call before recording anything. An ordinary shutdown is made unlikely to cause it: a payment call that is waiting for lnd's answer is given three more seconds, which is ample for lnd to record the payment, and a payment that has not ended by then is followed after the next start. Dunder checks what it can before accepting a withdrawal so that lnd has no reason to refuse.
 
 ## Restoring a backup
 

@@ -60,10 +60,6 @@ impl BoxWithdrawalState {
         }
     }
 
-    pub const fn is_final(self) -> bool {
-        matches!(self, Self::Paid | Self::Failed)
-    }
-
     /// Single source of truth for allowed `box_withdrawal` state moves.
     pub const fn can_transition_to(self, next: Self) -> bool {
         matches!(
@@ -90,8 +86,6 @@ pub enum BoxWithdrawalFailure {
 }
 
 impl BoxWithdrawalFailure {
-    pub const ALL: [Self; 3] = [Self::NotSent, Self::LndFailed, Self::Admin];
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NotSent => "not_sent",
@@ -106,16 +100,6 @@ impl BoxWithdrawalFailure {
             "lnd_failed" => Some(Self::LndFailed),
             "admin" => Some(Self::Admin),
             _ => None,
-        }
-    }
-
-    pub const fn allowed_from(self, from: BoxWithdrawalState) -> bool {
-        match self {
-            Self::NotSent => matches!(from, BoxWithdrawalState::Reserved),
-            Self::LndFailed => {
-                matches!(from, BoxWithdrawalState::Sent | BoxWithdrawalState::Unknown)
-            }
-            Self::Admin => matches!(from, BoxWithdrawalState::Unknown),
         }
     }
 }
@@ -138,15 +122,6 @@ pub enum LndPaymentFailureReason {
 }
 
 impl LndPaymentFailureReason {
-    pub const ALL: [Self; 6] = [
-        Self::Timeout,
-        Self::NoRoute,
-        Self::Error,
-        Self::IncorrectPaymentDetails,
-        Self::InsufficientBalance,
-        Self::Canceled,
-    ];
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Timeout => "FAILURE_REASON_TIMEOUT",

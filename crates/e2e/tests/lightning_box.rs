@@ -2646,7 +2646,6 @@ async fn run_withdraw_scenario_4(ctx: &mut WithdrawScenarioCtx<'_>, dir: &std::p
         }
     }
     assert_eq!(total_paid_msat, credited_msat as i64);
-    assert!(total_paid_msat <= credited_msat as i64);
 
     must(app4.shutdown().await, "shutdown s4");
 }

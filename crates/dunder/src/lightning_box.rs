@@ -258,12 +258,6 @@ impl LightningBoxSwitch {
     pub fn is_withdrawals_paused(&self) -> bool {
         self.withdrawals_paused.load(Ordering::Acquire)
     }
-
-    /// Effective withdrawals switch: true only when config enables withdrawals and runtime
-    /// withdrawals are not paused.
-    pub fn is_withdrawals_enabled(&self) -> bool {
-        self.withdrawals_config_enabled && !self.is_withdrawals_paused()
-    }
 }
 
 /// Live custodial inbox configuration and per-IP invoice rate limiter, present while
