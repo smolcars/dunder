@@ -502,20 +502,13 @@ export function BoxOverviewView(props: BoxOverviewViewProps) {
     if (ov === null) {
       return false;
     }
-    if (ov.paused) {
-      return true;
-    }
-    if (ov.custodialEnabled) {
-      if (
-        ov.payments.review > 0 ||
-        ov.withdrawals.unknown > 0 ||
-        !ov.withdrawalsEnabled ||
-        ov.withdrawalsPaused
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return (
+      ov.paused ||
+      ov.payments.review > 0 ||
+      ov.withdrawals.unknown > 0 ||
+      !ov.withdrawalsEnabled ||
+      ov.withdrawalsPaused
+    );
   });
 
   const switchActionTitle = (kind: BoxSwitchKind, paused: boolean): string => {
@@ -803,11 +796,7 @@ export function BoxOverviewView(props: BoxOverviewViewProps) {
         <Show when={hasAnyWarning()}>
           <section class="warnings-stack" aria-label="Lightning Box warnings">
             <Show
-              when={
-                enabledOverview() !== null &&
-                enabledOverview()!.custodialEnabled &&
-                enabledOverview()!.payments.review > 0
-              }
+              when={enabledOverview() !== null && enabledOverview()!.payments.review > 0}
             >
               <div class="alert alert-danger" role="alert">
                 <span class="badge">Review needed</span>
@@ -826,11 +815,7 @@ export function BoxOverviewView(props: BoxOverviewViewProps) {
             </Show>
 
             <Show
-              when={
-                enabledOverview() !== null &&
-                enabledOverview()!.custodialEnabled &&
-                enabledOverview()!.withdrawals.unknown > 0
-              }
+              when={enabledOverview() !== null && enabledOverview()!.withdrawals.unknown > 0}
             >
               <div class="alert alert-danger" role="alert">
                 <span class="badge">Unknown withdrawal</span>
@@ -863,11 +848,7 @@ export function BoxOverviewView(props: BoxOverviewViewProps) {
             </Show>
 
             <Show
-              when={
-                enabledOverview() !== null &&
-                enabledOverview()!.custodialEnabled &&
-                !enabledOverview()!.withdrawalsEnabled
-              }
+              when={enabledOverview() !== null && !enabledOverview()!.withdrawalsEnabled}
             >
               <div class="alert alert-warn" role="alert">
                 <span class="badge">Config off</span>
@@ -881,11 +862,7 @@ export function BoxOverviewView(props: BoxOverviewViewProps) {
             </Show>
 
             <Show
-              when={
-                enabledOverview() !== null &&
-                enabledOverview()!.custodialEnabled &&
-                enabledOverview()!.withdrawalsPaused
-              }
+              when={enabledOverview() !== null && enabledOverview()!.withdrawalsPaused}
             >
               <div class="alert alert-warn" role="alert">
                 <span class="badge">Withdrawals paused</span>
@@ -970,7 +947,19 @@ export function BoxOverviewView(props: BoxOverviewViewProps) {
                     <dt>Runtime pause</dt>
                     <dd>{ov().paused ? "On (paused)" : "Off"}</dd>
                     <dt>Custodial inbox</dt>
-                    <dd>{ov().custodialEnabled ? "Enabled in config" : "Disabled in config"}</dd>
+                    <dd>
+                      {ov().custodialEnabled ? (
+                        "Enabled in config"
+                      ) : (
+                        <>
+                          Disabled in config{" "}
+                          <span class="panel-meta">
+                            (no new custodial payments are accepted; existing balances can still be
+                            withdrawn and payments already made are still credited)
+                          </span>
+                        </>
+                      )}
+                    </dd>
                   </dl>
                 </section>
 
@@ -1011,127 +1000,125 @@ export function BoxOverviewView(props: BoxOverviewViewProps) {
                 </section>
               </div>
 
-              <Show when={ov().custodialEnabled}>
-                <div class="panel-grid">
-                  {/* Custodial balance & payments */}
-                  <section class="panel" aria-labelledby="box-payments-heading">
-                    <div class="panel-header">
-                      <h3 id="box-payments-heading" class="panel-title">
-                        Custodial payments
-                      </h3>
-                      <a class="btn btn-sm" href={boxPaymentsHash({})}>
-                        View payments
-                      </a>
+              <div class="panel-grid">
+                {/* Custodial balance & payments */}
+                <section class="panel" aria-labelledby="box-payments-heading">
+                  <div class="panel-header">
+                    <h3 id="box-payments-heading" class="panel-title">
+                      Custodial payments
+                    </h3>
+                    <a class="btn btn-sm" href={boxPaymentsHash({})}>
+                      View payments
+                    </a>
+                  </div>
+
+                  <div class="stat-box">
+                    <div class="stat-label">Total owed across users</div>
+                    <div class="stat-value">{formatMsatAsSat(ov().totalOwedMsat)}</div>
+                  </div>
+
+                  <table class="data-table panel-sublist">
+                    <thead>
+                      <tr>
+                        <th>State</th>
+                        <th>Meaning</th>
+                        <th class="num">Count</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={PAYMENT_ROWS}>
+                        {(row) => {
+                          const count = () => ov().payments[row.key];
+                          const attention = () => row.key === "review" && count() > 0;
+                          return (
+                            <tr class={{ "row-attention": attention() }}>
+                              <td class="state-name">
+                                <a href={boxPaymentsHash({ state: row.key })}>{row.label}</a>
+                              </td>
+                              <td class="muted">{row.note}</td>
+                              <td class="num">{formatInteger(count())}</td>
+                            </tr>
+                          );
+                        }}
+                      </For>
+                    </tbody>
+                  </table>
+                </section>
+
+                {/* Withdrawals & withdrawals switch */}
+                <section class="panel" aria-labelledby="box-withdrawals-heading">
+                  <div class="panel-header">
+                    <h3 id="box-withdrawals-heading" class="panel-title">
+                      Withdrawals
+                    </h3>
+                    <div class="channel-opening-bar">
+                      <span
+                        class={[
+                          "status-pill",
+                          ov().withdrawalsEnabled && !ov().withdrawalsPaused
+                            ? "status-ok"
+                            : "status-warn",
+                        ]}
+                      >
+                        {ov().withdrawalsEnabled && !ov().withdrawalsPaused
+                          ? "Withdrawals active"
+                          : "Withdrawals off"}
+                      </span>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled={switchForm() !== null || unknownLocked()}
+                        data-open-action="box-withdrawals-paused"
+                        onClick={() => openSwitchForm("withdrawals", !ov().withdrawalsPaused)}
+                      >
+                        {ov().withdrawalsPaused ? "Resume withdrawals" : "Pause withdrawals"}
+                      </button>
                     </div>
+                  </div>
 
-                    <div class="stat-box">
-                      <div class="stat-label">Total owed across users</div>
-                      <div class="stat-value">{formatMsatAsSat(ov().totalOwedMsat)}</div>
-                    </div>
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>State</th>
+                        <th>Meaning</th>
+                        <th class="num">Count</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={WITHDRAWAL_ROWS}>
+                        {(row) => {
+                          const count = () => ov().withdrawals[row.key];
+                          const attention = () => row.key === "unknown" && count() > 0;
+                          return (
+                            <tr class={{ "row-attention": attention() }}>
+                              <td class="state-name">
+                                <a href={boxWithdrawalsHash({ state: row.key })}>{row.label}</a>
+                              </td>
+                              <td class="muted">{row.note}</td>
+                              <td class="num">{formatInteger(count())}</td>
+                            </tr>
+                          );
+                        }}
+                      </For>
+                    </tbody>
+                  </table>
 
-                    <table class="data-table panel-sublist">
-                      <thead>
-                        <tr>
-                          <th>State</th>
-                          <th>Meaning</th>
-                          <th class="num">Count</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <For each={PAYMENT_ROWS}>
-                          {(row) => {
-                            const count = () => ov().payments[row.key];
-                            const attention = () => row.key === "review" && count() > 0;
-                            return (
-                              <tr class={{ "row-attention": attention() }}>
-                                <td class="state-name">
-                                  <a href={boxPaymentsHash({ state: row.key })}>{row.label}</a>
-                                </td>
-                                <td class="muted">{row.note}</td>
-                                <td class="num">{formatInteger(count())}</td>
-                              </tr>
-                            );
-                          }}
-                        </For>
-                      </tbody>
-                    </table>
-                  </section>
-
-                  {/* Withdrawals & withdrawals switch */}
-                  <section class="panel" aria-labelledby="box-withdrawals-heading">
-                    <div class="panel-header">
-                      <h3 id="box-withdrawals-heading" class="panel-title">
-                        Withdrawals
-                      </h3>
-                      <div class="channel-opening-bar">
-                        <span
-                          class={[
-                            "status-pill",
-                            ov().withdrawalsEnabled && !ov().withdrawalsPaused
-                              ? "status-ok"
-                              : "status-warn",
-                          ]}
-                        >
-                          {ov().withdrawalsEnabled && !ov().withdrawalsPaused
-                            ? "Withdrawals active"
-                            : "Withdrawals off"}
+                  <dl class="kv-list panel-sublist">
+                    <dt>Config switch</dt>
+                    <dd>{ov().withdrawalsEnabled ? "Enabled" : "Disabled"}</dd>
+                    <dt>Runtime pause</dt>
+                    <dd>
+                      {ov().withdrawalsPaused ? "On (paused)" : "Off"}
+                      <Show when={!ov().withdrawalsEnabled && ov().withdrawalsPaused}>
+                        {" "}
+                        <span class="panel-meta">
+                          (resuming here cannot turn withdrawals on while disabled in config)
                         </span>
-                        <button
-                          type="button"
-                          class="btn btn-sm"
-                          disabled={switchForm() !== null || unknownLocked()}
-                          data-open-action="box-withdrawals-paused"
-                          onClick={() => openSwitchForm("withdrawals", !ov().withdrawalsPaused)}
-                        >
-                          {ov().withdrawalsPaused ? "Resume withdrawals" : "Pause withdrawals"}
-                        </button>
-                      </div>
-                    </div>
-
-                    <table class="data-table">
-                      <thead>
-                        <tr>
-                          <th>State</th>
-                          <th>Meaning</th>
-                          <th class="num">Count</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <For each={WITHDRAWAL_ROWS}>
-                          {(row) => {
-                            const count = () => ov().withdrawals[row.key];
-                            const attention = () => row.key === "unknown" && count() > 0;
-                            return (
-                              <tr class={{ "row-attention": attention() }}>
-                                <td class="state-name">
-                                  <a href={boxWithdrawalsHash({ state: row.key })}>{row.label}</a>
-                                </td>
-                                <td class="muted">{row.note}</td>
-                                <td class="num">{formatInteger(count())}</td>
-                              </tr>
-                            );
-                          }}
-                        </For>
-                      </tbody>
-                    </table>
-
-                    <dl class="kv-list panel-sublist">
-                      <dt>Config switch</dt>
-                      <dd>{ov().withdrawalsEnabled ? "Enabled" : "Disabled"}</dd>
-                      <dt>Runtime pause</dt>
-                      <dd>
-                        {ov().withdrawalsPaused ? "On (paused)" : "Off"}
-                        <Show when={!ov().withdrawalsEnabled && ov().withdrawalsPaused}>
-                          {" "}
-                          <span class="panel-meta">
-                            (resuming here cannot turn withdrawals on while disabled in config)
-                          </span>
-                        </Show>
-                      </dd>
-                    </dl>
-                  </section>
-                </div>
-              </Show>
+                      </Show>
+                    </dd>
+                  </dl>
+                </section>
+              </div>
             </div>
           )}
         </Show>

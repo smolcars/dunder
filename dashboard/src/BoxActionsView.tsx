@@ -20,7 +20,6 @@ import { formatClockTime, formatLocalDateTime } from "./time.ts";
 export interface BoxActionsViewProps {
   readonly onLoaded: () => void;
   readonly beforeId: number | null;
-  readonly custodialEnabled: boolean;
 }
 
 function nextBeforeIdForExactRow(id: number): number | null {
@@ -141,33 +140,23 @@ export function BoxActionsView(props: BoxActionsViewProps) {
     }
     if (act.action === "credit_payment" && act.paymentId !== null) {
       return (
-        <Show
-          when={props.custodialEnabled}
-          fallback={<span class="mono">Payment #{act.paymentId}</span>}
+        <a
+          class="mono"
+          href={boxPaymentsHash({ beforeId: nextBeforeIdForExactRow(act.paymentId) })}
         >
-          <a
-            class="mono"
-            href={boxPaymentsHash({ beforeId: nextBeforeIdForExactRow(act.paymentId) })}
-          >
-            Payment #{act.paymentId}
-          </a>
-        </Show>
+          Payment #{act.paymentId}
+        </a>
       );
     }
     if (act.action === "fail_withdrawal" && act.withdrawalId !== null) {
       return (
         <div class="cell-stack">
-          <Show
-            when={props.custodialEnabled}
-            fallback={<span class="mono">Withdrawal #{act.withdrawalId}</span>}
+          <a
+            class="mono"
+            href={boxWithdrawalsHash({ beforeId: nextBeforeIdForExactRow(act.withdrawalId) })}
           >
-            <a
-              class="mono"
-              href={boxWithdrawalsHash({ beforeId: nextBeforeIdForExactRow(act.withdrawalId) })}
-            >
-              Withdrawal #{act.withdrawalId}
-            </a>
-          </Show>
+            Withdrawal #{act.withdrawalId}
+          </a>
           <Show when={act.lndRestarted !== null || act.paymentHistoryIntact !== null}>
             <span class="panel-meta">
               lnd restarted: {act.lndRestarted ? "yes" : "no"} · history intact:{" "}

@@ -55,7 +55,6 @@ import {
 
 export interface BoxUserDetailViewProps {
   readonly id: number;
-  readonly custodialEnabled: boolean;
   readonly actingAdmin: AdminIdentity;
   readonly unknownOutcomes: UnknownOutcomeStore;
   readonly onLoaded: () => void;
@@ -813,208 +812,206 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
                 </Show>
               </section>
 
-              {/* Newest payments (shown when custodial is enabled) */}
-              <Show when={props.custodialEnabled}>
-                <section class="panel" aria-labelledby="box-user-payments-heading">
-                  <div class="panel-header">
-                    <h3 id="box-user-payments-heading" class="panel-title">
-                      Newest payments
-                    </h3>
-                    <a
-                      class="btn btn-sm"
-                      href={boxPaymentsHash({ userId: detail().user.id })}
-                    >
-                      All payments for user →
-                    </a>
-                  </div>
-
-                  <Show when={detail().paymentsTruncated}>
-                    <div class="alert alert-warn section-alert" role="status">
-                      <span class="badge">Truncated</span>
-                      <span class="alert-body">
-                        Only the 20 newest payments are shown here.{" "}
-                        <a
-                          class="alert-link"
-                          href={boxPaymentsHash({ userId: detail().user.id })}
-                        >
-                          View all payments for this user →
-                        </a>
-                      </span>
-                    </div>
-                  </Show>
-
-                  <Show
-                    when={detail().payments.length > 0}
-                    fallback={<p class="muted">No custodial payments on record for this user.</p>}
+              {/* Newest payments */}
+              <section class="panel" aria-labelledby="box-user-payments-heading">
+                <div class="panel-header">
+                  <h3 id="box-user-payments-heading" class="panel-title">
+                    Newest payments
+                  </h3>
+                  <a
+                    class="btn btn-sm"
+                    href={boxPaymentsHash({ userId: detail().user.id })}
                   >
-                    <div class="table-wrap">
-                      <table class="data-table data-table-dense">
-                        <thead>
-                          <tr>
-                            <th>ID</th>
-                            <th>State</th>
-                            <th class="num">Amount</th>
-                            <th class="num">Credited</th>
-                            <th>Created</th>
-                            <th>Updated</th>
-                            <th>Action</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <For each={detail().payments}>
-                            {(p) => (
-                              <tr
-                                class={{
-                                  "row-danger": p.state === "review",
-                                  "row-warn": p.state === "settled",
-                                }}
-                              >
-                                <td class="mono nowrap">#{p.id}</td>
-                                <td class="nowrap">
-                                  <span class={["status-pill", boxPaymentStateTone(p.state)]}>
-                                    {p.state}
-                                  </span>
-                                </td>
-                                <td class="num">{formatMsatAsSat(p.amountMsat)}</td>
-                                <td class="num">
-                                  {p.creditedMsat !== null
-                                    ? formatMsatAsSat(p.creditedMsat)
-                                    : "—"}
-                                </td>
-                                <td class="ts-cell">{formatLocalDateTime(p.createdAt)}</td>
-                                <td class="ts-cell">{formatLocalDateTime(p.updatedAt)}</td>
-                                <td class="nowrap">
-                                  <Show
-                                    when={p.state === "review"}
-                                    fallback={<span class="muted">—</span>}
-                                  >
-                                    <a
-                                      href={boxPaymentsHash({
-                                        state: "review",
-                                        userId: detail().user.id,
-                                      })}
-                                    >
-                                      Review in Payments →
-                                    </a>
-                                  </Show>
-                                </td>
-                              </tr>
-                            )}
-                          </For>
-                        </tbody>
-                      </table>
-                    </div>
-                  </Show>
-                </section>
+                    All payments for user →
+                  </a>
+                </div>
 
-                {/* Newest withdrawals */}
-                <section class="panel" aria-labelledby="box-user-withdrawals-heading">
-                  <div class="panel-header">
-                    <h3 id="box-user-withdrawals-heading" class="panel-title">
-                      Newest withdrawals
-                    </h3>
-                    <a
-                      class="btn btn-sm"
-                      href={boxWithdrawalsHash({ userId: detail().user.id })}
-                    >
-                      All withdrawals for user →
-                    </a>
+                <Show when={detail().paymentsTruncated}>
+                  <div class="alert alert-warn section-alert" role="status">
+                    <span class="badge">Truncated</span>
+                    <span class="alert-body">
+                      Only the 20 newest payments are shown here.{" "}
+                      <a
+                        class="alert-link"
+                        href={boxPaymentsHash({ userId: detail().user.id })}
+                      >
+                        View all payments for this user →
+                      </a>
+                    </span>
                   </div>
+                </Show>
 
-                  <Show when={detail().withdrawalsTruncated}>
-                    <div class="alert alert-warn section-alert" role="status">
-                      <span class="badge">Truncated</span>
-                      <span class="alert-body">
-                        Only the 20 newest withdrawals are shown here.{" "}
-                        <a
-                          class="alert-link"
-                          href={boxWithdrawalsHash({ userId: detail().user.id })}
-                        >
-                          View all withdrawals for this user →
-                        </a>
-                      </span>
-                    </div>
-                  </Show>
-
-                  <Show
-                    when={detail().withdrawals.length > 0}
-                    fallback={<p class="muted">No withdrawals on record for this user.</p>}
-                  >
-                    <div class="table-wrap">
-                      <table class="data-table data-table-dense">
-                        <thead>
-                          <tr>
-                            <th>ID</th>
-                            <th>State</th>
-                            <th class="num">Amount</th>
-                            <th>Payment hash</th>
-                            <th>Failure</th>
-                            <th>Unknown since</th>
-                            <th>Created</th>
-                            <th>Action</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <For each={detail().withdrawals}>
-                            {(w) => (
-                              <tr
-                                class={{
-                                  "row-danger": w.state === "unknown",
-                                  "row-warn": w.state === "reserved" || w.state === "sent",
-                                }}
-                              >
-                                <td class="mono nowrap">#{w.id}</td>
-                                <td class="nowrap">
-                                  <span class={["status-pill", boxWithdrawalStateTone(w.state)]}>
-                                    {w.state}
-                                  </span>
-                                </td>
-                                <td class="num">{formatMsatAsSat(w.amountMsat)}</td>
-                                <td>
-                                  <div class="id-cell">
-                                    <span class="mono" title={w.paymentHash}>
-                                      {shortenMiddle(w.paymentHash)}
-                                    </span>
-                                    <CopyButton
-                                      value={w.paymentHash}
-                                      label={`Copy payment hash for withdrawal ${w.id}`}
-                                    />
-                                  </div>
-                                </td>
-                                <td class="mono nowrap">
-                                  {w.failure ?? <span class="muted">—</span>}
-                                </td>
-                                <td class="ts-cell">
-                                  {w.unknownSince !== null
-                                    ? formatLocalDateTime(w.unknownSince)
-                                    : "—"}
-                                </td>
-                                <td class="ts-cell">{formatLocalDateTime(w.createdAt)}</td>
-                                <td class="nowrap">
-                                  <Show
-                                    when={w.state === "unknown"}
-                                    fallback={<span class="muted">—</span>}
+                <Show
+                  when={detail().payments.length > 0}
+                  fallback={<p class="muted">No custodial payments on record for this user.</p>}
+                >
+                  <div class="table-wrap">
+                    <table class="data-table data-table-dense">
+                      <thead>
+                        <tr>
+                          <th>ID</th>
+                          <th>State</th>
+                          <th class="num">Amount</th>
+                          <th class="num">Credited</th>
+                          <th>Created</th>
+                          <th>Updated</th>
+                          <th>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <For each={detail().payments}>
+                          {(p) => (
+                            <tr
+                              class={{
+                                "row-danger": p.state === "review",
+                                "row-warn": p.state === "settled",
+                              }}
+                            >
+                              <td class="mono nowrap">#{p.id}</td>
+                              <td class="nowrap">
+                                <span class={["status-pill", boxPaymentStateTone(p.state)]}>
+                                  {p.state}
+                                </span>
+                              </td>
+                              <td class="num">{formatMsatAsSat(p.amountMsat)}</td>
+                              <td class="num">
+                                {p.creditedMsat !== null
+                                  ? formatMsatAsSat(p.creditedMsat)
+                                  : "—"}
+                              </td>
+                              <td class="ts-cell">{formatLocalDateTime(p.createdAt)}</td>
+                              <td class="ts-cell">{formatLocalDateTime(p.updatedAt)}</td>
+                              <td class="nowrap">
+                                <Show
+                                  when={p.state === "review"}
+                                  fallback={<span class="muted">—</span>}
+                                >
+                                  <a
+                                    href={boxPaymentsHash({
+                                      state: "review",
+                                      userId: detail().user.id,
+                                    })}
                                   >
-                                    <a
-                                      href={boxWithdrawalsHash({
-                                        state: "unknown",
-                                        userId: detail().user.id,
-                                      })}
-                                    >
-                                      Inspect in Withdrawals →
-                                    </a>
-                                  </Show>
-                                </td>
-                              </tr>
-                            )}
-                          </For>
-                        </tbody>
-                      </table>
-                    </div>
-                  </Show>
-                </section>
-              </Show>
-            </div>
+                                    Review in Payments →
+                                  </a>
+                                </Show>
+                              </td>
+                            </tr>
+                          )}
+                        </For>
+                      </tbody>
+                    </table>
+                  </div>
+                </Show>
+              </section>
+
+              {/* Newest withdrawals */}
+              <section class="panel" aria-labelledby="box-user-withdrawals-heading">
+                <div class="panel-header">
+                  <h3 id="box-user-withdrawals-heading" class="panel-title">
+                    Newest withdrawals
+                  </h3>
+                  <a
+                    class="btn btn-sm"
+                    href={boxWithdrawalsHash({ userId: detail().user.id })}
+                  >
+                    All withdrawals for user →
+                  </a>
+                </div>
+
+                <Show when={detail().withdrawalsTruncated}>
+                  <div class="alert alert-warn section-alert" role="status">
+                    <span class="badge">Truncated</span>
+                    <span class="alert-body">
+                      Only the 20 newest withdrawals are shown here.{" "}
+                      <a
+                        class="alert-link"
+                        href={boxWithdrawalsHash({ userId: detail().user.id })}
+                      >
+                        View all withdrawals for this user →
+                      </a>
+                    </span>
+                  </div>
+                </Show>
+
+                <Show
+                  when={detail().withdrawals.length > 0}
+                  fallback={<p class="muted">No withdrawals on record for this user.</p>}
+                >
+                  <div class="table-wrap">
+                    <table class="data-table data-table-dense">
+                      <thead>
+                        <tr>
+                          <th>ID</th>
+                          <th>State</th>
+                          <th class="num">Amount</th>
+                          <th>Payment hash</th>
+                          <th>Failure</th>
+                          <th>Unknown since</th>
+                          <th>Created</th>
+                          <th>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <For each={detail().withdrawals}>
+                          {(w) => (
+                            <tr
+                              class={{
+                                "row-danger": w.state === "unknown",
+                                "row-warn": w.state === "reserved" || w.state === "sent",
+                              }}
+                            >
+                              <td class="mono nowrap">#{w.id}</td>
+                              <td class="nowrap">
+                                <span class={["status-pill", boxWithdrawalStateTone(w.state)]}>
+                                  {w.state}
+                                </span>
+                              </td>
+                              <td class="num">{formatMsatAsSat(w.amountMsat)}</td>
+                              <td>
+                                <div class="id-cell">
+                                  <span class="mono" title={w.paymentHash}>
+                                    {shortenMiddle(w.paymentHash)}
+                                  </span>
+                                  <CopyButton
+                                    value={w.paymentHash}
+                                    label={`Copy payment hash for withdrawal ${w.id}`}
+                                  />
+                                </div>
+                              </td>
+                              <td class="mono nowrap">
+                                {w.failure ?? <span class="muted">—</span>}
+                              </td>
+                              <td class="ts-cell">
+                                {w.unknownSince !== null
+                                  ? formatLocalDateTime(w.unknownSince)
+                                  : "—"}
+                              </td>
+                              <td class="ts-cell">{formatLocalDateTime(w.createdAt)}</td>
+                              <td class="nowrap">
+                                <Show
+                                  when={w.state === "unknown"}
+                                  fallback={<span class="muted">—</span>}
+                                >
+                                  <a
+                                    href={boxWithdrawalsHash({
+                                      state: "unknown",
+                                      userId: detail().user.id,
+                                    })}
+                                  >
+                                    Inspect in Withdrawals →
+                                  </a>
+                                </Show>
+                              </td>
+                            </tr>
+                          )}
+                        </For>
+                      </tbody>
+                    </table>
+                  </div>
+                </Show>
+              </section>
+          </div>
           )}
         </Show>
       </Show>

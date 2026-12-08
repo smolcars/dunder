@@ -35,18 +35,39 @@ export interface BoxSectionProps {
   readonly onActingAdminMismatch: () => void;
 }
 
-type BoxConfigState =
-  | { readonly enabled: false }
-  | { readonly enabled: true; readonly custodialEnabled: boolean };
-
 interface SubNavItem {
   readonly href: string;
   readonly label: string;
   readonly matches: (view: BoxDashboardRoute["view"]) => boolean;
 }
 
+const SUB_NAV_ITEMS: readonly SubNavItem[] = [
+  { href: boxOverviewHash(), label: "Overview", matches: (v) => v === "box-overview" },
+  {
+    href: boxUsersHash({}),
+    label: "Users",
+    matches: (v) => v === "box-users" || v === "box-user-detail",
+  },
+  {
+    href: boxPaymentsHash({}),
+    label: "Payments",
+    matches: (v) => v === "box-payments",
+  },
+  {
+    href: boxWithdrawalsHash({}),
+    label: "Withdrawals",
+    matches: (v) => v === "box-withdrawals",
+  },
+  { href: boxActionsHash(null), label: "Actions", matches: (v) => v === "box-actions" },
+  {
+    href: boxStatisticsHash(30),
+    label: "Statistics",
+    matches: (v) => v === "box-statistics",
+  },
+];
+
 export function BoxSection(props: BoxSectionProps) {
-  const [boxConfig, setBoxConfig] = createSignal<BoxConfigState | null>(null);
+  const [boxEnabled, setBoxEnabled] = createSignal<boolean | null>(null);
   const [probeError, setProbeError] = createSignal<string | null>(null);
   const [probeTick, setProbeTick] = createSignal(0);
 
@@ -55,20 +76,16 @@ export function BoxSection(props: BoxSectionProps) {
 
   const handleOverviewLoaded = (ov: BoxOverviewResponse): void => {
     setProbeError(null);
-    if (!ov.enabled) {
-      setBoxConfig({ enabled: false });
-    } else {
-      setBoxConfig({ enabled: true, custodialEnabled: ov.custodialEnabled });
-    }
+    setBoxEnabled(ov.enabled);
   };
 
   // When deep-linking directly to a sub-route (anything other than `#/box`), probe
-  // `GET /admin/api/box/overview` once first so we know whether Lightning Box (and its
-  // custodial inbox) are enabled before showing sub-navigation or issuing sub-route requests.
+  // `GET /admin/api/box/overview` once first so we know whether Lightning Box is enabled
+  // before showing sub-navigation or issuing sub-route requests.
   createEffect(
-    () => ({ view: props.route.view, config: boxConfig(), tick: probeTick() }),
+    () => ({ view: props.route.view, enabled: boxEnabled(), tick: probeTick() }),
     (state) => {
-      if (state.view === "box-overview" || state.config !== null) {
+      if (state.view === "box-overview" || state.enabled !== null) {
         return;
       }
       const { stamp, signal } = guard.begin(`box-probe:${state.tick}`);
@@ -93,44 +110,6 @@ export function BoxSection(props: BoxSectionProps) {
     },
   );
 
-  const subNavItems = createMemo<readonly SubNavItem[]>(() => {
-    const cfg = boxConfig();
-    if (cfg === null || !cfg.enabled) {
-      return [];
-    }
-    const items: SubNavItem[] = [
-      { href: boxOverviewHash(), label: "Overview", matches: (v) => v === "box-overview" },
-      {
-        href: boxUsersHash({}),
-        label: "Users",
-        matches: (v) => v === "box-users" || v === "box-user-detail",
-      },
-    ];
-    if (cfg.custodialEnabled) {
-      items.push(
-        {
-          href: boxPaymentsHash({}),
-          label: "Payments",
-          matches: (v) => v === "box-payments",
-        },
-        {
-          href: boxWithdrawalsHash({}),
-          label: "Withdrawals",
-          matches: (v) => v === "box-withdrawals",
-        },
-      );
-    }
-    items.push(
-      { href: boxActionsHash(null), label: "Actions", matches: (v) => v === "box-actions" },
-      {
-        href: boxStatisticsHash(30),
-        label: "Statistics",
-        matches: (v) => v === "box-statistics",
-      },
-    );
-    return items;
-  });
-
   const usersRoute = createMemo(() =>
     props.route.view === "box-users" ? props.route : null,
   );
@@ -150,14 +129,9 @@ export function BoxSection(props: BoxSectionProps) {
     props.route.view === "box-statistics" ? props.route : null,
   );
 
-  const custodialEnabled = (): boolean => {
-    const cfg = boxConfig();
-    return cfg !== null && cfg.enabled && cfg.custodialEnabled;
-  };
-
   return (
     <Show
-      when={boxConfig() === null || boxConfig()!.enabled}
+      when={boxEnabled() !== false}
       fallback={
         <section class="panel">
           <p class="muted">Lightning Box is turned off in the configuration.</p>
@@ -165,9 +139,9 @@ export function BoxSection(props: BoxSectionProps) {
       }
     >
       <div>
-        <Show when={subNavItems().length > 0}>
+        <Show when={boxEnabled() === true}>
           <nav class="subnav" aria-label="Lightning Box sections">
-            <For each={subNavItems()}>
+            <For each={SUB_NAV_ITEMS}>
               {(item) => (
                 <a
                   href={item.href}
@@ -182,7 +156,7 @@ export function BoxSection(props: BoxSectionProps) {
         </Show>
 
         <Show
-          when={props.route.view === "box-overview" || boxConfig() !== null}
+          when={props.route.view === "box-overview" || boxEnabled() === true}
           fallback={
             <Show
               when={probeError()}
@@ -235,7 +209,6 @@ export function BoxSection(props: BoxSectionProps) {
               {(id) => (
                 <BoxUserDetailView
                   id={id}
-                  custodialEnabled={custodialEnabled()}
                   actingAdmin={props.actingAdmin}
                   unknownOutcomes={props.unknownOutcomes}
                   onLoaded={props.onLoaded}
@@ -245,71 +218,35 @@ export function BoxSection(props: BoxSectionProps) {
             </Match>
             <Match when={paymentsRoute()}>
               {(r) => (
-                <Show
-                  when={custodialEnabled()}
-                  fallback={
-                    <section class="panel">
-                      <p class="muted">
-                        The custodial inbox is turned off in the configuration.{" "}
-                        <a href={boxOverviewHash()}>Return to Lightning Box overview</a>
-                      </p>
-                    </section>
-                  }
-                >
-                  <BoxPaymentsView
-                    state={r().state}
-                    userId={r().userId}
-                    beforeId={r().beforeId}
-                    actingAdmin={props.actingAdmin}
-                    unknownOutcomes={props.unknownOutcomes}
-                    onLoaded={props.onLoaded}
-                    onActingAdminMismatch={props.onActingAdminMismatch}
-                  />
-                </Show>
+                <BoxPaymentsView
+                  state={r().state}
+                  userId={r().userId}
+                  beforeId={r().beforeId}
+                  actingAdmin={props.actingAdmin}
+                  unknownOutcomes={props.unknownOutcomes}
+                  onLoaded={props.onLoaded}
+                  onActingAdminMismatch={props.onActingAdminMismatch}
+                />
               )}
             </Match>
             <Match when={withdrawalsRoute()}>
               {(r) => (
-                <Show
-                  when={custodialEnabled()}
-                  fallback={
-                    <section class="panel">
-                      <p class="muted">
-                        The custodial inbox is turned off in the configuration.{" "}
-                        <a href={boxOverviewHash()}>Return to Lightning Box overview</a>
-                      </p>
-                    </section>
-                  }
-                >
-                  <BoxWithdrawalsView
-                    state={r().state}
-                    userId={r().userId}
-                    beforeId={r().beforeId}
-                    actingAdmin={props.actingAdmin}
-                    unknownOutcomes={props.unknownOutcomes}
-                    onLoaded={props.onLoaded}
-                    onActingAdminMismatch={props.onActingAdminMismatch}
-                  />
-                </Show>
+                <BoxWithdrawalsView
+                  state={r().state}
+                  userId={r().userId}
+                  beforeId={r().beforeId}
+                  actingAdmin={props.actingAdmin}
+                  unknownOutcomes={props.unknownOutcomes}
+                  onLoaded={props.onLoaded}
+                  onActingAdminMismatch={props.onActingAdminMismatch}
+                />
               )}
             </Match>
             <Match when={actionsRoute()}>
-              {(r) => (
-                <BoxActionsView
-                  beforeId={r().beforeId}
-                  custodialEnabled={custodialEnabled()}
-                  onLoaded={props.onLoaded}
-                />
-              )}
+              {(r) => <BoxActionsView beforeId={r().beforeId} onLoaded={props.onLoaded} />}
             </Match>
             <Match when={statisticsRoute()}>
-              {(r) => (
-                <BoxStatisticsView
-                  days={r().days}
-                  custodialEnabled={custodialEnabled()}
-                  onLoaded={props.onLoaded}
-                />
-              )}
+              {(r) => <BoxStatisticsView days={r().days} onLoaded={props.onLoaded} />}
             </Match>
           </Switch>
         </Show>

@@ -11,7 +11,6 @@ import { formatClockTime, formatLocalDateTime, formatUtcDate } from "./time.ts";
 export interface BoxStatisticsViewProps {
   readonly onLoaded: () => void;
   readonly days: StatsWindowDays;
-  readonly custodialEnabled: boolean;
 }
 
 interface SingleSeriesChartProps {
@@ -383,23 +382,21 @@ export function BoxStatisticsView(props: BoxStatisticsViewProps) {
               width={chartWidth()}
             />
 
-            <Show when={props.custodialEnabled}>
-              <SingleSeriesBarChart
-                title="Custodial payments credited per day (UTC days)"
-                description="Count of custodial payments credited on each UTC day."
-                unitLabel="payments credited"
-                entries={paymentsCountSeries()}
-                width={chartWidth()}
-              />
+            <SingleSeriesBarChart
+              title="Custodial payments credited per day (UTC days)"
+              description="Count of custodial payments credited on each UTC day."
+              unitLabel="payments credited"
+              entries={paymentsCountSeries()}
+              width={chartWidth()}
+            />
 
-              <SingleSeriesBarChart
-                title="Withdrawals paid per day (UTC days)"
-                description="Count of custodial withdrawals paid on each UTC day."
-                unitLabel="withdrawals paid"
-                entries={withdrawalsCountSeries()}
-                width={chartWidth()}
-              />
-            </Show>
+            <SingleSeriesBarChart
+              title="Withdrawals paid per day (UTC days)"
+              description="Count of custodial withdrawals paid on each UTC day."
+              unitLabel="withdrawals paid"
+              entries={withdrawalsCountSeries()}
+              width={chartWidth()}
+            />
 
             <section class="panel" aria-labelledby="box-stats-table-heading">
               <div class="panel-header">
@@ -414,12 +411,10 @@ export function BoxStatisticsView(props: BoxStatisticsViewProps) {
                     <tr>
                       <th>UTC day</th>
                       <th class="num">Registrations</th>
-                      <Show when={props.custodialEnabled}>
-                        <th class="num">Payments credited</th>
-                        <th class="num">Credited amount</th>
-                        <th class="num">Withdrawals paid</th>
-                        <th class="num">Withdrawn amount</th>
-                      </Show>
+                      <th class="num">Payments credited</th>
+                      <th class="num">Credited amount</th>
+                      <th class="num">Withdrawals paid</th>
+                      <th class="num">Withdrawn amount</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -436,16 +431,14 @@ export function BoxStatisticsView(props: BoxStatisticsViewProps) {
                             </Show>
                           </td>
                           <td class="num">{formatInteger(row.day.usersRegistered)}</td>
-                          <Show when={props.custodialEnabled}>
-                            <td class="num">{formatInteger(row.day.paymentsCredited.count)}</td>
-                            <td class="num">
-                              {formatMsatAsSat(row.day.paymentsCredited.creditedMsat)}
-                            </td>
-                            <td class="num">{formatInteger(row.day.withdrawalsPaid.count)}</td>
-                            <td class="num">
-                              {formatMsatAsSat(row.day.withdrawalsPaid.amountMsat)}
-                            </td>
-                          </Show>
+                          <td class="num">{formatInteger(row.day.paymentsCredited.count)}</td>
+                          <td class="num">
+                            {formatMsatAsSat(row.day.paymentsCredited.creditedMsat)}
+                          </td>
+                          <td class="num">{formatInteger(row.day.withdrawalsPaid.count)}</td>
+                          <td class="num">
+                            {formatMsatAsSat(row.day.withdrawalsPaid.amountMsat)}
+                          </td>
                         </tr>
                       )}
                     </For>
@@ -454,12 +447,10 @@ export function BoxStatisticsView(props: BoxStatisticsViewProps) {
                     <tr class="row-attention">
                       <td>Total ({props.days} days)</td>
                       <td class="num">{formatInteger(totals().usersRegistered)}</td>
-                      <Show when={props.custodialEnabled}>
-                        <td class="num">{formatInteger(totals().paymentsCount)}</td>
-                        <td class="num">{formatMsatAsSat(totals().paymentsCreditedMsat)}</td>
-                        <td class="num">{formatInteger(totals().withdrawalsCount)}</td>
-                        <td class="num">{formatMsatAsSat(totals().withdrawalsAmountMsat)}</td>
-                      </Show>
+                      <td class="num">{formatInteger(totals().paymentsCount)}</td>
+                      <td class="num">{formatMsatAsSat(totals().paymentsCreditedMsat)}</td>
+                      <td class="num">{formatInteger(totals().withdrawalsCount)}</td>
+                      <td class="num">{formatMsatAsSat(totals().withdrawalsAmountMsat)}</td>
                     </tr>
                   </tfoot>
                 </table>
