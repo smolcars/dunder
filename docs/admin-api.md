@@ -869,7 +869,7 @@ When Lightning Box is absent or `"enabled": false` in the config file:
 - `GET /admin/api/box/overview` (authenticated) answers `200 OK` with `{"status":"OK","enabled":false}`.
 - Every other `/admin/api/box/` route answers `404` (`NOT_FOUND`).
 
-Every Lightning Box write route records its `box_admin_action` row in the same `BEGIN IMMEDIATE` transaction as the change it describes (re-verifying the acting session inside the transaction) and applies post-commit side effects (in-memory switches, hub disconnects, wallet `balance` notifications, overview cache invalidation, and payout worker wakes) immediately after SQLite commits. On all write routes, `note` is optional; when provided and non-blank, it is trimmed and must be 1 to 500 UTF-8 bytes with no control characters (empty or whitespace-only values without control characters are stored as `null`).
+Every Lightning Box write route records its `box_admin_action` row in the same `BEGIN IMMEDIATE` transaction as the change it describes (re-verifying the acting session inside the transaction) and applies post-commit side effects (in-memory switches, hub disconnects, wallet `balance` notifications, overview cache invalidation, and payout worker wakes) immediately after SQLite commits. On the two money actions (`credit` and `fail`) a `note` is required, as described with each. On the other write routes `note` is optional; when provided and non-blank, it is trimmed and must be 1 to 500 UTF-8 bytes with no control characters (empty or whitespace-only values without control characters are stored as `null`).
 
 ### `GET /admin/api/box/overview`
 
