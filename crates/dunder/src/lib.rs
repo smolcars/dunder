@@ -35,7 +35,9 @@ use crate::channels::ChannelTimings;
 use crate::config::{Config, ConfigError};
 use crate::dashboard::{DashboardAssets, DashboardError};
 use crate::db::{Db, DbError};
-use crate::lightning_box::{LightningBoxRuntime, LightningBoxSwitch};
+use crate::lightning_box::{
+    LightningBoxRuntime, LightningBoxSwitch, LightningBoxTimings, WsTaskRegistry,
+};
 use crate::lnd::{Lnd, LndError, NodeInfo};
 use crate::payments::PaymentWorkerTimings;
 
@@ -220,6 +222,38 @@ impl App {
         channel_timings: ChannelTimings,
         payment_timings: PaymentWorkerTimings,
     ) -> Result<AppHandle, AppError> {
+        Self::start_inner(
+            config,
+            channel_timings,
+            payment_timings,
+            LightningBoxTimings::default(),
+        )
+        .await
+    }
+
+    /// Starts Dunder with custom Lightning Box WebSocket/forwarding timings.
+    ///
+    /// Test-only helper for end-to-end tests that need shorter authentication or
+    /// forwarding timeouts; production callers should use [`App::start`].
+    pub async fn start_with_box_timings(
+        config: Config,
+        box_timings: LightningBoxTimings,
+    ) -> Result<AppHandle, AppError> {
+        Self::start_inner(
+            config,
+            ChannelTimings::default(),
+            PaymentWorkerTimings::default(),
+            box_timings,
+        )
+        .await
+    }
+
+    async fn start_inner(
+        config: Config,
+        channel_timings: ChannelTimings,
+        payment_timings: PaymentWorkerTimings,
+        box_timings: LightningBoxTimings,
+    ) -> Result<AppHandle, AppError> {
         config.validate()?;
         logging::init(config.parsed_log_level());
 
@@ -263,14 +297,23 @@ impl App {
                         .collect()
                 })
                 .unwrap_or_default();
+            let max_connections = config
+                .lightning_box
+                .as_ref()
+                .map_or(crate::config::DEFAULT_LIGHTNING_BOX_MAX_CONNECTIONS, |lb| {
+                    lb.max_connections
+                });
             log::info!(
-                "lightning box enabled (domain={domain} runtime_paused={})",
+                "lightning box enabled (domain={domain} max_connections={max_connections} runtime_paused={})",
                 switch.is_paused()
             );
             Some(LightningBoxRuntime {
                 domain,
                 reserved_aliases,
                 switch,
+                hub: ::lightning_box::hub::Hub::new(max_connections),
+                timings: box_timings,
+                ws_tasks: WsTaskRegistry::new(),
             })
         } else {
             None

@@ -1,20 +1,212 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use http_body_util::Full;
-use hyper::body::Bytes;
-use hyper::{Response, StatusCode};
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{
+    CONNECTION, HeaderValue, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
+    UPGRADE,
+};
+use hyper::upgrade::OnUpgrade;
+use hyper::{Request, Response, StatusCode, Version};
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
+use tokio::task::AbortHandle;
+use tokio::time::{Instant, MissedTickBehavior};
 
+use ::lightning_box::hub::{
+    AcquireUnauthError, AuthenticateError, CloseReason, DeliverOutcome, ForwardError, Hub,
+    UnauthSlot,
+};
+use ::lightning_box::protocol::{MAX_SAFE_INT, PayerDataSpec, ServerMessage, parse_wallet_message};
+use ::lightning_box::ws::{
+    self, CLOSE_GOING_AWAY, CLOSE_NORMAL, CLOSE_POLICY_VIOLATION, ClientFrame, FrameDecoder,
+    WS_ACCEPT_GUID,
+};
 use ::lightning_box::{Alias, AliasError, BoxUser, InsertUserOutcome, store};
 
+use crate::client_ip::ClientKey;
+use crate::hex;
 use crate::http::{
     HttpState, error_response, internal_error_response, json_response, verify_wallet_post,
+    verify_wallet_request,
 };
+use crate::random;
 use crate::time;
 
 pub const PATH_BOX_STATUS: &str = "/api/v1/box/status";
 pub const PATH_BOX_REGISTER: &str = "/api/v1/box/register";
+pub const PATH_BOX_CONNECT: &str = "/api/v1/box/connect";
+pub const PATH_WELL_KNOWN_LNURLP_PREFIX: &str = "/.well-known/lnurlp/";
+pub const PATH_BOX_PAY_PREFIX: &str = "/api/v1/box/pay/";
+
+/// Default authentication deadline after WebSocket upgrade (10 seconds).
+pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default server WebSocket ping interval (30 seconds).
+pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(30);
+/// Default idle close timeout when nothing arrives from the wallet (70 seconds).
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(70);
+/// Default write timeout for every WebSocket frame written to a wallet (10 seconds).
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default timeout waiting for a connected wallet to answer an LNURL-pay question (20 seconds).
+pub const DEFAULT_FORWARD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum character count of the LNURL-pay `comment` query parameter (after percent-decoding).
+pub const MAX_PAY_COMMENT_CHARS: usize = 1_000;
+/// Maximum byte length of the LNURL-pay `payerdata` query parameter (after percent-decoding).
+pub const MAX_PAY_PAYERDATA_BYTES: usize = 2 * 1024;
+/// Maximum size of the per-connection TCP read buffer (4 KiB).
+const WS_READ_BUF_BYTES: usize = 4 * 1024;
+/// Upper bound on sending a best-effort close frame when tearing down a connection.
+const CLOSE_FRAME_WRITE_CAP: Duration = Duration::from_secs(2);
+
+/// Mode component of `GET /api/v1/box/pay/<pay id>/<mode>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayMode {
+    Wallet,
+    Custodial,
+}
+
+/// Injectable timings for Lightning Box connections and forwarding (overridden in tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LightningBoxTimings {
+    pub auth_timeout: Duration,
+    pub ping_interval: Duration,
+    pub idle_timeout: Duration,
+    pub write_timeout: Duration,
+    pub forward_timeout: Duration,
+}
+
+impl Default for LightningBoxTimings {
+    fn default() -> Self {
+        Self {
+            auth_timeout: DEFAULT_AUTH_TIMEOUT,
+            ping_interval: DEFAULT_PING_INTERVAL,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            forward_timeout: DEFAULT_FORWARD_TIMEOUT,
+        }
+    }
+}
+
+/// Tracks active WebSocket connection tasks without leaking handles over process uptime,
+/// so graceful shutdown can wait for every connection task to exit or abort stragglers.
+#[derive(Clone, Default)]
+pub struct WsTaskRegistry {
+    inner: Arc<WsTaskRegistryInner>,
+}
+
+#[derive(Default)]
+struct WsTaskRegistryInner {
+    tasks: Mutex<WsTaskState>,
+    empty: Notify,
+}
+
+#[derive(Default)]
+struct WsTaskState {
+    next_id: u64,
+    handles: HashMap<u64, AbortHandle>,
+}
+
+struct WsTaskGuard {
+    inner: Arc<WsTaskRegistryInner>,
+    id: u64,
+}
+
+impl Drop for WsTaskGuard {
+    fn drop(&mut self) {
+        let now_empty = {
+            let mut state = self
+                .inner
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.handles.remove(&self.id);
+            state.handles.is_empty()
+        };
+        if now_empty {
+            self.inner.empty.notify_waiters();
+        }
+    }
+}
+
+impl std::fmt::Debug for WsTaskRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsTaskRegistry")
+            .field("active", &self.len())
+            .finish()
+    }
+}
+
+impl WsTaskRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn spawn<F>(&self, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let mut state = self
+            .inner
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let guard = WsTaskGuard {
+            inner: Arc::clone(&self.inner),
+            id,
+        };
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            fut.await;
+        });
+        state.handles.insert(id, handle.abort_handle());
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handles
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub async fn wait_all(&self) {
+        loop {
+            let notified = self.inner.empty.notified();
+            if self.is_empty() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn abort_all(&self) {
+        let handles: Vec<AbortHandle> = {
+            let state = self
+                .inner
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.handles.values().cloned().collect()
+        };
+        for handle in handles {
+            handle.abort();
+        }
+    }
+}
 
 /// Runtime pause switch for Lightning Box, loaded from `box_setting.paused` at startup.
 /// The admin API that changes it comes with a later milestone.
@@ -36,13 +228,16 @@ impl LightningBoxSwitch {
     }
 }
 
-/// Live Lightning Box configuration and runtime switch held by the HTTP server while
-/// `lightningBox.enabled` is true.
+/// Live Lightning Box configuration, hub, timings, and task tracker held by the HTTP server
+/// while `lightningBox.enabled` is true.
 #[derive(Debug, Clone)]
 pub struct LightningBoxRuntime {
     pub domain: String,
     pub reserved_aliases: Vec<Alias>,
     pub switch: LightningBoxSwitch,
+    pub hub: Hub<ClientKey>,
+    pub timings: LightningBoxTimings,
+    pub ws_tasks: WsTaskRegistry,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +248,12 @@ struct BoxStatusData {}
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BoxRegisterData {
     alias: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoxConnectData {
+    challenge: String,
 }
 
 #[derive(Serialize)]
@@ -110,6 +311,41 @@ struct AlreadyRegisteredErrorBody<'a> {
     user: BoxUserView,
 }
 
+#[derive(Serialize)]
+struct LnurlErrorBody<'a> {
+    status: &'static str,
+    reason: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LnurlPayTermsResponse<'a> {
+    tag: &'static str,
+    callback: String,
+    min_sendable: u64,
+    max_sendable: u64,
+    metadata: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment_allowed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payer_data: Option<PayerDataSpec>,
+}
+
+#[derive(Serialize)]
+struct LnurlMessageSuccessAction<'a> {
+    tag: &'static str,
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LnurlPayInvoiceResponse<'a> {
+    pr: &'a str,
+    routes: &'static [(); 0],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    success_action: Option<LnurlMessageSuccessAction<'a>>,
+}
+
 fn already_registered_response(user: BoxUser, domain: &str) -> Response<Full<Bytes>> {
     json_response(
         StatusCode::CONFLICT,
@@ -137,6 +373,16 @@ fn box_paused_response() -> Response<Full<Bytes>> {
         "BOX_PAUSED",
         "Lightning Box is currently paused.",
         None,
+    )
+}
+
+fn lnurl_error_response(reason: &str) -> Response<Full<Bytes>> {
+    json_response(
+        StatusCode::OK,
+        &LnurlErrorBody {
+            status: "ERROR",
+            reason,
+        },
     )
 }
 
@@ -304,7 +550,7 @@ pub(crate) async fn handle_register(state: &HttpState, body: &[u8]) -> Response<
         }
     }
 
-    let pay_id = match crate::random::random_hex::<16>() {
+    let pay_id = match random::random_hex::<16>() {
         Ok(id) => id,
         Err(err) => {
             log::error!("failed to generate pay_id during /api/v1/box/register: {err}");
@@ -342,5 +588,1046 @@ pub(crate) async fn handle_register(state: &HttpState, body: &[u8]) -> Response<
             log::error!("failed to insert box_user during /api/v1/box/register: {err}");
             internal_error_response()
         }
+    }
+}
+
+/// Computes `Sec-WebSocket-Accept` per RFC 6455 section 1.3 using OpenSSL's SHA-1.
+pub(crate) fn compute_websocket_accept(key: &str) -> String {
+    let mut input = Vec::with_capacity(key.len() + WS_ACCEPT_GUID.len());
+    input.extend_from_slice(key.as_bytes());
+    input.extend_from_slice(WS_ACCEPT_GUID.as_bytes());
+    let digest = openssl::sha::sha1(&input);
+    ws::accept_key_from_sha1(&digest)
+}
+
+fn header_contains_token(
+    headers: &hyper::HeaderMap,
+    name: &hyper::header::HeaderName,
+    token: &str,
+) -> bool {
+    headers.get_all(name).iter().any(|val| {
+        val.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|part| part.trim_ascii().eq_ignore_ascii_case(token))
+        })
+    })
+}
+
+fn single_header_str<'a>(
+    headers: &'a hyper::HeaderMap,
+    name: &hyper::header::HeaderName,
+) -> Option<&'a str> {
+    let mut iter = headers.get_all(name).iter();
+    let first = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    first.to_str().ok().map(str::trim_ascii)
+}
+
+/// Handles `GET /api/v1/box/connect`, validating the RFC 6455 handshake, reserving a
+/// not-yet-authenticated place in the hub, spawning the WebSocket task, and returning `101`.
+pub(crate) fn handle_connect(
+    state: Arc<HttpState>,
+    peer_addr: SocketAddr,
+    client_key: ClientKey,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let Some(lb) = state.lightning_box.clone() else {
+        return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", None);
+    };
+
+    if req.version() != Version::HTTP_11 {
+        return error_response(
+            StatusCode::UPGRADE_REQUIRED,
+            "INVALID_REQUEST",
+            "WebSocket upgrade requires HTTP/1.1.",
+            None,
+        );
+    }
+
+    if !header_contains_token(req.headers(), &UPGRADE, "websocket")
+        || !header_contains_token(req.headers(), &CONNECTION, "upgrade")
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Missing WebSocket upgrade headers.",
+            None,
+        );
+    }
+
+    match single_header_str(req.headers(), &SEC_WEBSOCKET_VERSION) {
+        Some("13") => {}
+        Some(_) => {
+            let mut resp = error_response(
+                StatusCode::UPGRADE_REQUIRED,
+                "INVALID_REQUEST",
+                "Unsupported WebSocket version; version 13 is required.",
+                None,
+            );
+            resp.headers_mut()
+                .insert(SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
+            return resp;
+        }
+        None => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+                "Missing or duplicate Sec-WebSocket-Version header.",
+                None,
+            );
+        }
+    }
+
+    let Some(ws_key) = single_header_str(req.headers(), &SEC_WEBSOCKET_KEY) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Missing or duplicate Sec-WebSocket-Key header.",
+            None,
+        );
+    };
+    if !ws::is_valid_websocket_key(ws_key) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "Invalid Sec-WebSocket-Key header.",
+            None,
+        );
+    }
+
+    if lb.switch.is_paused() {
+        return box_paused_response();
+    }
+
+    let slot = match lb.hub.acquire_unauthenticated(client_key) {
+        Ok(slot) => slot,
+        Err(AcquireUnauthError::PerClientLimit) => {
+            return error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "Too many pending WebSocket connections from this address.",
+                None,
+            );
+        }
+        Err(AcquireUnauthError::TotalLimit | AcquireUnauthError::ShuttingDown) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "Unable to accept new WebSocket connections right now.",
+                None,
+            );
+        }
+    };
+
+    let accept = compute_websocket_accept(ws_key);
+    let Ok(accept_val) = HeaderValue::from_str(&accept) else {
+        return internal_error_response();
+    };
+
+    let on_upgrade = hyper::upgrade::on(req);
+    let ws_tasks = lb.ws_tasks.clone();
+    ws_tasks.spawn(async move {
+        run_ws_connection(state, lb, on_upgrade, slot, peer_addr).await;
+    });
+
+    let mut resp = Response::new(Full::new(Bytes::new()));
+    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let headers = resp.headers_mut();
+    headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers.insert(SEC_WEBSOCKET_ACCEPT, accept_val);
+    resp
+}
+
+async fn write_frame<W>(io: &mut W, frame: &[u8], timeout: Duration) -> Result<(), ()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(timeout, async {
+        io.write_all(frame).await?;
+        io.flush().await
+    })
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+async fn send_server_message<W>(
+    io: &mut W,
+    msg: &ServerMessage,
+    timeout: Duration,
+) -> Result<(), ()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let Ok(json) = serde_json::to_string(msg) else {
+        log::error!("failed to serialize Lightning Box server message");
+        return Err(());
+    };
+    let frame = ws::encode_text(&json);
+    write_frame(io, &frame, timeout).await
+}
+
+async fn send_close_best_effort<W>(io: &mut W, code: u16, reason: &str, write_timeout: Duration)
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let frame = ws::encode_close(code, reason);
+    let cap = write_timeout.min(CLOSE_FRAME_WRITE_CAP);
+    let _ = write_frame(io, &frame, cap).await;
+}
+
+async fn run_ws_connection(
+    state: Arc<HttpState>,
+    lb: LightningBoxRuntime,
+    on_upgrade: OnUpgrade,
+    mut slot: UnauthSlot<ClientKey>,
+    peer_addr: SocketAddr,
+) {
+    let timings = lb.timings;
+
+    let upgraded = tokio::select! {
+        biased;
+        _ = slot.close_rx_mut() => return,
+        res = tokio::time::timeout(timings.write_timeout, on_upgrade) => match res {
+            Ok(Ok(upgraded)) => upgraded,
+            Ok(Err(err)) => {
+                log::debug!("WebSocket upgrade failed for {peer_addr}: {err}");
+                return;
+            }
+            Err(_) => {
+                log::debug!("WebSocket upgrade timed out for {peer_addr}");
+                return;
+            }
+        }
+    };
+
+    let mut io = TokioIo::new(upgraded);
+    let challenge = match random::random_hex::<32>() {
+        Ok(c) => c,
+        Err(err) => {
+            log::error!("failed to generate WebSocket challenge: {err}");
+            send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
+            return;
+        }
+    };
+
+    if send_server_message(
+        &mut io,
+        &ServerMessage::Challenge {
+            challenge: challenge.clone(),
+        },
+        timings.write_timeout,
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    let mut decoder = FrameDecoder::new();
+    let mut read_buf = [0u8; WS_READ_BUF_BYTES];
+    let mut leftover_start = 0usize;
+    let mut leftover_end = 0usize;
+
+    // Wait at most `auth_timeout` for one signed-request text message.
+    let auth_deadline = tokio::time::sleep(timings.auth_timeout);
+    tokio::pin!(auth_deadline);
+
+    let auth_text = loop {
+        let mut got_auth_text = None;
+        while leftover_start < leftover_end {
+            match decoder.feed(&read_buf[leftover_start..leftover_end]) {
+                Ok((consumed, Some(ClientFrame::Text(text)))) => {
+                    leftover_start += consumed;
+                    got_auth_text = Some(text);
+                    break;
+                }
+                Ok((consumed, Some(ClientFrame::Ping(payload)))) => {
+                    leftover_start += consumed;
+                    let pong = ws::encode_pong(&payload);
+                    if write_frame(&mut io, &pong, timings.write_timeout)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok((consumed, Some(ClientFrame::Pong(_)))) => {
+                    leftover_start += consumed;
+                }
+                Ok((_, Some(ClientFrame::Close(_)))) => {
+                    send_close_best_effort(&mut io, CLOSE_NORMAL, "", timings.write_timeout).await;
+                    return;
+                }
+                Ok((consumed, None)) => {
+                    leftover_start += consumed;
+                }
+                Err(err) => {
+                    log::debug!("WebSocket protocol error before auth from {peer_addr}: {err}");
+                    send_close_best_effort(&mut io, err.close_code(), "", timings.write_timeout)
+                        .await;
+                    return;
+                }
+            }
+        }
+        if let Some(text) = got_auth_text {
+            break text;
+        }
+
+        tokio::select! {
+            biased;
+            _ = slot.close_rx_mut() => {
+                send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
+                return;
+            }
+            _ = &mut auth_deadline => {
+                log::debug!("WebSocket auth timed out for {peer_addr}");
+                send_close_best_effort(&mut io, CLOSE_POLICY_VIOLATION, "", timings.write_timeout).await;
+                return;
+            }
+            read_res = io.read(&mut read_buf) => match read_res {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    leftover_start = 0;
+                    leftover_end = n;
+                }
+            }
+        }
+    };
+
+    // Verify signed challenge answer using the shared signed-request path.
+    let verified = tokio::select! {
+        biased;
+        _ = slot.close_rx_mut() => {
+            send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
+            return;
+        }
+        res = verify_wallet_request::<BoxConnectData, _, _>(
+            &state,
+            auth_text.as_bytes(),
+            PATH_BOX_CONNECT,
+            |data| {
+                if data.challenge == challenge {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            },
+        ) => match res {
+            Ok(v) => v,
+            Err(err) => {
+                log::debug!("WebSocket auth rejected for {peer_addr}: {err:?}");
+                send_close_best_effort(&mut io, CLOSE_POLICY_VIOLATION, "", timings.write_timeout).await;
+                return;
+            }
+        }
+    };
+
+    // Check registered, unblocked user and unpaused service before authenticating in the hub.
+    let lookup_pubkey = verified.pubkey.clone();
+    let user = match state
+        .db
+        .call(move |conn| Ok(store::get_user_by_pubkey(conn, &lookup_pubkey)?))
+        .await
+    {
+        Ok(Some(user)) if !user.blocked => user,
+        Ok(Some(_)) => {
+            log::debug!(
+                "WebSocket auth rejected for blocked pubkey {}",
+                verified.pubkey
+            );
+            send_close_best_effort(&mut io, CLOSE_POLICY_VIOLATION, "", timings.write_timeout)
+                .await;
+            return;
+        }
+        Ok(None) => {
+            log::debug!(
+                "WebSocket auth rejected for unregistered pubkey {}",
+                verified.pubkey
+            );
+            send_close_best_effort(&mut io, CLOSE_POLICY_VIOLATION, "", timings.write_timeout)
+                .await;
+            return;
+        }
+        Err(err) => {
+            log::error!("failed to look up box_user during WebSocket auth: {err}");
+            send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
+            return;
+        }
+    };
+
+    if lb.switch.is_paused() {
+        send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
+        return;
+    }
+
+    let mut auth_conn = match lb.hub.authenticate(slot, user.pubkey.clone()) {
+        Ok(conn) => conn,
+        Err(AuthenticateError::MaxConnectionsReached | AuthenticateError::ShuttingDown) => {
+            send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
+            return;
+        }
+    };
+
+    // Re-check pause after registration so a concurrent pause cannot leave a stale connection.
+    if lb.switch.is_paused() {
+        drop(auth_conn);
+        send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
+        return;
+    }
+
+    let address = format!("{}@{}", user.alias, lb.domain);
+    if send_server_message(
+        &mut io,
+        &ServerMessage::Ready {
+            alias: user.alias,
+            address,
+            balance_msat: 0,
+        },
+        timings.write_timeout,
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    let mut ping_interval = tokio::time::interval_at(
+        Instant::now() + timings.ping_interval,
+        timings.ping_interval,
+    );
+    ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    let idle_deadline = tokio::time::sleep(timings.idle_timeout);
+    tokio::pin!(idle_deadline);
+
+    // Authenticated read/write loop.
+    loop {
+        while leftover_start < leftover_end {
+            match decoder.feed(&read_buf[leftover_start..leftover_end]) {
+                Ok((consumed, Some(frame))) => {
+                    leftover_start += consumed;
+                    idle_deadline
+                        .as_mut()
+                        .reset(Instant::now() + timings.idle_timeout);
+                    match frame {
+                        ClientFrame::Text(text) => match parse_wallet_message(&text) {
+                            Ok(wallet_msg) => match auth_conn.deliver_answer(wallet_msg) {
+                                DeliverOutcome::Delivered => {}
+                                DeliverOutcome::UnknownId { id } => {
+                                    log::warn!(
+                                        "dropping Lightning Box answer for unknown id {id} from {}",
+                                        auth_conn.pubkey()
+                                    );
+                                }
+                                DeliverOutcome::WrongKind { id } => {
+                                    log::warn!(
+                                        "dropping Lightning Box answer of wrong kind for id {id} from {}",
+                                        auth_conn.pubkey()
+                                    );
+                                }
+                                DeliverOutcome::DroppedStaleConnection => {
+                                    send_close_best_effort(
+                                        &mut io,
+                                        CLOSE_GOING_AWAY,
+                                        "",
+                                        timings.write_timeout,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            },
+                            Err(err) => {
+                                log::debug!(
+                                    "closing Lightning Box connection for {}: invalid message: {err}",
+                                    auth_conn.pubkey()
+                                );
+                                drop(auth_conn);
+                                send_close_best_effort(
+                                    &mut io,
+                                    CLOSE_POLICY_VIOLATION,
+                                    "",
+                                    timings.write_timeout,
+                                )
+                                .await;
+                                return;
+                            }
+                        },
+                        ClientFrame::Ping(payload) => {
+                            let pong = ws::encode_pong(&payload);
+                            if write_frame(&mut io, &pong, timings.write_timeout)
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        ClientFrame::Pong(_) => {}
+                        ClientFrame::Close(_) => {
+                            drop(auth_conn);
+                            send_close_best_effort(
+                                &mut io,
+                                CLOSE_NORMAL,
+                                "",
+                                timings.write_timeout,
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+                Ok((consumed, None)) => {
+                    leftover_start += consumed;
+                }
+                Err(err) => {
+                    log::debug!(
+                        "closing Lightning Box connection for {}: WebSocket error: {err}",
+                        auth_conn.pubkey()
+                    );
+                    drop(auth_conn);
+                    send_close_best_effort(&mut io, err.close_code(), "", timings.write_timeout)
+                        .await;
+                    return;
+                }
+            }
+        }
+        leftover_start = 0;
+        leftover_end = 0;
+
+        let (outbound_rx, close_rx) = auth_conn.channels_mut();
+        enum LoopEvent {
+            Closed(Result<CloseReason, tokio::sync::oneshot::error::RecvError>),
+            Outbound(Option<ServerMessage>),
+            PingTick,
+            IdleTimeout,
+            Read(std::io::Result<usize>),
+        }
+
+        let event = tokio::select! {
+            biased;
+            reason = close_rx => LoopEvent::Closed(reason),
+            outbound = outbound_rx.recv() => LoopEvent::Outbound(outbound),
+            _ = ping_interval.tick() => LoopEvent::PingTick,
+            _ = &mut idle_deadline => LoopEvent::IdleTimeout,
+            read_res = io.read(&mut read_buf) => LoopEvent::Read(read_res),
+        };
+
+        match event {
+            LoopEvent::Closed(reason) => {
+                let code = match reason {
+                    Ok(CloseReason::Blocked | CloseReason::Removed) => CLOSE_POLICY_VIOLATION,
+                    _ => CLOSE_GOING_AWAY,
+                };
+                drop(auth_conn);
+                send_close_best_effort(&mut io, code, "", timings.write_timeout).await;
+                return;
+            }
+            LoopEvent::Outbound(Some(msg)) => {
+                if send_server_message(&mut io, &msg, timings.write_timeout)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            LoopEvent::Outbound(None) => {
+                drop(auth_conn);
+                send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
+                return;
+            }
+            LoopEvent::PingTick => {
+                let ping = ws::encode_ping(&[]);
+                if write_frame(&mut io, &ping, timings.write_timeout)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            LoopEvent::IdleTimeout => {
+                log::debug!(
+                    "closing idle Lightning Box connection for {}",
+                    auth_conn.pubkey()
+                );
+                drop(auth_conn);
+                send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
+                return;
+            }
+            LoopEvent::Read(Ok(0) | Err(_)) => return,
+            LoopEvent::Read(Ok(n)) => {
+                leftover_start = 0;
+                leftover_end = n;
+            }
+        }
+    }
+}
+
+/// Parsed query parameters for `GET /api/v1/box/pay/<pay id>/<mode>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PayQueryParams {
+    pub(crate) amount_msat: u64,
+    pub(crate) comment: Option<String>,
+    pub(crate) payer_data: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PayQueryError {
+    MissingAmount,
+    InvalidAmount,
+    DuplicateKey,
+    InvalidComment,
+    InvalidPayerData,
+}
+
+impl PayQueryError {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::MissingAmount | Self::InvalidAmount => "Invalid amount.",
+            Self::DuplicateKey => "Duplicate query parameter.",
+            Self::InvalidComment => "Invalid comment.",
+            Self::InvalidPayerData => "Invalid payerdata.",
+        }
+    }
+}
+
+/// Strictly parses LNURL-pay callback query parameters:
+/// - `amount`: required, ASCII digits only, no sign, no leading zero, `1..=2^53-1`.
+/// - `comment`: optional, percent-decoded (`+` as space), valid UTF-8, at most 1,000 characters.
+/// - `payerdata`: optional, percent-decoded (`+` as space), valid UTF-8, at most 2 KiB,
+///   must parse as a JSON object.
+/// - Unknown query keys are ignored; a repeated known key is an error.
+pub(crate) fn parse_pay_query(query: Option<&str>) -> Result<PayQueryParams, PayQueryError> {
+    let query = query.ok_or(PayQueryError::MissingAmount)?;
+    if query.is_empty() {
+        return Err(PayQueryError::MissingAmount);
+    }
+
+    let mut amount_msat: Option<u64> = None;
+    let mut comment: Option<String> = None;
+    let mut payer_data: Option<serde_json::Value> = None;
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, raw_val) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        match key {
+            "amount" => {
+                if amount_msat.is_some() {
+                    return Err(PayQueryError::DuplicateKey);
+                }
+                amount_msat = Some(parse_amount_msat(raw_val)?);
+            }
+            "comment" => {
+                if comment.is_some() {
+                    return Err(PayQueryError::DuplicateKey);
+                }
+                // 1,000 Unicode scalar values can occupy at most 4,000 UTF-8 bytes.
+                let decoded = percent_decode_limited(raw_val, MAX_PAY_COMMENT_CHARS * 4)
+                    .map_err(|()| PayQueryError::InvalidComment)?;
+                if decoded.chars().count() > MAX_PAY_COMMENT_CHARS {
+                    return Err(PayQueryError::InvalidComment);
+                }
+                comment = Some(decoded);
+            }
+            "payerdata" => {
+                if payer_data.is_some() {
+                    return Err(PayQueryError::DuplicateKey);
+                }
+                let decoded = percent_decode_limited(raw_val, MAX_PAY_PAYERDATA_BYTES)
+                    .map_err(|()| PayQueryError::InvalidPayerData)?;
+                let first = decoded
+                    .bytes()
+                    .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+                if first != Some(b'{') {
+                    return Err(PayQueryError::InvalidPayerData);
+                }
+                let value: serde_json::Value =
+                    serde_json::from_str(&decoded).map_err(|_| PayQueryError::InvalidPayerData)?;
+                if !value.is_object() {
+                    return Err(PayQueryError::InvalidPayerData);
+                }
+                payer_data = Some(value);
+            }
+            _ => {}
+        }
+    }
+
+    let amount_msat = amount_msat.ok_or(PayQueryError::MissingAmount)?;
+    Ok(PayQueryParams {
+        amount_msat,
+        comment,
+        payer_data,
+    })
+}
+
+fn parse_amount_msat(raw: &str) -> Result<u64, PayQueryError> {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PayQueryError::InvalidAmount);
+    }
+    let val: u64 = raw.parse().map_err(|_| PayQueryError::InvalidAmount)?;
+    if val == 0 || val > MAX_SAFE_INT {
+        return Err(PayQueryError::InvalidAmount);
+    }
+    Ok(val)
+}
+
+fn percent_decode_limited(raw: &str, max_decoded_bytes: usize) -> Result<String, ()> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(max_decoded_bytes));
+    let mut i = 0;
+    while i < bytes.len() {
+        if out.len() >= max_decoded_bytes {
+            return Err(());
+        }
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(());
+                }
+                let hi = hex_nibble(bytes[i + 1]).ok_or(())?;
+                let lo = hex_nibble(bytes[i + 2]).ok_or(())?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn forward_error_response(err: ForwardError) -> Response<Full<Bytes>> {
+    match err {
+        ForwardError::WalletOffline => lnurl_error_response("Wallet is offline."),
+        ForwardError::TooManyPendingQuestions => {
+            lnurl_error_response("Wallet is busy. Please try again shortly.")
+        }
+        ForwardError::WalletRefused(reason) => lnurl_error_response(&reason),
+        ForwardError::Disconnected => lnurl_error_response("Wallet disconnected before answering."),
+    }
+}
+
+/// Handles `GET /.well-known/lnurlp/<name>` (LNURL-pay step 1). Makes no lnd calls.
+pub(crate) async fn handle_lnurl_pay_terms(state: &HttpState, name: &str) -> Response<Full<Bytes>> {
+    let Some(lb) = &state.lightning_box else {
+        return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", None);
+    };
+
+    if lb.switch.is_paused() {
+        return lnurl_error_response("Lightning Box is currently paused.");
+    }
+
+    let lookup = if let Ok(alias) = Alias::parse(name) {
+        UserLookup::Alias(alias)
+    } else if hex::is_lower_hex(name, 66) {
+        UserLookup::Pubkey(name.to_string())
+    } else {
+        return lnurl_error_response("This address is not available.");
+    };
+
+    let user = match state
+        .db
+        .call(move |conn| match lookup {
+            UserLookup::Alias(alias) => Ok(store::get_user_by_alias(conn, &alias)?),
+            UserLookup::Pubkey(pubkey) => Ok(store::get_user_by_pubkey(conn, &pubkey)?),
+        })
+        .await
+    {
+        Ok(Some(user)) if !user.blocked => user,
+        Ok(_) => return lnurl_error_response("This address is not available."),
+        Err(err) => {
+            log::error!("failed to look up box_user for /.well-known/lnurlp: {err}");
+            return lnurl_error_response("Service temporarily unavailable.");
+        }
+    };
+
+    let address = format!("{}@{}", user.alias, lb.domain);
+    let mut pending = match lb.hub.ask_pay_terms(&user.pubkey, address) {
+        Ok(pending) => pending,
+        Err(err) => return forward_error_response(err),
+    };
+
+    let resp = match tokio::time::timeout(lb.timings.forward_timeout, pending.recv()).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => return forward_error_response(err),
+        Err(_) => {
+            pending.cancel_on_timeout();
+            return lnurl_error_response("Wallet did not respond in time.");
+        }
+    };
+
+    let callback = format!(
+        "{}/api/v1/box/pay/{}/wallet",
+        state.expected_origin, user.pay_id
+    );
+    let comment_allowed = (resp.comment_allowed() > 0).then_some(resp.comment_allowed());
+
+    json_response(
+        StatusCode::OK,
+        &LnurlPayTermsResponse {
+            tag: "payRequest",
+            callback,
+            min_sendable: resp.min_sendable_msat(),
+            max_sendable: resp.max_sendable_msat(),
+            metadata: resp.metadata(),
+            comment_allowed,
+            payer_data: resp.payer_data(),
+        },
+    )
+}
+
+enum UserLookup {
+    Alias(Alias),
+    Pubkey(String),
+}
+
+/// Handles `GET /api/v1/box/pay/<pay id>/<mode>` (LNURL-pay step 2). Makes no lnd calls.
+pub(crate) async fn handle_lnurl_pay_callback(
+    state: &HttpState,
+    pay_id: &str,
+    mode: PayMode,
+    query: Option<&str>,
+) -> Response<Full<Bytes>> {
+    let Some(lb) = &state.lightning_box else {
+        return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", None);
+    };
+
+    if mode == PayMode::Custodial {
+        return lnurl_error_response("Custodial payments are not enabled.");
+    }
+
+    if lb.switch.is_paused() {
+        return lnurl_error_response("Lightning Box is currently paused.");
+    }
+
+    let params = match parse_pay_query(query) {
+        Ok(p) => p,
+        Err(err) => return lnurl_error_response(err.reason()),
+    };
+
+    let pay_id_owned = pay_id.to_string();
+    let user = match state
+        .db
+        .call(move |conn| Ok(store::get_user_by_pay_id(conn, &pay_id_owned)?))
+        .await
+    {
+        Ok(Some(user)) if !user.blocked => user,
+        Ok(_) => return lnurl_error_response("This address is not available."),
+        Err(err) => {
+            log::error!("failed to look up box_user by pay_id: {err}");
+            return lnurl_error_response("Service temporarily unavailable.");
+        }
+    };
+
+    let address = format!("{}@{}", user.alias, lb.domain);
+    let mut pending = match lb.hub.ask_invoice(
+        &user.pubkey,
+        address,
+        params.amount_msat,
+        params.comment,
+        params.payer_data,
+    ) {
+        Ok(pending) => pending,
+        Err(err) => return forward_error_response(err),
+    };
+
+    let resp = match tokio::time::timeout(lb.timings.forward_timeout, pending.recv()).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => return forward_error_response(err),
+        Err(_) => {
+            pending.cancel_on_timeout();
+            return lnurl_error_response("Wallet did not respond in time.");
+        }
+    };
+
+    let success_action = resp.success_message().map(|msg| LnurlMessageSuccessAction {
+        tag: "message",
+        message: msg,
+    });
+
+    json_response(
+        StatusCode::OK,
+        &LnurlPayInvoiceResponse {
+            pr: resp.payment_request(),
+            routes: &[],
+            success_action,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc6455_websocket_accept_key_matches_known_answer() {
+        assert_eq!(
+            compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn pay_query_parser_rules() {
+        // Basic amount + comment + payerdata + ignored unknown keys.
+        let parsed = match parse_pay_query(Some(
+            "amount=50000&comment=hello+world%21&payerdata=%7B%22name%22%3A%22Alice%22%7D&foo=1&foo=2",
+        )) {
+            Ok(p) => p,
+            Err(err) => panic!("expected valid query, got {err:?}"),
+        };
+        assert_eq!(parsed.amount_msat, 50_000);
+        assert_eq!(parsed.comment.as_deref(), Some("hello world!"));
+        assert_eq!(
+            parsed.payer_data,
+            Some(serde_json::json!({ "name": "Alice" }))
+        );
+
+        // Max safe amount and 1,000 multi-byte UTF-8 comment chars succeed.
+        let max_safe = MAX_SAFE_INT;
+        let unicode_comment = "%C3%A9".repeat(MAX_PAY_COMMENT_CHARS); // 1000 x 'é' (2000 bytes)
+        let ok_max = parse_pay_query(Some(&format!(
+            "amount={max_safe}&comment={unicode_comment}"
+        )));
+        assert!(ok_max.is_ok());
+
+        // Exact 2 KiB payerdata JSON object succeeds; 2 KiB + 1 byte fails.
+        let overhead = r#"{"a":""}"#.len();
+        let exact_pd = format!(
+            "%7B%22a%22%3A%22{}%22%7D",
+            "x".repeat(MAX_PAY_PAYERDATA_BYTES - overhead)
+        );
+        assert!(parse_pay_query(Some(&format!("amount=1&payerdata={exact_pd}"))).is_ok());
+        let over_pd = format!(
+            "%7B%22a%22%3A%22{}%22%7D",
+            "x".repeat(MAX_PAY_PAYERDATA_BYTES - overhead + 1)
+        );
+        assert_eq!(
+            parse_pay_query(Some(&format!("amount=1&payerdata={over_pd}"))),
+            Err(PayQueryError::InvalidPayerData)
+        );
+
+        // Refused cases.
+        let over_safe = MAX_SAFE_INT + 1;
+        let over_comment = "a".repeat(MAX_PAY_COMMENT_CHARS + 1);
+        let refused: &[(&str, Option<&str>, PayQueryError)] = &[
+            ("missing query", None, PayQueryError::MissingAmount),
+            ("empty query", Some(""), PayQueryError::MissingAmount),
+            (
+                "missing amount",
+                Some("comment=hi"),
+                PayQueryError::MissingAmount,
+            ),
+            (
+                "zero amount",
+                Some("amount=0"),
+                PayQueryError::InvalidAmount,
+            ),
+            (
+                "leading zero",
+                Some("amount=01000"),
+                PayQueryError::InvalidAmount,
+            ),
+            (
+                "plus sign",
+                Some("amount=+1000"),
+                PayQueryError::InvalidAmount,
+            ),
+            (
+                "minus sign",
+                Some("amount=-1000"),
+                PayQueryError::InvalidAmount,
+            ),
+            (
+                "fractional amount",
+                Some("amount=10.5"),
+                PayQueryError::InvalidAmount,
+            ),
+            (
+                "hex/alpha amount",
+                Some("amount=10a"),
+                PayQueryError::InvalidAmount,
+            ),
+            (
+                "repeated amount",
+                Some("amount=1&amount=2"),
+                PayQueryError::DuplicateKey,
+            ),
+            (
+                "repeated comment",
+                Some("amount=1&comment=a&comment=b"),
+                PayQueryError::DuplicateKey,
+            ),
+            (
+                "repeated payerdata",
+                Some("amount=1&payerdata=%7B%7D&payerdata=%7B%7D"),
+                PayQueryError::DuplicateKey,
+            ),
+            (
+                "truncated percent escape",
+                Some("amount=1&comment=hi%2"),
+                PayQueryError::InvalidComment,
+            ),
+            (
+                "invalid hex in percent escape",
+                Some("amount=1&comment=hi%ZZ"),
+                PayQueryError::InvalidComment,
+            ),
+            (
+                "invalid UTF-8 in comment",
+                Some("amount=1&comment=%FF%FE"),
+                PayQueryError::InvalidComment,
+            ),
+            (
+                "payerdata is JSON array",
+                Some("amount=1&payerdata=%5B1%2C2%5D"),
+                PayQueryError::InvalidPayerData,
+            ),
+            (
+                "payerdata is JSON string",
+                Some("amount=1&payerdata=%22hello%22"),
+                PayQueryError::InvalidPayerData,
+            ),
+            (
+                "payerdata is malformed JSON",
+                Some("amount=1&payerdata=%7Bbad"),
+                PayQueryError::InvalidPayerData,
+            ),
+        ];
+        for &(label, input, expected) in refused {
+            assert_eq!(parse_pay_query(input), Err(expected), "case {label:?}");
+        }
+        assert_eq!(
+            parse_pay_query(Some(&format!("amount={over_safe}"))),
+            Err(PayQueryError::InvalidAmount)
+        );
+        assert_eq!(
+            parse_pay_query(Some(&format!("amount=1&comment={over_comment}"))),
+            Err(PayQueryError::InvalidComment)
+        );
     }
 }

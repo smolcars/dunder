@@ -676,6 +676,15 @@ impl<K: Eq + Hash + Clone> AuthConnection<K> {
         &mut self.close_rx
     }
 
+    pub fn channels_mut(
+        &mut self,
+    ) -> (
+        &mut mpsc::Receiver<ServerMessage>,
+        &mut oneshot::Receiver<CloseReason>,
+    ) {
+        (&mut self.rx, &mut self.close_rx)
+    }
+
     pub fn deliver_answer(&self, msg: WalletMessage) -> DeliverOutcome {
         self.hub.deliver_answer(&self.pubkey, self.conn_id, msg)
     }

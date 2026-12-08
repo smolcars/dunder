@@ -14,11 +14,10 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::server::graceful::GracefulShutdown;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::ChannelOpeningSwitch;
@@ -36,7 +35,10 @@ use crate::db::{
 use crate::eligibility::{self, EligibilityError};
 use crate::fees::{self, ChannelTerms, FeeError, FeeEstimate};
 use crate::hex;
-use crate::lightning_box::{self, LightningBoxRuntime, PATH_BOX_REGISTER, PATH_BOX_STATUS};
+use crate::lightning_box::{
+    self, LightningBoxRuntime, PATH_BOX_CONNECT, PATH_BOX_PAY_PREFIX, PATH_BOX_REGISTER,
+    PATH_BOX_STATUS, PATH_WELL_KNOWN_LNURLP_PREFIX, PayMode,
+};
 use crate::lnd::{HoldInvoiceParams, Lnd, LndError, NodeInfo};
 use crate::preimage::Preimage;
 use crate::rate_limit::{
@@ -375,7 +377,7 @@ pub async fn serve(
 
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let peer_conn_limiter = PeerConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS_PER_PEER);
-    let graceful = GracefulShutdown::new();
+    let (graceful_tx, _) = watch::channel(());
     let mut conn_tasks: JoinSet<()> = JoinSet::new();
 
     loop {
@@ -424,7 +426,7 @@ pub async fn serve(
         };
 
         let state = Arc::clone(&state);
-        let watcher = graceful.watcher();
+        let mut graceful_rx = graceful_tx.subscribe();
 
         conn_tasks.spawn(async move {
             let _permit = permit;
@@ -435,32 +437,62 @@ pub async fn serve(
                 async move { Ok::<_, Infallible>(handle_request(state, peer_addr, req).await) }
             });
 
+            // `with_upgrades()` resolves immediately once a `101 Switching Protocols` response
+            // is flushed and the underlying TCP stream is handed off to `hyper::upgrade::on`,
+            // so this task exits and returns `_permit` and `_peer_guard` right away.
             let conn = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_READ_TIMEOUT)
-                .serve_connection(io, service);
+                .serve_connection(io, service)
+                .with_upgrades();
+            tokio::pin!(conn);
 
-            if let Err(err) = watcher.watch(conn).await {
+            let res = tokio::select! {
+                res = &mut conn => res,
+                _ = graceful_rx.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            };
+
+            if let Err(err) = res {
                 log::debug!("HTTP connection from {peer_addr} ended with error: {err}");
             }
         });
     }
 
+    let _ = graceful_tx.send(());
+    if let Some(lb) = &state.lightning_box {
+        lb.hub.close_all_for_shutdown();
+    }
+
+    let ws_tasks = state.lightning_box.as_ref().map(|lb| lb.ws_tasks.clone());
     let drain = async {
-        graceful.shutdown().await;
-        while conn_tasks.join_next().await.is_some() {}
+        let http_drain = async { while conn_tasks.join_next().await.is_some() {} };
+        let ws_drain = async {
+            if let Some(tasks) = &ws_tasks {
+                tasks.wait_all().await;
+            }
+        };
+        tokio::join!(http_drain, ws_drain);
     };
     if tokio::time::timeout(SHUTDOWN_GRACE_TIMEOUT, drain)
         .await
         .is_err()
     {
+        let ws_remaining = ws_tasks.as_ref().map_or(0, |t| t.len());
         log::warn!(
-            "timed out waiting {}s for {} active HTTP connection(s) to close; aborting remaining tasks",
+            "timed out waiting {}s for {} active HTTP connection(s) and {} WebSocket connection(s) to close; aborting remaining tasks",
             SHUTDOWN_GRACE_TIMEOUT.as_secs(),
-            conn_tasks.len()
+            conn_tasks.len(),
+            ws_remaining,
         );
         conn_tasks.abort_all();
         while conn_tasks.join_next().await.is_some() {}
+        if let Some(tasks) = &ws_tasks {
+            tasks.abort_all();
+            tasks.wait_all().await;
+        }
     }
     log::info!("http server stopped cleanly");
 }
@@ -472,7 +504,7 @@ fn is_wallet_api_path(raw_path: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
+enum Route<'a> {
     Info,
     ServiceStatus,
     EstimateFee,
@@ -482,28 +514,63 @@ enum Route {
     Claim,
     BoxStatus,
     BoxRegister,
+    BoxConnect,
+    LnurlPayTerms { name: &'a str },
+    LnurlPayCallback { pay_id: &'a str, mode: PayMode },
 }
 
-impl Route {
+impl<'a> Route<'a> {
     /// Matches the exact raw path without percent-decoding or trailing-slash tolerance.
-    fn match_exact(raw_path: &str, lightning_box_enabled: bool) -> Option<Self> {
+    fn match_exact(raw_path: &'a str, lightning_box_enabled: bool) -> Option<Self> {
         match raw_path {
-            PATH_INFO => Some(Self::Info),
-            PATH_SERVICE_STATUS => Some(Self::ServiceStatus),
-            PATH_ESTIMATE_FEE => Some(Self::EstimateFee),
-            PATH_REGISTER => Some(Self::Register),
-            PATH_PURCHASE => Some(Self::Purchase),
-            PATH_CHECK_STATUS => Some(Self::CheckStatus),
-            PATH_CLAIM => Some(Self::Claim),
-            PATH_BOX_STATUS if lightning_box_enabled => Some(Self::BoxStatus),
-            PATH_BOX_REGISTER if lightning_box_enabled => Some(Self::BoxRegister),
-            _ => None,
+            PATH_INFO => return Some(Self::Info),
+            PATH_SERVICE_STATUS => return Some(Self::ServiceStatus),
+            PATH_ESTIMATE_FEE => return Some(Self::EstimateFee),
+            PATH_REGISTER => return Some(Self::Register),
+            PATH_PURCHASE => return Some(Self::Purchase),
+            PATH_CHECK_STATUS => return Some(Self::CheckStatus),
+            PATH_CLAIM => return Some(Self::Claim),
+            PATH_BOX_STATUS if lightning_box_enabled => return Some(Self::BoxStatus),
+            PATH_BOX_REGISTER if lightning_box_enabled => return Some(Self::BoxRegister),
+            PATH_BOX_CONNECT if lightning_box_enabled => return Some(Self::BoxConnect),
+            _ => {}
         }
+
+        if !lightning_box_enabled {
+            return None;
+        }
+
+        if let Some(name) = raw_path.strip_prefix(PATH_WELL_KNOWN_LNURLP_PREFIX)
+            && !name.is_empty()
+            && !name.contains('/')
+        {
+            return Some(Self::LnurlPayTerms { name });
+        }
+
+        if let Some(rest) = raw_path.strip_prefix(PATH_BOX_PAY_PREFIX)
+            && let Some((pay_id, mode_str)) = rest.split_once('/')
+            && !mode_str.contains('/')
+            && hex::is_lower_hex(pay_id, 32)
+        {
+            let mode = match mode_str {
+                "wallet" => PayMode::Wallet,
+                "custodial" => PayMode::Custodial,
+                _ => return None,
+            };
+            return Some(Self::LnurlPayCallback { pay_id, mode });
+        }
+
+        None
     }
 
     const fn method(self) -> Method {
         match self {
-            Self::Info | Self::ServiceStatus | Self::EstimateFee => Method::GET,
+            Self::Info
+            | Self::ServiceStatus
+            | Self::EstimateFee
+            | Self::BoxConnect
+            | Self::LnurlPayTerms { .. }
+            | Self::LnurlPayCallback { .. } => Method::GET,
             Self::Register
             | Self::Purchase
             | Self::CheckStatus
@@ -515,7 +582,12 @@ impl Route {
 
     const fn allow_header(self) -> &'static str {
         match self {
-            Self::Info | Self::ServiceStatus | Self::EstimateFee => "GET, OPTIONS",
+            Self::Info
+            | Self::ServiceStatus
+            | Self::EstimateFee
+            | Self::BoxConnect
+            | Self::LnurlPayTerms { .. }
+            | Self::LnurlPayCallback { .. } => "GET, OPTIONS",
             Self::Register
             | Self::Purchase
             | Self::CheckStatus
@@ -534,8 +606,14 @@ enum RequestArea {
     Other,
 }
 
-fn classify_request_area(raw_path: &str, has_dashboard: bool) -> RequestArea {
-    if is_wallet_api_path(raw_path) {
+fn classify_request_area(
+    raw_path: &str,
+    has_dashboard: bool,
+    lightning_box_enabled: bool,
+) -> RequestArea {
+    if is_wallet_api_path(raw_path)
+        || (lightning_box_enabled && raw_path.starts_with(PATH_WELL_KNOWN_LNURLP_PREFIX))
+    {
         RequestArea::WalletApi
     } else if admin::http::is_admin_api_path(raw_path) {
         RequestArea::AdminApi
@@ -552,7 +630,11 @@ async fn handle_request(
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     let raw_path = req.uri().path().to_string();
-    let area = classify_request_area(&raw_path, state.dashboard.is_some());
+    let area = classify_request_area(
+        &raw_path,
+        state.dashboard.is_some(),
+        state.lightning_box.is_some(),
+    );
 
     // Boxed, so the handler's state lives on the heap and not in the frames of the
     // connection task that polls it.
@@ -573,7 +655,10 @@ async fn handle_request(
     // A `HEAD` answer is built exactly like the `GET` answer: hyper leaves the body out on
     // the wire and reports its length, so `HEAD` and `GET` cannot drift apart.
     match area {
-        RequestArea::WalletApi => with_wallet_cors(response),
+        RequestArea::WalletApi if response.status() != StatusCode::SWITCHING_PROTOCOLS => {
+            with_wallet_cors(response)
+        }
+        RequestArea::WalletApi => response,
         RequestArea::AdminApi => admin::http::with_no_store(response),
         RequestArea::Dashboard => dashboard::with_security_headers(response),
         RequestArea::Other => response,
@@ -587,9 +672,10 @@ async fn dispatch_request(
     raw_path: &str,
     area: RequestArea,
 ) -> Response<Full<Bytes>> {
-    // Per-IP rate limit applies to every `/api/v1/`, `/admin/api/`, and dashboard request
-    // before reading the body, verifying any signature, or calling lnd.
-    if matches!(
+    // Per-IP rate limit applies to every `/api/v1/`, `/.well-known/lnurlp/` (when Lightning
+    // Box is on), `/admin/api/`, and dashboard request before reading the body, verifying
+    // any signature, or calling lnd.
+    let client_key = if matches!(
         area,
         RequestArea::WalletApi | RequestArea::AdminApi | RequestArea::Dashboard
     ) {
@@ -610,7 +696,10 @@ async fn dispatch_request(
                 Some(exceeded.retry_after_secs),
             );
         }
-    }
+        Some(key)
+    } else {
+        None
+    };
 
     if area == RequestArea::AdminApi {
         return Box::pin(admin::http::dispatch_admin_request(
@@ -692,6 +781,14 @@ async fn dispatch_request(
             };
             lightning_box::handle_register(&state, &body).await
         }
+        Route::BoxConnect => {
+            let key = client_key.unwrap_or_else(|| ClientKey::from_ip(peer_addr.ip()));
+            lightning_box::handle_connect(state, peer_addr, key, req)
+        }
+        Route::LnurlPayTerms { name } => lightning_box::handle_lnurl_pay_terms(&state, name).await,
+        Route::LnurlPayCallback { pay_id, mode } => {
+            lightning_box::handle_lnurl_pay_callback(&state, pay_id, mode, req.uri().query()).await
+        }
     }
 }
 
@@ -701,7 +798,7 @@ fn with_wallet_cors(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
     resp
 }
 
-fn cors_preflight_response(route: Route) -> Response<Full<Bytes>> {
+fn cors_preflight_response(route: Route<'_>) -> Response<Full<Bytes>> {
     let mut resp = json_response(StatusCode::OK, &OkResponse { status: "OK" });
     let headers = resp.headers_mut();
     headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
@@ -1975,6 +2072,13 @@ mod tests {
         assert_eq!(Route::match_exact("/api/v1/claim/", false), None);
         assert_eq!(Route::match_exact("/api/v1/box/status", false), None);
         assert_eq!(Route::match_exact("/api/v1/box/register", false), None);
+        assert_eq!(Route::match_exact("/api/v1/box/connect", false), None);
+        assert_eq!(Route::match_exact("/.well-known/lnurlp/alice", false), None);
+        let sample_pay_id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            Route::match_exact(&format!("/api/v1/box/pay/{sample_pay_id}/wallet"), false),
+            None
+        );
         assert_eq!(
             Route::match_exact("/api/v1/box/status", true),
             Some(Route::BoxStatus)
@@ -1983,39 +2087,104 @@ mod tests {
             Route::match_exact("/api/v1/box/register", true),
             Some(Route::BoxRegister)
         );
+        assert_eq!(
+            Route::match_exact("/api/v1/box/connect", true),
+            Some(Route::BoxConnect)
+        );
+        assert_eq!(
+            Route::match_exact("/.well-known/lnurlp/alice", true),
+            Some(Route::LnurlPayTerms { name: "alice" })
+        );
+        assert_eq!(Route::match_exact("/.well-known/lnurlp/", true), None);
+        assert_eq!(Route::match_exact("/.well-known/lnurlp/alice/", true), None);
+        assert_eq!(
+            Route::match_exact("/.well-known/lnurlp/alice/extra", true),
+            None
+        );
+        assert_eq!(
+            Route::match_exact(&format!("/api/v1/box/pay/{sample_pay_id}/wallet"), true),
+            Some(Route::LnurlPayCallback {
+                pay_id: sample_pay_id,
+                mode: PayMode::Wallet,
+            })
+        );
+        assert_eq!(
+            Route::match_exact(&format!("/api/v1/box/pay/{sample_pay_id}/custodial"), true),
+            Some(Route::LnurlPayCallback {
+                pay_id: sample_pay_id,
+                mode: PayMode::Custodial,
+            })
+        );
+        assert_eq!(
+            Route::match_exact(&format!("/api/v1/box/pay/{sample_pay_id}/other"), true),
+            None
+        );
+        assert_eq!(
+            Route::match_exact(&format!("/api/v1/box/pay/{sample_pay_id}/wallet/"), true),
+            None
+        );
+        assert_eq!(
+            Route::match_exact("/api/v1/box/pay/short/wallet", true),
+            None
+        );
+        assert_eq!(
+            Route::match_exact(
+                &format!(
+                    "/api/v1/box/pay/{}/wallet",
+                    sample_pay_id.to_ascii_uppercase()
+                ),
+                true
+            ),
+            None
+        );
         assert_eq!(Route::match_exact("/api/v1/box/status/", true), None);
         assert_eq!(Route::match_exact("/api/v1/box/%73tatus", true), None);
 
-        // Request area classification: /admin/api/ always wins over dashboard, and with no
-        // dashboard configured /admin paths fall through to Other (404).
+        // Request area classification: /admin/api/ always wins over dashboard, /.well-known/lnurlp/
+        // is WalletApi only when Lightning Box is enabled, and with no dashboard configured
+        // /admin paths fall through to Other (404).
         assert_eq!(
-            classify_request_area("/admin/api/node", true),
-            RequestArea::AdminApi
-        );
-        assert_eq!(
-            classify_request_area("/admin/api/overview", true),
-            RequestArea::AdminApi
-        );
-        assert_eq!(
-            classify_request_area("/admin", true),
-            RequestArea::Dashboard
-        );
-        assert_eq!(
-            classify_request_area("/admin/", true),
-            RequestArea::Dashboard
-        );
-        assert_eq!(
-            classify_request_area("/admin/assets/app.js", true),
-            RequestArea::Dashboard
-        );
-        assert_eq!(classify_request_area("/admin", false), RequestArea::Other);
-        assert_eq!(classify_request_area("/admin/", false), RequestArea::Other);
-        assert_eq!(
-            classify_request_area("/admin/assets/app.js", false),
+            classify_request_area("/.well-known/lnurlp/alice", false, false),
             RequestArea::Other
         );
         assert_eq!(
-            classify_request_area("/admin/api/node", false),
+            classify_request_area("/.well-known/lnurlp/alice", false, true),
+            RequestArea::WalletApi
+        );
+        assert_eq!(
+            classify_request_area("/admin/api/node", true, false),
+            RequestArea::AdminApi
+        );
+        assert_eq!(
+            classify_request_area("/admin/api/overview", true, false),
+            RequestArea::AdminApi
+        );
+        assert_eq!(
+            classify_request_area("/admin", true, false),
+            RequestArea::Dashboard
+        );
+        assert_eq!(
+            classify_request_area("/admin/", true, false),
+            RequestArea::Dashboard
+        );
+        assert_eq!(
+            classify_request_area("/admin/assets/app.js", true, false),
+            RequestArea::Dashboard
+        );
+        assert_eq!(
+            classify_request_area("/admin", false, false),
+            RequestArea::Other
+        );
+        assert_eq!(
+            classify_request_area("/admin/", false, false),
+            RequestArea::Other
+        );
+        assert_eq!(
+            classify_request_area("/admin/assets/app.js", false, false),
+            RequestArea::Other
+        );
+        assert_eq!(
+            classify_request_area("/admin/api/node", false, false),
             RequestArea::AdminApi
         );
     }
@@ -2137,5 +2306,134 @@ mod tests {
                 note: Some("ok".to_string()),
             })
         );
+    }
+
+    #[test]
+    fn http_connection_and_peer_permits_are_released_upon_upgrade() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => panic!("build runtime: {err}"),
+        };
+
+        rt.block_on(async {
+            let listener = match TcpListener::bind("127.0.0.1:0").await {
+                Ok(l) => l,
+                Err(err) => panic!("bind listener: {err}"),
+            };
+            let addr = match listener.local_addr() {
+                Ok(a) => a,
+                Err(err) => panic!("local_addr: {err}"),
+            };
+
+            let conn_semaphore = Arc::new(Semaphore::new(1));
+            let peer_limiter = PeerConnectionLimiter::new(1);
+            let proxies = TrustedProxies::default();
+            let (upgraded_ready_tx, upgraded_ready_rx) = oneshot::channel::<()>();
+            let (release_ws_tx, release_ws_rx) = oneshot::channel::<()>();
+            let upgraded_ready_tx = Arc::new(Mutex::new(Some(upgraded_ready_tx)));
+            let release_ws_rx = Arc::new(Mutex::new(Some(release_ws_rx)));
+
+            let permit = match Arc::clone(&conn_semaphore).acquire_owned().await {
+                Ok(p) => p,
+                Err(err) => panic!("acquire permit: {err}"),
+            };
+
+            let client_task = tokio::spawn(async move {
+                let mut stream = match TcpStream::connect(addr).await {
+                    Ok(s) => s,
+                    Err(err) => panic!("connect: {err}"),
+                };
+                let req = "GET /api/v1/box/connect HTTP/1.1\r\n\
+                           Host: localhost\r\n\
+                           Upgrade: websocket\r\n\
+                           Connection: Upgrade\r\n\
+                           Sec-WebSocket-Version: 13\r\n\
+                           Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+                if let Err(err) = stream.write_all(req.as_bytes()).await {
+                    panic!("write upgrade request: {err}");
+                }
+                let mut buf = [0u8; 512];
+                let n = match stream.read(&mut buf).await {
+                    Ok(n) => n,
+                    Err(err) => panic!("read 101 response: {err}"),
+                };
+                let resp_str = String::from_utf8_lossy(&buf[..n]);
+                assert!(resp_str.starts_with("HTTP/1.1 101"), "got: {resp_str}");
+                // Keep socket alive until test verifies HTTP permits were already returned.
+                let mut end = [0u8; 8];
+                let _ = stream.read(&mut end).await;
+            });
+
+            let (stream, peer_addr) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(err) => panic!("accept: {err}"),
+            };
+            let peer_guard = match peer_limiter.try_acquire(peer_addr.ip(), &proxies) {
+                Some(g) => g,
+                None => panic!("acquire peer guard"),
+            };
+            assert_eq!(conn_semaphore.available_permits(), 0);
+            assert!(peer_limiter.try_acquire(peer_addr.ip(), &proxies).is_none());
+
+            let http_task = tokio::spawn(async move {
+                let _permit = permit;
+                let _peer_guard = peer_guard;
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let ready_tx = Arc::clone(&upgraded_ready_tx);
+                    let release_rx = Arc::clone(&release_ws_rx);
+                    async move {
+                        let on_upgrade = hyper::upgrade::on(req);
+                        tokio::spawn(async move {
+                            if let Ok(_upgraded) = on_upgrade.await {
+                                if let Some(tx) = ready_tx
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .take()
+                                {
+                                    let _ = tx.send(());
+                                }
+                                let rx = release_rx
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .take();
+                                if let Some(rx) = rx {
+                                    let _ = rx.await;
+                                }
+                            }
+                        });
+                        let mut resp = Response::new(Full::new(Bytes::new()));
+                        *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+                        resp.headers_mut()
+                            .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+                        resp.headers_mut()
+                            .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let conn = http1::Builder::new()
+                    .serve_connection(io, service)
+                    .with_upgrades();
+                let _ = conn.await;
+            });
+
+            // Wait until the upgraded WebSocket task has received the upgraded stream,
+            // AND the HTTP connection task has finished — while the WebSocket is still open!
+            assert!(upgraded_ready_rx.await.is_ok());
+            assert!(http_task.await.is_ok());
+
+            // Both the global HTTP semaphore permit and the per-peer guard are already back.
+            assert_eq!(conn_semaphore.available_permits(), 1);
+            assert!(peer_limiter.try_acquire(peer_addr.ip(), &proxies).is_some());
+
+            let _ = release_ws_tx.send(());
+            assert!(client_task.await.is_ok());
+        });
     }
 }
