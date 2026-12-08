@@ -13,6 +13,8 @@ Restart=on-failure
 RestartSec=5s
 KillSignal=SIGTERM
 TimeoutStopSec=15s
+# Covers lightningBox.maxConnections (default 10,000) plus headroom; raise if increasing maxConnections.
+LimitNOFILE=16384
 
 # Database, WAL sidecars, and .lock file live under /var/lib/dunder (mode 0700).
 StateDirectory=dunder

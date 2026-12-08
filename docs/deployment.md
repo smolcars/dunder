@@ -66,7 +66,7 @@ Start from [config.example.json](../config.example.json). Every section is summa
 - `lnd.grpcAddress`, `lnd.tlsCertPath`, `lnd.macaroonPath`, `lnd.publicNodeAddress`: how Dunder connects to `lnd` and the `host:port` advertised to wallets in `/api/v1/info`.
 - `limits.trustedProxies`: IP address(es) or CIDR(s) of your reverse proxy (e.g. `["127.0.0.1"]` for a local proxy, `["172.30.0.2"]` with [deploy/compose.yaml](../deploy/compose.yaml), or Docker's bridge address with `docker run -p`; see [Running with Docker](#4-running-with-docker)).
 - `dashboard` (optional): set `"dashboard": { "dir": "/usr/share/dunder/dashboard" }` to serve the web dashboard at `/admin/`. Omit it to disable the static dashboard.
-- `lightningBox` (optional): Lightning Addresses (`enabled`, optional bare lower-case `domain` defaulting to the host of `publicDomain`, and `reservedAliases`). Omit it or set `"enabled": false` to leave all Lightning Box routes off (`404`).
+- `lightningBox` (optional): Lightning Addresses (`enabled`, optional bare lower-case `domain` defaulting to the host of `publicDomain`, `reservedAliases`, and `maxConnections`, default `10000`, range `1..=100000`). Omit it or set `"enabled": false` to leave all Lightning Box routes off (`404`).
 
 **Settings that guard funds (review before going live):**
 
@@ -91,6 +91,10 @@ What Dunder requires from the reverse proxy (see [docs/admin-api.md](admin-api.m
 1. **Terminate HTTPS** for `publicDomain` and forward requests to Dunder over plain HTTP.
 2. **Set `X-Forwarded-Proto: https` itself** on every HTTPS request and never pass through a client-supplied value. Every `/admin/api/` request (including `GET /admin/api/login` from admin Lightning wallets) is refused with `403 HTTPS_REQUIRED` unless the direct TCP peer is in `limits.trustedProxies` and sends a single `X-Forwarded-Proto: https` header.
 3. **Set `X-Forwarded-For`** with the client's IP address. When the direct TCP peer is in `limits.trustedProxies`, Dunder inspects `X-Forwarded-For` from right to left and rate-limits by the rightmost entry that is not itself a trusted proxy (IPv6 bucketed by `/64`).
+4. **If Lightning Box is enabled:**
+   - **Pass WebSocket upgrades** on `/api/v1/box/connect` (`Upgrade` and `Connection` headers, and a read timeout above Dunder's 70-second idle timeout so Dunder's 30-second pings keep connections open).
+   - **Route `/.well-known/lnurlp/` on `lightningBox.domain` to Dunder.** If `lightningBox.domain` is the same host as `publicDomain`, the existing proxy rule already covers it; if it is a separate domain, add a site block for that domain forwarding `/.well-known/lnurlp/` to Dunder (with `X-Forwarded-For` set).
+   - **Raise open-file (`NOFILE`) limits** on both Dunder and the reverse proxy for `lightningBox.maxConnections`. A connected wallet holds one socket in Dunder and two in the proxy (one to the wallet, one to Dunder). The default `maxConnections` is `10000`; `deploy/dunder.service` and `deploy/compose.yaml` give Dunder `16384` open files and `deploy/compose.yaml` gives Caddy `32768`, which covers the default with headroom. Raise both if you increase `maxConnections`, the proxy's to more than twice that number.
 
 What breaks if proxy settings are wrong:
 
@@ -105,13 +109,23 @@ Both examples below are for **one** proxy that takes connections straight from t
 
 ### Caddy example
 
-Caddy automatically obtains TLS certificates, sets `X-Forwarded-Proto` and `X-Forwarded-For`, and strips untrusted client-supplied `X-Forwarded-*` headers by default (do not configure Caddy's `trusted_proxies` unless another proxy sits in front of Caddy).
+Caddy automatically obtains TLS certificates, sets `X-Forwarded-Proto` and `X-Forwarded-For`, passes WebSocket upgrades automatically, and strips untrusted client-supplied `X-Forwarded-*` headers by default (do not configure Caddy's `trusted_proxies` unless another proxy sits in front of Caddy).
 
 For [deploy/compose.yaml](../deploy/compose.yaml) (proxy to container `dunder:8080`):
 
 ```caddyfile
 dunder.example.com {
     reverse_proxy dunder:8080
+}
+```
+
+If `lightningBox.domain` differs from `publicDomain` (for example `pay.example.com`), forward `/.well-known/lnurlp/*` on that domain to Dunder as well:
+
+```caddyfile
+pay.example.com {
+    handle /.well-known/lnurlp/* {
+        reverse_proxy dunder:8080
+    }
 }
 ```
 
@@ -145,6 +159,22 @@ server {
 
     # Dunder rejects request bodies larger than 16 KiB with 413.
     client_max_body_size 32k;
+
+    # Lightning Box wallet WebSocket connections (omit if lightningBox.enabled is false).
+    location = /api/v1/box/connect {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+
+        # Dunder pings every 30 s and closes idle connections after 70 s.
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 15s;
+    }
 
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -348,7 +378,7 @@ Keep `/usr/share/dunder/dashboard` writable only by `root` (never `dunder`): who
 
 ### Install and start the systemd unit
 
-[deploy/dunder.service](../deploy/dunder.service) runs Dunder as `dunder:dunder` with `ProtectSystem=strict`, `StateDirectory=dunder` (`0700`), `UMask=0077`, `NoNewPrivileges=yes`, empty capabilities, `MemoryDenyWriteExecute=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, and `TimeoutStopSec=15s`.
+[deploy/dunder.service](../deploy/dunder.service) runs Dunder as `dunder:dunder` with `LimitNOFILE=16384`, `ProtectSystem=strict`, `StateDirectory=dunder` (`0700`), `UMask=0077`, `NoNewPrivileges=yes`, empty capabilities, `MemoryDenyWriteExecute=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, and `TimeoutStopSec=15s`.
 
 ```sh
 sudo install -o root -g root -m 0644 deploy/dunder.service /etc/systemd/system/dunder.service

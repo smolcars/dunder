@@ -132,12 +132,12 @@ Lightning Addresses for wallets, in the same process as the LSP. The design is i
 
 ### LB2. Wallet connection and forwarding
 
-- [ ] WebSocket server side written by hand (handshake, text with fragments, ping, pong, close; size limit on the whole message; masked frames only), tested against the examples in RFC 6455
-- [ ] `GET /api/v1/box/connect`: authentication by a signed answer to a challenge sent on that connection, one connection per wallet, its own limits on authenticated and not yet authenticated connections (an upgraded connection gives back its HTTP connection place), bounded writes, ping and idle close, closed on shutdown
-- [ ] `GET /.well-known/lnurlp/<name>` and `GET /api/v1/box/pay/<pay id>/wallet` (a random id stored with the user): forwarded to the connected wallet, answers matched per connection, 20 second limit, at most 16 waiting per wallet
-- [ ] Wallet answers checked against a fixed shape before they reach the payer
-- [ ] docs/api.md: the connection, its messages and the LNURL-pay endpoints, for the Blixt Wallet change
-- [ ] End-to-end: a payer gets the wallet's terms and invoice and pays it; an unauthenticated connection gets nothing; a wallet cannot answer a question put to another wallet; an oversized or malformed answer never reaches the payer; an offline wallet gives an error
+- [x] WebSocket server side written by hand (handshake, text with fragments, ping, pong, close; size limit on the whole message; masked frames only), tested against the examples in RFC 6455
+- [x] `GET /api/v1/box/connect`: authentication by a signed answer to a challenge sent on that connection, one connection per wallet, its own limits on authenticated and not yet authenticated connections (an upgraded connection gives back its HTTP connection place), bounded writes, ping and idle close, closed on shutdown
+- [x] `GET /.well-known/lnurlp/<name>` and `GET /api/v1/box/pay/<pay id>/wallet` (a random id stored with the user): forwarded to the connected wallet, answers matched per connection, 20 second limit, at most 16 waiting per wallet
+- [x] Wallet answers checked against a fixed shape before they reach the payer
+- [x] docs/api.md: the connection, its messages and the LNURL-pay endpoints, for the Blixt Wallet change
+- [x] End-to-end: a payer gets the wallet's terms and invoice and pays it; an unauthenticated connection gets nothing; a wallet cannot answer a question put to another wallet; an oversized or malformed answer never reaches the payer; an offline wallet gives an error
 
 ### LB3. Custodial inbox: receiving
 

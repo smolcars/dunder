@@ -28,6 +28,11 @@ services:
     tmpfs:
       - /tmp:noexec,nosuid,size=16m
     stop_grace_period: 15s
+    # Covers lightningBox.maxConnections (default 10,000) plus headroom; raise if increasing maxConnections.
+    ulimits:
+      nofile:
+        soft: 16384
+        hard: 16384
     volumes:
       - dunder-data:/var/lib/dunder
       - ./dunder-config/config.json:/etc/dunder/config.json:ro
@@ -51,6 +56,12 @@ services:
     restart: unless-stopped
     depends_on:
       - dunder
+    # Twice Dunder's limit: a proxied WebSocket holds two sockets here, one to the wallet
+    # and one to Dunder.
+    ulimits:
+      nofile:
+        soft: 32768
+        hard: 32768
     ports:
       - "80:80"
       - "443:443"

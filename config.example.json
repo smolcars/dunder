@@ -50,6 +50,7 @@
   },
   "lightningBox": {
     "enabled": false,
-    "reservedAliases": ["satoshi", "admin", "support"]
+    "reservedAliases": ["satoshi", "admin", "support"],
+    "maxConnections": 10000
   }
 }

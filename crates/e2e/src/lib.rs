@@ -1,3 +1,5 @@
+pub mod ws_client;
+
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
