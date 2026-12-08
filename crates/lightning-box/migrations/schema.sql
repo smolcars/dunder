@@ -15,21 +15,25 @@ CREATE TABLE box_user (
     pubkey TEXT NOT NULL UNIQUE
         CHECK (length(pubkey) = 66 AND pubkey = lower(pubkey) AND pubkey NOT GLOB '*[^0-9a-f]*'
                AND instr(pubkey, char(0)) = 0),
+    pay_id TEXT NOT NULL UNIQUE
+        CHECK (length(pay_id) = 32 AND pay_id = lower(pay_id) AND pay_id NOT GLOB '*[^0-9a-f]*'
+               AND instr(pay_id, char(0)) = 0),
     blocked INTEGER NOT NULL DEFAULT 0
         CHECK (blocked IN (0, 1)),
     created_at INTEGER NOT NULL
 ) STRICT;
 
--- A user's row id, alias, public key and creation timestamp are fixed at registration.
+-- A user's row id, alias, public key, pay id and creation timestamp are fixed at registration.
 -- Compared on every update rather than with UPDATE OF: SQLite's rowid aliases
 -- (rowid, oid, _rowid_) would otherwise change `id` without firing the trigger.
 CREATE TRIGGER trg_box_user_identity_is_fixed
 BEFORE UPDATE ON box_user
 BEGIN
-    SELECT RAISE(ABORT, 'box_user id, alias, pubkey and created_at cannot change')
+    SELECT RAISE(ABORT, 'box_user id, alias, pubkey, pay_id and created_at cannot change')
     WHERE NEW.id IS NOT OLD.id
        OR NEW.alias IS NOT OLD.alias
        OR NEW.pubkey IS NOT OLD.pubkey
+       OR NEW.pay_id IS NOT OLD.pay_id
        OR NEW.created_at IS NOT OLD.created_at;
 END;
 

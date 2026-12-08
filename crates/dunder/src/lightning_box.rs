@@ -304,6 +304,14 @@ pub(crate) async fn handle_register(state: &HttpState, body: &[u8]) -> Response<
         }
     }
 
+    let pay_id = match crate::random::random_hex::<16>() {
+        Ok(id) => id,
+        Err(err) => {
+            log::error!("failed to generate pay_id during /api/v1/box/register: {err}");
+            return internal_error_response();
+        }
+    };
+
     let switch = lb.switch.clone();
     let pubkey = verified.pubkey;
     match state
@@ -312,7 +320,8 @@ pub(crate) async fn handle_register(state: &HttpState, body: &[u8]) -> Response<
             if switch.is_paused() {
                 return Ok(RegisterInsert::Paused);
             }
-            let outcome = store::insert_user(conn, &alias, &pubkey, time::unix_now_secs())?;
+            let outcome =
+                store::insert_user(conn, &alias, &pubkey, &pay_id, time::unix_now_secs())?;
             Ok(RegisterInsert::Outcome(outcome))
         })
         .await
