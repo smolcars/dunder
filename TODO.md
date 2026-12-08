@@ -137,7 +137,7 @@ Lightning Addresses for wallets, in the same process as the LSP. The design is i
 - [x] `GET /.well-known/lnurlp/<name>` and `GET /api/v1/box/pay/<pay id>/wallet` (a random id stored with the user): forwarded to the connected wallet, answers matched per connection, 20 second limit, at most 16 waiting per wallet
 - [x] Wallet answers checked against a fixed shape before they reach the payer
 - [x] docs/api.md: the connection, its messages and the LNURL-pay endpoints, for the Blixt Wallet change
-- [ ] End-to-end: a payer gets the wallet's terms and invoice and pays it; an unauthenticated connection gets nothing; a wallet cannot answer a question put to another wallet; an oversized or malformed answer never reaches the payer; an offline wallet gives an error
+- [x] End-to-end: a payer gets the wallet's terms and invoice and pays it; an unauthenticated connection gets nothing; a wallet cannot answer a question put to another wallet; an oversized or malformed answer never reaches the payer; an offline wallet gives an error
 
 ### LB3. Custodial inbox: receiving
 
