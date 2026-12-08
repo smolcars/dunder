@@ -199,3 +199,91 @@ export function parseSatToMsat(raw: string): ParseSatToMsatResult {
   // `totalMsat` is verified to be in [0, Number.MAX_SAFE_INTEGER], so conversion to number is exact.
   return { ok: true, msat: Number(totalMsat) };
 }
+
+/**
+ * Parses a user-typed non-negative integer millisatoshi amount using pure string + BigInt
+ * arithmetic — never floating point, `parseFloat`, or `Number()` on user input.
+ * Trims leading and trailing whitespace, and rejects empty input, fractional values, signs,
+ * exponents, internal spaces, commas, and values above `Number.MAX_SAFE_INTEGER`.
+ */
+export function parseNonNegMsat(raw: string): ParseSatToMsatResult {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return {
+      ok: false,
+      error: "Enter an integer amount in millisatoshi (enter 0 to credit nothing).",
+    };
+  }
+  if (trimmed.includes(",")) {
+    return {
+      ok: false,
+      error: "Do not use commas or thousands separators. Enter integer digits only.",
+    };
+  }
+  if (/\s/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Do not include spaces inside the amount. Enter integer digits only.",
+    };
+  }
+  if (trimmed.startsWith("+") || trimmed.startsWith("-")) {
+    return {
+      ok: false,
+      error: "Do not include a + or - sign. Enter a non-negative integer in millisatoshi.",
+    };
+  }
+  if (/[eE]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Scientific notation is not accepted. Enter integer digits only.",
+    };
+  }
+  if (trimmed.includes(".")) {
+    return {
+      ok: false,
+      error: "Fractional millisatoshi are not allowed. Enter a whole integer in millisatoshi.",
+    };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Use digits 0–9 only.",
+    };
+  }
+
+  const totalMsat = BigInt(trimmed);
+  if (totalMsat > MAX_SAFE_MSAT_BIGINT) {
+    return {
+      ok: false,
+      error: "Amount is too large (exceeds the maximum exact integer value in millisatoshi).",
+    };
+  }
+
+  return { ok: true, msat: Number(totalMsat) };
+}
+
+/**
+ * Validates a credit amount in millisatoshi against `[0, maxSettledMsat]`.
+ */
+export function validateCreditAmountMsat(
+  raw: string,
+  maxSettledMsat: number,
+): ParseSatToMsatResult {
+  const parsed = parseNonNegMsat(raw);
+  if (!parsed.ok) {
+    return parsed;
+  }
+  if (!Number.isSafeInteger(maxSettledMsat) || maxSettledMsat < 0) {
+    return {
+      ok: false,
+      error: "Settled parts sum is not a valid safe integer.",
+    };
+  }
+  if (parsed.msat > maxSettledMsat) {
+    return {
+      ok: false,
+      error: `Amount (${formatInteger(parsed.msat)} msat) exceeds the sum of settled parts (${formatInteger(maxSettledMsat)} msat).`,
+    };
+  }
+  return parsed;
+}

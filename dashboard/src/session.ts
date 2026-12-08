@@ -34,7 +34,7 @@ export function judgeSessionAnswer(
  * shows who is an admin now, which a later change can have altered again.
  */
 const WHERE_TO_CHECK =
-  "The Admin actions page lists recorded actions; an admin added or removed is not listed there, only in Dunder's log (the Admins page shows the admins as they are now).";
+  "The Admin actions page (and Lightning Box Actions) lists recorded actions; an admin added or removed is not listed there, only in Dunder's log (the Admins page shows the admins as they are now).";
 
 export interface SessionRestartNoticeInput {
   /** Why the signed-in view is restarting. */
