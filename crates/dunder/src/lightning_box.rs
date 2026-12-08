@@ -17,8 +17,7 @@ pub const PATH_BOX_STATUS: &str = "/api/v1/box/status";
 pub const PATH_BOX_REGISTER: &str = "/api/v1/box/register";
 
 /// Runtime pause switch for Lightning Box, loaded from `box_setting.paused` at startup.
-///
-/// Updated in memory only after the corresponding database transaction commits.
+/// The admin API that changes it comes with a later milestone.
 #[derive(Debug, Clone)]
 pub struct LightningBoxSwitch {
     paused: Arc<AtomicBool>,
@@ -34,12 +33,6 @@ impl LightningBoxSwitch {
     /// Runtime pause flag persisted in `box_setting.paused`.
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
-    }
-
-    /// Updates the in-memory paused flag. Callers must only call this after the
-    /// corresponding database transaction has committed.
-    pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Release);
     }
 }
 

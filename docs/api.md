@@ -308,7 +308,7 @@ Response (`200 OK`) when nothing is owed (no request in `settled` or `review`; u
 
 ## Lightning Box
 
-Lightning Box routes are served only when `lightningBox.enabled` is `true` in Dunder's config. When the `lightningBox` section is absent or `enabled` is `false`, both paths return `404 NOT_FOUND` for every HTTP method including `OPTIONS`.
+Lightning Box routes are served only when `lightningBox.enabled` is `true` in Dunder's config. When the `lightningBox` section is absent or `enabled` is `false`, both paths are unknown paths: they return `404 NOT_FOUND` for every HTTP method including `OPTIONS` (or `429 RATE_LIMITED`, which comes before routing, as for any path under `/api/v1/`).
 
 ### `POST /api/v1/box/status`
 

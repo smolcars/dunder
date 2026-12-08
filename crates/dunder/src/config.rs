@@ -330,13 +330,10 @@ impl Config {
         matches!(parse_http_origin(&self.public_domain), Ok(("https", _)))
     }
 
-    /// Returns true iff Lightning Box is configured and switched on.
-    pub fn lightning_box_enabled(&self) -> bool {
-        self.lightning_box.as_ref().is_some_and(|lb| lb.enabled)
-    }
-
-    /// Returns the bare lower-case domain used for Lightning Addresses when Lightning Box
-    /// is enabled (`lightningBox.domain`, or the host of `publicDomain` by default).
+    /// Returns the bare lower-case domain used for Lightning Addresses
+    /// (`lightningBox.domain`, or the host of `publicDomain` by default), and `None` when
+    /// Lightning Box is absent or switched off. This is the one place that decides whether
+    /// Lightning Box is on.
     pub fn lightning_box_domain(&self) -> Option<String> {
         let lb = self.lightning_box.as_ref().filter(|lb| lb.enabled)?;
         if let Some(domain) = &lb.domain {
@@ -689,7 +686,7 @@ fn is_valid_lightning_box_domain(value: &str) -> bool {
     if value.is_empty() || value.len() > 253 {
         return false;
     }
-    value.split('.').all(|label| {
+    let labels_ok = value.split('.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
             && !label.starts_with('-')
@@ -697,7 +694,20 @@ fn is_valid_lightning_box_domain(value: &str) -> bool {
             && label
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    })
+    });
+    // A payer's wallet builds `https://<domain>/.well-known/lnurlp/<alias>`, and a URL
+    // parser reads a host that ends in a number as an IPv4 address.
+    labels_ok && (!host_ends_in_number(value) || value.parse::<std::net::Ipv4Addr>().is_ok())
+}
+
+/// The URL standard's ends-in-a-number check: the last label is all decimal digits, or
+/// `0x` followed only by hex digits. `0xdunder` is an ordinary name.
+fn host_ends_in_number(host: &str) -> bool {
+    let last_label = host.rsplit('.').next().unwrap_or(host).to_ascii_lowercase();
+    last_label.bytes().all(|b| b.is_ascii_digit())
+        || last_label
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn parse_http_origin(value: &str) -> Result<(&'static str, String), HttpOriginError> {
@@ -760,14 +770,7 @@ fn parse_http_origin(value: &str) -> Result<(&'static str, String), HttpOriginEr
 
     // A URL parser reads a host whose last label is a number as an IPv4 address and
     // rewrites it (`127.1` becomes `127.0.0.1`), so only the full dotted form is accepted.
-    // "A number" is what the URL standard's ends-in-a-number check calls one: all decimal
-    // digits, or `0x` followed only by hex digits. `0xdunder` is an ordinary name.
-    let last_label = host.rsplit('.').next().unwrap_or(host).to_ascii_lowercase();
-    let looks_numeric = last_label.bytes().all(|b| b.is_ascii_digit())
-        || last_label
-            .strip_prefix("0x")
-            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
-    if looks_numeric && host.parse::<std::net::Ipv4Addr>().is_err() {
+    if host_ends_in_number(host) && host.parse::<std::net::Ipv4Addr>().is_err() {
         return Err(HttpOriginError::Invalid);
     }
 
@@ -1132,7 +1135,6 @@ mod tests {
             "https://[::1]:8443",
         ] {
             let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
-            cfg.lightning_box = None;
             cfg.public_domain = good.to_string();
             assert!(
                 cfg.validate().is_ok(),
@@ -1143,9 +1145,12 @@ mod tests {
 
     #[test]
     fn validates_lightning_box_domain_and_reserved_aliases() {
-        // Default domain derives from publicDomain without port.
+        // The example ships with Lightning Box off, which means no domain.
         let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
-        assert!(cfg.lightning_box_enabled());
+        assert_eq!(cfg.lightning_box_domain(), None);
+        cfg.lightning_box.as_mut().unwrap().enabled = true;
+
+        // Default domain derives from publicDomain without port.
         assert_eq!(
             cfg.lightning_box_domain().as_deref(),
             Some("dunder.example.com")
@@ -1180,6 +1185,8 @@ mod tests {
             "dunder..example.com",
             "-bad.example.com",
             "[::1]",
+            "box.123",
+            "box.0x1f",
         ] {
             let mut bad = Config::parse_json(EXAMPLE_CONFIG).unwrap();
             bad.lightning_box.as_mut().unwrap().domain = Some(bad_domain.to_string());
@@ -1207,13 +1214,8 @@ mod tests {
             );
         }
 
-        // Absent or enabled: false switches Lightning Box off.
-        let mut off = Config::parse_json(EXAMPLE_CONFIG).unwrap();
-        off.lightning_box.as_mut().unwrap().enabled = false;
-        assert!(!off.lightning_box_enabled());
-        assert_eq!(off.lightning_box_domain(), None);
-        off.lightning_box = None;
-        assert!(!off.lightning_box_enabled());
-        assert_eq!(off.lightning_box_domain(), None);
+        // An absent section switches Lightning Box off as well.
+        cfg.lightning_box = None;
+        assert_eq!(cfg.lightning_box_domain(), None);
     }
 }

@@ -49,7 +49,7 @@
     "rejectPublicToPublicForwards": true
   },
   "lightningBox": {
-    "enabled": true,
+    "enabled": false,
     "reservedAliases": ["satoshi", "admin", "support"]
   }
 }

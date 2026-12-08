@@ -237,5 +237,27 @@ mod tests {
                 .blocked
         );
         assert!(conn.execute("DELETE FROM box_setting", []).is_err());
+
+        // A valid alias or public key followed by a NUL character and more text is refused:
+        // SQLite's length() and GLOB stop at the NUL.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_user (alias, pubkey, created_at) VALUES (?1, ?2, 0)",
+                params!["carol\0<x>", pk_bob]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO box_user (alias, pubkey, created_at) VALUES ('carol', ?1, 0)",
+                params![format!("{pk_bob}\0<x>")]
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO box_user (alias, pubkey, created_at) VALUES ('carol', ?1, 0)",
+            params![pk_bob],
+        )
+        .unwrap();
     }
 }
