@@ -46,6 +46,14 @@ The dashboard pins only `solid-js`, `@solidjs/web`, `vite`, `@solidjs/vite-plugi
 
 Storage uses `rusqlite` with bundled SQLite (`STRICT` tables, embedded migrations tracked with `PRAGMA user_version`). Config is one JSON file parsed with `serde`/`serde_json` (`deny_unknown_fields`, camelCase). The HTTP server is `hyper` used directly with a hand-written router, and SHA-256 comes from `openssl`; both were already in the dependency tree via `lnd_grpc_rust`. Logging uses `log` with a hand-written stderr logger; OS randomness uses `getrandom` (already in the dependency tree); hex, RFC 3339/Unix time, CLI parsing, and error enums are written by hand. `lnd_grpc_rust` bundles `protoc` via `protoc-bin-vendored`. For anything else, first check whether a crate already in the dependency tree does the job.
 
+## Coding standards
+
+### Unit tests
+
+Add a unit test only when it adds high value: it guards real behavior or a regression that would otherwise go unnoticed. Don't add low-value or low-quality tests that assert nothing meaningful.
+
+You may write tests while working to reproduce or prove an issue, but those don't automatically belong in the PR; drop them unless they meet the bar above.
+
 ## Testing
 
 The aim is correctness, not a coverage number.
