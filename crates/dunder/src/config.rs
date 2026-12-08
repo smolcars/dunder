@@ -32,6 +32,10 @@ pub const MIN_HTLC_EXPIRY_BLOCKS: u32 = 19;
 pub const MAX_LND_FINAL_CLTV_DELTA: u32 = 65_535;
 /// Maximum parts-per-million rate (100%).
 pub const MAX_FEE_RATE_PPM: u64 = 1_000_000;
+/// Default maximum concurrent authenticated Lightning Box WebSocket connections.
+pub const DEFAULT_LIGHTNING_BOX_MAX_CONNECTIONS: usize = 10_000;
+/// Upper bound on `lightningBox.maxConnections`.
+pub const MAX_LIGHTNING_BOX_MAX_CONNECTIONS: usize = 100_000;
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -122,6 +126,8 @@ pub struct LightningBoxConfig {
     pub domain: Option<String>,
     #[serde(default)]
     pub reserved_aliases: Vec<String>,
+    #[serde(default = "default_lightning_box_max_connections")]
+    pub max_connections: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +269,10 @@ fn default_signed_requests_per_pubkey_per_minute() -> u32 {
 
 fn default_requests_per_ip_per_minute() -> u32 {
     120
+}
+
+fn default_lightning_box_max_connections() -> usize {
+    DEFAULT_LIGHTNING_BOX_MAX_CONNECTIONS
 }
 
 impl Config {
@@ -593,6 +603,13 @@ impl Config {
                         "lightningBox.reservedAliases entry {alias:?} is not a valid alias: {err}"
                     ));
                 }
+            }
+
+            if lb.max_connections == 0 || lb.max_connections > MAX_LIGHTNING_BOX_MAX_CONNECTIONS {
+                errors.push(format!(
+                    "lightningBox.maxConnections must be between 1 and {MAX_LIGHTNING_BOX_MAX_CONNECTIONS}, got {}",
+                    lb.max_connections
+                ));
             }
         }
 
@@ -1211,6 +1228,29 @@ mod tests {
                     .iter()
                     .any(|p| p.contains("lightningBox.reservedAliases") && p.contains(bad_alias)),
                 "expected error naming {bad_alias:?}, got {problems:#?}"
+            );
+        }
+
+        // maxConnections bounds (1..=100_000, default 10_000).
+        let lb_cfg = match cfg.lightning_box.as_mut() {
+            Some(lb) => lb,
+            None => panic!("example config should include lightningBox"),
+        };
+        assert_eq!(
+            lb_cfg.max_connections,
+            DEFAULT_LIGHTNING_BOX_MAX_CONNECTIONS
+        );
+        for bad_max in [0, MAX_LIGHTNING_BOX_MAX_CONNECTIONS + 1] {
+            let mut bad = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+            bad.lightning_box.as_mut().unwrap().max_connections = bad_max;
+            let ConfigError::Validation(problems) = bad.validate().unwrap_err() else {
+                panic!("expected validation error for maxConnections={bad_max}");
+            };
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("lightningBox.maxConnections")),
+                "expected lightningBox.maxConnections error for {bad_max}, got {problems:#?}"
             );
         }
 

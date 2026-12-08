@@ -1148,15 +1148,23 @@ async fn handle_estimate_fee(state: &HttpState, query: Option<&str>) -> Response
     }
 }
 
-pub(crate) async fn verify_wallet_post<T, V>(
+#[derive(Debug)]
+pub(crate) enum VerifyWalletRequestError<E> {
+    SignedRequest(SignedRequestError),
+    InvalidData(E),
+    InvalidSignature,
+    LndUnavailable,
+}
+
+pub(crate) async fn verify_wallet_request<T, E, V>(
     state: &HttpState,
     body: &[u8],
     endpoint: &'static str,
     validate_data: V,
-) -> Result<VerifiedSignedRequest<T>, Response<Full<Bytes>>>
+) -> Result<VerifiedSignedRequest<T>, VerifyWalletRequestError<E>>
 where
     T: DeserializeOwned,
-    V: FnOnce(&T) -> Result<(), Response<Full<Bytes>>>,
+    V: FnOnce(&T) -> Result<(), E>,
 {
     let parsed = signed_request::parse_signed_request::<T>(
         body,
@@ -1165,10 +1173,10 @@ where
         time::unix_now_secs(),
         state.process_started_at_secs(),
     )
-    .map_err(signed_request_error_response)?;
+    .map_err(VerifyWalletRequestError::SignedRequest)?;
 
     // Validate endpoint-specific data constraints before making any lnd RPC.
-    validate_data(&parsed.data)?;
+    validate_data(&parsed.data).map_err(VerifyWalletRequestError::InvalidData)?;
 
     let verified = match state
         .lnd
@@ -1183,21 +1191,11 @@ where
             ..
         }) => {
             log::debug!("VerifyMessage rejected signature on {endpoint}: {message}");
-            return Err(error_response(
-                StatusCode::UNAUTHORIZED,
-                "INVALID_SIGNATURE",
-                "Signature verification failed.",
-                None,
-            ));
+            return Err(VerifyWalletRequestError::InvalidSignature);
         }
         Err(err) => {
             log::error!("VerifyMessage RPC failed on {endpoint}: {err}");
-            return Err(error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "SERVICE_UNAVAILABLE",
-                "Unable to verify request signature right now.",
-                None,
-            ));
+            return Err(VerifyWalletRequestError::LndUnavailable);
         }
     };
 
@@ -1209,7 +1207,37 @@ where
         &state.pubkey_limiter,
         state.process_started_at_secs(),
     )
-    .map_err(signed_request_error_response)
+    .map_err(VerifyWalletRequestError::SignedRequest)
+}
+
+pub(crate) async fn verify_wallet_post<T, V>(
+    state: &HttpState,
+    body: &[u8],
+    endpoint: &'static str,
+    validate_data: V,
+) -> Result<VerifiedSignedRequest<T>, Response<Full<Bytes>>>
+where
+    T: DeserializeOwned,
+    V: FnOnce(&T) -> Result<(), Response<Full<Bytes>>>,
+{
+    verify_wallet_request(state, body, endpoint, validate_data)
+        .await
+        .map_err(|err| match err {
+            VerifyWalletRequestError::SignedRequest(e) => signed_request_error_response(e),
+            VerifyWalletRequestError::InvalidData(resp) => resp,
+            VerifyWalletRequestError::InvalidSignature => error_response(
+                StatusCode::UNAUTHORIZED,
+                "INVALID_SIGNATURE",
+                "Signature verification failed.",
+                None,
+            ),
+            VerifyWalletRequestError::LndUnavailable => error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "Unable to verify request signature right now.",
+                None,
+            ),
+        })
 }
 
 async fn handle_register(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {

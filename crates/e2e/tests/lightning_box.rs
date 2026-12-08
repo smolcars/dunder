@@ -73,6 +73,7 @@ async fn lightning_box_status_register_and_refusals() {
                 enabled: true,
                 domain: None,
                 reserved_aliases: vec!["satoshi".to_string(), "admin".to_string()],
+                max_connections: dunder::config::DEFAULT_LIGHTNING_BOX_MAX_CONNECTIONS,
             }),
         )
         .await
