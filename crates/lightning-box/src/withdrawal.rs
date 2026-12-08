@@ -16,6 +16,10 @@ pub const MAX_WITHDRAWAL_CLTV_DELTA: i64 = 300;
 /// and call `SendPaymentV2` (60 seconds).
 pub const MIN_WITHDRAWAL_SEND_EXPIRY_SECS: i64 = 60;
 
+/// Minimum time an `unknown` withdrawal's invoice must have been expired before an admin
+/// can record it as `failed` (10 minutes).
+pub const ADMIN_FAIL_WITHDRAWAL_EXPIRY_GRACE_SECS: i64 = 10 * 60;
+
 /// BOLT 9 / lnd `FeatureBit::AmpReq` (bit 30) and `FeatureBit::AmpOpt` (bit 31).
 pub const FEATURE_AMP_REQUIRED: u32 = 30;
 pub const FEATURE_AMP_OPTIONAL: u32 = 31;

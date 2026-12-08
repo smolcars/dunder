@@ -24,6 +24,8 @@ CREATE TABLE box_user (
     created_at INTEGER NOT NULL
 ) STRICT;
 
+CREATE INDEX idx_box_user_created_at ON box_user(created_at);
+
 -- A user's row id, alias, public key, pay id and creation timestamp are fixed at registration.
 -- Compared on every update rather than with UPDATE OF: SQLite's rowid aliases
 -- (rowid, oid, _rowid_) would otherwise change `id` without firing the trigger.
@@ -87,12 +89,16 @@ CREATE TABLE box_payment (
 ) STRICT;
 
 CREATE INDEX idx_box_payment_user_id_state ON box_payment(user_id, state);
+CREATE INDEX idx_box_payment_user_id_id ON box_payment(user_id, id DESC);
 -- With credited_msat, so that the sum over all credited payments, which every new custodial
 -- invoice needs, is read from the index alone.
 CREATE INDEX idx_box_payment_state ON box_payment(state, credited_msat);
 CREATE INDEX idx_box_payment_expired_updated_at
     ON box_payment(updated_at)
     WHERE state = 'expired';
+CREATE INDEX idx_box_payment_credited_updated_at
+    ON box_payment(updated_at, credited_msat)
+    WHERE state = 'credited';
 
 CREATE TABLE box_payment_htlc (
     payment_id INTEGER NOT NULL
@@ -174,13 +180,37 @@ CREATE INDEX idx_box_withdrawal_user_id_id
     ON box_withdrawal(user_id, id DESC);
 CREATE INDEX idx_box_withdrawal_state
     ON box_withdrawal(state);
+CREATE INDEX idx_box_withdrawal_paid_updated_at
+    ON box_withdrawal(updated_at, amount_msat)
+    WHERE state = 'paid';
 
--- Append-only audit log of money-affecting Lightning Box admin actions.
--- Admin pubkey and name are copied as text (no FK to dunder's admin table).
+-- Append-only audit log of Lightning Box admin actions.
+-- Admin pubkey/name and (for user actions) user pubkey/alias are copied as text (no FK to
+-- dunder's admin table, and no FK to box_user because a removed user's row is gone).
 CREATE TABLE box_admin_action (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     action TEXT NOT NULL
-        CHECK (action IN ('credit_payment', 'fail_withdrawal')),
+        CHECK (action IN (
+            'pause',
+            'resume',
+            'pause_withdrawals',
+            'resume_withdrawals',
+            'block_user',
+            'unblock_user',
+            'remove_user',
+            'credit_payment',
+            'fail_withdrawal'
+        )),
+    user_pubkey TEXT NULL
+        CHECK (user_pubkey IS NULL OR (
+            length(user_pubkey) = 66 AND user_pubkey = lower(user_pubkey)
+            AND user_pubkey NOT GLOB '*[^0-9a-f]*' AND instr(user_pubkey, char(0)) = 0
+        )),
+    user_alias TEXT NULL
+        CHECK (user_alias IS NULL OR (
+            length(user_alias) BETWEEN 4 AND 16 AND user_alias = lower(user_alias)
+            AND user_alias NOT GLOB '*[^0-9a-z]*' AND instr(user_alias, char(0)) = 0
+        )),
     payment_id INTEGER NULL
         REFERENCES box_payment(id),
     withdrawal_id INTEGER NULL
@@ -191,6 +221,12 @@ CREATE TABLE box_admin_action (
         CHECK (lnd_restarted IS NULL OR lnd_restarted = 1),
     history_intact INTEGER NULL
         CHECK (history_intact IS NULL OR history_intact = 1),
+    note TEXT NULL
+        CHECK (note IS NULL OR (
+            length(trim(note)) > 0
+            AND length(CAST(note AS BLOB)) <= 500
+            AND instr(note, char(0)) = 0
+        )),
     admin_pubkey TEXT NOT NULL
         CHECK (length(admin_pubkey) = 66 AND admin_pubkey = lower(admin_pubkey)
                AND admin_pubkey NOT GLOB '*[^0-9a-f]*' AND instr(admin_pubkey, char(0)) = 0),
@@ -200,7 +236,29 @@ CREATE TABLE box_admin_action (
 
     CHECK (
         (
+            action IN ('pause', 'resume', 'pause_withdrawals', 'resume_withdrawals')
+            AND user_pubkey IS NULL
+            AND user_alias IS NULL
+            AND payment_id IS NULL
+            AND withdrawal_id IS NULL
+            AND amount_msat IS NULL
+            AND lnd_restarted IS NULL
+            AND history_intact IS NULL
+        )
+        OR (
+            action IN ('block_user', 'unblock_user', 'remove_user')
+            AND user_pubkey IS NOT NULL
+            AND user_alias IS NOT NULL
+            AND payment_id IS NULL
+            AND withdrawal_id IS NULL
+            AND amount_msat IS NULL
+            AND lnd_restarted IS NULL
+            AND history_intact IS NULL
+        )
+        OR (
             action = 'credit_payment'
+            AND user_pubkey IS NULL
+            AND user_alias IS NULL
             AND payment_id IS NOT NULL
             AND withdrawal_id IS NULL
             AND amount_msat IS NOT NULL
@@ -209,6 +267,8 @@ CREATE TABLE box_admin_action (
         )
         OR (
             action = 'fail_withdrawal'
+            AND user_pubkey IS NULL
+            AND user_alias IS NULL
             AND payment_id IS NULL
             AND withdrawal_id IS NOT NULL
             AND amount_msat IS NULL
