@@ -134,7 +134,7 @@ Lightning Addresses for wallets, in the same process as the LSP. The design is i
 
 - [ ] WebSocket server side written by hand (handshake, text with fragments, ping, pong, close; size limit on the whole message; masked frames only), tested against the examples in RFC 6455
 - [ ] `GET /api/v1/box/connect`: authentication by a signed answer to a challenge sent on that connection, one connection per wallet, its own limits on authenticated and not yet authenticated connections (an upgraded connection gives back its HTTP connection place), bounded writes, ping and idle close, closed on shutdown
-- [ ] `GET /.well-known/lnurlp/<name>` and `GET /api/v1/box/pay/<user id>/wallet`: forwarded to the connected wallet, answers matched per connection, 20 second limit, at most 16 waiting per wallet
+- [ ] `GET /.well-known/lnurlp/<name>` and `GET /api/v1/box/pay/<pay id>/wallet` (a random id stored with the user): forwarded to the connected wallet, answers matched per connection, 20 second limit, at most 16 waiting per wallet
 - [ ] Wallet answers checked against a fixed shape before they reach the payer
 - [ ] docs/api.md: the connection, its messages and the LNURL-pay endpoints, for the Blixt Wallet change
 - [ ] End-to-end: a payer gets the wallet's terms and invoice and pays it; an unauthenticated connection gets nothing; a wallet cannot answer a question put to another wallet; an oversized or malformed answer never reaches the payer; an offline wallet gives an error
@@ -142,7 +142,7 @@ Lightning Addresses for wallets, in the same process as the LSP. The design is i
 ### LB3. Custodial inbox: receiving
 
 - [ ] `box_payment` and its parts, with the allowed moves and the crediting rules enforced by the database
-- [ ] Dunder answers LNURL-pay itself for a wallet that is not connected (`/api/v1/box/pay/<user id>/custodial`): row first, then `AddInvoice` with a preimage Dunder made; limits per user and in total, and a rate limit per client IP on custodial invoices
+- [ ] Dunder answers LNURL-pay itself for a wallet that is not connected (`/api/v1/box/pay/<pay id>/custodial`): row first, then `AddInvoice` with a preimage Dunder made; limits per user and in total, and a rate limit per client IP on custodial invoices
 - [ ] Dunder refuses to start with Lightning Box switched off while a balance or an unfinished payment exists
 - [ ] Second lnd permissions file for the custodial inbox, starting with `AddInvoice`; the custodial end-to-end tests run on a macaroon baked from both files
 - [ ] One worker advances payments from lnd's invoice state, records the settled parts, waits for each to be final, credits or sends to `review`, and keeps resolving the pending parts of a payment in `review`
@@ -156,9 +156,9 @@ This is where funds leave. The rules are in docs/lightning-box.md under "Custodi
 - [ ] `box_withdrawal` with its allowed moves, one in progress per user, and the balance check enforced by the database
 - [ ] `POST /api/v1/box/withdraw`: the invoice must be an ordinary one that pays the user's own node, have an amount within the balance, expire within the accepted window, and have a payment hash lnd has no payment for
 - [ ] `lightningBox.custodial.withdrawalsEnabled` and the withdrawals pause flag in `box_setting`; `DecodePayReq`, `SendPaymentV2` and `TrackPaymentV2` in the custodial permissions file
-- [ ] One worker owns every payout: mark as sent, `SendPaymentV2` with a zero fee limit and one part, record the final status; an unknown result is resolved with `TrackPaymentV2` and never by sending again; a payment lnd does not know stays reserved for an admin
-- [ ] Deployment guide: a restored database must not pay out (start with `withdrawalsEnabled` off), and lnd's payment history must be kept
-- [ ] End-to-end: a withdrawal is paid and the balance drops by exactly that amount; an invoice for another node, an amount over the balance, the same invoice twice and two withdrawals at once are refused; Dunder restarts between marking as sent and the result
+- [ ] One worker owns every payout: mark as sent, `SendPaymentV2` with a zero fee limit and one part, record the final status; an unknown result is resolved with `TrackPaymentV2` and never by sending again; a payment lnd does not know leaves the withdrawal `unknown`, its amount still taken from the balance, for an admin
+- [ ] Deployment guide: a restored database must never pay out again (`withdrawalsEnabled` off for as long as it is in use), and lnd's payment history must be kept
+- [ ] End-to-end: a withdrawal is paid and the balance drops by exactly that amount; an invoice for another node, an amount over the balance, the same invoice twice, an invoice lnd has already paid and two withdrawals at once are refused; Dunder restarts between marking as sent and the result; a withdrawal marked as sent that lnd has no payment for stays `unknown` across restarts with its amount still taken from the balance
 - [ ] End-to-end: what Dunder pays out to a user never exceeds what it finally received for that user
 
 ### LB5. Admin API
@@ -166,6 +166,7 @@ This is where funds leave. The rules are in docs/lightning-box.md under "Custodi
 - [ ] Pause and resume Lightning Box and withdrawals, persisted, recorded in `box_admin_action`
 - [ ] Users: paged list with search, detail with payments and withdrawals, connected or not; block, unblock, remove
 - [ ] Custodial: paged payments and withdrawals, credit a payment in `review`, record as failed a withdrawal lnd has no payment for
+- [ ] End-to-end: `fail-withdrawal` is refused while lnd has the payment or the invoice has not been expired long enough, and returns the amount to the balance when allowed; a pause stops registration, forwarding and payouts
 - [ ] Overview: switch states, users, connected wallets, total owed, payments in review, withdrawals with an unknown result, forwarding counts since start
 - [ ] Daily statistics: registrations, custodial payments, withdrawals
 - [ ] docs/admin-api.md

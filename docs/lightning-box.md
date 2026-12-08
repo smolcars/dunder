@@ -53,7 +53,7 @@ A runtime switch can only switch off what the config file switched on, as with c
 - One alias per wallet public key, one public key per alias. Neither can change. The database enforces both.
 - Registration is a signed wallet request (the same signed-message format as the rest of the wallet API: endpoint, domain, timestamp, nonce, checked with lnd's `VerifyMessage`).
 - The wallet must have an open channel with Dunder's node when it registers (`ListChannels` for that peer returns at least one channel). This ties addresses to Dunder's customers and makes taking many aliases cost a channel each.
-- An admin can block a user (the address stops working and the wallet cannot connect; a withdrawal is still possible, because the balance is the user's) and unblock them, and can remove a user that has no custodial payment or withdrawal on record, which frees the alias. A user's row id is never used again, so a payer who was quoted terms for a removed user cannot be answered for whoever takes the alias next (see "LNURL-pay").
+- An admin can block a user (the address stops working and the wallet cannot connect; a withdrawal is still possible, because the balance is the user's) and unblock them, and can remove a user that has no custodial payment or withdrawal on record, which frees the alias. A payer who was quoted terms for a removed user cannot be answered for whoever takes the alias next, because the second LNURL-pay request names the user by a random id, not by alias (see "LNURL-pay").
 - The address domain is `lightningBox.domain`, by default the host of `publicDomain`. The reverse proxy of that domain must route `/.well-known/lnurlp/` to Dunder.
 
 ## Wallet connection
@@ -95,11 +95,11 @@ An `id` is a number Dunder chose for that connection. An answer is matched again
 Two public `GET` endpoints. Both get the per-IP rate limit and the CORS headers of the wallet API, although the first is outside `/api/v1/`:
 
 - `GET /.well-known/lnurlp/<name>`: the terms. `<name>` is an alias, or the 66-character public key of a registered wallet.
-- `GET /api/v1/box/pay/<user id>/<mode>?amount=<msat>&comment=<text>&payerdata=<json>`: the invoice. This is the `callback` of the terms.
+- `GET /api/v1/box/pay/<pay id>/<mode>?amount=<msat>&comment=<text>&payerdata=<json>`: the invoice. This is the `callback` of the terms.
 
-The callback names the user by row id and carries the mode the terms were given in, `wallet` or `custodial`. The second request is answered only for that user and in that mode: if the wallet answered the terms and has gone offline since, or Dunder answered them and the wallet has connected since, the payer gets an LNURL error and starts again. The two modes have different limits and different metadata, and an invoice made in the other mode would not match what the payer was told.
+The callback names the user by their pay id, 16 random bytes in hex made when the user registers and stored with the user, and carries the mode the terms were given in, `wallet` or `custodial`. A pay id is never given to a second user, whatever happens to row ids or aliases (a removed user's alias can be taken again, and a restored database can hand out row ids again). The second request is answered only for that user and in that mode: if the wallet answered the terms and has gone offline since, or Dunder answered them and the wallet has connected since, the payer gets an LNURL error and starts again. The two modes have different limits and different metadata, and an invoice made in the other mode would not match what the payer was told.
 
-`amount` must be a positive decimal integer of at most 2^53 - 1 (the largest integer every JSON reader keeps exact); `comment` and `payerdata` are bounded in size. An unknown name or id, a blocked user, a paused Lightning Box and an offline wallet without the custodial inbox all give an LNURL error (`{"status":"ERROR","reason":…}`).
+`amount` must be a positive decimal integer of at most 2^53 - 1 (the largest integer every JSON reader keeps exact); `comment` and `payerdata` are bounded in size. An unknown name or pay id, a blocked user, a paused Lightning Box and an offline wallet without the custodial inbox all give an LNURL error (`{"status":"ERROR","reason":…}`).
 
 ### Forwarding
 
@@ -167,7 +167,7 @@ One function advances a payment, as for a channel request: it reads the stored s
 - When it does, the parts are stored with the move to `settled`, in one transaction. The parts are the HTLCs lnd lists on the invoice in state `SETTLED`, as in the LSP: an invoice also lists the HTLCs of earlier attempts that were cancelled, and those are not parts of the payment.
 - Each part is then looked up with `LookupHtlcResolution`, as in [design.md](design.md) under "Why wait for the payment to be final". When every part is final and was settled in the channel, the payment becomes `credited` with `credited_msat` equal to the sum of its parts. That is what arrived, which can be more than the invoice amount.
 - If a part failed or was claimed on-chain, the payment goes to `review`. The worker keeps looking up the parts of a payment in `review` that are still `pending`. Once none is, an admin credits the payment with an amount between 0 and the sum of the parts that settled (`credit-payment`), recorded in `box_admin_action`. A part claimed on-chain brought in less than its amount (Dunder paid the fees of the force close and the claim) and a chain reorganisation could still undo the claim, so the admin checks the claim's depth and what it cost before choosing the amount; Dunder cannot verify either.
-- The parts are recorded once, when Dunder first sees the invoice settled. lnd refuses a later payment to a settled invoice and sends it back; the one exception is a keysend payment carrying the preimage, and only when lnd runs with `accept-keysend`. Such a payment is not credited if it arrives after the parts were recorded.
+- The parts are recorded once, when Dunder first sees the invoice settled. lnd refuses a later payment to a settled invoice and sends it back, with one exception: an HTLC that carries the preimage itself (a keysend payment) can still be settled. Such a payment is not credited if it arrives after the parts were recorded.
 - The row stores the invoice's lnd add index with the payment request, so the open invoices can be listed from the smallest one, as the LSP does. An invoice that has grown too large for Dunder to read (lnd keeps every HTLC ever sent to an invoice, and the read limit is 64 MiB) leaves its payment where it is and is logged; nothing is credited from an invoice Dunder cannot read.
 
 `expired` rows are deleted after 24 hours; no other row of these tables can be deleted.
@@ -201,16 +201,26 @@ The handler stores a `box_withdrawal` row in state `reserved`, wakes the payout 
 | `sent` | Marked as sent just before the payment call. lnd may or may not have received it. |
 | `unknown` | The call ended without a final answer from lnd. |
 | `paid` | lnd reports the payment succeeded. |
-| `failed` | lnd reports the payment failed for good, or nothing was ever sent to lnd, or an admin recorded that lnd has no such payment. The amount is back in the balance. |
+| `failed` | lnd reported the payment failed for good, or nothing was ever sent to lnd, or an admin recorded that lnd has no such payment. The row says which. The amount is back in the balance. |
 
 Allowed moves: `reserved` → `sent`, `failed`; `sent` → `paid`, `failed`, `unknown`; `unknown` → `paid`, `failed`. `paid` and `failed` are final.
 
+A `failed` row records why, and each reason is allowed from certain states only:
+
+| `failure` | Meaning | Allowed from |
+| --- | --- | --- |
+| `not_sent` | Nothing was sent to lnd for this withdrawal. | `reserved` |
+| `lnd_failed` | lnd reported the payment's status as `FAILED`. lnd's failure reason is stored with it. | `sent`, `unknown` |
+| `admin` | An admin recorded that lnd has no such payment. | `unknown`, with a `fail_withdrawal` action row |
+
+So there is no way to write "failed" for a withdrawal that was sent without either lnd's final status or an admin's record, and the code that handles "lnd knows no such payment" has no reason it could give.
+
 1. The worker takes `reserved` rows oldest first, at most 4 payouts in flight at once, each in its own task so that one slow wallet does not hold up the others.
 2. It moves the row `reserved` → `sent`, unless the invoice now expires in less than 60 seconds, in which case the row becomes `failed`: nothing was sent. The database refuses the move to `sent` while withdrawals are paused, and the worker then moves the row to `failed` as well. If the write fails for another reason, it does not call lnd. This write is where a pause takes effect: a row already `sent` when a pause commits is still paid.
-3. It calls `SendPaymentV2` with the stored invoice, `fee_limit_msat = 0`, `max_parts = 1`, `allow_self_payment = false`, a `cltv_limit` that allows the 300 blocks and no more than a direct payment needs on top, a 60 second payment timeout and no in-flight updates, and waits up to 90 seconds for a final status.
+3. It calls `SendPaymentV2` with the stored invoice, `fee_limit_msat = 0`, `max_parts = 1`, `allow_self_payment = false`, a 60 second payment timeout and no in-flight updates, and waits up to 90 seconds for a final status. It sets nothing else: every extra field is one more reason for lnd to refuse the call before it records a payment, and such a refusal cannot be told apart from a lost call (step 6). For the same reason everything that can be checked on the invoice is checked when the withdrawal is accepted.
 4. A final status on the stream decides: `SUCCEEDED` → `paid`, `FAILED` → `failed`. Anything else (a gRPC error of any kind, the 90 seconds passing, the stream ending) → `unknown`. Dunder does not read meaning into error text.
-5. An `unknown` row, and a `sent` row with no call in flight (after a restart), is resolved with `TrackPaymentV2` for its payment hash, every 10 seconds: `SUCCEEDED` → `paid`; `FAILED` → `failed`; in flight → wait. A wallet can hold a payment for a long time without settling it; that only keeps its own withdrawal waiting.
-6. If lnd answers that it knows no such payment (the gRPC status `NOT_FOUND`, not a reading of the error text), the row stays `unknown`. Dunder does not release the amount by itself, because that answer is not proof: lnd checks an invoice's expiry before it records the payment, so a call that is still being processed can be missing from lnd's records for a moment, and a payment that succeeded is missing for good if someone deleted lnd's payment history. Once the invoice's expiry plus 10 minutes has passed, the row is shown to an admin, who can record it as `failed` (`fail-withdrawal`). Dunder allows that only while lnd still answers that it knows no such payment. The admin's part is to be sure that lnd's payment history was not deleted or replaced since the withdrawal was made.
+5. An `unknown` row, and a `sent` row with no call in flight (after a restart), is resolved with `TrackPaymentV2` for its payment hash, every 10 seconds. `TrackPaymentV2` is a stream: Dunder asks for in-flight updates so that lnd sends the current status at once, reads that one message within the lnd call timeout and closes the stream, so a payment that is being held never keeps the worker from the next row. `SUCCEEDED` → `paid`; `FAILED` → `failed`; `INITIATED` or `IN_FLIGHT` → wait. A wallet can hold a payment for a long time without settling it; that only keeps its own withdrawal waiting.
+6. If lnd answers that it knows no such payment (the gRPC status `NOT_FOUND`, not a reading of the error text), the row becomes or stays `unknown`. It never becomes `failed` on that answer. Dunder does not release the amount by itself, because that answer is not proof: lnd checks an invoice's expiry before it records the payment, so a call that is still being processed can be missing from lnd's records for a moment, and a payment that succeeded is missing for good if someone deleted lnd's payment history. Once the invoice's expiry plus 10 minutes has passed, the row is shown to an admin, who can record it as `failed` (`fail-withdrawal`). Dunder allows that only while lnd still answers that it knows no such payment. Two things Dunder cannot check are the admin's part, and the dashboard asks for both before the action is sent: that lnd's payment history was not deleted or replaced since the withdrawal was made, and that lnd has been restarted since the row became `unknown`. The restart is what proves the original call is gone: a call lnd had received but not yet recorded ends when lnd stops, and after it no payment for an expired invoice can begin.
 7. At start-up, before anything else, every `reserved` row becomes `failed`. The process that stored it is gone, and nothing was sent for it.
 
 `SendPaymentV2` is called at most once for a withdrawal. Even if it were called again, lnd refuses a second payment for a payment hash that has succeeded or is in flight, and a payment hash is accepted for one withdrawal only.
@@ -221,16 +231,18 @@ Allowed moves: `reserved` → `sent`, `failed`; `sent` → `paid`, `failed`, `un
 
 **lnd's payment history is part of the record.** Dunder relies on lnd to say what became of a payout whose answer was lost. Payment history must not be deleted on this node (`lncli deletepayments`) while any withdrawal is `sent` or `unknown`.
 
+**Only Dunder pays a withdrawal's invoice.** lnd knows a payment by its hash, not by who asked for it. If someone paid a wallet's withdrawal invoice by hand from the same node in the seconds between Dunder accepting it and sending it, Dunder's own call would be refused and Dunder would record the other payment's result. The wallet would then have been paid the amount once and its balance reduced once, so no money is lost, but the hand-made payment would have served as the withdrawal. An operator who pays a user by hand asks for an invoice made for that purpose.
+
 The wallet learns the result from its own node, which receives the payment, and from `POST /api/v1/box/status`.
 
 ### What the database enforces
 
-- A user's alias and public key are unique and cannot change; a user with a payment or withdrawal row cannot be deleted; a user's row id is never given to another user.
+- A user's alias and public key are unique and cannot change; a user with a payment or withdrawal row cannot be deleted; a user's pay id is unique and cannot change.
 - The allowed moves for payments and withdrawals. A payment's user, hash, amount, comment and expiry, and a withdrawal's user, hash, invoice, amount and expiry, cannot change.
 - A payment part can only be recorded for a `settled` payment, starts `pending`, and only moves to `settled` or `failed`.
 - `settled` → `credited` requires that no part is `pending`, every part is `settled` in the channel, and `credited_msat` equals their sum. `review` → `credited` requires that no part is `pending` and a matching `credit_payment` row in `box_admin_action` whose amount is between 0 and the sum of the settled parts.
 - `credited_msat` is set only on a `credited` row and never changes.
-- A withdrawal starts as `reserved`, only while `box_setting.withdrawals_paused = 0`, for an amount greater than zero and at most the user's balance at that moment. It moves to `sent` only while `withdrawals_paused = 0`. `unknown` → `failed` without a final answer from lnd requires a matching `fail_withdrawal` row in `box_admin_action`.
+- A withdrawal starts as `reserved`, only while `box_setting.withdrawals_paused = 0`, for an amount greater than zero and at most the user's balance at that moment. It moves to `sent` only while `withdrawals_paused = 0`. A `failed` withdrawal has a `failure` reason, which must be one allowed from the state it left: `not_sent` from `reserved` only, `lnd_failed` from `sent` or `unknown` only, `admin` from `unknown` only and only with a matching `fail_withdrawal` row in `box_admin_action`.
 - `box_admin_action` rows cannot be changed or deleted. Each copies the acting admin's public key and name as text, as `admin_action` does.
 - A user has at most one withdrawal in `reserved`, `sent` or `unknown`. A payment hash appears on at most one withdrawal and on at most one payment.
 - Only `expired` payments can be deleted; withdrawals never.
@@ -256,8 +268,8 @@ Forwarding needs nothing beyond what Dunder already uses. The custodial inbox ad
 - **A wallet that is connected but slow costs the payer 20 seconds**, and gets no custodial fall-back.
 - **A wallet that connects or disconnects between a payer's two requests** makes that payer start again.
 - **Whether an alias exists is public.** LNURL-pay and registration both reveal it.
-- **A balance is paid only to the user's own node over a route without fees, in one part.** A user whose wallet has no channel with Dunder that can carry the amount cannot withdraw it until it has one.
-- **A withdrawal whose payment lnd has no record of waits for an admin.** This needs a crash, or a lost connection to lnd, in the moment between marking the withdrawal as sent and lnd recording the payment.
+- **A balance is paid only to the user's own node over a route without fees, in one part.** In practice that means a channel between Dunder and the wallet that can carry the whole amount; a user without one can withdraw less, or waits until there is one.
+- **A withdrawal whose payment lnd has no record of waits for an admin**, and for a restart of lnd. That happens when Dunder crashes or loses its connection to lnd in the moment between marking the withdrawal as sent and lnd recording the payment, and also when lnd refuses the call before recording anything. Dunder checks what it can before accepting a withdrawal so that lnd has no reason to refuse.
 
 ## Restoring a backup
 
@@ -267,4 +279,6 @@ An old copy of the database is as dangerous here as for the LSP ("What restoring
 - Payments credited after the backup are missing, and so are users registered after it.
 - The runtime pause switches are stored in the database, so a restore can turn them off.
 
-So a restored database must never pay out. Before starting Dunder on one, set `"withdrawalsEnabled": false` under `lightningBox.custodial` in the config file (and `"openingEnabled": false` under `channel`, for the LSP), and leave it off until every balance has been checked by hand against lnd's payment history (`lncli listpayments`, payments to each user's public key). Dunder has no tool for that yet. The milestone that adds withdrawals adds this procedure to the deployment guide.
+So a restored database must never pay out again. Before starting Dunder on one, set `"withdrawalsEnabled": false` under `lightningBox.custodial` in the config file (and `"openingEnabled": false` under `channel`, for the LSP), and leave it off for as long as that database is in use. With it off Dunder accepts no withdrawal and sends none. Keep an untouched copy of the restored file before starting Dunder on it (`sqlite3 restored.db ".backup copy.db"`): at start-up Dunder marks `reserved` withdrawals as `failed`, although lnd may have paid one of them after the backup was taken, and the copy shows what the backup really held.
+
+What each user is really owed has to be worked out by hand: their credited payments in the untouched copy, less their `paid` withdrawals in it, less every payment lnd made to that user's public key that the copy does not show as `paid`, finished or still in flight (`lncli listpayments --include_incomplete`; the plain command leaves out payments in flight). Dunder has no action that records a withdrawal made outside its own record, so a difference cannot be corrected in the restored database. The operator pays what is owed by hand and starts again with a new database, as for the LSP. A tool that brings a restored database back in line with lnd is an open item in [TODO.md](../TODO.md). The milestone that adds withdrawals adds this procedure to the deployment guide.
