@@ -2,7 +2,7 @@
 
 This guide walks through deploying Dunder alongside an existing `lnd` node, either with the published Docker image or directly from source under `systemd`.
 
-Dunder holds a macaroon for an `lnd` node with funds in it and a SQLite database recording who is owed a channel. Follow the isolation, file-permission, reverse-proxy, and backup steps carefully.
+Dunder holds a macaroon for an `lnd` node with funds in it and a SQLite database recording who is owed a channel (and, if the Lightning Box custodial inbox is enabled, users' custodial balances). Follow the isolation, file-permission, reverse-proxy, and backup steps carefully.
 
 The commands below use files from this repository (`deploy/`, `config.example.json`), so have a checkout of it on the machine, at the commit or release you deploy.
 
@@ -65,9 +65,19 @@ bake_dir="$(mktemp -d)" && (umask 077 && lncli bakemacaroon \
 
 Keep the custodial permissions on the macaroon for as long as any custodial balance, unfinished custodial payment, or unfinished withdrawal remains in the database, even after switching `lightningBox.custodial.enabled` off. Nodes that do not use the custodial inbox should keep baking from `deploy/lnd-macaroon-permissions.txt` alone so their macaroon cannot send payments.
 
+To run the read-only custodial audit command (`dunder box audit`, see [Restoring a backup with the Lightning Box custodial inbox](#restoring-a-backup-with-the-lightning-box-custodial-inbox)), bake a separate read-only macaroon on demand from [deploy/lnd-macaroon-permissions-audit.txt](../deploy/lnd-macaroon-permissions-audit.txt) (`GetInfo`, `ListInvoices`, `ListPayments`, `LookupHtlcResolution`) and pass it via `--macaroon`:
+
+```sh
+audit_dir="$(mktemp -d)" && (umask 077 && lncli bakemacaroon \
+  --save_to="$audit_dir/audit.macaroon" \
+  $(grep -Ev '^[[:space:]]*(#|$)' deploy/lnd-macaroon-permissions-audit.txt))
+```
+
+Never pass the audit macaroon to the running Dunder daemon (Dunder does not need `ListPayments`), and delete `$audit_dir` once the audit is finished.
+
 Bake into a new private directory, as above, and never straight onto the place Dunder reads it from: `lncli` writes the file with the permissions the shell's `umask` leaves (on most systems readable by every user of the machine), and when the file already exists it keeps that file's old permissions, whatever the `umask`. The private directory and the `umask 077` each keep the new file private on their own. From there, `install` puts it in place with the owner and mode you name, replacing an older file instead of writing into it; the commands are in [Running with Docker](#4-running-with-docker) and [Running without Docker](#5-running-without-docker-systemd), and they end by deleting `$bake_dir`. Bake the whole list, also when `nodePolicy.rejectPublicToPublicForwards` is off: it is the list the end-to-end tests run with.
 
-Treat `dunder.macaroon` as a secret: anyone who holds it can settle hold invoices and open channels with pushed amounts from your node. Store it readable only by the Dunder user:
+Treat `dunder.macaroon` as a secret: anyone who holds it can settle hold invoices and open channels with pushed amounts from your node (and, with the custodial permissions included, create invoices and send Lightning payments via `SendPaymentV2`). Store it readable only by the Dunder user:
 
 - **Without Docker (`systemd`):** `/etc/dunder/dunder.macaroon`, owned by `root:dunder`, mode `0440`.
 - **With Docker:** a host file owned by `65532:65532` (mode `0400`) or `root:65532` (mode `0440`), bind-mounted read-only (`:ro`) into the container.
@@ -113,7 +123,7 @@ What Dunder requires from the reverse proxy (see [docs/admin-api.md](admin-api.m
 4. **If Lightning Box is enabled:**
    - **Pass WebSocket upgrades** on `/api/v1/box/connect` (`Upgrade` and `Connection` headers, and a read timeout above Dunder's 70-second idle timeout so Dunder's 30-second pings keep connections open).
    - **Route `/.well-known/lnurlp/` on `lightningBox.domain` to Dunder.** If `lightningBox.domain` is the same host as `publicDomain`, the existing proxy rule already covers it; if it is a separate domain, add a site block for that domain forwarding `/.well-known/lnurlp/` to Dunder (with `X-Forwarded-For` set).
-   - **Raise open-file (`NOFILE`) limits** on both Dunder and the reverse proxy for `lightningBox.maxConnections`. A connected wallet holds one socket in Dunder and two in the proxy (one to the wallet, one to Dunder). The default `maxConnections` is `10000`; `deploy/dunder.service` and `deploy/compose.yaml` give Dunder `16384` open files and `deploy/compose.yaml` gives Caddy `32768`, which covers the default with headroom. Raise both if you increase `maxConnections`, the proxy's to more than twice that number.
+   - **Raise open-file (`NOFILE`) limits** on both Dunder and the reverse proxy for `lightningBox.maxConnections`. A connected wallet holds one socket in Dunder and two in the proxy (one to the wallet, one to Dunder). The default `maxConnections` is `10000`; `deploy/dunder.service`, `deploy/compose.yaml`, and the `docker run` command below give Dunder `16384` open files and `deploy/compose.yaml` gives Caddy `32768`, which covers the default with headroom. Raise both if you increase `maxConnections`, the proxy's to more than twice that number. With nginx, also raise `worker_rlimit_nofile` and `events { worker_connections ...; }` (its default `worker_connections` is much lower than `20000`).
 
 What breaks if proxy settings are wrong:
 
@@ -211,6 +221,32 @@ server {
 }
 ```
 
+If `lightningBox.domain` differs from `publicDomain` (for example `pay.example.com`), add a server block for that domain forwarding `/.well-known/lnurlp/` to Dunder (the LNURL-pay callback URL still points to `publicDomain`):
+
+```nginx
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name pay.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/pay.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/pay.example.com/privkey.pem;
+
+    location ^~ /.well-known/lnurlp/ {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 30s;
+        proxy_send_timeout 15s;
+    }
+}
+```
+
 ## 4. Running with Docker
 
 Images are published to the GitHub Container Registry as `ghcr.io/smolcars/dunder` (`linux/amd64`). Every push to `master` that changes something the image is built from is published as `:<full commit hash>`, and `:edge` points at the newest of them; a release tag `vX.Y.Z` is published as `:vX.Y.Z`, and `:latest` points at the highest published release. A published `:<full commit hash>` or `:vX.Y.Z` is never rebuilt or replaced. If `docker pull` is refused, the package is not public (yet): sign in with `docker login ghcr.io`, or ask the maintainers. The image runs as fixed non-root user `65532:65532` on Debian 13 distroless with no shell, and includes the built admin dashboard at `/usr/share/dunder/dashboard` (owned by `root:root`, not writable by `65532`).
@@ -278,6 +314,7 @@ docker run -d \
   --security-opt no-new-privileges:true \
   --tmpfs /tmp:noexec,nosuid,size=16m \
   --stop-timeout 15 \
+  --ulimit nofile=16384:16384 \
   --network host \
   -v dunder-data:/var/lib/dunder \
   -v "$PWD/dunder-config/config.json:/etc/dunder/config.json:ro" \
@@ -451,7 +488,7 @@ Dunder creates and enforces mode `0600` on `dunder.db`, `dunder.db-wal`, `dunder
 
 Dunder runs SQLite in WAL mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;`). **A plain file copy (`cp dunder.db ...`) while Dunder is running is not a valid backup**: it can capture a torn, corrupt file and miss committed transactions still in `dunder.db-wal`.
 
-Use SQLite's Online Backup API instead (the `sqlite3` command-line tool: `apt-get install sqlite3` on Debian/Ubuntu), and keep backup files mode `0600` (they contain hold-invoice preimages):
+Use SQLite's Online Backup API instead (the `sqlite3` command-line tool: `apt-get install sqlite3` on Debian/Ubuntu), and keep backup files mode `0600` (they contain hold-invoice preimages). Back up regularly — especially when the Lightning Box custodial inbox is enabled, because the database also holds users' custodial balances and withdrawal history (see [Restoring a backup with the Lightning Box custodial inbox](#restoring-a-backup-with-the-lightning-box-custodial-inbox)):
 
 ```sh
 # Create a private backup directory once (without Docker):
@@ -476,7 +513,7 @@ test -n "$volume" && docker stop "$container" && docker run --rm --network none 
 docker start "$container"
 ```
 
-The volume's name is read from the container, not typed: with Compose it carries the project's prefix (for example `dunder_dunder-data`), and for a name that does not exist Docker would silently create an empty volume and copy that. The copy is made only if Dunder stopped and the volume holds `dunder.db`; check for `backup written`. Wallets cannot buy or receive while Dunder is stopped; payments already held by `lnd` stay held and are handled when Dunder starts.
+The volume's name is read from the container, not typed: with Compose it carries the project's prefix (for example `dunder_dunder-data`), and for a name that does not exist Docker would silently create an empty volume and copy that. The copy is made only if Dunder stopped and the volume holds `dunder.db`; check for `backup written`. Wallets cannot buy or receive while Dunder is stopped, and any connected Lightning Box wallets are disconnected; payments already held by `lnd` stay held and custodial payments/withdrawals resume when Dunder starts.
 
 ### What restoring an old backup means
 
@@ -525,11 +562,34 @@ An older database backup is just as dangerous for custodial balances as for the 
 1. **Stop every Dunder that uses this `lnd`, then restart `lnd`:** that includes the Dunder that ran on the lost or older database; make sure it cannot start again (`sudo systemctl disable --now dunder`, or remove the container). Then restart `lnd`, and only after that read its payment list in step 4. A payout Dunder asked for in its last moments can be inside `lnd` without being in `lncli listpayments` yet; the restart ends such a call, and after it every payout `lnd` made or is still making is in the list. Reading the list earlier can miss one, and paying that wallet by hand then pays it twice.
 2. **Keep an untouched copy first:** run `sqlite3 /path/to/restored/dunder.db ".backup /path/to/copy.db"` before starting Dunder. At start-up Dunder moves every `reserved` withdrawal to `failed` (`not_sent`), even though `lnd` may have paid one of them after the backup was taken; the untouched copy preserves what the backup actually recorded.
 3. **Disable payouts and new custodial receipts in `config.json`:** set `"withdrawalsEnabled": false` and `"enabled": false` under `lightningBox.custodial` (alongside `"openingEnabled": false` under `channel` for the LSP) and leave them off for as long as that restored database is used. Dunder will then refuse new withdrawals, send no payouts, and issue no new custodial invoices, while still crediting payments whose invoices exist in the restored database.
-4. **Reconcile each user's net balance by hand from `lnd`, not from the restored database:**
-   - **Received (`lncli listinvoices`):** every custodial invoice created by Dunder carries the memo `lightning-box <66-hex-wallet-pubkey>` in `lnd`'s record. Group settled custodial invoices by that **public key** — never by alias, because a user registered after the backup is absent from the restored database and another wallet could have registered that alias since. Count the amount actually paid, and remember that a `SETTLED` invoice is not yet final until every HTLC part is final (`LookupHtlcResolution`, which `lncli` does not expose; an on-chain claim requires the same judgement as a payment in `review`).
-   - **Paid out (`lncli listpayments --include_incomplete`):** include `--include_incomplete` because plain `lncli listpayments` omits in-flight payments. Match withdrawals in the untouched copy by payment hash; any other payment to that wallet's public key is a withdrawal unless you sent it manually for another reason (such as an LSP refund). Treat an in-flight payment as neither paid nor free until `lnd` reaches a final status, and pay nothing to that wallet before it does.
-   - **Read every page of both lists:** both commands return 100 entries at a time, newest first. Walk all the way back to the first entry by passing `--index_offset` set to the previous page's `first_index_offset` until a page comes back empty, and sum over the user's **entire** history (not just after the backup timestamp: an older invoice can have been paid after the backup, and stopping early can omit a withdrawal and pay it twice). This only works if `lnd`'s payment history was never deleted (`lncli deletepayments`); if it was, `lnd` cannot show what was paid out and nothing should be paid without another authoritative payout record.
-5. **Settle by hand and start fresh:** cross-check the pre-backup period against `copy.db`, pay any verified owed amounts manually outside Dunder (Dunder has no action to record external payments or withdrawals into a restored database), and start again on a fresh database.
+4. **Audit the untouched copy against `lnd` with `dunder box audit`:** bake a read-only audit macaroon from [deploy/lnd-macaroon-permissions-audit.txt](../deploy/lnd-macaroon-permissions-audit.txt) (see [Bake a restricted macaroon](#bake-a-restricted-macaroon)), make sure `copy.db` and `audit.macaroon` are readable by the `dunder` user (or UID `65532` for Docker; mode `0400`), and run:
+   ```sh
+   # Without Docker (systemd):
+   sudo -u dunder /usr/local/bin/dunder --config /etc/dunder/config.json box audit \
+     --database /path/to/copy.db \
+     --macaroon "$audit_dir/audit.macaroon"
+
+   # With Docker (mount the untouched copy and audit macaroon read-only, with the same network
+   # flags you use to reach lnd, e.g. --network host):
+   docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+     --network host \
+     -v "$PWD/dunder-config/config.json:/etc/dunder/config.json:ro" \
+     -v "$PWD/dunder-config/tls.cert:/etc/dunder/tls.cert:ro" \
+     -v "$audit_dir/audit.macaroon:/etc/dunder/audit.macaroon:ro" \
+     -v /path/to/copy.db:/var/lib/dunder/copy.db:ro \
+     ghcr.io/smolcars/dunder:vX.Y.Z \
+     --config /etc/dunder/config.json box audit \
+     --database /var/lib/dunder/copy.db \
+     --macaroon /etc/dunder/audit.macaroon
+   ```
+   The command is strictly **read-only** on both the database (it leaves `copy.db` byte-for-byte unchanged and runs no migrations) and `lnd`. It is also safe to run while Dunder is running on the same `lnd`, though numbers can move while it runs; after a restore, always run it after step 1 (every Dunder stopped and `lnd` restarted). If `lnd`'s lists cannot be read to the end, it fails (exit code `1`) rather than printing a partial report.
+   - **What it reports:** it pages through every invoice in `lnd` (`ListInvoices`), matches custodial invoices by their exact memo `lightning-box <66-lower-hex-pubkey>` (always by public key, never by alias), checks `LookupHtlcResolution` on every settled HTLC part, and pages through every payment in `lnd` (`ListPayments` with incomplete payments included). It prints a per-wallet table (`received_final_msat`, `received_not_final_msat`, `received_needs_review_msat`, `paid_out_msat`, `in_flight_msat`, `owed_by_lnd_msat = received_final - paid_out`, `db_balance_msat`, and `difference_msat`) followed by every payment hash that disagrees with the database. Exit code `0` means nothing needs a person; exit code `2` means something does.
+   - **What it cannot judge (still requires a person):**
+     - A succeeded or in-flight `lnd` payment to a wallet's public key with no withdrawal row is reported, not judged: it may be a withdrawal made after the backup, or a payment you sent manually for another reason (such as an LSP refund). Confirm before paying.
+     - Parts settled on-chain or lost (`received_needs_review_msat`) require the same manual judgement as a payment in `review` (check on-chain confirmation depth and claim fees).
+     - Non-final received parts (`received_not_final_msat`) and in-flight payments (`in_flight_msat`) must reach a final status in `lnd` before paying anything to that wallet.
+     - This only works if `lnd`'s payment history was never deleted (`lncli deletepayments`); if it was, `lnd` cannot show what was paid out and nothing should be paid without another authoritative payout record.
+5. **Settle by hand and start fresh:** use the audit report (and `copy.db` as a pre-backup cross-check) to pay any verified owed amounts manually outside Dunder (Dunder has no action to record external payments or withdrawals into a restored database), delete `$audit_dir`, and start again on a fresh database.
 
 The better protection is not to need this: back up often, keep the database on storage that survives the loss of the machine, and when moving hosts move the live database instead of restoring an old copy: stop Dunder **and make sure it cannot start again on the old host** (`sudo systemctl disable --now dunder`, or remove the container), copy the whole data directory, then start it on the new host. A Dunder that comes back on the old host, after a reboot for example, runs on a database that is out of date from that moment and can pay twice.
 
@@ -542,6 +602,7 @@ A healthy startup prints lines matching:
 ```text
 INFO  dunder loaded admin dashboard from /usr/share/dunder/dashboard (3 files, ... bytes)
 INFO  dunder opening database at /var/lib/dunder/dunder.db
+INFO  dunder lightning box enabled (domain=dunder.example.com max_connections=10000 custodial_enabled=... withdrawals_enabled=... runtime_paused=false withdrawals_paused=false)
 INFO  dunder connecting to lnd at ...
 INFO  dunder connected to lnd pubkey=02... alias="..." version=0.21.8-beta ... synced_to_chain=true ...
 INFO  dunder verified lnd store-final-htlc-resolutions=true
@@ -549,6 +610,8 @@ INFO  dunder verified lnd channel features (zero_conf=... taproot=... opening_en
 INFO  dunder HTTP server listening on ...
 INFO  dunder starting node policy HTLC interceptor (rejecting public-to-public forwards)
 ```
+
+(The `lightning box enabled (...)` line appears only when `lightningBox.enabled` is `true`.)
 
 ### External HTTP checks
 
@@ -568,7 +631,9 @@ Both should return `200 OK` with `"status":"OK"`. `info` has your node's `identi
 3. Add that 66-hex public key with `admin add <pubkey> "<name>"` (via `docker exec` / `docker compose exec` or `sudo -u dunder /usr/local/bin/dunder ...`).
 4. Reload the login page and scan the new QR code to sign in. Confirm that the overview page loads node status and request counts (if the reverse proxy's `X-Forwarded-Proto: https` or `limits.trustedProxies` is misconfigured, `/admin/api/` calls will return `403 HTTPS_REQUIRED`).
 
-## 8. Cutover from the original Dunder
+## 8. Cutover from the original Dunder and Lightning Box
+
+### Cutover from the original Dunder LSP
 
 This Rust rewrite is **not** a drop-in replacement for [hsjoberg/dunder-lsp](https://github.com/hsjoberg/dunder-lsp):
 
@@ -580,3 +645,18 @@ Before switching traffic from an original Dunder instance to this version:
 1. **Ship the Blixt Wallet update** supporting the `/api/v1/` wallet API.
 2. **Drain the original instance:** disable new channel sales on the original instance and pay out (or otherwise settle) every channel owed in the original database so zero debt remains there.
 3. **Deploy this Dunder** with a fresh database and restricted macaroon, verify startup logs and admin login, and then switch your reverse proxy and domain to it.
+
+### Cutover from the original Lightning Box
+
+Lightning Box inside Dunder is **not** a drop-in replacement for [hsjoberg/lightning-box](https://github.com/hsjoberg/lightning-box):
+
+- **Nothing is migrated:** Dunder starts with an empty database and keeps none of the original `lightning-box` database tables or HTTP endpoints.
+- **New wallet protocol:** wallets communicate with Dunder via signed HTTP requests (`/api/v1/box/status`, `/api/v1/box/register`, `/api/v1/box/withdraw`) and a WebSocket (`/api/v1/box/connect`), not `lnd` custom messages (type 33459) or LNURL-withdraw links (see [docs/api.md](api.md) and [docs/lightning-box.md](lightning-box.md)). `SendCustomMessage` and `SubscribeCustomMessages` are not needed on the macaroon.
+- **Users register again:** every wallet must re-register its alias on Dunder (and must have an open channel with Dunder's node to register). Lightning Addresses on the same domain (`alias@domain`) keep working once re-registered.
+
+Before switching traffic from an original `lightning-box` instance to Dunder:
+
+1. **Ship the Blixt Wallet update** speaking the new signed-request and WebSocket Lightning Box protocol.
+2. **Settle any custodial balances on the original instance:** if your original `lightning-box` held custodial balances, drain and settle them with users before switching the original off. Dunder's database starts empty and has no record of them.
+3. **Deploy Dunder** with `lightningBox` configured (setting `lightningBox.domain` if addresses live on a separate domain, baking the custodial macaroon permissions if `lightningBox.custodial.enabled` is `true`, and raising `NOFILE` limits on Dunder and the reverse proxy) and confirm startup logs.
+4. **Move the reverse proxy route in one step:** switch `/.well-known/lnurlp/` on your Lightning Address domain from the original `lightning-box` server to Dunder (with WebSocket pass-through enabled for `/api/v1/box/connect` on `publicDomain`), and stop the original `lightning-box` server.
