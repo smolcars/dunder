@@ -1104,31 +1104,46 @@ async fn query_box_status_balance(
     must_some(body["balanceMsat"].as_u64(), "status balanceMsat")
 }
 
+/// Pays `payment_request` and returns the final status. A channel is reported active a
+/// moment before the payer's lnd will send over it; a payment made in between fails with
+/// "insufficient balance" before any HTLC is tried. Only that failure is tried again.
 async fn send_payment_to_completion(
     payer_lnd: &mut lnd_grpc_rust::LndClient,
     payment_request: &str,
 ) -> i32 {
+    use lnd_grpc_rust::lnrpc::PaymentFailureReason;
+    use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
     use lnd_grpc_rust::routerrpc::SendPaymentRequest;
 
-    let mut stream = must(
-        payer_lnd
-            .router()
-            .send_payment_v2(SendPaymentRequest {
-                payment_request: payment_request.to_string(),
-                timeout_seconds: 30,
-                fee_limit_msat: 10_000,
-                no_inflight_updates: true,
-                ..Default::default()
-            })
-            .await,
-        "payer SendPaymentV2",
-    )
-    .into_inner();
-    let payment = must_some(
-        must(stream.message().await, "read SendPaymentV2 final status"),
-        "final payment message",
-    );
-    payment.status
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let mut stream = must(
+            payer_lnd
+                .router()
+                .send_payment_v2(SendPaymentRequest {
+                    payment_request: payment_request.to_string(),
+                    timeout_seconds: 30,
+                    fee_limit_msat: 10_000,
+                    no_inflight_updates: true,
+                    ..Default::default()
+                })
+                .await,
+            "payer SendPaymentV2",
+        )
+        .into_inner();
+        let payment = must_some(
+            must(stream.message().await, "read SendPaymentV2 final status"),
+            "final payment message",
+        );
+        let channel_not_ready = payment.status == PaymentStatus::Failed as i32
+            && payment.failure_reason
+                == PaymentFailureReason::FailureReasonInsufficientBalance as i32
+            && payment.htlcs.is_empty();
+        if !channel_not_ready || tokio::time::Instant::now() >= deadline {
+            return payment.status;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn wait_for_status_balance(
@@ -1347,7 +1362,7 @@ async fn lightning_box_custodial_receiving_restart_and_limits() {
         // becomes 15_000 once final, and WebSocket `ready` carries 15_000.
         let inv1_resp = must(
             http.get(format!(
-                "{base_url}{callback_path}?amount=15000&comment=coffee&payerdata=ignored"
+                "{base_url}{callback_path}?amount=15000&comment=coffee&payerdata=%7B%7D"
             ))
             .send()
             .await,

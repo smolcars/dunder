@@ -661,10 +661,11 @@ Answered only when `lightningBox.custodial.enabled` is `true` and the wallet is 
 
 Enforces a dedicated per-IP rate limit (`lightningBox.custodial.invoicesPerIpPerMinute`, returning `429 RATE_LIMITED` with `Retry-After` and `Cache-Control: no-store`) on top of the general IP limit.
 
-Query parameters (unknown keys and `payerdata` are ignored; repeating `amount` or `comment` is an error):
+Query parameters are read as in mode `"wallet"` (unknown keys are ignored; repeating `amount`, `comment`, or `payerdata` is an error):
 
 - `amount` (required): positive decimal integer in millisatoshis, digits only, no sign, no leading zero, between `1000` and the current maximum (`min(maxPaymentSat * 1000, user room)`).
 - `comment` (optional): percent-decoded (`+` decoded as space), valid UTF-8, at most 144 characters, no NUL character.
+- `payerdata` (optional): must have the shape mode `"wallet"` accepts, and is not used. The custodial terms ask for none.
 
 Dunder checks the user's unpaid invoice cap (`maxUnpaidInvoicesPerUser`), user balance limit (`maxBalanceSat`), and total custodial balance limit (`maxTotalBalanceSat`) atomically before calling lnd `AddInvoice` with the SHA-256 of the step-1 metadata as `description_hash`.
 

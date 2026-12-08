@@ -343,26 +343,6 @@ fn decode_htlc_row(row: &rusqlite::Row<'_>) -> Result<BoxPaymentHtlc, StoreError
     })
 }
 
-// Withdrawal hooks (LB4 subtracts withdrawals in one place here).
-fn user_paid_withdrawals_msat(_conn: &Connection, _user_id: i64) -> Result<i64, StoreError> {
-    Ok(0)
-}
-
-fn user_reserved_or_paid_withdrawals_msat(
-    _conn: &Connection,
-    _user_id: i64,
-) -> Result<i64, StoreError> {
-    Ok(0)
-}
-
-fn total_paid_withdrawals_msat(_conn: &Connection) -> Result<i64, StoreError> {
-    Ok(0)
-}
-
-fn total_reserved_or_paid_withdrawals_msat(_conn: &Connection) -> Result<i64, StoreError> {
-    Ok(0)
-}
-
 fn query_non_negative_sum(
     conn: &Connection,
     sql: &str,
@@ -379,7 +359,7 @@ fn query_non_negative_sum(
 }
 
 /// What Dunder owes or may come to owe `user_id` for the per-user balance limit:
-/// credited payments minus `paid` withdrawals, plus invoice amounts of the user's
+/// credited payments (LB4 subtracts `paid` withdrawals here), plus invoice amounts of the user's
 /// `unpaid`, `settled` and `review` payments.
 fn user_exposure_msat(conn: &Connection, user_id: i64) -> Result<i64, StoreError> {
     let credited = query_non_negative_sum(
@@ -390,15 +370,6 @@ fn user_exposure_msat(conn: &Connection, user_id: i64) -> Result<i64, StoreError
         &[&user_id],
         "user credited payments",
     )?;
-    let paid_withdrawals = user_paid_withdrawals_msat(conn, user_id)?;
-    let owed = credited
-        .checked_sub(paid_withdrawals)
-        .ok_or(StoreError::Overflow("user owed balance"))?;
-    if owed < 0 {
-        return Err(StoreError::CorruptData(format!(
-            "user {user_id} paid withdrawals ({paid_withdrawals}) exceed credited payments ({credited})"
-        )));
-    }
     let in_flight = query_non_negative_sum(
         conn,
         "SELECT COALESCE(SUM(amount_msat), 0)
@@ -407,12 +378,13 @@ fn user_exposure_msat(conn: &Connection, user_id: i64) -> Result<i64, StoreError
         &[&user_id],
         "user in-flight payments",
     )?;
-    owed.checked_add(in_flight)
+    credited
+        .checked_add(in_flight)
         .ok_or(StoreError::Overflow("user exposure"))
 }
 
 /// What Dunder owes or may come to owe across all users for the total balance limit:
-/// credited payments minus `paid` withdrawals, plus invoice amounts of `settled` and
+/// credited payments (LB4 subtracts `paid` withdrawals here), plus invoice amounts of `settled` and
 /// `review` payments (`unpaid` invoices are intentionally excluded).
 fn total_exposure_msat(conn: &Connection) -> Result<i64, StoreError> {
     let credited = query_non_negative_sum(
@@ -423,15 +395,6 @@ fn total_exposure_msat(conn: &Connection) -> Result<i64, StoreError> {
         &[],
         "total credited payments",
     )?;
-    let paid_withdrawals = total_paid_withdrawals_msat(conn)?;
-    let owed = credited
-        .checked_sub(paid_withdrawals)
-        .ok_or(StoreError::Overflow("total owed balance"))?;
-    if owed < 0 {
-        return Err(StoreError::CorruptData(format!(
-            "total paid withdrawals ({paid_withdrawals}) exceed credited payments ({credited})"
-        )));
-    }
     let in_flight = query_non_negative_sum(
         conn,
         "SELECT COALESCE(SUM(amount_msat), 0)
@@ -440,32 +403,22 @@ fn total_exposure_msat(conn: &Connection) -> Result<i64, StoreError> {
         &[],
         "total in-flight payments",
     )?;
-    owed.checked_add(in_flight)
+    credited
+        .checked_add(in_flight)
         .ok_or(StoreError::Overflow("total exposure"))
 }
 
-/// Computes `user_id`'s current custodial balance in millisatoshi from stored rows:
-/// sum of `credited_msat` over `credited` payments minus `reserved`/`sent`/`unknown`/`paid`
-/// withdrawals.
+/// `user_id`'s custodial balance in millisatoshi, computed from the stored rows: the sum of
+/// `credited_msat` over the user's `credited` payments. Withdrawals (LB4) are subtracted here.
 pub fn get_user_balance_msat(conn: &Connection, user_id: i64) -> Result<i64, StoreError> {
-    let credited = query_non_negative_sum(
+    query_non_negative_sum(
         conn,
         "SELECT COALESCE(SUM(credited_msat), 0)
          FROM box_payment
          WHERE user_id = ?1 AND state = 'credited'",
         &[&user_id],
         "user credited balance",
-    )?;
-    let withdrawals = user_reserved_or_paid_withdrawals_msat(conn, user_id)?;
-    let balance = credited
-        .checked_sub(withdrawals)
-        .ok_or(StoreError::Overflow("user balance"))?;
-    if balance < 0 {
-        return Err(StoreError::CorruptData(format!(
-            "user {user_id} withdrawals ({withdrawals}) exceed credited payments ({credited})"
-        )));
-    }
-    Ok(balance)
+    )
 }
 
 /// Computes how much room (in msat) remains under `user_id`'s `max_balance_msat` limit,
@@ -493,7 +446,7 @@ pub fn user_balance_room_msat(
 /// Reports whether the database holds any custodial balance or unfinished payment
 /// (`unpaid`, `settled`, or `review`), used by the startup check when Lightning Box is off.
 pub fn custodial_state_summary(conn: &Connection) -> Result<CustodialStateSummary, StoreError> {
-    let total_credited = query_non_negative_sum(
+    let total_balance_msat = query_non_negative_sum(
         conn,
         "SELECT COALESCE(SUM(credited_msat), 0)
          FROM box_payment
@@ -501,15 +454,6 @@ pub fn custodial_state_summary(conn: &Connection) -> Result<CustodialStateSummar
         &[],
         "total credited balance",
     )?;
-    let total_withdrawals = total_reserved_or_paid_withdrawals_msat(conn)?;
-    let total_balance_msat = total_credited
-        .checked_sub(total_withdrawals)
-        .ok_or(StoreError::Overflow("total custodial balance"))?;
-    if total_balance_msat < 0 {
-        return Err(StoreError::CorruptData(format!(
-            "total withdrawals ({total_withdrawals}) exceed total credited payments ({total_credited})"
-        )));
-    }
 
     let unfinished_raw: i64 = conn.query_row(
         "SELECT COUNT(*)

@@ -1426,68 +1426,6 @@ fn forward_error_response(err: ForwardError) -> Response<Full<Bytes>> {
     }
 }
 
-/// Parsed query parameters for `GET /api/v1/box/pay/<pay id>/custodial`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CustodialPayQueryParams {
-    amount_msat: u64,
-    comment: Option<String>,
-}
-
-/// Strictly parses LNURL-pay callback query parameters for custodial mode:
-/// - `amount`: required, ASCII digits only, no sign, no leading zero, `1..=2^53-1`.
-/// - `comment`: optional, percent-decoded (`+` as space), valid UTF-8, at most 144 characters,
-///   no NUL character.
-/// - `payerdata` and unknown query keys are ignored; repeated `amount` or `comment` is an error.
-fn parse_custodial_pay_query(
-    query: Option<&str>,
-) -> Result<CustodialPayQueryParams, PayQueryError> {
-    let query = query.ok_or(PayQueryError::MissingAmount)?;
-    if query.is_empty() {
-        return Err(PayQueryError::MissingAmount);
-    }
-
-    let mut amount_msat: Option<u64> = None;
-    let mut comment: Option<String> = None;
-
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (key, raw_val) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
-        match key {
-            "amount" => {
-                if amount_msat.is_some() {
-                    return Err(PayQueryError::DuplicateKey);
-                }
-                amount_msat = Some(parse_amount_msat(raw_val)?);
-            }
-            "comment" => {
-                if comment.is_some() {
-                    return Err(PayQueryError::DuplicateKey);
-                }
-                // 144 Unicode scalar values can occupy at most 576 UTF-8 bytes.
-                let decoded = percent_decode_limited(raw_val, MAX_CUSTODIAL_COMMENT_CHARS * 4)
-                    .map_err(|()| PayQueryError::InvalidComment)?;
-                if decoded.chars().count() > MAX_CUSTODIAL_COMMENT_CHARS || decoded.contains('\0') {
-                    return Err(PayQueryError::InvalidComment);
-                }
-                comment = Some(decoded);
-            }
-            // `payerdata` and any other query parameter are ignored in custodial mode.
-            _ => {}
-        }
-    }
-
-    let amount_msat = amount_msat.ok_or(PayQueryError::MissingAmount)?;
-    Ok(CustodialPayQueryParams {
-        amount_msat,
-        comment,
-    })
-}
-
 /// Handles `GET /.well-known/lnurlp/<name>` (LNURL-pay step 1). Makes no lnd calls.
 pub(crate) async fn handle_lnurl_pay_terms(state: &HttpState, name: &str) -> Response<Full<Bytes>> {
     let Some(lb) = &state.lightning_box else {
@@ -1731,10 +1669,17 @@ async fn handle_custodial_pay_callback(
 
     // Step 1b: validate query parameters (amount within bounds, comment <= 144 chars,
     // payerdata ignored).
-    let params = match parse_custodial_pay_query(query) {
+    let params = match parse_pay_query(query) {
         Ok(p) => p,
         Err(err) => return lnurl_error_response(err.reason()),
     };
+    // The custodial terms allow a shorter comment than the forwarding parser accepts, and
+    // ask for no payer data: any that is sent is not used.
+    if params.comment.as_ref().is_some_and(|comment| {
+        comment.chars().count() > MAX_CUSTODIAL_COMMENT_CHARS || comment.contains('\0')
+    }) {
+        return lnurl_error_response(PayQueryError::InvalidComment.reason());
+    }
     let Ok(amount_msat) = i64::try_from(params.amount_msat) else {
         return lnurl_error_response("Invalid amount.");
     };
@@ -2067,32 +2012,6 @@ mod tests {
         );
         assert_eq!(
             parse_pay_query(Some(&format!("amount=1&comment={over_comment}"))),
-            Err(PayQueryError::InvalidComment)
-        );
-    }
-
-    #[test]
-    fn custodial_pay_query_ignores_payerdata_and_bounds_comment() {
-        let exact_144 = "%C3%A9".repeat(MAX_CUSTODIAL_COMMENT_CHARS);
-        let parsed = match parse_custodial_pay_query(Some(&format!(
-            "amount=5000&comment={exact_144}&payerdata=%7Bbad&payerdata=123"
-        ))) {
-            Ok(p) => p,
-            Err(err) => panic!("expected valid custodial query, got {err:?}"),
-        };
-        assert_eq!(parsed.amount_msat, 5_000);
-        assert_eq!(
-            parsed.comment.as_deref().map(|c| c.chars().count()),
-            Some(MAX_CUSTODIAL_COMMENT_CHARS)
-        );
-
-        let over_144 = "a".repeat(MAX_CUSTODIAL_COMMENT_CHARS + 1);
-        assert_eq!(
-            parse_custodial_pay_query(Some(&format!("amount=5000&comment={over_144}"))),
-            Err(PayQueryError::InvalidComment)
-        );
-        assert_eq!(
-            parse_custodial_pay_query(Some("amount=5000&comment=hi%00there")),
             Err(PayQueryError::InvalidComment)
         );
     }
