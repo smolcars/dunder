@@ -132,6 +132,15 @@ impl From<rusqlite::Error> for DbError {
     }
 }
 
+impl From<::lightning_box::StoreError> for DbError {
+    fn from(err: ::lightning_box::StoreError) -> Self {
+        match err {
+            ::lightning_box::StoreError::Sqlite(e) => Self::Sqlite(e),
+            other => Self::CorruptData(other.to_string()),
+        }
+    }
+}
+
 /// Cloneable SQLite handle safe for use from async code via `spawn_blocking`.
 #[derive(Clone)]
 pub struct Db {

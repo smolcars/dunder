@@ -1,0 +1,11 @@
+# Additional restricted lnd macaroon permissions for the Lightning Box custodial inbox.
+#
+# Combined with deploy/lnd-macaroon-permissions.txt when baking a macaroon for a Dunder
+# node with lightningBox.custodial.enabled set to true (or while custodial balances or
+# unfinished payments remain).
+#
+# One lnd URI permission per line (`uri:/<package>.<Service>/<Method>`).
+# Blank lines and `#` comments are ignored.
+
+# lnrpc.Lightning
+uri:/lnrpc.Lightning/AddInvoice

@@ -51,6 +51,15 @@
   "lightningBox": {
     "enabled": false,
     "reservedAliases": ["satoshi", "admin", "support"],
-    "maxConnections": 10000
+    "maxConnections": 10000,
+    "custodial": {
+      "enabled": false,
+      "maxPaymentSat": 100000,
+      "maxBalanceSat": 500000,
+      "maxTotalBalanceSat": 10000000,
+      "maxUnpaidInvoicesPerUser": 20,
+      "invoicesPerIpPerMinute": 10,
+      "invoiceExpirySecs": 600
+    }
   }
 }
