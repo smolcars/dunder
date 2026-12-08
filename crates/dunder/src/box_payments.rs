@@ -266,9 +266,23 @@ async fn delete_old_expired_payments(db: &Db, lnd: &Lnd) -> Result<(), DbError> 
         let invoice_gone = match lnd.lookup_invoice(&hash_bytes).await {
             Ok(InvoiceLookup::NotFound) => true,
             Ok(InvoiceLookup::Found(inv)) if inv.state == LndInvoiceState::Cancelled => {
-                lnd.delete_canceled_invoice(&payment_hash).await.is_ok()
+                match lnd.delete_canceled_invoice(&payment_hash).await {
+                    Ok(()) => true,
+                    // One warning per pass, and no further calls in it: lnd is refusing
+                    // (a macaroon without this permission, for one) or cannot be reached.
+                    Err(err) => {
+                        log::warn!(
+                            "cannot delete cancelled custodial invoices from lnd, so their expired rows are kept (box_payment_id={payment_id}): {err}"
+                        );
+                        break;
+                    }
+                }
             }
-            _ => false,
+            Ok(_) => false,
+            Err(err) => {
+                log::warn!("cannot look up expired custodial invoices in lnd: {err}");
+                break;
+            }
         };
         if !invoice_gone {
             log::debug!(
