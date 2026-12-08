@@ -786,7 +786,9 @@ async fn dispatch_request(
         }
         Route::LnurlPayTerms { name } => lightning_box::handle_lnurl_pay_terms(&state, name).await,
         Route::LnurlPayCallback { pay_id, mode } => {
-            lightning_box::handle_lnurl_pay_callback(&state, pay_id, mode, req.uri().query()).await
+            let key = client_key.unwrap_or_else(|| ClientKey::from_ip(peer_addr.ip()));
+            lightning_box::handle_lnurl_pay_callback(&state, key, pay_id, mode, req.uri().query())
+                .await
         }
     }
 }

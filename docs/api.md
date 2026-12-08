@@ -332,9 +332,12 @@ Response (`200 OK`) when registered:
     "address": "alice@dunder.example.com",
     "pubkey": "02a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
     "blocked": false
-  }
+  },
+  "balanceMsat": 0
 }
 ```
+
+`balanceMsat` is the wallet's current custodial balance in millisatoshis (always computed from finally credited payments).
 
 Response (`200 OK`) when not registered:
 
@@ -447,7 +450,7 @@ Before upgrading, Dunder applies the per-IP rate limit (`429 RATE_LIMITED`), ref
    }
    ```
 
-   (`balanceMsat` is `0` until the custodial inbox is enabled in a later milestone.)
+   `balanceMsat` is the wallet's current custodial balance in millisatoshis.
 
 #### Messages: Dunder to wallet
 
@@ -505,7 +508,7 @@ Every server message is a JSON object with a `"type"` field:
 
   A wallet that does not accept the request answers with `error`.
 
-- `balance` (sent when the custodial balance changes, added with the custodial inbox):
+- `balance` (sent when a custodial payment becomes finally credited while the wallet is connected):
 
   ```json
   {
@@ -601,12 +604,35 @@ Response (`200 OK`) when the wallet is connected and answers within 20 seconds:
 - `payerData` is omitted when the wallet requested none.
 - `metadata` is the wallet's own string. Dunder checks its shape only (exactly one `text/plain` entry); LUD-16 also asks for a `text/identifier` entry holding the address, which the wallet should include (the `address` field of `payRequest`).
 
+Response (`200 OK`) when the wallet is **not** connected and `lightningBox.custodial.enabled` is `true`:
+
+```json
+{
+  "tag": "payRequest",
+  "callback": "https://dunder.example.com/api/v1/box/pay/0123456789abcdef0123456789abcdef/custodial",
+  "minSendable": 1000,
+  "maxSendable": 100000000,
+  "metadata": "[[\"text/plain\",\"Payment to alice@dunder.example.com\"],[\"text/identifier\",\"alice@dunder.example.com\"]]",
+  "commentAllowed": 144
+}
+```
+
+- `minSendable` is `1000` msat.
+- `maxSendable` is the smaller of `lightningBox.custodial.maxPaymentSat * 1000` and the room left under the user's `lightningBox.custodial.maxBalanceSat` limit. If the room left is below `1000` msat, Dunder returns an LNURL error.
+- `commentAllowed` is `144`; `payerData` is omitted.
+- `callback` uses mode `custodial`.
+- If `lightningBox.custodial` is absent or `enabled` is `false`, an offline wallet returns an LNURL error (`"Wallet is offline."`).
+
 ### `GET /api/v1/box/pay/<pay id>/<mode>`
 
-Public LNURL-pay step 2 (LUD-06 / LUD-09 / LUD-12 / LUD-18). Makes no lnd calls. Receives the per-IP rate limit and wallet API CORS headers. Every LNURL answer, also `{"status":"ERROR"}`, carries `Cache-Control: no-store`: an invoice is for one payer.
+Public LNURL-pay step 2 (LUD-06 / LUD-09 / LUD-12 / LUD-18). Receives the per-IP rate limit and wallet API CORS headers. Every LNURL answer, also `{"status":"ERROR"}`, carries `Cache-Control: no-store`: an invoice is for one payer.
 
 - `<pay id>`: 32 lower-case hex characters (paths with any other shape return `404 NOT_FOUND`).
-- `<mode>`: `"wallet"` or `"custodial"` (any other segment returns `404 NOT_FOUND`). `"custodial"` currently returns an LNURL error until the custodial inbox is implemented.
+- `<mode>`: `"wallet"` or `"custodial"` (any other segment returns `404 NOT_FOUND`).
+
+#### Mode `"wallet"` (forwarding)
+
+Makes no lnd calls. Answered only while the wallet is connected; if the wallet went offline since step 1, Dunder returns an LNURL error.
 
 Query parameters (unknown keys are ignored; repeating `amount`, `comment`, or `payerdata` is an error):
 
@@ -629,6 +655,29 @@ Response (`200 OK`) when the wallet answers within 20 seconds:
 
 `successAction` is omitted when the wallet sent no `successMessage`.
 
+#### Mode `"custodial"` (custodial inbox)
+
+Answered only when `lightningBox.custodial.enabled` is `true` and the wallet is **not** connected at that moment; if the wallet has connected since step 1, Dunder returns an LNURL error telling the payer to start again.
+
+Enforces a dedicated per-IP rate limit (`lightningBox.custodial.invoicesPerIpPerMinute`, returning `429 RATE_LIMITED` with `Retry-After` and `Cache-Control: no-store`) on top of the general IP limit.
+
+Query parameters are read as in mode `"wallet"` (unknown keys are ignored; repeating `amount`, `comment`, or `payerdata` is an error):
+
+- `amount` (required): positive decimal integer in millisatoshis, digits only, no sign, no leading zero, between `1000` and the current maximum (`min(maxPaymentSat * 1000, user room)`).
+- `comment` (optional): percent-decoded (`+` decoded as space), valid UTF-8, at most 144 characters, no NUL character.
+- `payerdata` (optional): must have the shape mode `"wallet"` accepts, and is not used. The custodial terms ask for none.
+
+Dunder checks the user's unpaid invoice cap (`maxUnpaidInvoicesPerUser`), user balance limit (`maxBalanceSat`), and total custodial balance limit (`maxTotalBalanceSat`) atomically before calling lnd `AddInvoice` with the SHA-256 of the step-1 metadata as `description_hash`.
+
+Response (`200 OK`):
+
+```json
+{
+  "pr": "lnbc500n1...",
+  "routes": []
+}
+```
+
 #### LNURL-pay errors
 
 LNURL-pay errors on `/.well-known/lnurlp/<name>` and `/api/v1/box/pay/<pay id>/<mode>` return `HTTP 200 OK` so payer wallets read the error body:
@@ -640,7 +689,7 @@ LNURL-pay errors on `/.well-known/lnurlp/<name>` and `/api/v1/box/pay/<pay id>/<
 }
 ```
 
-Returned for: unknown or blocked user, paused Lightning Box, offline wallet, `custodial` mode (not yet enabled), wallet busy (> 16 pending questions), wallet disconnect or invalid answer, 20-second timeout, invalid query parameters, or a validated `error` from the wallet (whose `reason` is passed through).
+Returned for: unknown or blocked user, paused Lightning Box, offline wallet (with custodial off or in `wallet` mode), `custodial` mode when custodial is off or the wallet is currently online, custodial amount or balance/unpaid-invoice limits exceeded, wallet busy (> 16 pending questions), wallet disconnect or invalid answer, 20-second timeout, invalid query parameters, lnd unavailable when creating a custodial invoice, or a validated `error` from the wallet (whose `reason` is passed through).
 
 HTTP-level errors keep their standard status codes: `429 RATE_LIMITED`, `405 METHOD_NOT_ALLOWED`, and `404 NOT_FOUND` (for unmatched routes or when Lightning Box is disabled).
 

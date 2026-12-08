@@ -26,7 +26,8 @@ Dunder checks what it can at startup and refuses to start with a clear error if 
 
 **Leave off:**
 
-- `gc-canceled-invoices-on-startup` and `gc-canceled-invoices-on-the-fly` — Dunder reads cancelled invoices from `lnd` to confirm the payer was refunded before marking a request `cancelled`.
+- `gc-canceled-invoices-on-startup` and `gc-canceled-invoices-on-the-fly` — Dunder reads cancelled invoices from `lnd` to confirm the payer was refunded before marking an LSP request `cancelled`. If `lnd` deletes a cancelled hold invoice while a request is `settling`, Dunder leaves it `settling` until an admin resolves it via `cancel-settling`.
+  - The Lightning Box custodial inbox does not need them either. Anyone can ask for a custodial invoice, and each request creates one in `lnd`; once such an invoice has expired and `lnd` has cancelled it, Dunder deletes that one invoice itself (`DeleteCanceledInvoice`), so they do not pile up and the LSP's cancelled hold invoices stay where they are.
 - `requireinterceptor` — with this enabled, `lnd` stalls or fails every forward whenever Dunder is stopped, including payments to wallets' channels; without it, `lnd` forwards normally while Dunder is down.
 
 **Other lnd notes:**
@@ -47,6 +48,18 @@ bake_dir="$(mktemp -d)" && (umask 077 && lncli bakemacaroon \
   $(grep -Ev '^[[:space:]]*(#|$)' deploy/lnd-macaroon-permissions.txt))
 ```
 
+If you enable the Lightning Box custodial inbox (`lightningBox.custodial.enabled: true`), bake the macaroon from **both** [deploy/lnd-macaroon-permissions.txt](../deploy/lnd-macaroon-permissions.txt) and [deploy/lnd-macaroon-permissions-custodial.txt](../deploy/lnd-macaroon-permissions-custodial.txt) (which adds `uri:/lnrpc.Lightning/AddInvoice` for receiving custodial payments and `uri:/lnrpc.Lightning/DeleteCanceledInvoice` for removing its own expired invoices):
+
+```sh
+bake_dir="$(mktemp -d)" && (umask 077 && lncli bakemacaroon \
+  --save_to="$bake_dir/dunder.macaroon" \
+  $(grep -hEv '^[[:space:]]*(#|$)' \
+    deploy/lnd-macaroon-permissions.txt \
+    deploy/lnd-macaroon-permissions-custodial.txt))
+```
+
+Keep the custodial permissions on the macaroon for as long as any custodial balance or unfinished custodial payment remains in the database, even after switching `lightningBox.custodial.enabled` off. Nodes that do not use the custodial inbox should keep baking from `deploy/lnd-macaroon-permissions.txt` alone.
+
 Bake into a new private directory, as above, and never straight onto the place Dunder reads it from: `lncli` writes the file with the permissions the shell's `umask` leaves (on most systems readable by every user of the machine), and when the file already exists it keeps that file's old permissions, whatever the `umask`. The private directory and the `umask 077` each keep the new file private on their own. From there, `install` puts it in place with the owner and mode you name, replacing an older file instead of writing into it; the commands are in [Running with Docker](#4-running-with-docker) and [Running without Docker](#5-running-without-docker-systemd), and they end by deleting `$bake_dir`. Bake the whole list, also when `nodePolicy.rejectPublicToPublicForwards` is off: it is the list the end-to-end tests run with.
 
 Treat `dunder.macaroon` as a secret: anyone who holds it can settle hold invoices and open channels with pushed amounts from your node. Store it readable only by the Dunder user:
@@ -66,7 +79,7 @@ Start from [config.example.json](../config.example.json). Every section is summa
 - `lnd.grpcAddress`, `lnd.tlsCertPath`, `lnd.macaroonPath`, `lnd.publicNodeAddress`: how Dunder connects to `lnd` and the `host:port` advertised to wallets in `/api/v1/info`.
 - `limits.trustedProxies`: IP address(es) or CIDR(s) of your reverse proxy (e.g. `["127.0.0.1"]` for a local proxy, `["172.30.0.2"]` with [deploy/compose.yaml](../deploy/compose.yaml), or Docker's bridge address with `docker run -p`; see [Running with Docker](#4-running-with-docker)).
 - `dashboard` (optional): set `"dashboard": { "dir": "/usr/share/dunder/dashboard" }` to serve the web dashboard at `/admin/`. Omit it to disable the static dashboard.
-- `lightningBox` (optional): Lightning Addresses (`enabled`, optional bare lower-case `domain` defaulting to the host of `publicDomain`, `reservedAliases`, and `maxConnections`, default `10000`, range `1..=100000`). Omit it or set `"enabled": false` to leave all Lightning Box routes off (`404`).
+- `lightningBox` (optional): Lightning Addresses (`enabled`, optional bare lower-case `domain` defaulting to the host of `publicDomain`, `reservedAliases`, `maxConnections`, default `10000`, range `1..=100000`, and optional `custodial`). Omit it or set `"enabled": false` to leave all Lightning Box routes off (`404`); Dunder refuses to start with `lightningBox` switched off while the database holds custodial balances or unfinished custodial payments (`unpaid`, `settled`, or `review`).
 
 **Settings that guard funds (review before going live):**
 
@@ -77,6 +90,7 @@ Start from [config.example.json](../config.example.json). Every section is summa
 - `invoice`: `expirySecs`, `finalCltvDelta`, `maxHoldSecs`, and `minHtlcExpiryBlocks` (at least `19`; `lnd` auto-cancels held HTLCs 18 blocks before expiry).
 - `limits`: `maxUnpaidRequestsPerPubkey`, `signedRequestsPerPubkeyPerMinute`, and `requestsPerIpPerMinute`.
 - `nodePolicy.rejectPublicToPublicForwards`: whether to register the HTLC interceptor that rejects forwards between two public channels.
+- `lightningBox.custodial` (optional; absent or `"enabled": false` keeps the custodial inbox off): `maxPaymentSat`, `maxBalanceSat`, and `maxTotalBalanceSat` (`0 < maxPaymentSat <= maxBalanceSat <= maxTotalBalanceSat`, msat within `2^53 - 1`), `maxUnpaidInvoicesPerUser` (default `20`), `invoicesPerIpPerMinute` (default `10`), and `invoiceExpirySecs` (default `600`, range `60..=86400`). Remember these bound new invoices (an overpayment or concurrent paid invoices can push a balance above `maxBalanceSat` or `maxTotalBalanceSat`; see [docs/lightning-box.md](lightning-box.md)). Keep `lightningBox.enabled` on while winding down custodial balances; switch `lightningBox.custodial.enabled` to `false` to stop accepting new custodial payments while still crediting payments already made.
 
 ## 3. Reverse proxy
 
@@ -423,7 +437,8 @@ sudo systemctl stop dunder
 - every channel request and its state (`registered`, `settling`, `settled`, `opened`, `cancelled`, `review`, `refunded`), including who is owed a channel and hold-invoice preimages;
 - every payment part's finality (`request_htlc`);
 - every channel open attempt and its channel baselines (`channel_open_attempt`);
-- admin accounts, SHA-256-hashed sessions, the append-only `admin_action` audit log, and the persisted runtime channel-opening pause switch (`runtime_setting`).
+- admin accounts, SHA-256-hashed sessions, the append-only `admin_action` audit log, and the persisted runtime channel-opening pause switch (`runtime_setting`);
+- Lightning Box users (`box_user`), runtime pause (`box_setting`), incoming custodial payments (`box_payment`), their HTLC part finality (`box_payment_htlc`), and Lightning Box admin actions (`box_admin_action`).
 
 Dunder creates and enforces mode `0600` on `dunder.db`, `dunder.db-wal`, `dunder.db-shm`, and `dunder.db.lock`. Only one Dunder process may use a database at a time (enforced by a file lock on `dunder.db.lock`).
 

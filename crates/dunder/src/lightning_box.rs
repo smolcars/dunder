@@ -28,15 +28,23 @@ use ::lightning_box::ws::{
     self, CLOSE_GOING_AWAY, CLOSE_NORMAL, CLOSE_POLICY_VIOLATION, ClientFrame, FrameDecoder,
     WS_ACCEPT_GUID,
 };
-use ::lightning_box::{Alias, AliasError, BoxUser, InsertUserOutcome, store};
+use ::lightning_box::{
+    Alias, AliasError, BoxUser, CustodialLimits, InsertPaymentOutcome, InsertUserOutcome,
+    MAX_CUSTODIAL_COMMENT_CHARS, MIN_CUSTODIAL_SENDABLE_MSAT, NewBoxPayment, custodial_metadata,
+    store,
+};
 
+use crate::box_payments::DEFAULT_CUSTODIAL_POLL_INTERVAL;
 use crate::client_ip::ClientKey;
 use crate::hex;
 use crate::http::{
     HttpState, error_response, internal_error_response, json_response, verify_wallet_post,
     verify_wallet_request,
 };
+use crate::lnd::AddInvoiceParams;
+use crate::preimage::Preimage;
 use crate::random;
+use crate::rate_limit::FixedWindowLimiter;
 use crate::time;
 
 pub const PATH_BOX_STATUS: &str = "/api/v1/box/status";
@@ -72,7 +80,8 @@ pub enum PayMode {
     Custodial,
 }
 
-/// Injectable timings for Lightning Box connections and forwarding (overridden in tests).
+/// Injectable timings for Lightning Box connections, forwarding, and the custodial worker
+/// (overridden in tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LightningBoxTimings {
     pub auth_timeout: Duration,
@@ -80,6 +89,7 @@ pub struct LightningBoxTimings {
     pub idle_timeout: Duration,
     pub write_timeout: Duration,
     pub forward_timeout: Duration,
+    pub custodial_poll_interval: Duration,
 }
 
 impl Default for LightningBoxTimings {
@@ -90,6 +100,7 @@ impl Default for LightningBoxTimings {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             forward_timeout: DEFAULT_FORWARD_TIMEOUT,
+            custodial_poll_interval: DEFAULT_CUSTODIAL_POLL_INTERVAL,
         }
     }
 }
@@ -228,6 +239,26 @@ impl LightningBoxSwitch {
     }
 }
 
+/// Live custodial inbox configuration and per-IP invoice rate limiter, present while
+/// `lightningBox.custodial.enabled` is true.
+#[derive(Clone)]
+pub struct CustodialRuntime {
+    pub max_payment_msat: i64,
+    pub limits: CustodialLimits,
+    pub invoice_expiry_secs: u64,
+    pub invoice_limiter: Arc<FixedWindowLimiter<ClientKey>>,
+}
+
+impl std::fmt::Debug for CustodialRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustodialRuntime")
+            .field("max_payment_msat", &self.max_payment_msat)
+            .field("limits", &self.limits)
+            .field("invoice_expiry_secs", &self.invoice_expiry_secs)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Live Lightning Box configuration, hub, timings, and task tracker held by the HTTP server
 /// while `lightningBox.enabled` is true.
 #[derive(Debug, Clone)]
@@ -238,6 +269,8 @@ pub struct LightningBoxRuntime {
     pub hub: Hub<ClientKey>,
     pub timings: LightningBoxTimings,
     pub ws_tasks: WsTaskRegistry,
+    pub custodial: Option<CustodialRuntime>,
+    pub custodial_wake: Arc<Notify>,
 }
 
 #[derive(Deserialize)]
@@ -284,6 +317,7 @@ struct BoxStatusRegisteredResponse {
     paused: bool,
     registered: bool,
     user: BoxUserView,
+    balance_msat: u64,
 }
 
 #[derive(Serialize)]
@@ -410,12 +444,18 @@ pub(crate) async fn handle_status(state: &HttpState, body: &[u8]) -> Response<Fu
     };
 
     let pubkey = verified.pubkey.clone();
-    let user = match state
+    let user_and_balance = match state
         .db
-        .call(move |conn| Ok(store::get_user_by_pubkey(conn, &pubkey)?))
+        .call(move |conn| {
+            let Some(user) = store::get_user_by_pubkey(conn, &pubkey)? else {
+                return Ok(None);
+            };
+            let balance_msat = store::get_user_balance_msat(conn, user.id)?;
+            Ok(Some((user, balance_msat)))
+        })
         .await
     {
-        Ok(user) => user,
+        Ok(val) => val,
         Err(err) => {
             log::error!("failed to look up box_user for /api/v1/box/status: {err}");
             return internal_error_response();
@@ -423,7 +463,14 @@ pub(crate) async fn handle_status(state: &HttpState, body: &[u8]) -> Response<Fu
     };
 
     let paused = lb.switch.is_paused();
-    if let Some(user) = user {
+    if let Some((user, balance_msat)) = user_and_balance {
+        let Ok(balance_msat) = u64::try_from(balance_msat) else {
+            log::error!(
+                "negative balance_msat={balance_msat} for user_id={}",
+                user.id
+            );
+            return internal_error_response();
+        };
         return json_response(
             StatusCode::OK,
             &BoxStatusRegisteredResponse {
@@ -431,6 +478,7 @@ pub(crate) async fn handle_status(state: &HttpState, body: &[u8]) -> Response<Fu
                 paused,
                 registered: true,
                 user: BoxUserView::from_user(user, &lb.domain),
+                balance_msat,
             },
         );
     }
@@ -999,13 +1047,38 @@ async fn run_ws_connection(
         return;
     }
 
+    // Read the balance after registering in the hub so a payment credited concurrently
+    // either appears in `ready` or is delivered right afterwards as a `balance` message.
+    let user_id = user.id;
+    let balance_msat = match state
+        .db
+        .call(move |conn| Ok(store::get_user_balance_msat(conn, user_id)?))
+        .await
+    {
+        Ok(bal) => match u64::try_from(bal) {
+            Ok(val) => val,
+            Err(_) => {
+                log::error!("negative balance_msat={bal} for user_id={user_id}");
+                drop(auth_conn);
+                send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
+                return;
+            }
+        },
+        Err(err) => {
+            log::error!("failed to read balance for WebSocket ready (user_id={user_id}): {err}");
+            drop(auth_conn);
+            send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
+            return;
+        }
+    };
+
     let address = format!("{}@{}", user.alias, lb.domain);
     if send_server_message(
         &mut io,
         &ServerMessage::Ready {
             alias: user.alias,
             address,
-            balance_msat: 0,
+            balance_msat,
         },
         timings.write_timeout,
     )
@@ -1388,8 +1461,14 @@ pub(crate) async fn handle_lnurl_pay_terms(state: &HttpState, name: &str) -> Res
     };
 
     let address = format!("{}@{}", user.alias, lb.domain);
-    let mut pending = match lb.hub.ask_pay_terms(&user.pubkey, address) {
+    let mut pending = match lb.hub.ask_pay_terms(&user.pubkey, address.clone()) {
         Ok(pending) => pending,
+        Err(ForwardError::WalletOffline) => {
+            if let Some(custodial) = &lb.custodial {
+                return handle_custodial_pay_terms(state, custodial, &user, &address).await;
+            }
+            return forward_error_response(ForwardError::WalletOffline);
+        }
         Err(err) => return forward_error_response(err),
     };
 
@@ -1419,14 +1498,83 @@ pub(crate) async fn handle_lnurl_pay_terms(state: &HttpState, name: &str) -> Res
     })
 }
 
+async fn handle_custodial_pay_terms(
+    state: &HttpState,
+    custodial: &CustodialRuntime,
+    user: &BoxUser,
+    address: &str,
+) -> Response<Full<Bytes>> {
+    let user_id = user.id;
+    let max_balance_msat = custodial.limits.max_balance_msat;
+    let room_msat = match state
+        .db
+        .call(move |conn| {
+            Ok(store::user_balance_room_msat(
+                conn,
+                user_id,
+                max_balance_msat,
+            )?)
+        })
+        .await
+    {
+        Ok(room) => room,
+        Err(err) => {
+            log::error!("failed to compute custodial balance room for user_id={user_id}: {err}");
+            return lnurl_error_response("Service temporarily unavailable.");
+        }
+    };
+
+    let max_sendable_msat = room_msat.min(custodial.max_payment_msat);
+    if max_sendable_msat < MIN_CUSTODIAL_SENDABLE_MSAT {
+        return lnurl_error_response("This address cannot receive custodial payments right now.");
+    }
+    let Ok(max_sendable_u64) = u64::try_from(max_sendable_msat) else {
+        log::error!("invalid custodial max_sendable_msat={max_sendable_msat}");
+        return lnurl_error_response("Service temporarily unavailable.");
+    };
+    let Ok(min_sendable_u64) = u64::try_from(MIN_CUSTODIAL_SENDABLE_MSAT) else {
+        return lnurl_error_response("Service temporarily unavailable.");
+    };
+
+    let metadata = match custodial_metadata(address) {
+        Ok(m) => m,
+        Err(err) => {
+            log::error!("failed to serialize custodial metadata: {err}");
+            return lnurl_error_response("Service temporarily unavailable.");
+        }
+    };
+
+    let callback = format!(
+        "{}/api/v1/box/pay/{}/custodial",
+        state.expected_origin, user.pay_id
+    );
+
+    lnurl_response(&LnurlPayTermsResponse {
+        tag: "payRequest",
+        callback,
+        min_sendable: min_sendable_u64,
+        max_sendable: max_sendable_u64,
+        metadata: &metadata,
+        comment_allowed: Some(MAX_CUSTODIAL_COMMENT_CHARS as u64),
+        payer_data: None,
+    })
+}
+
 enum UserLookup {
     Alias(Alias),
     Pubkey(String),
 }
 
-/// Handles `GET /api/v1/box/pay/<pay id>/<mode>` (LNURL-pay step 2). Makes no lnd calls.
+enum CustodialInsertResult {
+    Paused,
+    WalletOnline,
+    Outcome(InsertPaymentOutcome),
+}
+
+/// Handles `GET /api/v1/box/pay/<pay id>/<mode>` (LNURL-pay step 2).
 pub(crate) async fn handle_lnurl_pay_callback(
     state: &HttpState,
+    client_key: ClientKey,
     pay_id: &str,
     mode: PayMode,
     query: Option<&str>,
@@ -1435,12 +1583,12 @@ pub(crate) async fn handle_lnurl_pay_callback(
         return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", None);
     };
 
-    if mode == PayMode::Custodial {
-        return lnurl_error_response("Custodial payments are not enabled.");
-    }
-
     if lb.switch.is_paused() {
         return lnurl_error_response("Lightning Box is currently paused.");
+    }
+
+    if mode == PayMode::Custodial {
+        return handle_custodial_pay_callback(state, lb, client_key, pay_id, query).await;
     }
 
     let params = match parse_pay_query(query) {
@@ -1492,6 +1640,231 @@ pub(crate) async fn handle_lnurl_pay_callback(
         pr: resp.payment_request(),
         routes: &[],
         success_action,
+    })
+}
+
+async fn handle_custodial_pay_callback(
+    state: &HttpState,
+    lb: &LightningBoxRuntime,
+    client_key: ClientKey,
+    pay_id: &str,
+    query: Option<&str>,
+) -> Response<Full<Bytes>> {
+    let Some(custodial) = &lb.custodial else {
+        return lnurl_error_response("Custodial payments are not enabled.");
+    };
+
+    // Step 1a: dedicated per-IP custodial invoice rate limit.
+    if let Err(exceeded) = custodial.invoice_limiter.check(client_key) {
+        let mut resp = error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "Too many custodial invoice requests. Try again later.",
+            Some(exceeded.retry_after_secs),
+        );
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
+
+    // Step 1b: validate query parameters (amount within bounds, comment <= 144 chars,
+    // payerdata ignored).
+    let params = match parse_pay_query(query) {
+        Ok(p) => p,
+        Err(err) => return lnurl_error_response(err.reason()),
+    };
+    // The custodial terms allow a shorter comment than the forwarding parser accepts, and
+    // ask for no payer data: any that is sent is not used.
+    if params.comment.as_ref().is_some_and(|comment| {
+        comment.chars().count() > MAX_CUSTODIAL_COMMENT_CHARS || comment.contains('\0')
+    }) {
+        return lnurl_error_response(PayQueryError::InvalidComment.reason());
+    }
+    let Ok(amount_msat) = i64::try_from(params.amount_msat) else {
+        return lnurl_error_response("Invalid amount.");
+    };
+    if amount_msat < MIN_CUSTODIAL_SENDABLE_MSAT || amount_msat > custodial.max_payment_msat {
+        return lnurl_error_response("Amount is outside allowed limits.");
+    }
+
+    let pay_id_owned = pay_id.to_string();
+    let user = match state
+        .db
+        .call(move |conn| Ok(store::get_user_by_pay_id(conn, &pay_id_owned)?))
+        .await
+    {
+        Ok(Some(user)) if !user.blocked => user,
+        Ok(_) => return lnurl_error_response("This address is not available."),
+        Err(err) => {
+            log::error!("failed to look up box_user by pay_id for custodial pay: {err}");
+            return lnurl_error_response("Service temporarily unavailable.");
+        }
+    };
+
+    if lb.hub.is_connected(&user.pubkey) {
+        return lnurl_error_response("Wallet is now online. Please start the payment again.");
+    }
+
+    // Step 2: make preimage and hash; insert unpaid row with all three limits checked in
+    // one IMMEDIATE transaction before calling lnd.
+    let preimage = match Preimage::generate() {
+        Ok(p) => p,
+        Err(err) => {
+            log::error!("failed to generate custodial payment preimage: {err}");
+            return lnurl_error_response("Service temporarily unavailable.");
+        }
+    };
+    let payment_hash = preimage.payment_hash_hex();
+    let Ok(expiry_i64) = i64::try_from(custodial.invoice_expiry_secs) else {
+        return lnurl_error_response("Service temporarily unavailable.");
+    };
+    let user_id = user.id;
+    let comment = params.comment;
+    let limits = custodial.limits;
+    let switch = lb.switch.clone();
+    let hub = lb.hub.clone();
+    let wake = Arc::clone(&lb.custodial_wake);
+    let pubkey_check = user.pubkey.clone();
+    let payment = match state
+        .db
+        .call(move |conn| {
+            if switch.is_paused() {
+                return Ok(CustodialInsertResult::Paused);
+            }
+            if hub.is_connected(&pubkey_check) {
+                return Ok(CustodialInsertResult::WalletOnline);
+            }
+            // The clock is read here and not before this job was queued, so that the
+            // expiry counts from the moment the row exists.
+            let created_at = time::unix_now_secs();
+            let new_payment = NewBoxPayment {
+                user_id,
+                payment_hash,
+                amount_msat,
+                comment,
+                expires_at: created_at.saturating_add(expiry_i64),
+                created_at,
+            };
+            let outcome = store::insert_payment(conn, &new_payment, limits)?;
+            // Woken here, where the row was stored, and not by the handler: this job runs
+            // to its end even if the payer has gone and the handler is dropped, and a row
+            // nobody watches would keep its place under the user's limit.
+            if matches!(outcome, InsertPaymentOutcome::Inserted(_)) {
+                wake.notify_one();
+            }
+            Ok(CustodialInsertResult::Outcome(outcome))
+        })
+        .await
+    {
+        Ok(CustodialInsertResult::Paused) => {
+            return lnurl_error_response("Lightning Box is currently paused.");
+        }
+        Ok(CustodialInsertResult::WalletOnline) => {
+            return lnurl_error_response("Wallet is now online. Please start the payment again.");
+        }
+        Ok(CustodialInsertResult::Outcome(InsertPaymentOutcome::TooManyUnpaid)) => {
+            return lnurl_error_response(
+                "Too many unpaid invoices for this address. Try again later.",
+            );
+        }
+        Ok(CustodialInsertResult::Outcome(InsertPaymentOutcome::UserBalanceLimitExceeded)) => {
+            return lnurl_error_response("Amount exceeds this address's balance limit.");
+        }
+        Ok(CustodialInsertResult::Outcome(InsertPaymentOutcome::TotalBalanceLimitExceeded)) => {
+            return lnurl_error_response("Custodial balance limit reached. Try again later.");
+        }
+        Ok(CustodialInsertResult::Outcome(InsertPaymentOutcome::Inserted(payment))) => payment,
+        Err(err) => {
+            log::error!(
+                "failed to insert custodial box_payment for user_id={}: {err}",
+                user.id
+            );
+            return lnurl_error_response("Service temporarily unavailable.");
+        }
+    };
+
+    // Step 3: call lnd `AddInvoice` with the preimage, amount, metadata description hash,
+    // expiry, and memo naming the user's public key.
+    let address = format!("{}@{}", user.alias, lb.domain);
+    let metadata = match custodial_metadata(&address) {
+        Ok(m) => m,
+        Err(err) => {
+            log::error!(
+                "box_payment_id={} payment_hash={} failed to serialize metadata: {err}",
+                payment.id,
+                payment.payment_hash
+            );
+            return lnurl_error_response("Service temporarily unavailable.");
+        }
+    };
+    let description_hash = openssl::sha::sha256(metadata.as_bytes());
+    let memo = format!("lightning-box {}", user.pubkey);
+
+    let added = match state
+        .lnd
+        .add_invoice(AddInvoiceParams {
+            preimage,
+            value_msat: amount_msat,
+            description_hash,
+            expiry_secs: expiry_i64,
+            memo,
+        })
+        .await
+    {
+        Ok(added) => added,
+        Err(err) => {
+            log::warn!(
+                "box_payment_id={} payment_hash={} AddInvoice failed: {err}",
+                payment.id,
+                payment.payment_hash
+            );
+            return lnurl_error_response("Unable to create invoice right now.");
+        }
+    };
+
+    // Step 4: store payment_request and lnd_add_index on the row and return the invoice.
+    // The worker meets the row at its next pass, within its poll interval; nobody can pay
+    // the invoice before this function has returned it.
+    let payment_id = payment.id;
+    let pr_to_store = added.payment_request.clone();
+    let add_index = added.add_index;
+    let stored = match state
+        .db
+        .call(move |conn| {
+            Ok(store::set_payment_invoice(
+                conn,
+                payment_id,
+                &pr_to_store,
+                add_index,
+                time::unix_now_secs(),
+            )?)
+        })
+        .await
+    {
+        Ok(stored) => stored,
+        Err(err) => {
+            log::error!(
+                "box_payment_id={} payment_hash={} failed to store payment_request: {err}",
+                payment.id,
+                payment.payment_hash
+            );
+            return lnurl_error_response("Unable to create invoice right now.");
+        }
+    };
+
+    if !stored {
+        log::warn!(
+            "box_payment_id={} payment_hash={} row was no longer unpaid when storing invoice",
+            payment.id,
+            payment.payment_hash
+        );
+        return lnurl_error_response("Unable to create invoice right now.");
+    }
+
+    lnurl_response(&LnurlPayInvoiceResponse {
+        pr: &added.payment_request,
+        routes: &[],
+        success_action: None,
     })
 }
 

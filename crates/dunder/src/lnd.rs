@@ -15,11 +15,12 @@ use lnd_grpc_rust::invoicesrpc::{
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState as ProtoInvoiceState;
 use lnd_grpc_rust::lnrpc::{
     AddressType, ChannelPoint as ProtoChannelPoint, ClosedChannelsRequest, CommitmentType,
-    DisconnectPeerRequest, EstimateFeeRequest, GetInfoRequest, Initiator as ProtoInitiator,
-    Invoice as ProtoInvoice, InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest,
-    ListInvoiceRequest, ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest,
-    OpenChannelRequest, PaymentHash, PendingChannelsRequest, VerifyMessageRequest,
-    WalletBalanceRequest, WalletBalanceResponse,
+    DelCanceledInvoiceReq, DisconnectPeerRequest, EstimateFeeRequest, GetInfoRequest,
+    Initiator as ProtoInitiator, Invoice as ProtoInvoice,
+    InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest, ListInvoiceRequest,
+    ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest, OpenChannelRequest,
+    PaymentHash, PendingChannelsRequest, VerifyMessageRequest, WalletBalanceRequest,
+    WalletBalanceResponse,
 };
 use lnd_grpc_rust::routerrpc::{ForwardHtlcInterceptRequest, ForwardHtlcInterceptResponse};
 use lnd_grpc_rust::{ConnectOptions, LndClient, LndClientError};
@@ -484,6 +485,21 @@ pub struct HoldInvoiceParams {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoldInvoice {
+    pub payment_request: String,
+    pub add_index: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddInvoiceParams {
+    pub preimage: Preimage,
+    pub value_msat: i64,
+    pub description_hash: [u8; 32],
+    pub expiry_secs: i64,
+    pub memo: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedInvoice {
     pub payment_request: String,
     pub add_index: u64,
 }
@@ -970,6 +986,82 @@ impl Lnd {
             payment_request: resp.payment_request,
             add_index: resp.add_index,
         })
+    }
+
+    /// Creates a regular (non-hold) invoice on lnd using the caller's preimage, amount in
+    /// millisatoshi, SHA-256 description hash, expiry, and memo.
+    ///
+    /// Used by the Lightning Box custodial inbox; requires `uri:/lnrpc.Lightning/AddInvoice`
+    /// in the node's macaroon.
+    pub async fn add_invoice(&self, params: AddInvoiceParams) -> Result<AddedInvoice, LndError> {
+        if params.value_msat <= 0 {
+            return Err(LndError::InvalidResponse {
+                method: "AddInvoice",
+                details: "invoice value_msat must be greater than zero".to_string(),
+            });
+        }
+        if params.expiry_secs <= 0 {
+            return Err(LndError::InvalidResponse {
+                method: "AddInvoice",
+                details: "invoice expiry_secs must be greater than zero".to_string(),
+            });
+        }
+
+        let expected_hash = params.preimage.payment_hash();
+        let mut client = self.client.clone();
+        let req = ProtoInvoice {
+            memo: params.memo,
+            r_preimage: params.preimage.as_bytes().to_vec(),
+            value_msat: params.value_msat,
+            description_hash: params.description_hash.to_vec(),
+            expiry: params.expiry_secs,
+            ..Default::default()
+        };
+        let resp = self
+            .with_timeout("AddInvoice", async move {
+                client.lightning().add_invoice(req).await
+            })
+            .await?
+            .into_inner();
+
+        if resp.payment_request.is_empty() {
+            return Err(LndError::InvalidResponse {
+                method: "AddInvoice",
+                details: "lnd returned an empty payment_request".to_string(),
+            });
+        }
+        if resp.add_index == 0 {
+            return Err(LndError::InvalidResponse {
+                method: "AddInvoice",
+                details: "lnd returned add_index=0".to_string(),
+            });
+        }
+        if resp.r_hash != expected_hash.as_slice() {
+            return Err(LndError::InvalidResponse {
+                method: "AddInvoice",
+                details: "lnd returned r_hash that does not match preimage".to_string(),
+            });
+        }
+
+        Ok(AddedInvoice {
+            payment_request: resp.payment_request,
+            add_index: resp.add_index,
+        })
+    }
+
+    /// Deletes one cancelled invoice from lnd (`DeleteCanceledInvoice`). lnd refuses an
+    /// invoice in any other state. Used for the custodial inbox's own expired invoices, so
+    /// that public invoice requests do not grow lnd's database without limit.
+    pub async fn delete_canceled_invoice(&self, payment_hash_hex: &str) -> Result<(), LndError> {
+        let mut client = self.client.clone();
+        let req = DelCanceledInvoiceReq {
+            invoice_hash: payment_hash_hex.to_string(),
+        };
+        self.with_timeout("DeleteCanceledInvoice", async move {
+            client.lightning().delete_canceled_invoice(req).await
+        })
+        .await?;
+        Ok(())
     }
 
     /// Returns the node's current block height via `GetInfo`.

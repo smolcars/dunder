@@ -97,7 +97,7 @@ Dunder reads one JSON file. [config.example.json](config.example.json) lists eve
 | `limits` | Rate limits per wallet and per IP address, the cap on unpaid requests, and the list of trusted proxies. |
 | `nodePolicy` | Whether Dunder rejects forwards between two public channels. |
 | `dashboard` | Optional. Directory of built static files (`dir`) served at `/admin/`. Omit to disable serving the web dashboard. |
-| `lightningBox` | Optional. Lightning Addresses (`enabled`, optional bare `domain` defaulting to `publicDomain`'s host, `reservedAliases`, and `maxConnections`, default 10,000). Omit or set `enabled: false` to disable. |
+| `lightningBox` | Optional. Lightning Addresses (`enabled`, optional bare `domain` defaulting to `publicDomain`'s host, `reservedAliases`, `maxConnections`, default 10,000, and optional `custodial` inbox limits and rate limit). Omit or set `enabled: false` to disable. |
 
 Run one Dunder per database. A running Dunder locks its database, and a second one refuses to start.
 
@@ -121,7 +121,7 @@ Dunder needs lnd configured in a certain way. It checks what it can at startup.
 - Keep several confirmed coins in lnd's wallet. Dunder only spends confirmed coins, so the change from one channel open cannot fund the next until it confirms.
 - Keep lnd's clock and Dunder's clock in step. Running both on the same host is enough.
 - Leave `max-commit-fee-rate-anchors` at its default of 10 sat/vB. If you raise it, raise `receive.extraChannelCapacitySat` too: 281 sat for each sat/vB, plus 2,000 sat.
-- Run Dunder with a restricted macaroon baked from [deploy/lnd-macaroon-permissions.txt](deploy/lnd-macaroon-permissions.txt) rather than `admin.macaroon`. See [docs/deployment.md](docs/deployment.md) for the exact `lncli bakemacaroon` command and full setup instructions.
+- Run Dunder with a restricted macaroon baked from [deploy/lnd-macaroon-permissions.txt](deploy/lnd-macaroon-permissions.txt) (plus [deploy/lnd-macaroon-permissions-custodial.txt](deploy/lnd-macaroon-permissions-custodial.txt) if `lightningBox.custodial.enabled` is true) rather than `admin.macaroon`. See [docs/deployment.md](docs/deployment.md) for the exact `lncli bakemacaroon` command and full setup instructions.
 
 ## Reverse proxy
 

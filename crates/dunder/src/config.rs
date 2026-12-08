@@ -36,6 +36,18 @@ pub const MAX_FEE_RATE_PPM: u64 = 1_000_000;
 pub const DEFAULT_LIGHTNING_BOX_MAX_CONNECTIONS: usize = 10_000;
 /// Upper bound on `lightningBox.maxConnections`.
 pub const MAX_LIGHTNING_BOX_MAX_CONNECTIONS: usize = 100_000;
+/// Default cap on unpaid custodial invoices per user.
+pub const DEFAULT_CUSTODIAL_MAX_UNPAID_INVOICES_PER_USER: u32 = 20;
+/// Default per-IP custodial invoice rate limit per minute.
+pub const DEFAULT_CUSTODIAL_INVOICES_PER_IP_PER_MINUTE: u32 = 10;
+/// Default custodial invoice expiry in seconds.
+pub const DEFAULT_CUSTODIAL_INVOICE_EXPIRY_SECS: u64 = 600;
+/// Minimum allowed `lightningBox.custodial.invoiceExpirySecs`.
+pub const MIN_CUSTODIAL_INVOICE_EXPIRY_SECS: u64 = 60;
+/// Maximum allowed `lightningBox.custodial.invoiceExpirySecs`.
+pub const MAX_CUSTODIAL_INVOICE_EXPIRY_SECS: u64 = 86_400;
+/// Largest satoshi amount whose millisatoshi value fits within JSON's exact integer bound (`2^53 - 1`).
+pub const MAX_CUSTODIAL_SAFE_SAT: u64 = ::lightning_box::protocol::MAX_SAFE_INT / 1_000;
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -128,6 +140,37 @@ pub struct LightningBoxConfig {
     pub reserved_aliases: Vec<String>,
     #[serde(default = "default_lightning_box_max_connections")]
     pub max_connections: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custodial: Option<LightningBoxCustodialConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LightningBoxCustodialConfig {
+    pub enabled: bool,
+    pub max_payment_sat: u64,
+    pub max_balance_sat: u64,
+    pub max_total_balance_sat: u64,
+    #[serde(default = "default_custodial_max_unpaid_invoices_per_user")]
+    pub max_unpaid_invoices_per_user: u32,
+    #[serde(default = "default_custodial_invoices_per_ip_per_minute")]
+    pub invoices_per_ip_per_minute: u32,
+    #[serde(default = "default_custodial_invoice_expiry_secs")]
+    pub invoice_expiry_secs: u64,
+}
+
+impl LightningBoxCustodialConfig {
+    pub fn max_payment_msat(&self) -> Option<i64> {
+        sat_to_safe_msat_i64(self.max_payment_sat)
+    }
+
+    pub fn max_balance_msat(&self) -> Option<i64> {
+        sat_to_safe_msat_i64(self.max_balance_sat)
+    }
+
+    pub fn max_total_balance_msat(&self) -> Option<i64> {
+        sat_to_safe_msat_i64(self.max_total_balance_sat)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +316,18 @@ fn default_requests_per_ip_per_minute() -> u32 {
 
 fn default_lightning_box_max_connections() -> usize {
     DEFAULT_LIGHTNING_BOX_MAX_CONNECTIONS
+}
+
+fn default_custodial_max_unpaid_invoices_per_user() -> u32 {
+    DEFAULT_CUSTODIAL_MAX_UNPAID_INVOICES_PER_USER
+}
+
+fn default_custodial_invoices_per_ip_per_minute() -> u32 {
+    DEFAULT_CUSTODIAL_INVOICES_PER_IP_PER_MINUTE
+}
+
+fn default_custodial_invoice_expiry_secs() -> u64 {
+    DEFAULT_CUSTODIAL_INVOICE_EXPIRY_SECS
 }
 
 impl Config {
@@ -611,6 +666,63 @@ impl Config {
                     lb.max_connections
                 ));
             }
+
+            if let Some(custodial) = &lb.custodial {
+                for (name, sat) in [
+                    (
+                        "lightningBox.custodial.maxPaymentSat",
+                        custodial.max_payment_sat,
+                    ),
+                    (
+                        "lightningBox.custodial.maxBalanceSat",
+                        custodial.max_balance_sat,
+                    ),
+                    (
+                        "lightningBox.custodial.maxTotalBalanceSat",
+                        custodial.max_total_balance_sat,
+                    ),
+                ] {
+                    if sat == 0 {
+                        errors.push(format!("{name} must be greater than zero"));
+                    } else if sat_to_safe_msat_i64(sat).is_none() {
+                        errors.push(format!(
+                            "{name} ({sat} sat) exceeds the 2^53 - 1 millisatoshi bound (max {MAX_CUSTODIAL_SAFE_SAT} sat)"
+                        ));
+                    }
+                }
+                if custodial.max_payment_sat > custodial.max_balance_sat {
+                    errors.push(format!(
+                        "lightningBox.custodial.maxPaymentSat ({}) must not exceed lightningBox.custodial.maxBalanceSat ({})",
+                        custodial.max_payment_sat, custodial.max_balance_sat
+                    ));
+                }
+                if custodial.max_balance_sat > custodial.max_total_balance_sat {
+                    errors.push(format!(
+                        "lightningBox.custodial.maxBalanceSat ({}) must not exceed lightningBox.custodial.maxTotalBalanceSat ({})",
+                        custodial.max_balance_sat, custodial.max_total_balance_sat
+                    ));
+                }
+                if custodial.max_unpaid_invoices_per_user == 0 {
+                    errors.push(
+                        "lightningBox.custodial.maxUnpaidInvoicesPerUser must be at least 1"
+                            .to_string(),
+                    );
+                }
+                if custodial.invoices_per_ip_per_minute == 0 {
+                    errors.push(
+                        "lightningBox.custodial.invoicesPerIpPerMinute must be at least 1"
+                            .to_string(),
+                    );
+                }
+                if custodial.invoice_expiry_secs < MIN_CUSTODIAL_INVOICE_EXPIRY_SECS
+                    || custodial.invoice_expiry_secs > MAX_CUSTODIAL_INVOICE_EXPIRY_SECS
+                {
+                    errors.push(format!(
+                        "lightningBox.custodial.invoiceExpirySecs must be between {MIN_CUSTODIAL_INVOICE_EXPIRY_SECS} and {MAX_CUSTODIAL_INVOICE_EXPIRY_SECS}, got {}",
+                        custodial.invoice_expiry_secs
+                    ));
+                }
+            }
         }
 
         if errors.is_empty() {
@@ -623,6 +735,14 @@ impl Config {
 
 fn sat_to_msat_i64(sat: u64) -> Option<i64> {
     sat.checked_mul(1_000).and_then(|v| i64::try_from(v).ok())
+}
+
+fn sat_to_safe_msat_i64(sat: u64) -> Option<i64> {
+    let msat = sat.checked_mul(1_000)?;
+    if msat > ::lightning_box::protocol::MAX_SAFE_INT {
+        return None;
+    }
+    i64::try_from(msat).ok()
 }
 
 fn max_purchase_invoice_msat(
@@ -1257,5 +1377,90 @@ mod tests {
         // An absent section switches Lightning Box off as well.
         cfg.lightning_box = None;
         assert_eq!(cfg.lightning_box_domain(), None);
+    }
+
+    #[test]
+    fn validates_lightning_box_custodial_limits_and_bounds() {
+        let base = match Config::parse_json(EXAMPLE_CONFIG) {
+            Ok(c) => c,
+            Err(err) => panic!("parse example config: {err}"),
+        };
+        let Some(ref lb) = base.lightning_box else {
+            panic!("example config must include lightningBox");
+        };
+        let Some(ref custodial) = lb.custodial else {
+            panic!("example config must include lightningBox.custodial");
+        };
+        assert!(!custodial.enabled);
+        assert_eq!(
+            custodial.max_unpaid_invoices_per_user,
+            DEFAULT_CUSTODIAL_MAX_UNPAID_INVOICES_PER_USER
+        );
+        assert_eq!(
+            custodial.invoices_per_ip_per_minute,
+            DEFAULT_CUSTODIAL_INVOICES_PER_IP_PER_MINUTE
+        );
+        assert_eq!(
+            custodial.invoice_expiry_secs,
+            DEFAULT_CUSTODIAL_INVOICE_EXPIRY_SECS
+        );
+
+        let mut at_max = base.clone();
+        if let Some(c) = at_max
+            .lightning_box
+            .as_mut()
+            .and_then(|l| l.custodial.as_mut())
+        {
+            c.max_payment_sat = MAX_CUSTODIAL_SAFE_SAT;
+            c.max_balance_sat = MAX_CUSTODIAL_SAFE_SAT;
+            c.max_total_balance_sat = MAX_CUSTODIAL_SAFE_SAT;
+            c.invoice_expiry_secs = MIN_CUSTODIAL_INVOICE_EXPIRY_SECS;
+        }
+        assert!(at_max.validate().is_ok());
+
+        // Ordering, zero, 2^53-1 bound, and expiry bounds are enforced.
+        type MutateCustodial = fn(&mut LightningBoxCustodialConfig);
+        let bad_cases: &[(&str, MutateCustodial)] = &[
+            ("zero maxPaymentSat", |c| c.max_payment_sat = 0),
+            ("zero maxBalanceSat", |c| c.max_balance_sat = 0),
+            ("zero maxTotalBalanceSat", |c| c.max_total_balance_sat = 0),
+            ("maxTotalBalanceSat over 2^53-1 msat", |c| {
+                c.max_total_balance_sat = MAX_CUSTODIAL_SAFE_SAT + 1;
+            }),
+            ("maxPaymentSat > maxBalanceSat", |c| {
+                c.max_payment_sat = 200;
+                c.max_balance_sat = 100;
+                c.max_total_balance_sat = 300;
+            }),
+            ("maxBalanceSat > maxTotalBalanceSat", |c| {
+                c.max_payment_sat = 100;
+                c.max_balance_sat = 300;
+                c.max_total_balance_sat = 200;
+            }),
+            ("zero maxUnpaidInvoicesPerUser", |c| {
+                c.max_unpaid_invoices_per_user = 0;
+            }),
+            ("zero invoicesPerIpPerMinute", |c| {
+                c.invoices_per_ip_per_minute = 0;
+            }),
+            ("expiry below 60s", |c| {
+                c.invoice_expiry_secs = MIN_CUSTODIAL_INVOICE_EXPIRY_SECS - 1;
+            }),
+            ("expiry above 86400s", |c| {
+                c.invoice_expiry_secs = MAX_CUSTODIAL_INVOICE_EXPIRY_SECS + 1;
+            }),
+        ];
+
+        for (label, mutate) in bad_cases {
+            let mut cfg = base.clone();
+            if let Some(c) = cfg
+                .lightning_box
+                .as_mut()
+                .and_then(|l| l.custodial.as_mut())
+            {
+                mutate(c);
+            }
+            assert!(cfg.validate().is_err(), "expected config error for {label}");
+        }
     }
 }

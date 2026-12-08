@@ -43,52 +43,60 @@ use tokio::task::{JoinHandle, JoinSet};
 const LND_MACAROON_PERMISSIONS_FILE: &str =
     include_str!("../../../deploy/lnd-macaroon-permissions.txt");
 
-/// Parses `deploy/lnd-macaroon-permissions.txt` into `MacaroonPermission` entries.
+/// Additional restricted lnd macaroon URI permissions for the Lightning Box custodial inbox.
+const LND_MACAROON_PERMISSIONS_CUSTODIAL_FILE: &str =
+    include_str!("../../../deploy/lnd-macaroon-permissions-custodial.txt");
+
+/// Parses one or more permission files (`deploy/lnd-macaroon-permissions*.txt`) into
+/// `MacaroonPermission` entries.
 ///
 /// Every non-blank, non-comment line must be a URI permission (`uri:/<package>.<Service>/<Method>`).
 /// Entity/action pairs are intentionally rejected so permissions never silently widen.
-fn parse_dunder_macaroon_permissions(raw: &str) -> Result<Vec<MacaroonPermission>, BoxError> {
+fn parse_dunder_macaroon_permissions(
+    files: &[(&str, &str)],
+) -> Result<Vec<MacaroonPermission>, BoxError> {
     let mut permissions = Vec::new();
     let mut seen = BTreeSet::new();
 
-    for (index, raw_line) in raw.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+    for &(file_name, raw) in files {
+        let mut file_count = 0usize;
+        for (index, raw_line) in raw.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((entity, action)) = line.split_once(':') else {
+                return Err(format!(
+                    "{file_name}:{}: expected `uri:/...`, got {line:?}",
+                    index + 1
+                )
+                .into());
+            };
+            if entity != "uri"
+                || !action.starts_with('/')
+                || action.chars().any(char::is_whitespace)
+                || action.len() < 4
+            {
+                return Err(format!(
+                    "{file_name}:{}: expected `uri:/<service>/<method>`, got {line:?}",
+                    index + 1
+                )
+                .into());
+            }
+            if !seen.insert(action.to_string()) {
+                return Err(
+                    format!("{file_name}:{}: duplicate permission {line:?}", index + 1).into(),
+                );
+            }
+            permissions.push(MacaroonPermission {
+                entity: entity.to_string(),
+                action: action.to_string(),
+            });
+            file_count += 1;
         }
-        let Some((entity, action)) = line.split_once(':') else {
-            return Err(format!(
-                "deploy/lnd-macaroon-permissions.txt:{}: expected `uri:/...`, got {line:?}",
-                index + 1
-            )
-            .into());
-        };
-        if entity != "uri"
-            || !action.starts_with('/')
-            || action.chars().any(char::is_whitespace)
-            || action.len() < 4
-        {
-            return Err(format!(
-                "deploy/lnd-macaroon-permissions.txt:{}: expected `uri:/<service>/<method>`, got {line:?}",
-                index + 1
-            )
-            .into());
+        if file_count == 0 {
+            return Err(format!("{file_name} contains no permissions").into());
         }
-        if !seen.insert(action.to_string()) {
-            return Err(format!(
-                "deploy/lnd-macaroon-permissions.txt:{}: duplicate permission {line:?}",
-                index + 1
-            )
-            .into());
-        }
-        permissions.push(MacaroonPermission {
-            entity: entity.to_string(),
-            action: action.to_string(),
-        });
-    }
-
-    if permissions.is_empty() {
-        return Err("deploy/lnd-macaroon-permissions.txt contains no permissions".into());
     }
 
     Ok(permissions)
@@ -572,7 +580,34 @@ impl TestCluster {
     /// Returns the hex-encoded binary macaroon returned by lnd. Because
     /// `allow_external_permissions` is `false`, lnd rejects any unknown URI in the file.
     pub async fn bake_dunder_macaroon_hex(&self, alias: &str) -> Result<String, BoxError> {
-        let permissions = parse_dunder_macaroon_permissions(LND_MACAROON_PERMISSIONS_FILE)?;
+        self.bake_dunder_macaroon_hex_inner(alias, false).await
+    }
+
+    /// Bakes Dunder's restricted macaroon on `alias` combining both
+    /// `deploy/lnd-macaroon-permissions.txt` and `deploy/lnd-macaroon-permissions-custodial.txt`.
+    pub async fn bake_dunder_custodial_macaroon_hex(
+        &self,
+        alias: &str,
+    ) -> Result<String, BoxError> {
+        self.bake_dunder_macaroon_hex_inner(alias, true).await
+    }
+
+    async fn bake_dunder_macaroon_hex_inner(
+        &self,
+        alias: &str,
+        include_custodial: bool,
+    ) -> Result<String, BoxError> {
+        let mut files = vec![(
+            "deploy/lnd-macaroon-permissions.txt",
+            LND_MACAROON_PERMISSIONS_FILE,
+        )];
+        if include_custodial {
+            files.push((
+                "deploy/lnd-macaroon-permissions-custodial.txt",
+                LND_MACAROON_PERMISSIONS_CUSTODIAL_FILE,
+            ));
+        }
+        let permissions = parse_dunder_macaroon_permissions(&files)?;
         let mut client = self.client(alias)?;
         let resp = bounded(&format!("bake_dunder_macaroon {alias}"), async move {
             let resp = client
@@ -1670,18 +1705,44 @@ pub async fn write_dunder_config(
     write_dunder_config_with_lightning_box(cluster, alias, dir, None).await
 }
 
-/// Same as [`write_dunder_config`], with an optional `lightningBox` config section.
+/// Same as [`write_dunder_config`], with an optional `lightningBox` config section,
+/// baking the macaroon from `deploy/lnd-macaroon-permissions.txt` alone.
 pub async fn write_dunder_config_with_lightning_box(
     cluster: &TestCluster,
     alias: &str,
     dir: &Path,
     lightning_box: Option<LightningBoxConfig>,
 ) -> Result<(Config, PathBuf), BoxError> {
+    write_dunder_config_inner(cluster, alias, dir, lightning_box, false).await
+}
+
+/// Same as [`write_dunder_config_with_lightning_box`], baking the macaroon from both
+/// `deploy/lnd-macaroon-permissions.txt` and `deploy/lnd-macaroon-permissions-custodial.txt`.
+pub async fn write_dunder_config_with_custodial_lightning_box(
+    cluster: &TestCluster,
+    alias: &str,
+    dir: &Path,
+    lightning_box: LightningBoxConfig,
+) -> Result<(Config, PathBuf), BoxError> {
+    write_dunder_config_inner(cluster, alias, dir, Some(lightning_box), true).await
+}
+
+async fn write_dunder_config_inner(
+    cluster: &TestCluster,
+    alias: &str,
+    dir: &Path,
+    lightning_box: Option<LightningBoxConfig>,
+    include_custodial_permissions: bool,
+) -> Result<(Config, PathBuf), BoxError> {
     let node = cluster
         .node(alias)
         .ok_or_else(|| format!("unknown node alias {alias:?}"))?;
     let lnd = node.lnd();
-    let macaroon_hex = cluster.bake_dunder_macaroon_hex(alias).await?;
+    let macaroon_hex = if include_custodial_permissions {
+        cluster.bake_dunder_custodial_macaroon_hex(alias).await?
+    } else {
+        cluster.bake_dunder_macaroon_hex(alias).await?
+    };
 
     let node_dir = dir.join(alias);
     fs::create_dir_all(&node_dir)?;

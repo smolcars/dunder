@@ -1,10 +1,11 @@
 use std::time::Duration;
 
-use dunder::config::LightningBoxConfig;
-use dunder::{App, AppHandle};
+use dunder::config::{LightningBoxConfig, LightningBoxCustodialConfig};
+use dunder::{App, AppError, AppHandle};
 use dunder_e2e::{
     TEST_DOMAIN, TempDir, dunder_lnd_node, sign_wallet_request, start_dunder_for_node,
-    wallet_lnd_node, with_cluster, write_dunder_config_with_lightning_box,
+    wallet_lnd_node, with_cluster, write_dunder_config_with_custodial_lightning_box,
+    write_dunder_config_with_lightning_box,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -74,6 +75,7 @@ async fn lightning_box_status_register_and_refusals() {
                 domain: None,
                 reserved_aliases: vec!["satoshi".to_string(), "admin".to_string()],
                 max_connections: dunder::config::DEFAULT_LIGHTNING_BOX_MAX_CONNECTIONS,
+                custodial: None,
             }),
         )
         .await
@@ -514,6 +516,7 @@ async fn lightning_box_ws_forwarding_and_refusals() {
                     domain: None,
                     reserved_aliases: vec![],
                     max_connections: 100,
+                    custodial: None,
                 }),
             )
             .await,
@@ -1072,6 +1075,638 @@ async fn lightning_box_ws_forwarding_and_refusals() {
         }
 
         must(disabled_app.shutdown().await, "shutdown disabled dunder");
+        cluster
+    })
+    .await;
+}
+
+async fn query_box_status_balance(
+    http: &Client,
+    base_url: &str,
+    signer: &mut lnd_grpc_rust::LndClient,
+    pubkey: &str,
+) -> u64 {
+    let req = must(
+        sign_wallet_request(signer, pubkey, "/api/v1/box/status", json!({})).await,
+        "sign box status",
+    );
+    let resp = must(
+        http.post(format!("{base_url}/api/v1/box/status"))
+            .json(&req)
+            .send()
+            .await,
+        "POST /api/v1/box/status",
+    );
+    assert_eq!(resp.status(), 200);
+    let body: Value = must(resp.json().await, "parse status JSON");
+    assert_eq!(body["status"], "OK");
+    assert_eq!(body["registered"], true);
+    must_some(body["balanceMsat"].as_u64(), "status balanceMsat")
+}
+
+/// Pays `payment_request` and returns the final status. A channel is reported active a
+/// moment before the payer's lnd will send over it; a payment made in between fails with
+/// "insufficient balance" before any HTLC is tried. Only that failure is tried again.
+async fn send_payment_to_completion(
+    payer_lnd: &mut lnd_grpc_rust::LndClient,
+    payment_request: &str,
+) -> i32 {
+    use lnd_grpc_rust::lnrpc::PaymentFailureReason;
+    use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
+    use lnd_grpc_rust::routerrpc::SendPaymentRequest;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let mut stream = must(
+            payer_lnd
+                .router()
+                .send_payment_v2(SendPaymentRequest {
+                    payment_request: payment_request.to_string(),
+                    timeout_seconds: 30,
+                    fee_limit_msat: 10_000,
+                    no_inflight_updates: true,
+                    ..Default::default()
+                })
+                .await,
+            "payer SendPaymentV2",
+        )
+        .into_inner();
+        let payment = must_some(
+            must(stream.message().await, "read SendPaymentV2 final status"),
+            "final payment message",
+        );
+        let channel_not_ready = payment.status == PaymentStatus::Failed as i32
+            && payment.failure_reason
+                == PaymentFailureReason::FailureReasonInsufficientBalance as i32
+            && payment.htlcs.is_empty();
+        if !channel_not_ready || tokio::time::Instant::now() >= deadline {
+            return payment.status;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_for_status_balance(
+    http: &Client,
+    base_url: &str,
+    signer: &mut lnd_grpc_rust::LndClient,
+    pubkey: &str,
+    expected_msat: u64,
+    timeout: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let bal = query_box_status_balance(http, base_url, signer, pubkey).await;
+        if bal == expected_msat {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for balanceMsat={expected_msat}, last saw {bal}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn box_payment_count(app: &AppHandle) -> i64 {
+    must(
+        app.db()
+            .call(|conn| {
+                let count: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM box_payment", [], |row| row.get(0))?;
+                Ok(count)
+            })
+            .await,
+        "count box_payment",
+    )
+}
+
+/// Runs the Lightning Box LB3 custodial receiving scenario on real lnd nodes:
+/// - Dunder runs on a macaroon baked from both permission files (`AddInvoice` included).
+/// - Offline wallet receives a custodial payment, credited once final, reflected in `status`
+///   and WebSocket `ready`.
+/// - Live WebSocket `balance` push when a payment becomes credited while connected.
+/// - Restart: an invoice paid while Dunder is stopped is credited exactly once across two
+///   additional worker passes.
+/// - Bad cases: amount above `maxPaymentSat`, amount over `maxBalanceSat`, unpaid-invoice cap,
+///   custodial callback refused while wallet connected, unpaid invoice moving to `expired`
+///   without adding to balance, and startup refused with Lightning Box off while a balance exists.
+#[tokio::test]
+async fn lightning_box_custodial_receiving_restart_and_limits() {
+    use dunder::lightning_box::LightningBoxTimings;
+    use lnd_grpc_rust::invoicesrpc::CancelInvoiceMsg;
+    use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
+    use lnd_grpc_rust::lnrpc::{PayReqString, PaymentHash};
+
+    let nodes = [
+        dunder_lnd_node("dunder"),
+        wallet_lnd_node("alice"),
+        wallet_lnd_node("payer"),
+    ];
+
+    with_cluster(nodes, |cluster| async move {
+        let temp_dir = must(TempDir::new("lightning-box-custodial"), "create temp dir");
+
+        must(
+            cluster.fund_nodes_with_amount(["dunder", "payer"], 0.1).await,
+            "fund dunder and payer",
+        );
+        must(
+            cluster.open_channel_with_amount("dunder", "alice", 100_000).await,
+            "open dunder -> alice channel",
+        );
+        must(
+            cluster.open_channel_with_amount("payer", "dunder", 200_000).await,
+            "open payer -> dunder channel",
+        );
+
+        let alice_pubkey = must_some(cluster.node("alice"), "alice node")
+            .lnd()
+            .public_key
+            .clone();
+
+        let clients = must(cluster.connect_nodes().await, "connect lnd clients");
+        let mut dunder_lnd = must_some(clients.get_cloned("dunder"), "dunder client");
+        let mut alice_lnd = must_some(clients.get_cloned("alice"), "alice client");
+        let mut payer_lnd = must_some(clients.get_cloned("payer"), "payer client");
+
+        let http = must(
+            Client::builder().timeout(Duration::from_secs(20)).build(),
+            "build reqwest client",
+        );
+
+        // maxPaymentSat = 20 (20_000 msat), maxBalanceSat = 35 (35_000 msat),
+        // maxUnpaidInvoicesPerUser = 2.
+        let lb_config = LightningBoxConfig {
+            enabled: true,
+            domain: None,
+            reserved_aliases: vec![],
+            max_connections: 100,
+            custodial: Some(LightningBoxCustodialConfig {
+                enabled: true,
+                max_payment_sat: 20,
+                max_balance_sat: 35,
+                max_total_balance_sat: 100,
+                max_unpaid_invoices_per_user: 2,
+                invoices_per_ip_per_minute: 30,
+                invoice_expiry_secs: 60,
+            }),
+        };
+
+        let (config, _config_path) = must(
+            write_dunder_config_with_custodial_lightning_box(
+                &cluster,
+                "dunder",
+                temp_dir.path(),
+                lb_config,
+            )
+            .await,
+            "write custodial dunder config",
+        );
+
+        let box_timings = LightningBoxTimings {
+            custodial_poll_interval: Duration::from_millis(100),
+            ..LightningBoxTimings::default()
+        };
+        let app = must(
+            App::start_with_box_timings(config.clone(), box_timings).await,
+            "start dunder with custodial lightningBox",
+        );
+        let listen_addr = app.listen_addr();
+        let base_url = format!("http://{listen_addr}");
+
+        // Register alice (she stays offline).
+        let alice_reg = must(
+            sign_wallet_request(
+                &mut alice_lnd,
+                &alice_pubkey,
+                "/api/v1/box/register",
+                json!({ "alias": "alice1" }),
+            )
+            .await,
+            "sign alice register",
+        );
+        let reg_resp = must(
+            http.post(format!("{base_url}/api/v1/box/register"))
+                .json(&alice_reg)
+                .send()
+                .await,
+            "POST /api/v1/box/register",
+        );
+        assert_eq!(reg_resp.status(), 200);
+        assert_eq!(
+            query_box_status_balance(&http, &base_url, &mut alice_lnd, &alice_pubkey).await,
+            0
+        );
+
+        // 1. Offline wallet: payer fetches terms and gets Dunder's custodial terms.
+        let terms_resp = must(
+            http.get(format!("{base_url}/.well-known/lnurlp/alice1"))
+                .send()
+                .await,
+            "GET custodial terms",
+        );
+        assert_eq!(terms_resp.status(), 200);
+        assert_eq!(
+            terms_resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let terms: Value = must(terms_resp.json().await, "parse custodial terms JSON");
+        let expected_address = format!("alice1@{TEST_DOMAIN}");
+        let expected_meta = format!(
+            r#"[["text/plain","Payment to {expected_address}"],["text/identifier","{expected_address}"]]"#
+        );
+        assert_eq!(terms["tag"], "payRequest");
+        assert_eq!(terms["minSendable"], 1_000);
+        assert_eq!(terms["maxSendable"], 20_000);
+        assert_eq!(terms["commentAllowed"], 144);
+        assert_eq!(terms["metadata"], expected_meta);
+        assert!(terms.get("payerData").is_none());
+
+        let callback_full = must_some(terms["callback"].as_str(), "callback str").to_string();
+        assert!(
+            callback_full.ends_with("/custodial"),
+            "expected custodial callback, got {callback_full}"
+        );
+        let callback_path = must_some(
+            callback_full.strip_prefix(&format!("https://{TEST_DOMAIN}")),
+            "strip callback origin",
+        )
+        .to_string();
+
+        // 2. Bad case: amount above maxPaymentSat (20_000 msat) or below 1_000 msat is refused
+        // and creates nothing.
+        for bad_amt in [999u64, 20_001] {
+            let resp = must(
+                http.get(format!("{base_url}{callback_path}?amount={bad_amt}"))
+                    .send()
+                    .await,
+                "GET out-of-range custodial invoice",
+            );
+            assert_eq!(resp.status(), 200);
+            assert_eq!(
+                resp.headers()
+                    .get("cache-control")
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            let body: Value = must(resp.json().await, "parse out-of-range error");
+            assert_eq!(body["status"], "ERROR", "amount={bad_amt}");
+        }
+        assert_eq!(box_payment_count(&app).await, 0);
+
+        // 3. Correct case: payer gets a 15_000 msat custodial invoice and pays it; balance
+        // becomes 15_000 once final, and WebSocket `ready` carries 15_000.
+        let inv1_resp = must(
+            http.get(format!(
+                "{base_url}{callback_path}?amount=15000&comment=coffee&payerdata=%7B%7D"
+            ))
+            .send()
+            .await,
+            "GET custodial invoice 1",
+        );
+        assert_eq!(inv1_resp.status(), 200);
+        assert_eq!(
+            inv1_resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let inv1_body: Value = must(inv1_resp.json().await, "parse custodial invoice 1");
+        let pr1 = must_some(inv1_body["pr"].as_str(), "pr1").to_string();
+        assert_eq!(inv1_body["routes"], json!([]));
+
+        // Verify description hash matches metadata and lnd's invoice record has memo `lightning-box <pubkey>`.
+        let decoded1 = must(
+            dunder_lnd
+                .lightning()
+                .decode_pay_req(PayReqString {
+                    pay_req: pr1.clone(),
+                })
+                .await,
+            "decode pr1",
+        )
+        .into_inner();
+        let expected_desc_hash_hex =
+            dunder::hex::encode(&openssl::sha::sha256(expected_meta.as_bytes()));
+        assert_eq!(decoded1.description_hash, expected_desc_hash_hex);
+        assert_eq!(decoded1.num_msat, 15_000);
+        let r_hash1 = must(dunder::hex::decode(&decoded1.payment_hash), "decode r_hash1");
+        let lnd_inv1 = must(
+            dunder_lnd
+                .lightning()
+                .lookup_invoice(PaymentHash {
+                    r_hash: r_hash1,
+                    ..Default::default()
+                })
+                .await,
+            "lookup lnd_inv1",
+        )
+        .into_inner();
+        assert_eq!(lnd_inv1.memo, format!("lightning-box {alice_pubkey}"));
+
+        let pay_status1 = send_payment_to_completion(&mut payer_lnd, &pr1).await;
+        assert_eq!(pay_status1, PaymentStatus::Succeeded as i32);
+
+        wait_for_status_balance(
+            &http,
+            &base_url,
+            &mut alice_lnd,
+            &alice_pubkey,
+            15_000,
+            Duration::from_secs(10),
+        )
+        .await;
+
+        // Alice connects via WebSocket -> `ready` carries the credited balance (15_000).
+        let (alice_ws, ready) =
+            connect_and_auth_ws(listen_addr, &mut alice_lnd, &alice_pubkey).await;
+        assert_eq!(ready["balanceMsat"], 15_000);
+
+        // 4. Bad case: while Alice is connected, the custodial callback is refused and creates nothing.
+        let online_cb_resp = must(
+            http.get(format!("{base_url}{callback_path}?amount=5000"))
+                .send()
+                .await,
+            "GET custodial callback while online",
+        );
+        assert_eq!(online_cb_resp.status(), 200);
+        let online_cb_body: Value = must(online_cb_resp.json().await, "parse online cb error");
+        assert_eq!(online_cb_body["status"], "ERROR");
+        assert_eq!(box_payment_count(&app).await, 1);
+
+        // Disconnect Alice so she is offline again.
+        drop(alice_ws);
+        let offline_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let t = must(
+                http.get(format!("{base_url}/.well-known/lnurlp/alice1"))
+                    .send()
+                    .await,
+                "poll terms after disconnect",
+            );
+            let b: Value = must(t.json().await, "parse terms after disconnect");
+            if b["callback"]
+                .as_str()
+                .is_some_and(|c| c.ends_with("/custodial"))
+            {
+                assert_eq!(b["maxSendable"], 20_000);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < offline_deadline,
+                "timed out waiting for alice disconnect to take effect"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // 5. Limits: unpaid invoice #1 (10_000 msat) leaves 10_000 msat room under maxBalanceSat (35_000).
+        let inv2_resp = must(
+            http.get(format!("{base_url}{callback_path}?amount=10000"))
+                .send()
+                .await,
+            "GET custodial invoice 2",
+        );
+        let inv2_body: Value = must(inv2_resp.json().await, "parse inv2 JSON");
+        let pr2 = must_some(inv2_body["pr"].as_str(), "pr2").to_string();
+
+        // Terms now reflect the remaining 10_000 msat room under maxBalanceSat.
+        let terms_after_inv2: Value = must(
+            must(
+                http.get(format!("{base_url}/.well-known/lnurlp/alice1"))
+                    .send()
+                    .await,
+                "GET terms after inv2",
+            )
+            .json()
+            .await,
+            "parse terms after inv2",
+        );
+        assert_eq!(terms_after_inv2["maxSendable"], 10_000);
+
+        // Bad case: 10_001 msat (within maxPaymentSat 20_000, but over maxBalanceSat 35_000) is refused.
+        let over_bal: Value = must(
+            must(
+                http.get(format!("{base_url}{callback_path}?amount=10001"))
+                    .send()
+                    .await,
+                "GET over maxBalanceSat",
+            )
+            .json()
+            .await,
+            "parse over maxBalanceSat",
+        );
+        assert_eq!(over_bal["status"], "ERROR");
+        assert_eq!(box_payment_count(&app).await, 2);
+
+        // Unpaid invoice #2 (5_000 msat) hits maxUnpaidInvoicesPerUser = 2.
+        let inv3_body: Value = must(
+            must(
+                http.get(format!("{base_url}{callback_path}?amount=5000"))
+                    .send()
+                    .await,
+                "GET custodial invoice 3",
+            )
+            .json()
+            .await,
+            "parse inv3 JSON",
+        );
+        let pr3 = must_some(inv3_body["pr"].as_str(), "pr3").to_string();
+
+        // Bad case: 3rd unpaid invoice is refused by the unpaid cap (even though 5_000 msat room remains).
+        let cap_resp: Value = must(
+            must(
+                http.get(format!("{base_url}{callback_path}?amount=2000"))
+                    .send()
+                    .await,
+                "GET 3rd unpaid invoice",
+            )
+            .json()
+            .await,
+            "parse unpaid cap error",
+        );
+        assert_eq!(cap_resp["status"], "ERROR");
+        assert_eq!(box_payment_count(&app).await, 3);
+
+        // 6. Bad case: unpaid invoice #2 (pr3) expires (cancelled on lnd) -> moves to `expired`
+        // and adds nothing to balance.
+        let decoded3 = must(
+            dunder_lnd
+                .lightning()
+                .decode_pay_req(PayReqString { pay_req: pr3 })
+                .await,
+            "decode pr3",
+        )
+        .into_inner();
+        let r_hash3 = must(dunder::hex::decode(&decoded3.payment_hash), "decode r_hash3");
+        must(
+            dunder_lnd
+                .invoices()
+                .cancel_invoice(CancelInvoiceMsg {
+                    payment_hash: r_hash3,
+                })
+                .await,
+            "cancel pr3 on lnd",
+        );
+
+        let exp_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let hash3_hex = decoded3.payment_hash.clone();
+        loop {
+            let h = hash3_hex.clone();
+            let state: String = must(
+                app.db()
+                    .call(move |conn| {
+                        let s: String = conn.query_row(
+                            "SELECT state FROM box_payment WHERE payment_hash = ?1",
+                            [h],
+                            |row| row.get(0),
+                        )?;
+                        Ok(s)
+                    })
+                    .await,
+                "read pr3 state",
+            );
+            if state == "expired" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < exp_deadline,
+                "timed out waiting for pr3 to move to expired, last state={state}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            query_box_status_balance(&http, &base_url, &mut alice_lnd, &alice_pubkey).await,
+            15_000
+        );
+        // Dunder deletes its expired invoice from lnd, so that public invoice requests do
+        // not fill lnd's database.
+        let gone_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let hash3: [u8; 32] = must_some(
+            must(dunder::hex::decode(&hash3_hex), "decode hash3")
+                .try_into()
+                .ok(),
+            "hash3 length",
+        );
+        loop {
+            let found = must(app.lnd().lookup_invoice(&hash3).await, "look up invoice 3");
+            if found == dunder::lnd::InvoiceLookup::NotFound {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < gone_deadline,
+                "the cancelled custodial invoice is still in lnd"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // Create one more small invoice (5_000 msat) while offline so we can also test live
+        // WebSocket `balance` push after the restart!
+        let inv4_body: Value = must(
+            must(
+                http.get(format!("{base_url}{callback_path}?amount=5000"))
+                    .send()
+                    .await,
+                "GET custodial invoice 4",
+            )
+            .json()
+            .await,
+            "parse inv4 JSON",
+        );
+        let pr4 = must_some(inv4_body["pr"].as_str(), "pr4").to_string();
+
+        // 7. Restart case: stop Dunder, pay pr2 (10_000 msat) while Dunder is stopped,
+        // restart Dunder, verify credited once (25_000) and unchanged after two extra passes.
+        must(app.shutdown().await, "shutdown dunder before restart");
+
+        let pay_status2 = send_payment_to_completion(&mut payer_lnd, &pr2).await;
+        assert_eq!(pay_status2, PaymentStatus::Succeeded as i32);
+
+        let restarted_app = must(
+            App::start_with_box_timings(config.clone(), box_timings).await,
+            "restart dunder",
+        );
+        let restarted_addr = restarted_app.listen_addr();
+        let restarted_url = format!("http://{restarted_addr}");
+
+        wait_for_status_balance(
+            &http,
+            &restarted_url,
+            &mut alice_lnd,
+            &alice_pubkey,
+            25_000,
+            Duration::from_secs(10),
+        )
+        .await;
+
+        // Run two additional worker passes and verify the balance does not change.
+        for _ in 0..2 {
+            let before = restarted_app.box_payment_passes();
+            let pass_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while restarted_app.box_payment_passes() <= before {
+                assert!(
+                    tokio::time::Instant::now() < pass_deadline,
+                    "timed out waiting for extra box_payment worker pass"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        assert_eq!(
+            query_box_status_balance(&http, &restarted_url, &mut alice_lnd, &alice_pubkey).await,
+            25_000
+        );
+
+        // Live WebSocket `balance` push: Alice connects (ready = 25_000), payer pays pr4
+        // (5_000 msat), and Alice receives `{"type":"balance","balanceMsat":30000}`.
+        let (mut alice_ws2, ready2) =
+            connect_and_auth_ws(restarted_addr, &mut alice_lnd, &alice_pubkey).await;
+        assert_eq!(ready2["balanceMsat"], 25_000);
+        let pay_status4 = send_payment_to_completion(&mut payer_lnd, &pr4).await;
+        assert_eq!(pay_status4, PaymentStatus::Succeeded as i32);
+        let balance_msg = must(
+            alice_ws2.recv_json(Duration::from_secs(10)).await,
+            "alice recv live balance push",
+        );
+        assert_eq!(balance_msg["type"], "balance");
+        assert_eq!(balance_msg["balanceMsat"], 30_000);
+        drop(alice_ws2);
+
+        must(restarted_app.shutdown().await, "shutdown restarted dunder");
+
+        // 8. Bad case: starting Dunder with Lightning Box switched off (section absent or
+        // enabled=false) on the database holding Alice's balance must be refused.
+        let mut absent_lb = config.clone();
+        absent_lb.lightning_box = None;
+        match App::start(absent_lb).await {
+            Err(AppError::LightningBoxDisabledWithCustodialState {
+                total_balance_msat,
+                unfinished_payments,
+            }) => {
+                assert_eq!(total_balance_msat, 30_000);
+                assert_eq!(unfinished_payments, 0);
+            }
+            other => panic!("expected startup refusal when lightningBox absent, got {other:?}"),
+        }
+
+        let mut disabled_lb = config;
+        if let Some(ref mut lb) = disabled_lb.lightning_box {
+            lb.enabled = false;
+        }
+        match App::start(disabled_lb).await {
+            Err(err @ AppError::LightningBoxDisabledWithCustodialState { .. }) => {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("lightningBox.enabled"),
+                    "startup error should name switch, got: {msg}"
+                );
+            }
+            other => panic!("expected startup refusal when lightningBox.enabled=false, got {other:?}"),
+        }
+
         cluster
     })
     .await;
