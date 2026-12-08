@@ -929,7 +929,7 @@ Response (`200 OK`) when Lightning Box is enabled:
 
 ### `GET /admin/api/box/users`
 
-Lists registered Lightning Box users newest first (`id DESC`), with live connection state and computed withdrawable balance. An alias search is the exception: it returns the first `limit` users in alphabetical order whose alias starts with the prefix, and has no further page (`nextBeforeId` is `null`); to see others, give a longer prefix.
+Lists registered Lightning Box users newest first (`id DESC`), with live connection state and computed withdrawable balance. An alias search is the exception: it returns the first `limit` users in alphabetical order whose alias starts with the prefix, and has no further page (`nextBeforeId` is `null`). An answer with exactly `limit` users may have left others out, and nothing in it says whether it did: to see them, give a longer prefix. A user is always found by their whole alias, which sorts first among the aliases that start with it.
 
 Query parameters (all optional):
 
@@ -1256,7 +1256,7 @@ Request body:
 ```
 
 - `amountMsat` is required and must be a non-negative integer (`400 INVALID_REQUEST` otherwise).
-- `note` is required: the reason for the amount, kept with the action row. Non-empty after trimming, at most 500 bytes, no control characters (`400 INVALID_REQUEST` otherwise), as for the LSP's refund.
+- `note` is required: the reason for the amount, kept with the action row. It is checked as the LSP's refund note is: white space at both ends is removed first (a line break there is dropped, not refused), and what is left must be non-empty, at most 500 bytes and free of control characters (`400 INVALID_REQUEST` otherwise).
 
 Preconditions checked inside the write transaction (and enforced by database triggers):
 
@@ -1298,7 +1298,7 @@ The two statements are the admin's word for what Dunder cannot check. Each has o
 
 Checked in this order:
 
-1. Both `lndRestarted` and `paymentHistoryIntact` must be `true`, and `note` must be given (non-empty after trimming, at most 500 bytes, no control characters). Otherwise `400` (`INVALID_REQUEST`) without looking at the database or lnd.
+1. Both `lndRestarted` and `paymentHistoryIntact` must be `true`, and `note` must be given (checked as for `credit` above). Otherwise `400` (`INVALID_REQUEST`) without looking at the database or lnd.
 2. The withdrawal must exist (`404 NOT_FOUND`), be in state `unknown` (`409 WITHDRAWAL_NOT_UNKNOWN`), and its invoice must have been expired for at least 10 minutes (`expiresAt + 600 <= now`, otherwise `409 WITHDRAWAL_NOT_EXPIRED_LONG_ENOUGH`).
 3. Dunder asks lnd via `TrackPaymentV2` within 20 seconds:
    - lnd answers `NOT_FOUND` (no such payment): allowed to proceed.
