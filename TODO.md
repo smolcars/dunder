@@ -141,12 +141,12 @@ Lightning Addresses for wallets, in the same process as the LSP. The design is i
 
 ### LB3. Custodial inbox: receiving
 
-- [ ] `box_payment` and its parts, with the allowed moves and the crediting rules enforced by the database
-- [ ] Dunder answers LNURL-pay itself for a wallet that is not connected (`/api/v1/box/pay/<pay id>/custodial`): row first, then `AddInvoice` with a preimage Dunder made and the user's public key in the memo; limits per user and in total, and a rate limit per client IP on custodial invoices
-- [ ] Dunder refuses to start with Lightning Box switched off while a balance or an unfinished payment exists
-- [ ] Second lnd permissions file for the custodial inbox, starting with `AddInvoice`; the custodial end-to-end tests run on a macaroon baked from both files
-- [ ] One worker advances payments from lnd's invoice state, records the settled parts, waits for each to be final, credits or sends to `review`, and keeps resolving the pending parts of a payment in `review`
-- [ ] Balance in `status` and in the `ready` and `balance` messages
+- [x] `box_payment` and its parts, with the allowed moves and the crediting rules enforced by the database
+- [x] Dunder answers LNURL-pay itself for a wallet that is not connected (`/api/v1/box/pay/<pay id>/custodial`): row first, then `AddInvoice` with a preimage Dunder made and the user's public key in the memo; limits per user and in total, and a rate limit per client IP on custodial invoices
+- [x] Dunder refuses to start with Lightning Box switched off while a balance or an unfinished payment exists
+- [x] Second lnd permissions file for the custodial inbox, starting with `AddInvoice`; the custodial end-to-end tests run on a macaroon baked from both files
+- [x] One worker advances payments from lnd's invoice state, records the settled parts, waits for each to be final, credits or sends to `review`, and keeps resolving the pending parts of a payment in `review`
+- [x] Balance in `status` and in the `ready` and `balance` messages
 - [ ] End-to-end: a payment to an offline wallet is credited once final; an invoice over the balance limit is refused; Dunder restarts between payment and credit
 
 ### LB4. Custodial inbox: withdrawing

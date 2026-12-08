@@ -117,7 +117,7 @@ Forwarding keeps no record in the database. Counts since start-up (answered, ref
 
 ### Custodial inbox
 
-If the wallet is not connected and the custodial inbox is on, Dunder answers the terms itself: `minSendable` 1,000 msat, `maxSendable` the smaller of `custodial.maxPaymentSat` and the room left under the user's balance limit, a fixed metadata naming the address, `commentAllowed` 144. If no room is left, the payer gets an error.
+If the wallet is not connected and the custodial inbox is on, Dunder answers the terms itself: `minSendable` 1,000 msat, `maxSendable` the smaller of `custodial.maxPaymentSat` and the room left under the user's balance limit, a fixed metadata naming the address, `commentAllowed` 144. If less than 1,000 msat of room is left, the payer gets an error.
 
 For the invoice request Dunder:
 
@@ -136,7 +136,7 @@ Limits checked in step 2. They decide whether a new invoice is made; they are no
 
 A withdrawal that is not yet `paid` does not make room, because it can still fail. An `unpaid` payment counts until lnd has shown that its invoice can no longer be paid, not until its expiry time, because lnd cancels an expired invoice a little after that time. Unpaid invoices are left out of the total over all users on purpose: the invoice request is public, and if they counted, a few requests could close the custodial inbox for everyone.
 
-The invoice request is public and each one creates an invoice in lnd, so custodial invoice requests have a rate limit of their own per client IP, `custodial.invoicesPerIpPerMinute` (default 10), on top of the general one. lnd keeps cancelled invoices unless it runs with `gc-canceled-invoices-on-the-fly`; the deployment guide recommends it.
+The invoice request is public and each one creates an invoice in lnd, so custodial invoice requests have a rate limit of their own per client IP, `custodial.invoicesPerIpPerMinute` (default 10), on top of the general one. lnd keeps cancelled invoices unless it runs with `gc-canceled-invoices-on-the-fly`; see [deployment.md](deployment.md) for the trade-off with the LSP's hold invoices (which otherwise leave `gc-canceled-invoices-on-the-fly` off).
 
 Dunder takes no fee on a custodial payment.
 
