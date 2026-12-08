@@ -2,9 +2,13 @@
 resolver = "3"
 members = [
     "crates/dunder",
+    "crates/lightning-box",
     "crates/e2e",
 ]
-default-members = ["crates/dunder"]
+default-members = [
+    "crates/dunder",
+    "crates/lightning-box",
+]
 
 [workspace.package]
 edition = "2024"

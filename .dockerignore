@@ -8,6 +8,9 @@
 !crates/dunder/Cargo.toml
 !crates/dunder/migrations/**
 !crates/dunder/src/**
+!crates/lightning-box/Cargo.toml
+!crates/lightning-box/migrations/**
+!crates/lightning-box/src/**
 !crates/e2e/Cargo.toml
 # The dashboard's build inputs, one by one: anything else under dashboard/ (a local
 # config, an editor file, a `public/` directory Vite would copy into the result) stays out.

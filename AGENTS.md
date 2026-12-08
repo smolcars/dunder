@@ -8,8 +8,8 @@ The same process also runs Lightning Box, a Rust rewrite of [hsjoberg/lightning-
 
 - Build: `cargo build`
 - Format check: `cargo fmt --all --check`
-- Lint (default crate `dunder`): `cargo clippy --all-targets -- -D warnings`
-- Unit tests (does not compile `dunder-e2e`): `cargo test`
+- Lint (default crates `dunder` and `lightning-box`): `cargo clippy --all-targets -- -D warnings`
+- Unit tests (default crates `dunder` and `lightning-box`; does not compile `dunder-e2e`): `cargo test`
 - End-to-end lint: `cargo clippy -p dunder-e2e --all-targets -- -D warnings`
 - End-to-end tests (requires Docker): `cargo test -p dunder-e2e`
 - Check for leftover e2e containers and networks: `docker ps -a --filter label=spawn-lnd=true` and `docker network ls --filter label=spawn-lnd=true`
