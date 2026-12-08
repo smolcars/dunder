@@ -32,9 +32,8 @@ import { formatClockTime, formatLocalDateTime } from "./time.ts";
 import type { PendingUnknownOutcome, UnknownOutcomeStore } from "./unknownOutcomes.ts";
 import { validateRequiredNote } from "./validation.ts";
 import {
-  POSSIBLE_DUPLICATE_SEND_NOTE,
   formatUnknownOutcomeMessage,
-  refusalMayFollowRecordedCopy,
+  refusalShouldReload,
 } from "./writeErrors.ts";
 import {
   ActingAdminLine,
@@ -42,8 +41,10 @@ import {
   type PageWriteNotice,
   RefusalAlert,
   WriteOutcomeBanner,
+  buildFormClosedNotice,
   createConfirmDelay,
   focusOnMount,
+  isClosableFormPhase,
 } from "./WriteFeedback.tsx";
 import {
   type WriteFormState,
@@ -149,6 +150,18 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
     setForm(null);
   };
 
+  const closeFormWithNotice = (
+    form: Extract<FailWithdrawalFormState, { readonly phase: "editing" | "refused" | "reviewing" }>,
+    subject: string,
+    summary: string,
+  ): void => {
+    submissions.invalidate();
+    confirmDelay.clear();
+    setNoteError(null);
+    setForm(null);
+    setWriteNotice(buildFormClosedNotice(form, subject, summary));
+  };
+
   const runLoad = async (
     key: string,
     state: BoxWithdrawalState | null,
@@ -178,32 +191,15 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
       setLoading(false);
 
       // Close open form if the withdrawal is no longer in `unknown` state on reload.
-      if (
-        currentForm !== null &&
-        (currentForm.phase === "editing" ||
-          currentForm.phase === "refused" ||
-          currentForm.phase === "reviewing")
-      ) {
+      if (isClosableFormPhase(currentForm)) {
         const targetId = currentForm.draft.withdrawalId;
         const fresh = resp.withdrawals.find((w) => w.id === targetId);
         if (fresh === undefined || !getBoxWithdrawalFailEligibility(fresh).offered) {
-          const duplicateDetail =
-            currentForm.phase === "refused" &&
-            refusalMayFollowRecordedCopy(currentForm.refusal)
-              ? `Previous send was refused (${currentForm.refusal.code}). ${POSSIBLE_DUPLICATE_SEND_NOTE}`
-              : null;
-          submissions.invalidate();
-          confirmDelay.clear();
-          setNoteError(null);
-          setForm(null);
-          setWriteNotice({
-            kind: "closed",
-            badge: "Form closed",
-            subject: `Withdrawal #${targetId}`,
-            summary:
-              "This withdrawal is no longer in unknown state. The form was closed and nothing more was sent.",
-            detail: duplicateDetail,
-          });
+          closeFormWithNotice(
+            currentForm,
+            `Withdrawal #${targetId}`,
+            "This withdrawal is no longer in unknown state. The form was closed and nothing more was sent.",
+          );
         } else if (currentForm.phase === "reviewing") {
           confirmDelay.start();
         }
@@ -224,6 +220,13 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
         setData(null);
         setLoadedAt(null);
         setError(message);
+        if (isClosableFormPhase(currentForm)) {
+          closeFormWithNotice(
+            currentForm,
+            `Withdrawal #${currentForm.draft.withdrawalId}`,
+            "The list could not be loaded. The form was closed and nothing more was sent.",
+          );
+        }
       }
       setLoading(false);
     }
@@ -284,7 +287,12 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
    * Opens the "Record as failed" form with both checkboxes strictly unticked every time.
    */
   const openFailForm = (w: BoxWithdrawal): void => {
-    if (unknownLocked() || !getBoxWithdrawalFailEligibility(w).offered || w.unknownSince === null) {
+    if (
+      unknownLocked() ||
+      loading() ||
+      !getBoxWithdrawalFailEligibility(w).offered ||
+      w.unknownSince === null
+    ) {
       return;
     }
     submissions.invalidate();
@@ -435,7 +443,7 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
           reason: outcome.reason,
         }),
       );
-      if (refusalMayFollowRecordedCopy(outcome)) {
+      if (refusalShouldReload(outcome)) {
         setReloadTick((n) => n + 1);
       }
       return;
@@ -934,7 +942,7 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
                                   <button
                                     type="button"
                                     class="btn btn-danger btn-xs"
-                                    disabled={formState() !== null || unknownLocked()}
+                                    disabled={formState() !== null || unknownLocked() || loading()}
                                     data-open-action={`box-fail-withdrawal-${w.id}`}
                                     onClick={() => openFailForm(w)}
                                   >

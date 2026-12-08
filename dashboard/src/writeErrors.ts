@@ -133,10 +133,19 @@ export const POSSIBLE_DUPLICATE_SEND_NOTE =
  * when the action has already been recorded: by another admin, by the same admin in another
  * tab, from the command line, or by an earlier copy of the same request that a browser sent
  * again by itself after its connection dropped. The note therefore says nothing about who
- * recorded it or when. False for
- * the refusals that say nothing about that (`400`, `403`, `413`, `415`, `429`,
- * `503 LND_UNAVAILABLE`, `ACTING_ADMIN_MISMATCH`), and for `LAST_ADMIN`: removing an admin
- * that is already gone is answered `404` (or `401` for one's own key), never `LAST_ADMIN`.
+ * recorded it or when.
+ *
+ * False for refusals that say nothing about a recorded copy (`400`, `403`, `413`, `415`,
+ * `429`, `503 LND_UNAVAILABLE`), and for the `409` codes in `NON_DUPLICATE_CONFLICT_CODES`:
+ * - `ACTING_ADMIN_MISMATCH` (wrong session in the browser);
+ * - `LAST_ADMIN` (removing an already-gone admin is `404` or `401`, never `LAST_ADMIN`);
+ * - `USER_HAS_RECORDS` (removing an already-gone user is `404`, never `USER_HAS_RECORDS`);
+ * - `CREDIT_AMOUNT_EXCEEDS_SETTLED` (an already-credited payment is `PAYMENT_NOT_IN_REVIEW`);
+ * - `WITHDRAWAL_NOT_EXPIRED_LONG_ENOUGH` and `LND_HAS_PAYMENT` (an already-failed withdrawal
+ *   is `WITHDRAWAL_NOT_UNKNOWN`).
+ *
+ * Keep this function for the duplicate-send note only; use `refusalShouldReload` to decide
+ * whether the page should reload after a refusal.
  */
 const NON_DUPLICATE_CONFLICT_CODES = new Set([
   "ACTING_ADMIN_MISMATCH",
@@ -156,6 +165,22 @@ export function refusalMayFollowRecordedCopy(refusal: {
     (refusal.httpStatus === 409 ||
       refusal.httpStatus === 404 ||
       refusal.code === "ADMIN_ALREADY_EXISTS")
+  );
+}
+
+/**
+ * True for every `404` and `409` refusal other than `ACTING_ADMIN_MISMATCH` (which restarts
+ * the signed-in view instead). The page reloads after all of these even when the duplicate
+ * note is omitted (for example, after `409 LND_HAS_PAYMENT` the payout worker may have moved
+ * the withdrawal to `paid`).
+ */
+export function refusalShouldReload(refusal: {
+  readonly httpStatus: number;
+  readonly code: string;
+}): boolean {
+  return (
+    refusal.code !== "ACTING_ADMIN_MISMATCH" &&
+    (refusal.httpStatus === 404 || refusal.httpStatus === 409)
   );
 }
 

@@ -30,9 +30,8 @@ import { formatClockTime, formatLocalDateTime } from "./time.ts";
 import type { PendingUnknownOutcome, UnknownOutcomeStore } from "./unknownOutcomes.ts";
 import { validateRequiredNote } from "./validation.ts";
 import {
-  POSSIBLE_DUPLICATE_SEND_NOTE,
   formatUnknownOutcomeMessage,
-  refusalMayFollowRecordedCopy,
+  refusalShouldReload,
 } from "./writeErrors.ts";
 import {
   ActingAdminLine,
@@ -40,8 +39,10 @@ import {
   type PageWriteNotice,
   RefusalAlert,
   WriteOutcomeBanner,
+  buildFormClosedNotice,
   createConfirmDelay,
   focusOnMount,
+  isClosableFormPhase,
 } from "./WriteFeedback.tsx";
 import {
   type WriteFormState,
@@ -139,6 +140,19 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
     setForm(null);
   };
 
+  const closeFormWithNotice = (
+    form: Extract<CreditFormState, { readonly phase: "editing" | "refused" | "reviewing" }>,
+    subject: string,
+    summary: string,
+  ): void => {
+    submissions.invalidate();
+    confirmDelay.clear();
+    setAmountError(null);
+    setNoteError(null);
+    setForm(null);
+    setWriteNotice(buildFormClosedNotice(form, subject, summary));
+  };
+
   const runLoad = async (
     key: string,
     state: BoxPaymentState | null,
@@ -168,12 +182,7 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
       setLoading(false);
 
       // If a credit form is open for a payment on this page, verify it is still eligible.
-      if (
-        currentForm !== null &&
-        (currentForm.phase === "editing" ||
-          currentForm.phase === "refused" ||
-          currentForm.phase === "reviewing")
-      ) {
+      if (isClosableFormPhase(currentForm)) {
         const targetId = currentForm.draft.paymentId;
         const fresh = resp.payments.find((p) => p.id === targetId);
         const elig = fresh !== undefined ? getBoxPaymentCreditEligibility(fresh) : null;
@@ -183,24 +192,11 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
           !elig.offered ||
           elig.settledSumMsat !== currentForm.draft.settledSumMsat
         ) {
-          const duplicateDetail =
-            currentForm.phase === "refused" &&
-            refusalMayFollowRecordedCopy(currentForm.refusal)
-              ? `Previous send was refused (${currentForm.refusal.code}). ${POSSIBLE_DUPLICATE_SEND_NOTE}`
-              : null;
-          submissions.invalidate();
-          confirmDelay.clear();
-          setAmountError(null);
-          setNoteError(null);
-          setForm(null);
-          setWriteNotice({
-            kind: "closed",
-            badge: "Form closed",
-            subject: `Payment #${targetId}`,
-            summary:
-              "This payment changed while the credit form was open. The form was closed and nothing more was sent.",
-            detail: duplicateDetail,
-          });
+          closeFormWithNotice(
+            currentForm,
+            `Payment #${targetId}`,
+            "This payment changed while the credit form was open. The form was closed and nothing more was sent.",
+          );
         } else if (currentForm.phase === "reviewing") {
           confirmDelay.start();
         }
@@ -218,6 +214,13 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
         setData(null);
         setLoadedAt(null);
         setError(message);
+        if (isClosableFormPhase(currentForm)) {
+          closeFormWithNotice(
+            currentForm,
+            `Payment #${currentForm.draft.paymentId}`,
+            "The list could not be loaded. The form was closed and nothing more was sent.",
+          );
+        }
       }
       setLoading(false);
     }
@@ -275,7 +278,7 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
   };
 
   const openCreditForm = (payment: BoxPayment): void => {
-    if (unknownLocked()) {
+    if (unknownLocked() || loading()) {
       return;
     }
     const elig = getBoxPaymentCreditEligibility(payment);
@@ -435,7 +438,7 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
           reason: outcome.reason,
         }),
       );
-      if (refusalMayFollowRecordedCopy(outcome) || outcome.code === "PENDING_PAYMENT_PARTS") {
+      if (refusalShouldReload(outcome)) {
         setReloadTick((n) => n + 1);
       }
       return;
@@ -893,7 +896,7 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
                                       <button
                                         type="button"
                                         class="btn btn-primary btn-xs"
-                                        disabled={formState() !== null || unknownLocked()}
+                                        disabled={formState() !== null || unknownLocked() || loading()}
                                         data-open-action={`box-credit-${payment.id}`}
                                         onClick={() => openCreditForm(payment)}
                                       >

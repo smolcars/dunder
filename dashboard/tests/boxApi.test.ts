@@ -14,7 +14,11 @@ import {
   setBoxUserBlocked,
   setBoxWithdrawalsPaused,
 } from "../src/api.ts";
-import { describeWriteErrorCode, refusalMayFollowRecordedCopy } from "../src/writeErrors.ts";
+import {
+  describeWriteErrorCode,
+  refusalMayFollowRecordedCopy,
+  refusalShouldReload,
+} from "../src/writeErrors.ts";
 
 const USER_PUBKEY = "02" + "a".repeat(64);
 const ADMIN_PUBKEY = "03" + "b".repeat(64);
@@ -1112,5 +1116,23 @@ describe("Lightning Box API target verification and error classification", () =>
       refusalMayFollowRecordedCopy({ httpStatus: 409, code: "PAYMENT_NOT_IN_REVIEW" }),
       true,
     );
+
+    // Every 404 and 409 refusal except ACTING_ADMIN_MISMATCH triggers a reload, even when
+    // the duplicate-send note is omitted.
+    for (const code of [
+      "LND_HAS_PAYMENT",
+      "CREDIT_AMOUNT_EXCEEDS_SETTLED",
+      "WITHDRAWAL_NOT_EXPIRED_LONG_ENOUGH",
+      "USER_HAS_RECORDS",
+      "PENDING_PAYMENT_PARTS",
+      "WITHDRAWAL_NOT_UNKNOWN",
+      "PAYMENT_NOT_IN_REVIEW",
+    ]) {
+      assert.equal(refusalShouldReload({ httpStatus: 409, code }), true, code);
+    }
+    assert.equal(refusalShouldReload({ httpStatus: 404, code: "NOT_FOUND" }), true);
+    assert.equal(refusalShouldReload({ httpStatus: 409, code: "ACTING_ADMIN_MISMATCH" }), false);
+    assert.equal(refusalShouldReload({ httpStatus: 400, code: "INVALID_REQUEST" }), false);
+    assert.equal(refusalShouldReload({ httpStatus: 503, code: "LND_UNAVAILABLE" }), false);
   });
 });

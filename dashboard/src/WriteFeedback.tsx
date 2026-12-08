@@ -5,7 +5,7 @@ import { CONFIRM_DELAY_MS, ConfirmStepGate } from "./confirmGuard.ts";
 import { shortenMiddle } from "./ids.ts";
 import { MAX_ACTION_NOTE_BYTES, trimLikeRust, utf8ByteLength } from "./validation.ts";
 import { POSSIBLE_DUPLICATE_SEND_NOTE, refusalMayFollowRecordedCopy } from "./writeErrors.ts";
-import type { WriteRefusal } from "./writeState.ts";
+import type { WriteFormState, WriteRefusal } from "./writeState.ts";
 
 export interface ConfirmDelayController {
   readonly coolingDown: () => boolean;
@@ -79,6 +79,39 @@ export interface PageWriteNotice {
   readonly summary: string;
   readonly actionId?: number | null;
   readonly detail?: string | null;
+}
+
+export function isClosableFormPhase<TDraft, TPayload, TResult>(
+  form: WriteFormState<TDraft, TPayload, TResult> | null,
+): form is Extract<
+  WriteFormState<TDraft, TPayload, TResult>,
+  { readonly phase: "editing" | "refused" | "reviewing" }
+> {
+  return (
+    form !== null &&
+    (form.phase === "editing" || form.phase === "refused" || form.phase === "reviewing")
+  );
+}
+
+export function buildFormClosedNotice<TDraft, TPayload, TResult>(
+  form: Extract<
+    WriteFormState<TDraft, TPayload, TResult>,
+    { readonly phase: "editing" | "refused" | "reviewing" }
+  >,
+  subject: string,
+  summary: string,
+): PageWriteNotice {
+  const detail =
+    form.phase === "refused" && refusalMayFollowRecordedCopy(form.refusal)
+      ? `Previous send was refused (${form.refusal.code}). ${POSSIBLE_DUPLICATE_SEND_NOTE}`
+      : null;
+  return {
+    kind: "closed",
+    badge: "Form closed",
+    subject,
+    summary,
+    detail,
+  };
 }
 
 export function WriteOutcomeBanner(props: {

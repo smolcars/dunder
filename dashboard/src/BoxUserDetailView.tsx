@@ -27,9 +27,8 @@ import { formatClockTime, formatLocalDateTime } from "./time.ts";
 import type { PendingUnknownOutcome, UnknownOutcomeStore } from "./unknownOutcomes.ts";
 import { formatPubkeyGroups, validateOptionalNote } from "./validation.ts";
 import {
-  POSSIBLE_DUPLICATE_SEND_NOTE,
   formatUnknownOutcomeMessage,
-  refusalMayFollowRecordedCopy,
+  refusalShouldReload,
 } from "./writeErrors.ts";
 import {
   ActingAdminLine,
@@ -37,8 +36,10 @@ import {
   type PageWriteNotice,
   RefusalAlert,
   WriteOutcomeBanner,
+  buildFormClosedNotice,
   createConfirmDelay,
   focusOnMount,
+  isClosableFormPhase,
 } from "./WriteFeedback.tsx";
 import {
   type WriteFormState,
@@ -117,6 +118,18 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
     submissions.dispose();
   });
 
+  const closeFormWithNotice = (
+    form: Extract<UserActionFormState, { readonly phase: "editing" | "refused" | "reviewing" }>,
+    subject: string,
+    summary: string,
+  ): void => {
+    submissions.invalidate();
+    confirmDelay.clear();
+    setNoteError(null);
+    setForm(null);
+    setWriteNotice(buildFormClosedNotice(form, subject, summary));
+  };
+
   const runLoad = async (id: number, unlockUnknown = false): Promise<void> => {
     const key = `box-user:${id}`;
     const { stamp, signal } = guard.begin(key);
@@ -147,12 +160,7 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
       }
 
       // Close any open form if the user's state changed so the action no longer applies.
-      if (
-        currentForm !== null &&
-        (currentForm.phase === "editing" ||
-          currentForm.phase === "refused" ||
-          currentForm.phase === "reviewing")
-      ) {
+      if (isClosableFormPhase(currentForm)) {
         const { kind, openedBlocked } = currentForm.draft;
         const removeElig = getBoxUserRemoveEligibility(resp);
         const stillApplicable =
@@ -162,23 +170,11 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
               ? resp.user.blocked && openedBlocked
               : removeElig.offered;
         if (!stillApplicable) {
-          const duplicateDetail =
-            currentForm.phase === "refused" &&
-            refusalMayFollowRecordedCopy(currentForm.refusal)
-              ? `Previous send was refused (${currentForm.refusal.code}). ${POSSIBLE_DUPLICATE_SEND_NOTE}`
-              : null;
-          submissions.invalidate();
-          confirmDelay.clear();
-          setNoteError(null);
-          setForm(null);
-          setWriteNotice({
-            kind: "closed",
-            badge: "Form closed",
-            subject: `User #${id}`,
-            summary:
-              "This user changed while the form was open. The form was closed and nothing more was sent.",
-            detail: duplicateDetail,
-          });
+          closeFormWithNotice(
+            currentForm,
+            `User #${id}`,
+            "This user changed while the form was open. The form was closed and nothing more was sent.",
+          );
         } else if (currentForm.phase === "reviewing") {
           confirmDelay.start();
         }
@@ -205,6 +201,13 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
         setData(null);
         setLoadedAt(null);
         setError(message);
+        if (isClosableFormPhase(currentForm)) {
+          closeFormWithNotice(
+            currentForm,
+            `User #${id}`,
+            "This user could not be loaded. The form was closed and nothing more was sent.",
+          );
+        }
       }
       setLoading(false);
     }
@@ -227,7 +230,7 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
 
   const openAction = (kind: UserActionKind): void => {
     const d = data();
-    if (d === null || unknownLocked()) {
+    if (d === null || unknownLocked() || loading()) {
       return;
     }
     submissions.invalidate();
@@ -378,7 +381,7 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
           reason: outcome.reason,
         }),
       );
-      if (refusalMayFollowRecordedCopy(outcome) || outcome.code === "USER_HAS_RECORDS") {
+      if (refusalShouldReload(outcome)) {
         setReloadTick((n) => n + 1);
       }
       return;
@@ -598,7 +601,7 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
                           <button
                             type="button"
                             class="btn btn-sm"
-                            disabled={unknownLocked()}
+                            disabled={unknownLocked() || loading()}
                             data-open-action="box-user-block"
                             onClick={() => openAction("block")}
                           >
@@ -609,7 +612,7 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
                         <button
                           type="button"
                           class="btn btn-sm"
-                          disabled={unknownLocked()}
+                          disabled={unknownLocked() || loading()}
                           data-open-action="box-user-unblock"
                           onClick={() => openAction("unblock")}
                         >
@@ -621,7 +624,7 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
                         <button
                           type="button"
                           class="btn btn-danger btn-sm"
-                          disabled={unknownLocked()}
+                          disabled={unknownLocked() || loading()}
                           data-open-action="box-user-remove"
                           onClick={() => openAction("remove")}
                         >
