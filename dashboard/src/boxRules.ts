@@ -156,10 +156,7 @@ export function getBoxWithdrawalFailEligibility(
   withdrawal: BoxWithdrawal,
 ): BoxWithdrawalFailEligibility {
   return {
-    offered:
-      withdrawal.state === "unknown" &&
-      withdrawal.unknownSince !== null &&
-      Number.isSafeInteger(withdrawal.unknownSince),
+    offered: withdrawal.state === "unknown" && withdrawal.unknownSince !== null,
     eligibleAtUnix: withdrawal.expiresAt + WITHDRAWAL_FAIL_EXPIRY_GRACE_SECS,
   };
 }

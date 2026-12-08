@@ -466,7 +466,7 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
       unknownOutcomes,
       guard: unknownCheckGuard,
       fetchRows: async (beforeId, signal) =>
-        (await getBoxPayments({ state: null, userId: null, beforeId }, signal)).payments,
+        (await getBoxPayments({ state: null, userId: null, beforeId, limit: 1 }, signal)).payments,
       subjectForRow: (row) => `Payment #${row.id}`,
       describeRow: describeCheckedBoxPaymentState,
       onLoaded: props.onLoaded,

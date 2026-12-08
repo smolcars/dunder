@@ -487,8 +487,12 @@ describe("Lightning Box response shapes", () => {
       // non-failed with failure
       { ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, state: "paid", failure: "admin" },
       { ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, failure: "not_sent" },
-      // lnd_failed without lndFailureReason
+      // lnd_failed without lndFailureReason, or with one the table cannot hold
       { ...SAMPLE_BOX_WITHDRAWAL_FAILED, failure: "lnd_failed", lndFailureReason: null },
+      { ...SAMPLE_BOX_WITHDRAWAL_FAILED, failure: "lnd_failed", lndFailureReason: "unrecognized" },
+      // a time the admin would be asked to vouch for that cannot be shown
+      { ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, unknownSince: 8_640_000_000_001 },
+      { ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, createdAt: 8_640_000_000_001 },
       // non-lnd_failed with lndFailureReason
       { ...SAMPLE_BOX_WITHDRAWAL_FAILED, failure: "admin", lndFailureReason: "FAILURE_REASON_TIMEOUT" },
       { ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, lndFailureReason: "FAILURE_REASON_TIMEOUT" },

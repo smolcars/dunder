@@ -471,7 +471,7 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
       unknownOutcomes,
       guard: unknownCheckGuard,
       fetchRows: async (beforeId, signal) =>
-        (await getBoxWithdrawals({ state: null, userId: null, beforeId }, signal)).withdrawals,
+        (await getBoxWithdrawals({ state: null, userId: null, beforeId, limit: 1 }, signal)).withdrawals,
       subjectForRow: (row) => `Withdrawal #${row.id}`,
       describeRow: describeCheckedBoxWithdrawalState,
       onLoaded: props.onLoaded,

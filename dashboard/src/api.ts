@@ -19,6 +19,7 @@
  * from a state, judgement, or verdict that this dashboard build does not understand.
  */
 
+import { isValidUnixSecs } from "./time.ts";
 import { UNKNOWN_OUTCOME_MESSAGE, describeWriteErrorCode } from "./writeErrors.ts";
 
 export const REQUEST_KINDS = ["receive", "purchase"] as const;
@@ -113,6 +114,16 @@ export type BoxWithdrawalState = (typeof BOX_WITHDRAWAL_STATES)[number];
 
 export const BOX_WITHDRAWAL_FAILURES = ["not_sent", "lnd_failed", "admin"] as const;
 export type BoxWithdrawalFailure = (typeof BOX_WITHDRAWAL_FAILURES)[number];
+
+/** The reasons lnd gives for a failed payment, as the `box_withdrawal` table allows them. */
+const BOX_LND_FAILURE_REASONS = [
+  "FAILURE_REASON_TIMEOUT",
+  "FAILURE_REASON_NO_ROUTE",
+  "FAILURE_REASON_ERROR",
+  "FAILURE_REASON_INCORRECT_PAYMENT_DETAILS",
+  "FAILURE_REASON_INSUFFICIENT_BALANCE",
+  "FAILURE_REASON_CANCELED",
+] as const;
 
 export const BOX_ADMIN_ACTION_KINDS = [
   "pause",
@@ -1259,25 +1270,29 @@ function isBoxWithdrawal(value: unknown): boolean {
   }
   const lndFailureReason = value["lndFailureReason"];
   const lndFailureReasonValid =
-    failure === "lnd_failed" ? isStr(lndFailureReason) : lndFailureReason === null;
+    failure === "lnd_failed"
+      ? isOneOf(BOX_LND_FAILURE_REASONS, lndFailureReason)
+      : lndFailureReason === null;
   if (!lndFailureReasonValid) {
     return false;
   }
+  // The admin makes statements about `unknownSince` and `createdAt`, so both must be times
+  // the page can show.
   const unknownSince = value["unknownSince"];
   const unknownSinceValid =
     state === "unknown" || failure === "admin"
-      ? isInt(unknownSince)
+      ? isValidUnixSecs(unknownSince)
       : state === "reserved" || state === "sent" || failure === "not_sent"
         ? unknownSince === null
-        : isOptInt(unknownSince);
+        : unknownSince === null || isValidUnixSecs(unknownSince);
   return (
     isPositiveSafeInt(value["id"]) &&
     isPositiveSafeInt(value["userId"]) &&
     isStr(value["paymentHash"]) &&
     isNonNegSafeInt(value["amountMsat"]) &&
-    isInt(value["expiresAt"]) &&
+    isValidUnixSecs(value["expiresAt"]) &&
     unknownSinceValid &&
-    isInt(value["createdAt"]) &&
+    isValidUnixSecs(value["createdAt"]) &&
     isInt(value["updatedAt"])
   );
 }
