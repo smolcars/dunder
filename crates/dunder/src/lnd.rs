@@ -578,6 +578,46 @@ pub struct HtlcFinalResolution {
     pub offchain: bool,
 }
 
+/// How many entries `dunder box audit` asks for in one page of one of lnd's lists.
+///
+/// A page that is too large for the gRPC message limit is asked for again at half the size.
+/// When one entry alone is too large, it is asked for once more with the larger limit that
+/// reading a single invoice uses. After a page that was read, the size starts again.
+struct AuditPaging {
+    default_size: u64,
+    size: u64,
+    large_message: bool,
+}
+
+impl AuditPaging {
+    const fn new(default_size: u64) -> Self {
+        Self {
+            default_size,
+            size: default_size,
+            large_message: false,
+        }
+    }
+
+    /// Called when lnd's answer was too large. Returns `true` if the same page should be
+    /// asked for again, `false` if there is nothing smaller left to try.
+    const fn shrink(&mut self) -> bool {
+        if self.size > 1 {
+            self.size /= 2;
+            true
+        } else if !self.large_message {
+            self.large_message = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    const fn reset(&mut self) {
+        self.size = self.default_size;
+        self.large_message = false;
+    }
+}
+
 /// One settled HTLC part on a custodial invoice read by `dunder box audit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditLndInvoiceHtlc {
@@ -611,7 +651,7 @@ pub struct AuditLndPaymentRaw {
     pub payment_hash: String,
     pub status: ObservedLndPaymentStatus,
     pub value_msat: i64,
-    /// Last hop's public key from a succeeded or in-flight HTLC attempt's route, if any.
+    /// Last hop's public key from the routes of the payment's attempts, if it can be read.
     pub destination_pubkey: Option<String>,
 }
 
@@ -1424,22 +1464,22 @@ impl Lnd {
         let mut total_invoices_read: u64 = 0;
         let mut custodial_invoices = Vec::new();
         let mut index_offset: u64 = 0;
-        let mut page_size = LIST_INVOICES_PAGE_SIZE;
-        let mut use_large_single_limit = false;
+        let mut paging = AuditPaging::new(LIST_INVOICES_PAGE_SIZE);
 
         loop {
             let mut client = self.client.clone();
             let req = ListInvoiceRequest {
                 pending_only: false,
                 index_offset,
-                num_max_invoices: page_size,
+                num_max_invoices: paging.size,
                 reversed: false,
                 creation_date_start: 0,
                 creation_date_end: 0,
             };
+            let large_message = paging.large_message;
             let call_res = self
                 .with_timeout("ListInvoices", async move {
-                    if use_large_single_limit {
+                    if large_message {
                         client
                             .lightning()
                             .clone()
@@ -1457,17 +1497,7 @@ impl Lnd {
                 Err(LndError::Rpc {
                     code: GRPC_CODE_OUT_OF_RANGE,
                     ..
-                }) if page_size > 1 => {
-                    page_size = (page_size / 2).max(1);
-                    continue;
-                }
-                Err(LndError::Rpc {
-                    code: GRPC_CODE_OUT_OF_RANGE,
-                    ..
-                }) if !use_large_single_limit => {
-                    use_large_single_limit = true;
-                    continue;
-                }
+                }) if paging.shrink() => continue,
                 Err(err) => return Err(err),
             };
 
@@ -1498,12 +1528,10 @@ impl Lnd {
                 custodial_invoices.push(parse_audit_invoice(inv)?);
             }
 
+            // The page size is a maximum: a page shorter than asked for does not mean the
+            // list has ended. Only an empty page does.
             index_offset = resp.last_index_offset;
-            if (count as u64) < page_size {
-                break;
-            }
-            page_size = LIST_INVOICES_PAGE_SIZE;
-            use_large_single_limit = false;
+            paging.reset();
         }
 
         Ok(AuditLndInvoices {
@@ -1520,24 +1548,24 @@ impl Lnd {
     pub async fn list_all_payments_for_audit(&self) -> Result<Vec<AuditLndPaymentRaw>, LndError> {
         let mut payments = Vec::new();
         let mut index_offset: u64 = 0;
-        let mut page_size = LIST_PAYMENTS_PAGE_SIZE;
-        let mut use_large_single_limit = false;
+        let mut paging = AuditPaging::new(LIST_PAYMENTS_PAGE_SIZE);
 
         loop {
             let mut client = self.client.clone();
             let req = ListPaymentsRequest {
                 include_incomplete: true,
                 index_offset,
-                max_payments: page_size,
+                max_payments: paging.size,
                 reversed: false,
                 count_total_payments: false,
                 creation_date_start: 0,
                 creation_date_end: 0,
                 omit_hops: false,
             };
+            let large_message = paging.large_message;
             let call_res = self
                 .with_timeout("ListPayments", async move {
-                    if use_large_single_limit {
+                    if large_message {
                         client
                             .lightning()
                             .clone()
@@ -1555,17 +1583,7 @@ impl Lnd {
                 Err(LndError::Rpc {
                     code: GRPC_CODE_OUT_OF_RANGE,
                     ..
-                }) if page_size > 1 => {
-                    page_size = (page_size / 2).max(1);
-                    continue;
-                }
-                Err(LndError::Rpc {
-                    code: GRPC_CODE_OUT_OF_RANGE,
-                    ..
-                }) if !use_large_single_limit => {
-                    use_large_single_limit = true;
-                    continue;
-                }
+                }) if paging.shrink() => continue,
                 Err(err) => return Err(err),
             };
 
@@ -1587,12 +1605,10 @@ impl Lnd {
                 payments.push(parse_audit_payment(payment)?);
             }
 
+            // The page size is a maximum: a page shorter than asked for does not mean the
+            // list has ended. Only an empty page does.
             index_offset = resp.last_index_offset;
-            if (count as u64) < page_size {
-                break;
-            }
-            page_size = LIST_PAYMENTS_PAGE_SIZE;
-            use_large_single_limit = false;
+            paging.reset();
         }
 
         Ok(payments)
@@ -2432,7 +2448,7 @@ fn parse_audit_payment(payment: ProtoPayment) -> Result<AuditLndPaymentRaw, LndE
         #[allow(deprecated)]
         Ok(ProtoPaymentStatus::Unknown) | Err(_) => ObservedLndPaymentStatus::Other,
     };
-    let destination_pubkey = extract_payment_destination_pubkey(&payment.htlcs)?;
+    let destination_pubkey = extract_payment_destination_pubkey(&payment.htlcs);
 
     Ok(AuditLndPaymentRaw {
         payment_hash: payment.payment_hash,
@@ -2442,35 +2458,31 @@ fn parse_audit_payment(payment: ProtoPayment) -> Result<AuditLndPaymentRaw, LndE
     })
 }
 
-fn extract_payment_destination_pubkey(
-    htlcs: &[ProtoHtlcAttempt],
-) -> Result<Option<String>, LndError> {
-    for target in [ProtoHtlcStatus::Succeeded, ProtoHtlcStatus::InFlight] {
-        let mut found: Option<&str> = None;
-        for attempt in htlcs {
-            if ProtoHtlcStatus::try_from(attempt.status).ok() != Some(target) {
-                continue;
-            }
-            let Some(last_hop) = attempt.route.as_ref().and_then(|r| r.hops.last()) else {
-                continue;
-            };
-            if last_hop.pub_key.is_empty() {
-                continue;
-            }
-            if let Some(prev) = found {
-                if prev != last_hop.pub_key {
-                    return Err(LndError::InvalidResponse {
-                        method: "ListPayments",
-                        details: "payment HTLC attempts disagree on final hop pubkey".to_string(),
-                    });
-                }
-            } else {
-                found = Some(last_hop.pub_key.as_str());
-            }
+/// The public key a payment was sent to: the last hop of its succeeded attempts' routes, or of
+/// its in-flight attempts' if none succeeded, or of its failed attempts' if none is in flight
+/// (lnd reports a payment between two tries as in flight with only failed attempts). `None`
+/// when the payment has no attempt yet, and when the attempts end at different keys, as the
+/// parts of a payment over blinded paths do: such a payment has no destination that can be
+/// read from the routes.
+fn extract_payment_destination_pubkey(htlcs: &[ProtoHtlcAttempt]) -> Option<String> {
+    for target in [
+        ProtoHtlcStatus::Succeeded,
+        ProtoHtlcStatus::InFlight,
+        ProtoHtlcStatus::Failed,
+    ] {
+        let mut last_hops = htlcs
+            .iter()
+            .filter(|attempt| ProtoHtlcStatus::try_from(attempt.status).ok() == Some(target))
+            .filter_map(|attempt| attempt.route.as_ref().and_then(|r| r.hops.last()))
+            .map(|hop| hop.pub_key.as_str())
+            .filter(|pub_key| !pub_key.is_empty());
+        let Some(first) = last_hops.next() else {
+            continue;
+        };
+        if last_hops.any(|other| other != first) {
+            return None;
         }
-        if let Some(pk) = found {
-            return Ok(Some(pk.to_string()));
-        }
+        return Some(first.to_string());
     }
-    Ok(None)
+    None
 }

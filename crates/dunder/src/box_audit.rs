@@ -41,7 +41,6 @@ pub enum AuditError {
     Lnd(LndError),
     Overflow(&'static str),
     InvalidData(String),
-    TaskJoin(tokio::task::JoinError),
 }
 
 impl fmt::Display for AuditError {
@@ -51,7 +50,6 @@ impl fmt::Display for AuditError {
             Self::Lnd(err) => write!(f, "lnd error: {err}"),
             Self::Overflow(ctx) => write!(f, "arithmetic overflow while computing {ctx}"),
             Self::InvalidData(msg) => write!(f, "invalid audit data: {msg}"),
-            Self::TaskJoin(err) => write!(f, "audit task failed: {err}"),
         }
     }
 }
@@ -61,7 +59,6 @@ impl std::error::Error for AuditError {
         match self {
             Self::Db(err) => Some(err),
             Self::Lnd(err) => Some(err),
-            Self::TaskJoin(err) => Some(err),
             Self::Overflow(_) | Self::InvalidData(_) => None,
         }
     }
@@ -206,9 +203,11 @@ pub enum AuditMismatchKind {
     SettledInvoiceNotFinal,
     SettledInvoiceNeedsReview,
     SettledInvoiceZeroParts,
+    CustodialInvoiceStillPayable,
     CreditedPaymentMissingOrUnsettledInLnd,
     UnfinishedPaymentMissingOrUnsettledInLnd,
     LndPaymentMissingWithdrawalRow,
+    LndPaymentWithoutKnownDestination,
     PaidWithdrawalMissingOrNotSucceededInLnd,
     PaidWithdrawalAmountMismatch,
     PaidWithdrawalDestinationMismatch,
@@ -345,6 +344,19 @@ struct WalletAccumulator {
     in_flight_msat: i64,
     db_credited_msat: i64,
     db_withdrawn_msat: i64,
+}
+
+/// The totals of a wallet key. Every key that can appear here was put into the set when it
+/// was built; a missing one would silently drop an amount from the report, so it is an error.
+fn wallet_mut<'a>(
+    wallets: &'a mut BTreeMap<String, WalletAccumulator>,
+    pubkey: &str,
+) -> Result<&'a mut WalletAccumulator, AuditError> {
+    wallets.get_mut(pubkey).ok_or_else(|| {
+        AuditError::InvalidData(format!(
+            "wallet {pubkey} is missing from the audit's set of wallets"
+        ))
+    })
 }
 
 fn checked_add_non_negative(
@@ -504,6 +516,21 @@ pub fn build_audit_report(input: &AuditInput) -> Result<AuditReport, AuditError>
 
     // 1. Compare settled custodial invoices in lnd against box_payment rows.
     for inv in lnd_invoices.values() {
+        if matches!(inv.state, LndInvoiceState::Open | LndInvoiceState::Accepted) {
+            // Money can still arrive on this invoice after the report was printed. An
+            // operator who settles from the report and retires the database would then owe
+            // an amount nobody recorded, so the totals are not final while one is listed.
+            mismatches.push(AuditMismatch {
+                payment_hash: inv.payment_hash.clone(),
+                kind: AuditMismatchKind::CustodialInvoiceStillPayable,
+                details: format!(
+                    "custodial invoice for wallet {} is {} in lnd and can still be paid: the totals are not final until it is settled or lnd has cancelled it; run the audit again after its expiry",
+                    inv.wallet_pubkey,
+                    lnd_invoice_state_str(inv.state),
+                ),
+            });
+            continue;
+        }
         if inv.state != LndInvoiceState::Settled {
             continue;
         }
@@ -556,23 +583,22 @@ pub fn build_audit_report(input: &AuditInput) -> Result<AuditReport, AuditError>
             }
         }
 
-        if let Some(acc) = wallets.get_mut(&inv.wallet_pubkey) {
-            checked_add_non_negative(
-                &mut acc.received_final_msat,
-                final_msat,
-                "wallet received_final_msat",
-            )?;
-            checked_add_non_negative(
-                &mut acc.received_not_final_msat,
-                not_final_msat,
-                "wallet received_not_final_msat",
-            )?;
-            checked_add_non_negative(
-                &mut acc.received_needs_review_msat,
-                needs_review_msat,
-                "wallet received_needs_review_msat",
-            )?;
-        }
+        let acc = wallet_mut(&mut wallets, &inv.wallet_pubkey)?;
+        checked_add_non_negative(
+            &mut acc.received_final_msat,
+            final_msat,
+            "wallet received_final_msat",
+        )?;
+        checked_add_non_negative(
+            &mut acc.received_not_final_msat,
+            not_final_msat,
+            "wallet received_not_final_msat",
+        )?;
+        checked_add_non_negative(
+            &mut acc.received_needs_review_msat,
+            needs_review_msat,
+            "wallet received_needs_review_msat",
+        )?;
 
         match db_payments.get(inv.payment_hash.as_str()) {
             None => {
@@ -661,13 +687,11 @@ pub fn build_audit_report(input: &AuditInput) -> Result<AuditReport, AuditError>
                         db_pay.payment_hash
                     )));
                 };
-                if let Some(acc) = wallets.get_mut(&db_pay.pubkey) {
-                    checked_add_non_negative(
-                        &mut acc.db_credited_msat,
-                        credited,
-                        "wallet db_credited_msat",
-                    )?;
-                }
+                checked_add_non_negative(
+                    &mut wallet_mut(&mut wallets, &db_pay.pubkey)?.db_credited_msat,
+                    credited,
+                    "wallet db_credited_msat",
+                )?;
                 match lnd_invoices.get(db_pay.payment_hash.as_str()) {
                     None => {
                         mismatches.push(AuditMismatch {
@@ -740,9 +764,8 @@ pub fn build_audit_report(input: &AuditInput) -> Result<AuditReport, AuditError>
             }
         });
 
-        if let Some(wallet_pk) = target_wallet
-            && let Some(acc) = wallets.get_mut(wallet_pk)
-        {
+        if let Some(wallet_pk) = target_wallet {
+            let acc = wallet_mut(&mut wallets, wallet_pk)?;
             match pay.status {
                 ObservedLndPaymentStatus::Succeeded => {
                     checked_add_non_negative(
@@ -760,6 +783,25 @@ pub fn build_audit_report(input: &AuditInput) -> Result<AuditReport, AuditError>
                 }
                 ObservedLndPaymentStatus::Failed | ObservedLndPaymentStatus::Other => {}
             }
+        }
+
+        // A payment that is not failed, that no withdrawal row knows, and whose destination
+        // cannot be read: one lnd has recorded but not yet sent a part of, or one sent over
+        // blinded paths. It is counted for no wallet, so it is listed: a withdrawal made after
+        // the backup looks like this in its first moments.
+        if !db_withdrawals.contains_key(pay.payment_hash.as_str())
+            && is_active_or_succeeded_lnd_payment(pay.status)
+            && pay.destination_pubkey.is_none()
+        {
+            mismatches.push(AuditMismatch {
+                payment_hash: pay.payment_hash.clone(),
+                kind: AuditMismatchKind::LndPaymentWithoutKnownDestination,
+                details: format!(
+                    "{} lnd payment of {} msat matches no withdrawal row and has no destination the audit can read, so it is counted for no wallet; if it is not final yet, run the audit again when it is",
+                    lnd_payment_status_str(pay.status),
+                    pay.amount_msat,
+                ),
+            });
         }
 
         if !db_withdrawals.contains_key(pay.payment_hash.as_str())
@@ -787,10 +829,9 @@ pub fn build_audit_report(input: &AuditInput) -> Result<AuditReport, AuditError>
                 | BoxWithdrawalState::Sent
                 | BoxWithdrawalState::Unknown
                 | BoxWithdrawalState::Paid
-        ) && let Some(acc) = wallets.get_mut(&w.pubkey)
-        {
+        ) {
             checked_add_non_negative(
-                &mut acc.db_withdrawn_msat,
+                &mut wallet_mut(&mut wallets, &w.pubkey)?.db_withdrawn_msat,
                 w.amount_msat,
                 "wallet db_withdrawn_msat",
             )?;
@@ -1078,10 +1119,7 @@ pub async fn run_audit(
         .unwrap_or_else(|| PathBuf::from(&config.database_path));
     let db_path_display = db_path.display().to_string();
 
-    let db_path_for_task = db_path.clone();
-    let db_snapshot = tokio::task::spawn_blocking(move || read_db_snapshot(&db_path_for_task))
-        .await
-        .map_err(AuditError::TaskJoin)??;
+    let db_snapshot = read_db_snapshot(&db_path)?;
 
     let lnd = Lnd::connect_with_macaroon(&config.lnd, macaroon_override).await?;
     let node_info = lnd.get_info().await?;
@@ -1100,7 +1138,10 @@ pub async fn run_audit(
     let mut lnd_invoices = Vec::with_capacity(raw_invoices.custodial_invoices.len());
     for raw in raw_invoices.custodial_invoices {
         let Some(wallet_pubkey) = parse_custodial_invoice_memo(&raw.memo) else {
-            continue;
+            return Err(AuditError::InvalidData(format!(
+                "invoice {} was read as a custodial invoice but its memo is not one",
+                raw.payment_hash
+            )));
         };
         let mut settled_parts = Vec::with_capacity(raw.settled_htlcs.len());
         if raw.state == LndInvoiceState::Settled {
@@ -1253,7 +1294,7 @@ mod tests {
                         AuditLndInvoice {
                             payment_hash: hash('2'),
                             wallet_pubkey: alice.clone(),
-                            state: LndInvoiceState::Open,
+                            state: LndInvoiceState::Cancelled,
                             settled_parts: vec![],
                         },
                     ],
@@ -1522,6 +1563,72 @@ mod tests {
                     expected_mismatch_kinds: vec![
                         AuditMismatchKind::LndPaymentMissingWithdrawalRow,
                         AuditMismatchKind::LndPaymentMissingWithdrawalRow,
+                    ],
+                },
+            ),
+            // An invoice that can still be paid, and payments that are not failed, match no
+            // withdrawal row and have no readable destination (recorded by lnd but no part sent
+            // yet; sent over blinded paths). None of them changes a total; each is listed.
+            (
+                "invoice still payable and payments with no destination",
+                AuditInput {
+                    db_users: vec![AuditDbUser {
+                        pubkey: alice.clone(),
+                        alias: "alice1".to_string(),
+                    }],
+                    lnd_invoices: vec![AuditLndInvoice {
+                        payment_hash: hash('1'),
+                        wallet_pubkey: alice.clone(),
+                        state: LndInvoiceState::Open,
+                        settled_parts: vec![],
+                    }],
+                    db_payments: vec![AuditDbPayment {
+                        pubkey: alice.clone(),
+                        payment_hash: hash('1'),
+                        state: BoxPaymentState::Unpaid,
+                        credited_msat: None,
+                    }],
+                    lnd_payments: vec![
+                        AuditLndPayment {
+                            payment_hash: hash('2'),
+                            status: ObservedLndPaymentStatus::Initiated,
+                            amount_msat: 7_000,
+                            destination_pubkey: None,
+                        },
+                        AuditLndPayment {
+                            payment_hash: hash('3'),
+                            status: ObservedLndPaymentStatus::Succeeded,
+                            amount_msat: 8_000,
+                            destination_pubkey: None,
+                        },
+                        // A failed one moved no money and is not listed.
+                        AuditLndPayment {
+                            payment_hash: hash('4'),
+                            status: ObservedLndPaymentStatus::Failed,
+                            amount_msat: 9_000,
+                            destination_pubkey: None,
+                        },
+                    ],
+                    ..base_input()
+                },
+                Expectation::Ok {
+                    needs_person: true,
+                    expected_wallets: vec![WalletAuditRow {
+                        pubkey: alice.clone(),
+                        alias: Some("alice1".to_string()),
+                        received_final_msat: 0,
+                        received_not_final_msat: 0,
+                        received_needs_review_msat: 0,
+                        paid_out_msat: 0,
+                        in_flight_msat: 0,
+                        owed_by_lnd_msat: 0,
+                        db_balance_msat: 0,
+                        difference_msat: 0,
+                    }],
+                    expected_mismatch_kinds: vec![
+                        AuditMismatchKind::CustodialInvoiceStillPayable,
+                        AuditMismatchKind::LndPaymentWithoutKnownDestination,
+                        AuditMismatchKind::LndPaymentWithoutKnownDestination,
                     ],
                 },
             ),
