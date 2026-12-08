@@ -7,8 +7,6 @@ use dunder::admin;
 use dunder::box_audit;
 use dunder::config::Config;
 
-const EXIT_CODE_AUDIT_NEEDS_PERSON: u8 = 2;
-
 #[derive(Debug, PartialEq, Eq)]
 enum AdminCommand {
     Add { pubkey: String, name: String },
@@ -262,15 +260,11 @@ fn run_box_audit(
         match box_audit::run_audit(config, database_path, macaroon_path).await {
             Ok(report) => {
                 print!("{}", report.format_plain_text());
-                if report.needs_person() {
-                    ExitCode::from(EXIT_CODE_AUDIT_NEEDS_PERSON)
-                } else {
-                    ExitCode::SUCCESS
-                }
+                ExitCode::from(report.exit_code())
             }
             Err(err) => {
                 eprintln!("error: {err}");
-                ExitCode::FAILURE
+                ExitCode::from(box_audit::EXIT_CODE_ERROR)
             }
         }
     })
