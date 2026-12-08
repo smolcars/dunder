@@ -1020,13 +1020,13 @@ async fn run_ws_connection(
                             Ok(wallet_msg) => match auth_conn.deliver_answer(wallet_msg) {
                                 DeliverOutcome::Delivered => {}
                                 DeliverOutcome::UnknownId { id } => {
-                                    log::warn!(
+                                    log::debug!(
                                         "dropping Lightning Box answer for unknown id {id} from {}",
                                         auth_conn.pubkey()
                                     );
                                 }
                                 DeliverOutcome::WrongKind { id } => {
-                                    log::warn!(
+                                    log::debug!(
                                         "dropping Lightning Box answer of wrong kind for id {id} from {}",
                                         auth_conn.pubkey()
                                     );

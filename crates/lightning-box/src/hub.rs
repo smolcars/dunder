@@ -394,21 +394,8 @@ impl<K: Eq + Hash + Clone> Hub<K> {
     /// Permanently marks the hub as shutting down (refusing new slots and authentications)
     /// and closes every authenticated and not-yet-authenticated connection.
     pub fn close_all_for_shutdown(&self) {
-        let (auth_entries, unauth_closers) = {
-            let mut state = self.lock_state();
-            state.shutting_down = true;
-            let auth: Vec<AuthenticatedEntry> =
-                state.authenticated.drain().map(|(_, e)| e).collect();
-            let unauth: Vec<oneshot::Sender<CloseReason>> =
-                state.unauth_closers.drain().map(|(_, tx)| tx).collect();
-            (auth, unauth)
-        };
-        for tx in unauth_closers {
-            let _ = tx.send(CloseReason::Shutdown);
-        }
-        for entry in auth_entries {
-            entry.close_and_fail_pending(CloseReason::Shutdown);
-        }
+        self.lock_state().shutting_down = true;
+        self.close_all(CloseReason::Shutdown);
     }
 
     /// Sends a `payRequest` to the connected wallet for `pubkey` and returns a handle that
