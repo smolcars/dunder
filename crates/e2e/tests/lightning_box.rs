@@ -1244,6 +1244,7 @@ async fn lightning_box_custodial_receiving_restart_and_limits() {
             max_connections: 100,
             custodial: Some(LightningBoxCustodialConfig {
                 enabled: true,
+                withdrawals_enabled: true,
                 max_payment_sat: 20,
                 max_balance_sat: 35,
                 max_total_balance_sat: 100,

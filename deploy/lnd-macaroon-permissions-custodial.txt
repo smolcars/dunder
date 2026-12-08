@@ -1,8 +1,8 @@
 # Additional restricted lnd macaroon permissions for the Lightning Box custodial inbox.
 #
 # Combined with deploy/lnd-macaroon-permissions.txt when baking a macaroon for a Dunder
-# node with lightningBox.custodial.enabled set to true (or while custodial balances or
-# unfinished payments remain).
+# node with lightningBox.custodial.enabled set to true (or while custodial balances,
+# unfinished payments, or unfinished withdrawals remain).
 #
 # One lnd URI permission per line (`uri:/<package>.<Service>/<Method>`).
 # Blank lines and `#` comments are ignored.
@@ -11,3 +11,8 @@
 uri:/lnrpc.Lightning/AddInvoice
 # Deletes one cancelled invoice: Dunder removes its own expired custodial invoices.
 uri:/lnrpc.Lightning/DeleteCanceledInvoice
+uri:/lnrpc.Lightning/DecodePayReq
+
+# routerrpc.Router
+uri:/routerrpc.Router/SendPaymentV2
+uri:/routerrpc.Router/TrackPaymentV2

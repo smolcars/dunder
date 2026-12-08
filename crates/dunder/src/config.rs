@@ -148,6 +148,8 @@ pub struct LightningBoxConfig {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LightningBoxCustodialConfig {
     pub enabled: bool,
+    #[serde(default = "default_custodial_withdrawals_enabled")]
+    pub withdrawals_enabled: bool,
     pub max_payment_sat: u64,
     pub max_balance_sat: u64,
     pub max_total_balance_sat: u64,
@@ -316,6 +318,10 @@ fn default_requests_per_ip_per_minute() -> u32 {
 
 fn default_lightning_box_max_connections() -> usize {
     DEFAULT_LIGHTNING_BOX_MAX_CONNECTIONS
+}
+
+fn default_custodial_withdrawals_enabled() -> bool {
+    true
 }
 
 fn default_custodial_max_unpaid_invoices_per_user() -> u32 {
@@ -1392,6 +1398,7 @@ mod tests {
             panic!("example config must include lightningBox.custodial");
         };
         assert!(!custodial.enabled);
+        assert!(custodial.withdrawals_enabled);
         assert_eq!(
             custodial.max_unpaid_invoices_per_user,
             DEFAULT_CUSTODIAL_MAX_UNPAID_INVOICES_PER_USER
