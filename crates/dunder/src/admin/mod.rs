@@ -1,4 +1,5 @@
 pub mod auth;
+mod box_http;
 pub mod http;
 
 use std::fmt;

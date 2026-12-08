@@ -196,6 +196,9 @@ pub(crate) struct HttpState {
     pub(crate) admin_overview_cache: SingleFlightCache<(), AdminOverview, ()>,
     pub(crate) admin_node_cache: SingleFlightCache<(), AdminNodeSnapshot, ()>,
     pub(crate) admin_daily_stats_cache: SingleFlightCache<u32, AdminDailyStats, ()>,
+    pub(crate) admin_box_overview_cache: SingleFlightCache<(), ::lightning_box::BoxOverviewDb, ()>,
+    pub(crate) admin_box_daily_stats_cache:
+        SingleFlightCache<u32, ::lightning_box::BoxDailyStats, ()>,
     dashboard: Option<Arc<DashboardAssets>>,
     pub(crate) lightning_box: Option<LightningBoxRuntime>,
 }
@@ -354,6 +357,11 @@ pub async fn serve(
         admin_overview_cache: SingleFlightCache::new(ADMIN_OVERVIEW_CACHE_TTL, Duration::ZERO),
         admin_node_cache: SingleFlightCache::new(ADMIN_NODE_CACHE_TTL, ADMIN_NODE_ERROR_CACHE_TTL),
         admin_daily_stats_cache: SingleFlightCache::new(
+            ADMIN_DAILY_STATS_CACHE_TTL,
+            ADMIN_DAILY_STATS_ERROR_CACHE_TTL,
+        ),
+        admin_box_overview_cache: SingleFlightCache::new(ADMIN_OVERVIEW_CACHE_TTL, Duration::ZERO),
+        admin_box_daily_stats_cache: SingleFlightCache::new(
             ADMIN_DAILY_STATS_CACHE_TTL,
             ADMIN_DAILY_STATS_ERROR_CACHE_TTL,
         ),

@@ -16,6 +16,7 @@ use crate::admin::auth::{
     check_same_origin, extract_session_cookie, hash_session_token, is_https_via_trusted_proxy,
     validate_action_note, validate_admin_name, validate_optional_action_note,
 };
+use crate::admin::box_http::{self, BoxAdminRoute, PATH_BOX_OVERVIEW, PATH_BOX_PREFIX};
 use crate::channels::{
     AcknowledgeChannelCheckError, ChannelJudgement, MarkOpenedCheckError,
     SentAttemptsChannelFailure, SnapshotBaselineFailure, check_sent_attempts_against_channels,
@@ -77,9 +78,9 @@ const MAX_ADMINS_LIST: usize = 1_000;
 const ADMIN_PENDING_CHANNELS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Longest the lnd reads for admin checks (refund, open-attempt inspection and resolution,
-/// cancel-settling) may take. Below the HTTP request timeout, so the admin gets an answer
-/// that says nothing was recorded.
-const ADMIN_LND_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+/// cancel-settling, Lightning Box withdrawal fail) may take. Below the HTTP request timeout,
+/// so the admin gets an answer that says nothing was recorded.
+pub(super) const ADMIN_LND_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Returns true for paths under `/admin/api/`.
 pub fn is_admin_api_path(raw_path: &str) -> bool {
@@ -125,6 +126,8 @@ enum SessionRoute<'a> {
     ChannelOpening,
     Admins,
     AdminDelete(&'a str),
+    BoxOverview,
+    Box(BoxAdminRoute<'a>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,9 +153,14 @@ impl<'a> AdminRoute<'a> {
             PATH_STATS_DAILY => Self::Session(SessionRoute::StatsDaily),
             PATH_CHANNEL_OPENING => Self::Session(SessionRoute::ChannelOpening),
             PATH_ADMINS => Self::Session(SessionRoute::Admins),
+            PATH_BOX_OVERVIEW => Self::Session(SessionRoute::BoxOverview),
             _ => {
                 let one_segment =
                     |rest: &'a str| !rest.is_empty() && !rest.contains('/') && !rest.contains('%');
+                if let Some(rest) = raw_path.strip_prefix(PATH_BOX_PREFIX) {
+                    return BoxAdminRoute::match_suffix(rest)
+                        .map(|r| Self::Session(SessionRoute::Box(r)));
+                }
                 if let Some(rest) = raw_path.strip_prefix(PATH_REQUESTS_PREFIX) {
                     if let Some((id, sub)) = rest.split_once('/') {
                         if !one_segment(id) {
@@ -230,10 +238,12 @@ impl<'a> AdminRoute<'a> {
                 | SessionRoute::OpenAttemptDetail(_)
                 | SessionRoute::PendingChannels
                 | SessionRoute::ActionsList
-                | SessionRoute::StatsDaily,
+                | SessionRoute::StatsDaily
+                | SessionRoute::BoxOverview,
             ) => "GET",
             Self::Session(SessionRoute::Admins) => "GET, POST",
             Self::Session(SessionRoute::AdminDelete(_)) => "DELETE",
+            Self::Session(SessionRoute::Box(r)) => r.allow_header(),
         }
     }
 }
@@ -269,9 +279,9 @@ fn check_admin_https(
 
 /// Authenticated admin identity plus the SHA-256 hash of the session cookie so write
 /// handlers can re-verify the session inside the write's `BEGIN IMMEDIATE` transaction.
-struct AuthenticatedAdmin {
-    session: AdminSession,
-    token_hash: String,
+pub(super) struct AuthenticatedAdmin {
+    pub(super) session: AdminSession,
+    pub(super) token_hash: String,
 }
 
 /// Dispatches an `/admin/api/` request after the per-IP rate limit has already passed.
@@ -288,6 +298,11 @@ pub(crate) async fn dispatch_admin_request(
     let Some(route) = AdminRoute::match_exact(raw_path) else {
         return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", None);
     };
+    // When Lightning Box is off in config, only `/admin/api/box/overview` exists; every
+    // other `/admin/api/box/` route answers 404 NOT_FOUND.
+    if matches!(route, AdminRoute::Session(SessionRoute::Box(_))) && state.lightning_box.is_none() {
+        return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", None);
+    }
 
     if !route.allows(req.method()) {
         let mut resp = error_response(
@@ -371,13 +386,14 @@ async fn dispatch_authenticated(
     route: SessionRoute<'_>,
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
-    let takes_query = matches!(
-        route,
+    let takes_query = match &route {
         SessionRoute::RequestsList
-            | SessionRoute::OpenAttemptsList
-            | SessionRoute::ActionsList
-            | SessionRoute::StatsDaily
-    );
+        | SessionRoute::OpenAttemptsList
+        | SessionRoute::ActionsList
+        | SessionRoute::StatsDaily => true,
+        SessionRoute::Box(r) => r.takes_query(),
+        _ => false,
+    };
     if !takes_query && let Err(resp) = reject_unexpected_query(req.uri().query()) {
         return resp;
     }
@@ -452,6 +468,20 @@ async fn dispatch_authenticated(
                 return resp;
             }
             handle_delete_admin(state, &auth, pubkey).await
+        }
+        SessionRoute::BoxOverview => box_http::handle_box_overview(state).await,
+        SessionRoute::Box(box_route) => {
+            let query = req.uri().query().map(str::to_string);
+            let body = if *req.method() == Method::GET {
+                None
+            } else {
+                match read_request_body(req).await {
+                    Ok(b) => Some(b),
+                    Err(resp) => return resp,
+                }
+            };
+            box_http::dispatch_box_route(state, &auth, box_route, query.as_deref(), body.as_deref())
+                .await
         }
     }
 }
@@ -564,7 +594,7 @@ async fn require_admin_session_for_request(
     })
 }
 
-fn unauthorized_response() -> Response<Full<Bytes>> {
+pub(super) fn unauthorized_response() -> Response<Full<Bytes>> {
     error_response(
         StatusCode::UNAUTHORIZED,
         "UNAUTHORIZED",
@@ -2310,12 +2340,12 @@ struct ActionsListResponse {
     next_before_id: Option<i64>,
 }
 
-struct ActionsQuery {
-    before_id: Option<i64>,
-    limit: usize,
+pub(super) struct ActionsQuery {
+    pub(super) before_id: Option<i64>,
+    pub(super) limit: usize,
 }
 
-fn parse_actions_query(query: Option<&str>) -> Option<ActionsQuery> {
+pub(super) fn parse_actions_query(query: Option<&str>) -> Option<ActionsQuery> {
     let mut before_id: Option<i64> = None;
     let mut limit: Option<usize> = None;
 
@@ -2426,7 +2456,7 @@ struct DailyStatsResponse {
     daily: Vec<DailyStatsDayDto>,
 }
 
-fn parse_daily_stats_query(query: Option<&str>) -> Option<u32> {
+pub(super) fn parse_daily_stats_query(query: Option<&str>) -> Option<u32> {
     let mut days: Option<u32> = None;
 
     if let Some(q) = query
@@ -3389,7 +3419,7 @@ fn channel_matches_attempt_response(
     )
 }
 
-fn lnd_unavailable_response(detail: &'static str) -> Response<Full<Bytes>> {
+pub(super) fn lnd_unavailable_response(detail: &'static str) -> Response<Full<Bytes>> {
     error_response(
         StatusCode::SERVICE_UNAVAILABLE,
         "LND_UNAVAILABLE",
@@ -4101,7 +4131,7 @@ async fn handle_cancel_settling_request(
     }
 }
 
-fn parse_positive_i64(raw: &str) -> Option<i64> {
+pub(super) fn parse_positive_i64(raw: &str) -> Option<i64> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -4109,7 +4139,7 @@ fn parse_positive_i64(raw: &str) -> Option<i64> {
     (val >= 1).then_some(val)
 }
 
-fn parse_page_limit(raw: &str) -> Option<usize> {
+pub(super) fn parse_page_limit(raw: &str) -> Option<usize> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -4573,11 +4603,48 @@ mod tests {
             "/admin/api/channel-opening",
             "/admin/api/admins",
             "/admin/api/admins/02aa",
+            "/admin/api/box/overview",
+            "/admin/api/box/users",
+            "/admin/api/box/users/7",
+            "/admin/api/box/users/7/block",
+            "/admin/api/box/users/7/unblock",
+            "/admin/api/box/users/7/remove",
+            "/admin/api/box/payments",
+            "/admin/api/box/payments/12/credit",
+            "/admin/api/box/withdrawals",
+            "/admin/api/box/withdrawals/9/fail",
+            "/admin/api/box/actions",
+            "/admin/api/box/stats/daily",
+            "/admin/api/box/paused",
+            "/admin/api/box/withdrawals-paused",
         ] {
             assert!(
                 matches!(AdminRoute::match_exact(path), Some(AdminRoute::Session(_))),
                 "{path} must need a session"
             );
+        }
+
+        // Trailing slashes, percent-encoding, and unknown Lightning Box subpaths are rejected.
+        for bad in [
+            "/admin/api/box",
+            "/admin/api/box/",
+            "/admin/api/box/overview/",
+            "/admin/api/box/users/",
+            "/admin/api/box/users/7/",
+            "/admin/api/box/users/7/block/",
+            "/admin/api/box/users/7%30/block",
+            "/admin/api/box/users//block",
+            "/admin/api/box/payments/12",
+            "/admin/api/box/payments/12/credit/",
+            "/admin/api/box/payments/1%32/credit",
+            "/admin/api/box/withdrawals/9",
+            "/admin/api/box/withdrawals/9/fail/",
+            "/admin/api/box/withdrawals/9%30/fail",
+            "/admin/api/box/stats/daily/",
+            "/admin/api/box/paused/",
+            "/admin/api/box/withdrawals-paused/",
+        ] {
+            assert_eq!(AdminRoute::match_exact(bad), None, "{bad} must not match");
         }
     }
 
