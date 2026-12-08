@@ -1244,6 +1244,7 @@ async fn lightning_box_custodial_receiving_restart_and_limits() {
             max_connections: 100,
             custodial: Some(LightningBoxCustodialConfig {
                 enabled: true,
+                withdrawals_enabled: true,
                 max_payment_sat: 20,
                 max_balance_sat: 35,
                 max_total_balance_sat: 100,
@@ -1685,9 +1686,11 @@ async fn lightning_box_custodial_receiving_restart_and_limits() {
             Err(AppError::LightningBoxDisabledWithCustodialState {
                 total_balance_msat,
                 unfinished_payments,
+                unfinished_withdrawals,
             }) => {
                 assert_eq!(total_balance_msat, 30_000);
                 assert_eq!(unfinished_payments, 0);
+                assert_eq!(unfinished_withdrawals, 0);
             }
             other => panic!("expected startup refusal when lightningBox absent, got {other:?}"),
         }
@@ -1706,6 +1709,1051 @@ async fn lightning_box_custodial_receiving_restart_and_limits() {
             }
             other => panic!("expected startup refusal when lightningBox.enabled=false, got {other:?}"),
         }
+
+        cluster
+    })
+    .await;
+}
+
+async fn query_box_status(
+    http: &Client,
+    base_url: &str,
+    signer: &mut lnd_grpc_rust::LndClient,
+    pubkey: &str,
+) -> Value {
+    let req = must(
+        sign_wallet_request(signer, pubkey, "/api/v1/box/status", json!({})).await,
+        "sign box status",
+    );
+    let resp = must(
+        http.post(format!("{base_url}/api/v1/box/status"))
+            .json(&req)
+            .send()
+            .await,
+        "POST /api/v1/box/status",
+    );
+    assert_eq!(resp.status(), 200);
+    let body: Value = must(resp.json().await, "parse status JSON");
+    assert_eq!(body["status"], "OK");
+    body
+}
+
+async fn register_box_user(
+    http: &Client,
+    base_url: &str,
+    signer: &mut lnd_grpc_rust::LndClient,
+    pubkey: &str,
+    alias: &str,
+) {
+    let req = must(
+        sign_wallet_request(
+            signer,
+            pubkey,
+            "/api/v1/box/register",
+            json!({ "alias": alias }),
+        )
+        .await,
+        "sign box register",
+    );
+    let resp = must(
+        http.post(format!("{base_url}/api/v1/box/register"))
+            .json(&req)
+            .send()
+            .await,
+        "POST /api/v1/box/register",
+    );
+    assert_eq!(resp.status(), 200);
+}
+
+async fn credit_custodial_balance(
+    http: &Client,
+    base_url: &str,
+    payer_lnd: &mut lnd_grpc_rust::LndClient,
+    wallet_lnd: &mut lnd_grpc_rust::LndClient,
+    wallet_pubkey: &str,
+    alias: &str,
+    amount_msat: u64,
+) {
+    use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
+
+    let terms_resp = must(
+        http.get(format!("{base_url}/.well-known/lnurlp/{alias}"))
+            .send()
+            .await,
+        "GET custodial terms",
+    );
+    assert_eq!(terms_resp.status(), 200);
+    let terms: Value = must(terms_resp.json().await, "parse custodial terms");
+    let callback_full = must_some(terms["callback"].as_str(), "callback str");
+    assert!(
+        callback_full.ends_with("/custodial"),
+        "expected custodial callback, got {callback_full}"
+    );
+    let callback_path = must_some(
+        callback_full.strip_prefix(&format!("https://{TEST_DOMAIN}")),
+        "strip callback origin",
+    );
+
+    let inv_resp = must(
+        http.get(format!("{base_url}{callback_path}?amount={amount_msat}"))
+            .send()
+            .await,
+        "GET custodial invoice",
+    );
+    assert_eq!(inv_resp.status(), 200);
+    let inv_body: Value = must(inv_resp.json().await, "parse custodial invoice");
+    let pr = must_some(inv_body["pr"].as_str(), "custodial pr");
+
+    let pay_status = send_payment_to_completion(payer_lnd, pr).await;
+    assert_eq!(pay_status, PaymentStatus::Succeeded as i32);
+
+    wait_for_status_balance(
+        http,
+        base_url,
+        wallet_lnd,
+        wallet_pubkey,
+        amount_msat,
+        Duration::from_secs(10),
+    )
+    .await;
+}
+
+async fn add_wallet_invoice(
+    wallet_lnd: &mut lnd_grpc_rust::LndClient,
+    amount_msat: i64,
+    expiry_secs: i64,
+    cltv_expiry: u64,
+) -> (String, Vec<u8>) {
+    use lnd_grpc_rust::lnrpc::Invoice;
+
+    let resp = must(
+        wallet_lnd
+            .lightning()
+            .add_invoice(Invoice {
+                value_msat: amount_msat,
+                expiry: expiry_secs,
+                cltv_expiry,
+                ..Default::default()
+            })
+            .await,
+        "wallet AddInvoice",
+    )
+    .into_inner();
+    (resp.payment_request, resp.r_hash)
+}
+
+async fn add_wallet_hold_invoice(
+    wallet_lnd: &mut lnd_grpc_rust::LndClient,
+    amount_msat: i64,
+    expiry_secs: i64,
+    cltv_expiry: u64,
+) -> ([u8; 32], [u8; 32], String) {
+    use lnd_grpc_rust::invoicesrpc::AddHoldInvoiceRequest;
+
+    let preimage = must(dunder::random::random_bytes::<32>(), "generate preimage");
+    let hash = openssl::sha::sha256(&preimage);
+    let resp = must(
+        wallet_lnd
+            .invoices()
+            .add_hold_invoice(AddHoldInvoiceRequest {
+                hash: hash.to_vec(),
+                value_msat: amount_msat,
+                expiry: expiry_secs,
+                cltv_expiry,
+                ..Default::default()
+            })
+            .await,
+        "wallet AddHoldInvoice",
+    )
+    .into_inner();
+    (preimage, hash, resp.payment_request)
+}
+
+async fn post_withdraw(
+    http: &Client,
+    base_url: &str,
+    signer: &mut lnd_grpc_rust::LndClient,
+    pubkey: &str,
+    payment_request: &str,
+) -> (u16, Value) {
+    let req = must(
+        sign_wallet_request(
+            signer,
+            pubkey,
+            "/api/v1/box/withdraw",
+            json!({ "paymentRequest": payment_request }),
+        )
+        .await,
+        "sign box withdraw",
+    );
+    let resp = must(
+        http.post(format!("{base_url}/api/v1/box/withdraw"))
+            .json(&req)
+            .send()
+            .await,
+        "POST /api/v1/box/withdraw",
+    );
+    let status = resp.status().as_u16();
+    let body: Value = must(resp.json().await, "parse withdraw JSON");
+    (status, body)
+}
+
+async fn wait_for_withdrawal_state(
+    app: &AppHandle,
+    withdrawal_id: i64,
+    expected_state: &str,
+    timeout: Duration,
+) -> (String, Option<i64>) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (state, unknown_since): (String, Option<i64>) = must(
+            app.db()
+                .call(move |conn| {
+                    let row = conn.query_row(
+                        "SELECT state, unknown_since FROM box_withdrawal WHERE id = ?1",
+                        [withdrawal_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    Ok(row)
+                })
+                .await,
+            "query box_withdrawal state",
+        );
+        if state == expected_state {
+            return (state, unknown_since);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for withdrawal {withdrawal_id} to reach {expected_state}, last saw {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_invoice_state(
+    wallet_lnd: &mut lnd_grpc_rust::LndClient,
+    r_hash: &[u8],
+    expected_state: i32,
+    timeout: Duration,
+) -> i64 {
+    use lnd_grpc_rust::lnrpc::PaymentHash;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let inv = must(
+            wallet_lnd
+                .lightning()
+                .lookup_invoice(PaymentHash {
+                    r_hash: r_hash.to_vec(),
+                    ..Default::default()
+                })
+                .await,
+            "wallet LookupInvoice",
+        )
+        .into_inner();
+        if inv.state == expected_state {
+            return inv.amt_paid_msat;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for invoice state {expected_state}, last saw {}",
+            inv.state
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+struct WithdrawScenarioCtx<'a> {
+    cluster: &'a dunder_e2e::TestCluster,
+    http: &'a Client,
+    dunder_lnd: &'a mut lnd_grpc_rust::LndClient,
+    alice_lnd: &'a mut lnd_grpc_rust::LndClient,
+    payer_lnd: &'a mut lnd_grpc_rust::LndClient,
+    alice_pubkey: &'a str,
+    fast_timings: dunder::lightning_box::LightningBoxTimings,
+}
+
+fn custodial_lb_config(enabled: bool, withdrawals_enabled: bool) -> LightningBoxConfig {
+    LightningBoxConfig {
+        enabled: true,
+        domain: None,
+        reserved_aliases: vec![],
+        max_connections: 100,
+        custodial: Some(LightningBoxCustodialConfig {
+            enabled,
+            withdrawals_enabled,
+            max_payment_sat: 50,
+            max_balance_sat: 100,
+            max_total_balance_sat: 200,
+            max_unpaid_invoices_per_user: 10,
+            invoices_per_ip_per_minute: 60,
+            invoice_expiry_secs: 600,
+        }),
+    }
+}
+
+async fn run_withdraw_scenario_1(ctx: &mut WithdrawScenarioCtx<'_>, dir: &std::path::Path) {
+    use lnd_grpc_rust::invoicesrpc::SettleInvoiceMsg;
+    use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
+    use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
+
+    let (s1_config, _) = must(
+        write_dunder_config_with_custodial_lightning_box(
+            ctx.cluster,
+            "dunder",
+            dir,
+            custodial_lb_config(true, true),
+        )
+        .await,
+        "write s1 config",
+    );
+    let app1 = must(
+        App::start_with_box_timings(s1_config.clone(), ctx.fast_timings).await,
+        "start s1 dunder",
+    );
+    let s1_addr = app1.listen_addr();
+    let s1_url = format!("http://{s1_addr}");
+
+    register_box_user(ctx.http, &s1_url, ctx.alice_lnd, ctx.alice_pubkey, "alice1").await;
+    credit_custodial_balance(
+        ctx.http,
+        &s1_url,
+        ctx.payer_lnd,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        "alice1",
+        40_000,
+    )
+    .await;
+
+    let status_before = query_box_status(ctx.http, &s1_url, ctx.alice_lnd, ctx.alice_pubkey).await;
+    assert_eq!(status_before["balanceMsat"], 40_000);
+    assert!(status_before["latestWithdrawal"].is_null());
+
+    // Connect Alice over WebSocket to verify live `balance` push on withdrawal completion.
+    let (mut alice_ws, ready) = connect_and_auth_ws(s1_addr, ctx.alice_lnd, ctx.alice_pubkey).await;
+    assert_eq!(ready["balanceMsat"], 40_000);
+
+    // Partial withdrawal of 15_000 msat.
+    let (w1_pr, w1_hash) = add_wallet_invoice(ctx.alice_lnd, 15_000, 600, 40).await;
+    let (code, body) =
+        post_withdraw(ctx.http, &s1_url, ctx.alice_lnd, ctx.alice_pubkey, &w1_pr).await;
+    assert_eq!(code, 200, "w1 body={body}");
+    assert_eq!(body["status"], "OK");
+    let w1_id = must_some(body["withdrawal"]["id"].as_i64(), "w1 id");
+    assert_eq!(body["withdrawal"]["amountMsat"], 15_000);
+    assert_eq!(body["withdrawal"]["state"], "reserved");
+
+    // Wait for live WebSocket balance update (25_000 msat) and paid state.
+    let bal_msg = must(
+        alice_ws.recv_json(Duration::from_secs(10)).await,
+        "alice ws balance push after w1 paid",
+    );
+    assert_eq!(bal_msg["type"], "balance");
+    assert_eq!(bal_msg["balanceMsat"], 25_000);
+    drop(alice_ws);
+
+    wait_for_withdrawal_state(&app1, w1_id, "paid", Duration::from_secs(10)).await;
+    let amt_received = wait_for_invoice_state(
+        ctx.alice_lnd,
+        &w1_hash,
+        InvoiceState::Settled as i32,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(amt_received, 15_000);
+
+    let status_after = query_box_status(ctx.http, &s1_url, ctx.alice_lnd, ctx.alice_pubkey).await;
+    assert_eq!(status_after["balanceMsat"], 25_000);
+    assert_eq!(status_after["latestWithdrawal"]["id"], w1_id);
+    assert_eq!(status_after["latestWithdrawal"]["amountMsat"], 15_000);
+    assert_eq!(status_after["latestWithdrawal"]["state"], "paid");
+    assert!(status_after["latestWithdrawal"]["failure"].is_null());
+
+    // Refusal 1a: invoice whose destination is another node (`payer`).
+    let (other_pr, _) = add_wallet_invoice(ctx.payer_lnd, 5_000, 600, 40).await;
+    let (code, body) = post_withdraw(
+        ctx.http,
+        &s1_url,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        &other_pr,
+    )
+    .await;
+    assert_eq!(code, 400, "wrong destination body={body}");
+    assert_eq!(body["code"], "WRONG_DESTINATION");
+
+    // Refusal 1b: amount over remaining balance (25_001 > 25_000).
+    let (over_pr, _) = add_wallet_invoice(ctx.alice_lnd, 25_001, 600, 40).await;
+    let (code, body) =
+        post_withdraw(ctx.http, &s1_url, ctx.alice_lnd, ctx.alice_pubkey, &over_pr).await;
+    assert_eq!(code, 400, "over balance body={body}");
+    assert_eq!(body["code"], "EXCEEDS_BALANCE");
+
+    // Refusal 1c: same invoice a second time.
+    let (code, body) =
+        post_withdraw(ctx.http, &s1_url, ctx.alice_lnd, ctx.alice_pubkey, &w1_pr).await;
+    assert_eq!(code, 409, "duplicate invoice body={body}");
+    assert_eq!(body["code"], "DUPLICATE_PAYMENT_HASH");
+
+    // Refusal 1d: invoice Dunder's node already paid by hand.
+    let (hand_pr, _) = add_wallet_invoice(ctx.alice_lnd, 2_000, 600, 40).await;
+    assert_eq!(
+        send_payment_to_completion(ctx.dunder_lnd, &hand_pr).await,
+        PaymentStatus::Succeeded as i32
+    );
+    let (code, body) =
+        post_withdraw(ctx.http, &s1_url, ctx.alice_lnd, ctx.alice_pubkey, &hand_pr).await;
+    assert_eq!(code, 409, "already paid by hand body={body}");
+    assert_eq!(body["code"], "PAYMENT_HASH_ALREADY_USED");
+
+    // Refusal 1e: second withdrawal while the first is in progress (held with a hold invoice).
+    let (hold1_preimage, hold1_hash, hold1_pr) =
+        add_wallet_hold_invoice(ctx.alice_lnd, 10_000, 600, 40).await;
+    let (code, body) = post_withdraw(
+        ctx.http,
+        &s1_url,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        &hold1_pr,
+    )
+    .await;
+    assert_eq!(code, 200, "hold1 withdraw body={body}");
+    let hold1_id = must_some(body["withdrawal"]["id"].as_i64(), "hold1 id");
+
+    wait_for_invoice_state(
+        ctx.alice_lnd,
+        &hold1_hash,
+        InvoiceState::Accepted as i32,
+        Duration::from_secs(10),
+    )
+    .await;
+    wait_for_withdrawal_state(&app1, hold1_id, "sent", Duration::from_secs(5)).await;
+
+    let (second_pr, _) = add_wallet_invoice(ctx.alice_lnd, 5_000, 600, 40).await;
+    let (code, body) = post_withdraw(
+        ctx.http,
+        &s1_url,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        &second_pr,
+    )
+    .await;
+    assert_eq!(code, 409, "second in-progress body={body}");
+    assert_eq!(body["code"], "WITHDRAWAL_IN_PROGRESS");
+
+    // Settle the hold invoice so hold1 finishes cleanly.
+    must(
+        ctx.alice_lnd
+            .invoices()
+            .settle_invoice(SettleInvoiceMsg {
+                preimage: hold1_preimage.to_vec(),
+            })
+            .await,
+        "settle hold1",
+    );
+    wait_for_withdrawal_state(&app1, hold1_id, "paid", Duration::from_secs(10)).await;
+    assert_eq!(
+        query_box_status_balance(ctx.http, &s1_url, ctx.alice_lnd, ctx.alice_pubkey).await,
+        15_000
+    );
+
+    must(app1.shutdown().await, "shutdown s1");
+
+    // Verify balances stay withdrawable when `custodial.enabled` is false (and
+    // `withdrawalsEnabled` is true).
+    let mut s1_custodial_off = s1_config.clone();
+    if let Some(ref mut lb) = s1_custodial_off.lightning_box
+        && let Some(ref mut c) = lb.custodial
+    {
+        c.enabled = false;
+    }
+    let app1_custodial_off = must(
+        App::start_with_box_timings(s1_custodial_off, ctx.fast_timings).await,
+        "start s1 with custodial.enabled=false",
+    );
+    let s1_custodial_off_url = format!("http://{}", app1_custodial_off.listen_addr());
+    let (code, body) = post_withdraw(
+        ctx.http,
+        &s1_custodial_off_url,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        &second_pr,
+    )
+    .await;
+    assert_eq!(
+        code, 200,
+        "withdraw with custodial.enabled=false body={body}"
+    );
+    let w_off_id = must_some(body["withdrawal"]["id"].as_i64(), "w_off id");
+    wait_for_withdrawal_state(
+        &app1_custodial_off,
+        w_off_id,
+        "paid",
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(
+        query_box_status_balance(
+            ctx.http,
+            &s1_custodial_off_url,
+            ctx.alice_lnd,
+            ctx.alice_pubkey,
+        )
+        .await,
+        10_000
+    );
+    must(
+        app1_custodial_off.shutdown().await,
+        "shutdown s1 custodial off",
+    );
+
+    // Refusal 1f: with `withdrawalsEnabled: false`.
+    let mut s1_disabled_withdrawals = s1_config;
+    if let Some(ref mut lb) = s1_disabled_withdrawals.lightning_box
+        && let Some(ref mut c) = lb.custodial
+    {
+        c.withdrawals_enabled = false;
+    }
+    let app1_disabled = must(
+        App::start_with_box_timings(s1_disabled_withdrawals, ctx.fast_timings).await,
+        "start s1 with withdrawalsEnabled=false",
+    );
+    let s1_disabled_url = format!("http://{}", app1_disabled.listen_addr());
+    let (third_pr, _) = add_wallet_invoice(ctx.alice_lnd, 5_000, 600, 40).await;
+    let (code, body) = post_withdraw(
+        ctx.http,
+        &s1_disabled_url,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        &third_pr,
+    )
+    .await;
+    assert_eq!(code, 503, "withdrawalsEnabled=false body={body}");
+    assert_eq!(body["code"], "WITHDRAWALS_DISABLED");
+    must(app1_disabled.shutdown().await, "shutdown s1 disabled");
+}
+
+async fn run_withdraw_scenario_2(ctx: &mut WithdrawScenarioCtx<'_>, dir: &std::path::Path) {
+    use lnd_grpc_rust::invoicesrpc::SettleInvoiceMsg;
+    use lnd_grpc_rust::lnrpc::ListPaymentsRequest;
+    use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
+    use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
+
+    let (s2_config, _) = must(
+        write_dunder_config_with_custodial_lightning_box(
+            ctx.cluster,
+            "dunder",
+            dir,
+            custodial_lb_config(true, true),
+        )
+        .await,
+        "write s2 config",
+    );
+    let app2 = must(
+        App::start_with_box_timings(s2_config.clone(), ctx.fast_timings).await,
+        "start s2 dunder",
+    );
+    let s2_url = format!("http://{}", app2.listen_addr());
+
+    register_box_user(ctx.http, &s2_url, ctx.alice_lnd, ctx.alice_pubkey, "alice1").await;
+    credit_custodial_balance(
+        ctx.http,
+        &s2_url,
+        ctx.payer_lnd,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        "alice1",
+        20_000,
+    )
+    .await;
+
+    let (hold2_preimage, hold2_hash, hold2_pr) =
+        add_wallet_hold_invoice(ctx.alice_lnd, 20_000, 600, 40).await;
+    let hold2_hash_hex = dunder::hex::encode(&hold2_hash);
+    let (code, body) = post_withdraw(
+        ctx.http,
+        &s2_url,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        &hold2_pr,
+    )
+    .await;
+    assert_eq!(code, 200, "s2 withdraw body={body}");
+    let hold2_id = must_some(body["withdrawal"]["id"].as_i64(), "hold2 id");
+
+    // Wait until wallet holds the HTLC AND row is `sent`, then stop Dunder while held.
+    wait_for_invoice_state(
+        ctx.alice_lnd,
+        &hold2_hash,
+        InvoiceState::Accepted as i32,
+        Duration::from_secs(10),
+    )
+    .await;
+    wait_for_withdrawal_state(&app2, hold2_id, "sent", Duration::from_secs(5)).await;
+    must(app2.shutdown().await, "shutdown s2 while withdrawal sent");
+
+    // Restart Dunder; row starts as `sent`, then wallet settles -> resolved to `paid` via tracking.
+    let app2_restarted = must(
+        App::start_with_box_timings(s2_config, ctx.fast_timings).await,
+        "restart s2 dunder",
+    );
+    let s2_restarted_url = format!("http://{}", app2_restarted.listen_addr());
+
+    must(
+        ctx.alice_lnd
+            .invoices()
+            .settle_invoice(SettleInvoiceMsg {
+                preimage: hold2_preimage.to_vec(),
+            })
+            .await,
+        "settle hold2 after restart",
+    );
+
+    wait_for_withdrawal_state(&app2_restarted, hold2_id, "paid", Duration::from_secs(10)).await;
+    assert_eq!(
+        query_box_status_balance(ctx.http, &s2_restarted_url, ctx.alice_lnd, ctx.alice_pubkey)
+            .await,
+        0
+    );
+    let paid_msat = wait_for_invoice_state(
+        ctx.alice_lnd,
+        &hold2_hash,
+        InvoiceState::Settled as i32,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(paid_msat, 20_000);
+
+    // Confirm lnd recorded exactly one payment for hold2's payment hash.
+    let all_payments = must(
+        ctx.dunder_lnd
+            .lightning()
+            .list_payments(ListPaymentsRequest {
+                include_incomplete: true,
+                index_offset: 0,
+                max_payments: 500,
+                reversed: false,
+                ..Default::default()
+            })
+            .await,
+        "dunder ListPayments after s2",
+    )
+    .into_inner();
+    let matching: Vec<_> = all_payments
+        .payments
+        .iter()
+        .filter(|p| p.payment_hash == hold2_hash_hex)
+        .collect();
+    assert_eq!(matching.len(), 1, "expected exactly 1 payment for hold2");
+    assert_eq!(matching[0].status, PaymentStatus::Succeeded as i32);
+    assert_eq!(matching[0].value_msat, 20_000);
+
+    must(app2_restarted.shutdown().await, "shutdown s2 restarted");
+}
+
+async fn run_withdraw_scenario_3(ctx: &mut WithdrawScenarioCtx<'_>, dir: &std::path::Path) {
+    let (s3_config, _) = must(
+        write_dunder_config_with_custodial_lightning_box(
+            ctx.cluster,
+            "dunder",
+            dir,
+            custodial_lb_config(true, true),
+        )
+        .await,
+        "write s3 config",
+    );
+    let app3 = must(
+        App::start_with_box_timings(s3_config.clone(), ctx.fast_timings).await,
+        "start s3 dunder",
+    );
+    let s3_url = format!("http://{}", app3.listen_addr());
+
+    register_box_user(ctx.http, &s3_url, ctx.alice_lnd, ctx.alice_pubkey, "alice1").await;
+    credit_custodial_balance(
+        ctx.http,
+        &s3_url,
+        ctx.payer_lnd,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        "alice1",
+        30_000,
+    )
+    .await;
+    must(
+        app3.shutdown().await,
+        "shutdown s3 before injecting sent row",
+    );
+
+    // With Dunder stopped, write a `sent` row for a payment hash lnd has never seen.
+    let unseen_hash =
+        must(dunder::preimage::Preimage::generate(), "unseen hash").payment_hash_hex();
+    let now_secs = dunder::time::unix_now_secs();
+    let s3_db = must(
+        dunder::db::Db::open(&s3_config.database_path).await,
+        "open s3 db offline",
+    );
+    let unseen_id: i64 = must(
+        s3_db
+            .call(move |conn| {
+                let user_id: i64 =
+                    conn.query_row("SELECT id FROM box_user LIMIT 1", [], |r| r.get(0))?;
+                conn.execute(
+                    "INSERT INTO box_withdrawal (
+                        user_id, payment_hash, payment_request, amount_msat, state,
+                        expires_at, created_at, updated_at
+                     ) VALUES (?1, ?2, 'lnbc200n1unseenbynode', 20000, 'reserved', ?3, ?4, ?4)",
+                    (&user_id, &unseen_hash, &(now_secs + 600), &now_secs),
+                )?;
+                let id = conn.last_insert_rowid();
+                conn.execute(
+                    "UPDATE box_withdrawal SET state = 'sent', updated_at = ?1 WHERE id = ?2",
+                    (&(now_secs + 1), &id),
+                )?;
+                Ok(id)
+            })
+            .await,
+        "insert sent withdrawal for unseen hash",
+    );
+    s3_db.close().await;
+
+    // First restart: resolver queries lnd (`NOT_FOUND`) -> row becomes `unknown`.
+    let app3_run1 = must(
+        App::start_with_box_timings(s3_config.clone(), ctx.fast_timings).await,
+        "start s3 run1",
+    );
+    let s3_run1_url = format!("http://{}", app3_run1.listen_addr());
+
+    let (_, first_unknown_since) =
+        wait_for_withdrawal_state(&app3_run1, unseen_id, "unknown", Duration::from_secs(10)).await;
+    assert!(
+        first_unknown_since.is_some(),
+        "unknown_since must be recorded when moving sent -> unknown"
+    );
+
+    let status_u1 = query_box_status(ctx.http, &s3_run1_url, ctx.alice_lnd, ctx.alice_pubkey).await;
+    assert_eq!(status_u1["balanceMsat"], 10_000);
+    assert_eq!(status_u1["latestWithdrawal"]["state"], "unknown");
+
+    // A new withdrawal is refused while the unknown withdrawal exists.
+    let (blocked_pr, _) = add_wallet_invoice(ctx.alice_lnd, 5_000, 600, 40).await;
+    let (code, body) = post_withdraw(
+        ctx.http,
+        &s3_run1_url,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        &blocked_pr,
+    )
+    .await;
+    assert_eq!(code, 409, "withdraw while unknown body={body}");
+    assert_eq!(body["code"], "WITHDRAWAL_IN_PROGRESS");
+
+    must(app3_run1.shutdown().await, "shutdown s3 run1");
+
+    // Starting with Lightning Box off must be refused while the unknown withdrawal exists.
+    let mut s3_lb_off = s3_config.clone();
+    s3_lb_off.lightning_box = None;
+    match App::start(s3_lb_off).await {
+        Err(AppError::LightningBoxDisabledWithCustodialState {
+            total_balance_msat,
+            unfinished_payments,
+            unfinished_withdrawals,
+        }) => {
+            assert_eq!(total_balance_msat, 10_000);
+            assert_eq!(unfinished_payments, 0);
+            assert_eq!(unfinished_withdrawals, 1);
+        }
+        other => panic!("expected startup refusal for unknown withdrawal, got {other:?}"),
+    }
+
+    // Second restart: row stays `unknown` with the same `unknown_since` and deducted balance.
+    let app3_run2 = must(
+        App::start_with_box_timings(s3_config, ctx.fast_timings).await,
+        "start s3 run2",
+    );
+    let s3_run2_url = format!("http://{}", app3_run2.listen_addr());
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let (state_after, unknown_since_after) =
+        wait_for_withdrawal_state(&app3_run2, unseen_id, "unknown", Duration::from_secs(5)).await;
+    assert_eq!(state_after, "unknown");
+    assert_eq!(unknown_since_after, first_unknown_since);
+    assert_eq!(
+        query_box_status_balance(ctx.http, &s3_run2_url, ctx.alice_lnd, ctx.alice_pubkey).await,
+        10_000
+    );
+    let (code, body) = post_withdraw(
+        ctx.http,
+        &s3_run2_url,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        &blocked_pr,
+    )
+    .await;
+    assert_eq!(
+        code, 409,
+        "withdraw still refused after second restart: {body}"
+    );
+    assert_eq!(body["code"], "WITHDRAWAL_IN_PROGRESS");
+
+    must(app3_run2.shutdown().await, "shutdown s3 run2");
+}
+
+async fn run_withdraw_scenario_4(ctx: &mut WithdrawScenarioCtx<'_>, dir: &std::path::Path) {
+    use lnd_grpc_rust::lnrpc::ListPaymentsRequest;
+    use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
+
+    let (s4_config, _) = must(
+        write_dunder_config_with_custodial_lightning_box(
+            ctx.cluster,
+            "dunder",
+            dir,
+            custodial_lb_config(true, true),
+        )
+        .await,
+        "write s4 config",
+    );
+    let app4 = must(
+        App::start_with_box_timings(s4_config, ctx.fast_timings).await,
+        "start s4 dunder",
+    );
+    let s4_url = format!("http://{}", app4.listen_addr());
+
+    register_box_user(ctx.http, &s4_url, ctx.alice_lnd, ctx.alice_pubkey, "alice1").await;
+    let credited_msat: u64 = 25_000;
+    credit_custodial_balance(
+        ctx.http,
+        &s4_url,
+        ctx.payer_lnd,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        "alice1",
+        credited_msat,
+    )
+    .await;
+
+    // Snapshot lnd's payment index before the concurrent withdrawals.
+    let before_payments = must(
+        ctx.dunder_lnd
+            .lightning()
+            .list_payments(ListPaymentsRequest {
+                include_incomplete: true,
+                index_offset: 0,
+                max_payments: 500,
+                reversed: false,
+                ..Default::default()
+            })
+            .await,
+        "dunder ListPayments before s4 race",
+    )
+    .into_inner();
+    let before_index = before_payments.last_index_offset;
+
+    // Prepare 5 distinct full-balance invoices and pre-signed requests, then fire all 5 at once.
+    let mut signed_reqs = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let (pr, _) = add_wallet_invoice(ctx.alice_lnd, credited_msat as i64, 600, 40).await;
+        let req = must(
+            sign_wallet_request(
+                ctx.alice_lnd,
+                ctx.alice_pubkey,
+                "/api/v1/box/withdraw",
+                json!({ "paymentRequest": pr }),
+            )
+            .await,
+            "sign concurrent withdraw",
+        );
+        signed_reqs.push(req);
+    }
+
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(5));
+    let mut race_set = tokio::task::JoinSet::new();
+    for req in signed_reqs {
+        let http = ctx.http.clone();
+        let url = format!("{s4_url}/api/v1/box/withdraw");
+        let barrier = std::sync::Arc::clone(&barrier);
+        race_set.spawn(async move {
+            barrier.wait().await;
+            let resp = must(
+                http.post(url).json(&req).send().await,
+                "concurrent withdraw",
+            );
+            let status = resp.status().as_u16();
+            let body: Value = must(resp.json().await, "parse concurrent withdraw JSON");
+            (status, body)
+        });
+    }
+
+    let mut accepted_ids = Vec::new();
+    let mut refused_count = 0usize;
+    while let Some(joined) = race_set.join_next().await {
+        let (status, body) = must(joined, "join race task");
+        if status == 200 {
+            accepted_ids.push(must_some(body["withdrawal"]["id"].as_i64(), "winner id"));
+        } else {
+            assert!(
+                status == 400 || status == 409,
+                "unexpected refusal status {status}: {body}"
+            );
+            refused_count += 1;
+        }
+    }
+    assert_eq!(
+        accepted_ids.len(),
+        1,
+        "exactly one concurrent full-balance withdrawal must be accepted"
+    );
+    assert_eq!(refused_count, 4);
+
+    wait_for_withdrawal_state(&app4, accepted_ids[0], "paid", Duration::from_secs(10)).await;
+    assert_eq!(
+        query_box_status_balance(ctx.http, &s4_url, ctx.alice_lnd, ctx.alice_pubkey).await,
+        0
+    );
+
+    // Further withdrawal of 1 sat (1_000 msat) is refused.
+    let (one_sat_pr, _) = add_wallet_invoice(ctx.alice_lnd, 1_000, 600, 40).await;
+    let (code, body) = post_withdraw(
+        ctx.http,
+        &s4_url,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        &one_sat_pr,
+    )
+    .await;
+    assert_eq!(code, 400, "1 sat after full withdrawal body={body}");
+    assert_eq!(body["code"], "EXCEEDS_BALANCE");
+
+    // Verify lnd's payment log: sum paid to the wallet in Scenario 4 <= credited_msat.
+    let after_payments = must(
+        ctx.dunder_lnd
+            .lightning()
+            .list_payments(ListPaymentsRequest {
+                include_incomplete: true,
+                index_offset: before_index,
+                max_payments: 500,
+                reversed: false,
+                ..Default::default()
+            })
+            .await,
+        "dunder ListPayments after s4 race",
+    )
+    .into_inner();
+    let mut total_paid_msat: i64 = 0;
+    for p in &after_payments.payments {
+        if p.status != PaymentStatus::Failed as i32 {
+            total_paid_msat = must_some(total_paid_msat.checked_add(p.value_msat), "sum paid msat");
+        }
+    }
+    assert_eq!(total_paid_msat, credited_msat as i64);
+
+    must(app4.shutdown().await, "shutdown s4");
+}
+
+/// Runs all four Lightning Box LB4 custodial withdrawal scenarios on real lnd nodes with a
+/// macaroon baked from both permission files (`AddInvoice`, `DecodePayReq`, `SendPaymentV2`,
+/// `TrackPaymentV2`):
+/// 1. Withdraw happy path (WebSocket balance push, status, exact amount) and refusals
+///    (wrong destination, over balance, duplicate invoice, already paid by hand by Dunder,
+///    concurrent withdrawal while first is held by hold invoice, `withdrawalsEnabled: false`).
+/// 2. Restart between `sent` and result (wallet holds invoice, Dunder stops and restarts,
+///    wallet settles, row becomes `paid` and wallet is paid once).
+/// 3. lnd has no such payment (`sent` row for unseen hash -> `unknown`, stays `unknown` across
+///    restarts, amount stays deducted, new withdrawal refused, startup with LB off refused).
+/// 4. Never more out than in (5 concurrent full-balance withdrawals with distinct invoices:
+///    exactly one accepted, further 1 sat refused, total paid by lnd <= credited sum).
+#[tokio::test]
+async fn lightning_box_custodial_withdrawing_restart_unknown_and_race() {
+    use dunder::lightning_box::LightningBoxTimings;
+    use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
+
+    let nodes = [
+        dunder_lnd_node("dunder"),
+        wallet_lnd_node("alice"),
+        wallet_lnd_node("payer"),
+    ];
+
+    with_cluster(nodes, |cluster| async move {
+        let temp_dir = must(TempDir::new("lightning-box-withdraw"), "create temp dir");
+
+        must(
+            cluster
+                .fund_nodes_with_amount(["dunder", "payer"], 0.1)
+                .await,
+            "fund dunder and payer",
+        );
+        must(
+            cluster
+                .open_channel_with_amount("dunder", "alice", 200_000)
+                .await,
+            "open dunder -> alice channel",
+        );
+        must(
+            cluster
+                .open_channel_with_amount("payer", "dunder", 300_000)
+                .await,
+            "open payer -> dunder channel",
+        );
+
+        let alice_pubkey = must_some(cluster.node("alice"), "alice node")
+            .lnd()
+            .public_key
+            .clone();
+
+        let clients = must(cluster.connect_nodes().await, "connect lnd clients");
+        let mut dunder_lnd = must_some(clients.get_cloned("dunder"), "dunder client");
+        let mut alice_lnd = must_some(clients.get_cloned("alice"), "alice client");
+        let mut payer_lnd = must_some(clients.get_cloned("payer"), "payer client");
+
+        // Warm up the dunder -> alice channel before any withdrawal so lnd is ready to send
+        // over it without needing a retry (Dunder never retries a payout).
+        let (warmup_pr, _) = add_wallet_invoice(&mut alice_lnd, 1_000, 600, 40).await;
+        assert_eq!(
+            send_payment_to_completion(&mut dunder_lnd, &warmup_pr).await,
+            PaymentStatus::Succeeded as i32
+        );
+
+        let http = must(
+            Client::builder().timeout(Duration::from_secs(20)).build(),
+            "build reqwest client",
+        );
+
+        let fast_timings = LightningBoxTimings {
+            custodial_poll_interval: Duration::from_millis(100),
+            withdrawal_poll_interval: Duration::from_millis(100),
+            ..LightningBoxTimings::default()
+        };
+
+        let mut ctx = WithdrawScenarioCtx {
+            cluster: &cluster,
+            http: &http,
+            dunder_lnd: &mut dunder_lnd,
+            alice_lnd: &mut alice_lnd,
+            payer_lnd: &mut payer_lnd,
+            alice_pubkey: &alice_pubkey,
+            fast_timings,
+        };
+
+        Box::pin(run_withdraw_scenario_1(
+            &mut ctx,
+            &temp_dir.path().join("s1"),
+        ))
+        .await;
+        Box::pin(run_withdraw_scenario_2(
+            &mut ctx,
+            &temp_dir.path().join("s2"),
+        ))
+        .await;
+        Box::pin(run_withdraw_scenario_3(
+            &mut ctx,
+            &temp_dir.path().join("s3"),
+        ))
+        .await;
+        Box::pin(run_withdraw_scenario_4(
+            &mut ctx,
+            &temp_dir.path().join("s4"),
+        ))
+        .await;
 
         cluster
     })

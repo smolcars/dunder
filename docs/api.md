@@ -308,7 +308,7 @@ Response (`200 OK`) when nothing is owed (no request in `settled` or `review`; u
 
 ## Lightning Box
 
-Lightning Box routes are served only when `lightningBox.enabled` is `true` in Dunder's config. When the `lightningBox` section is absent or `enabled` is `false`, every Lightning Box path (`/api/v1/box/status`, `/api/v1/box/register`, `/api/v1/box/connect`, `/.well-known/lnurlp/<name>`, and `/api/v1/box/pay/<pay id>/<mode>`) is an unknown path and returns `404 NOT_FOUND` for every HTTP method including `OPTIONS` (paths under `/api/v1/` still pass through the per-IP rate limit first and can return `429 RATE_LIMITED`).
+Lightning Box routes are served only when `lightningBox.enabled` is `true` in Dunder's config. When the `lightningBox` section is absent or `enabled` is `false`, every Lightning Box path (`/api/v1/box/status`, `/api/v1/box/register`, `/api/v1/box/withdraw`, `/api/v1/box/connect`, `/.well-known/lnurlp/<name>`, and `/api/v1/box/pay/<pay id>/<mode>`) is an unknown path and returns `404 NOT_FOUND` for every HTTP method including `OPTIONS` (paths under `/api/v1/` still pass through the per-IP rate limit first and can return `429 RATE_LIMITED`).
 
 ### `POST /api/v1/box/status`
 
@@ -333,11 +333,21 @@ Response (`200 OK`) when registered:
     "pubkey": "02a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
     "blocked": false
   },
-  "balanceMsat": 0
+  "balanceMsat": 0,
+  "latestWithdrawal": {
+    "id": 1,
+    "amountMsat": 50000,
+    "state": "paid",
+    "failure": null,
+    "createdAt": 1731628800,
+    "updatedAt": 1731628803
+  }
 }
 ```
 
-`balanceMsat` is the wallet's current custodial balance in millisatoshis (always computed from finally credited payments).
+`balanceMsat` is the wallet's current withdrawable custodial balance in millisatoshis: the sum of finally credited custodial payments minus withdrawals in `reserved`, `sent`, `unknown`, or `paid`.
+
+`latestWithdrawal` is the wallet's most recent withdrawal (`null` if the wallet has never requested one). `state` is one of `"reserved"`, `"sent"`, `"unknown"`, `"paid"`, or `"failed"`. `failure` is `null` unless `state` is `"failed"`, when it is one of `"not_sent"`, `"lnd_failed"`, or `"admin"`.
 
 Response (`200 OK`) when not registered:
 
@@ -381,6 +391,51 @@ Response (`200 OK`):
 ```
 
 When the wallet is already registered, Dunder returns `409 Conflict` with `"code": "ALREADY_REGISTERED"` and includes the existing `"user"` object in the error body.
+
+### `POST /api/v1/box/withdraw`
+
+Signed request withdrawing part or all of the authenticated wallet's custodial balance to a BOLT 11 invoice created by the wallet's own node. Available whenever `lightningBox.enabled` is `true` (existing balances remain withdrawable when `lightningBox.custodial.enabled` is `false` and even if the user is blocked).
+
+Signed `data`:
+
+```json
+{
+  "paymentRequest": "lnbc500n1..."
+}
+```
+
+Validation rules (checked in order):
+
+1. Standard signed-request verification; the wallet's public key must belong to a registered Lightning Box user (`403 NOT_REGISTERED` otherwise).
+2. `lightningBox.custodial.withdrawalsEnabled` must be `true` (`503 WITHDRAWALS_DISABLED`) and withdrawals must not be paused at runtime (`503 WITHDRAWALS_PAUSED`).
+3. The wallet must have a balance (`400 EXCEEDS_BALANCE` when it is zero; lnd is not asked anything).
+4. `paymentRequest` must be 1 to 2,048 lower-case ASCII letters and digits (`a-z0-9`) and decode cleanly with lnd `DecodePayReq` (`400 INVALID_INVOICE`).
+5. Decoded invoice checks:
+   - destination equals the wallet's own public key (`400 WRONG_DESTINATION`);
+   - payment address is present (`400 MISSING_PAYMENT_ADDRESS`);
+   - no blinded paths (`400 BLINDED_PATH_NOT_SUPPORTED`);
+   - no AMP feature bit 30 or 31 (`400 AMP_NOT_SUPPORTED`);
+   - no required feature unknown to lnd (`400 UNSUPPORTED_FEATURE`);
+   - amount is present and greater than zero (`400 MISSING_AMOUNT`) and at most the wallet's current withdrawable balance (`400 EXCEEDS_BALANCE`);
+   - expiry (`timestamp + expiry`) is at least 2 minutes and at most 24 hours from now (`400 EXPIRY_OUT_OF_RANGE`);
+   - final CLTV delta is between 1 and 300 blocks (`400 CLTV_DELTA_TOO_HIGH`).
+6. The invoice's payment hash has not been used for a withdrawal before (`409 DUPLICATE_PAYMENT_HASH`), and lnd has no payment on record for that hash (`TrackPaymentV2` returns `NOT_FOUND`; an existing payment returns `409 PAYMENT_HASH_ALREADY_USED`, and any other lnd error returns `503 SERVICE_UNAVAILABLE`).
+7. Atomically checks withdrawals pause, that no other withdrawal is in progress for this user (`409 WITHDRAWAL_IN_PROGRESS`), hash uniqueness, and balance, then stores the withdrawal in `reserved` state and wakes the background payout worker. The HTTP handler never calls `SendPaymentV2`.
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "withdrawal": {
+    "id": 1,
+    "amountMsat": 50000,
+    "state": "reserved"
+  }
+}
+```
+
+Payouts are sent asynchronously with a zero fee limit (`fee_limit_msat = 0`) and in a single part (`max_parts = 1`). Poll `POST /api/v1/box/status` (or watch the wallet's node and WebSocket `balance` messages) for completion.
 
 ### `GET /api/v1/box/connect` (WebSocket)
 
@@ -508,7 +563,7 @@ Every server message is a JSON object with a `"type"` field:
 
   A wallet that does not accept the request answers with `error`.
 
-- `balance` (sent when a custodial payment becomes finally credited while the wallet is connected):
+- `balance` (sent when a custodial payment becomes finally credited, or when a custodial withdrawal becomes `paid` or `failed`, while the wallet is connected):
 
   ```json
   {
@@ -716,8 +771,19 @@ All errors have the shape:
 | `400` | `PEER_NOT_CONNECTED` | Wallet is not currently connected to Dunder's Lightning node as a peer. |
 | `400` | `INVALID_ALIAS` | Requested Lightning Box alias is not 4 to 16 ASCII letters/digits (`a-z0-9`). |
 | `400` | `ALIAS_RESERVED` | Requested Lightning Box alias is listed in `lightningBox.reservedAliases`. |
+| `400` | `INVALID_INVOICE` | Withdrawal `paymentRequest` is not 1 to 2,048 lower-case ASCII letters/digits or could not be decoded as a valid BOLT 11 invoice. |
+| `400` | `WRONG_DESTINATION` | Withdrawal invoice destination does not match the authenticated wallet's public key. |
+| `400` | `MISSING_PAYMENT_ADDRESS` | Withdrawal invoice does not carry a payment address. |
+| `400` | `BLINDED_PATH_NOT_SUPPORTED` | Withdrawal invoice contains a blinded path. |
+| `400` | `AMP_NOT_SUPPORTED` | Withdrawal invoice carries an AMP feature bit. |
+| `400` | `UNSUPPORTED_FEATURE` | Withdrawal invoice requires a feature that lnd does not recognise. |
+| `400` | `MISSING_AMOUNT` | Withdrawal invoice does not specify a positive amount. |
+| `400` | `EXCEEDS_BALANCE` | Withdrawal invoice amount exceeds the user's withdrawable custodial balance. |
+| `400` | `EXPIRY_OUT_OF_RANGE` | Withdrawal invoice expires sooner than 2 minutes or later than 24 hours from now. |
+| `400` | `CLTV_DELTA_TOO_HIGH` | Withdrawal invoice final CLTV delta is not between 1 and 300 blocks. |
 | `401` | `INVALID_SIGNATURE` | Signature is malformed or does not recover to `pubkey`. |
 | `403` | `NO_CHANNEL` | Wallet has no open channel with Dunder's Lightning node (required for `/api/v1/box/register`). |
+| `403` | `NOT_REGISTERED` | Wallet does not have a registered Lightning Box account (required for `/api/v1/box/withdraw`). |
 | `404` | `NOT_FOUND` | Unknown path (including wrong casing, trailing slashes, percent-encoded paths, or Lightning Box routes when disabled). |
 | `405` | `METHOD_NOT_ALLOWED` | Known path called with the wrong HTTP method (`Allow` header lists valid methods). |
 | `408` | `REQUEST_TIMEOUT` | Client timed out while sending the request body. |
@@ -725,12 +791,17 @@ All errors have the shape:
 | `409` | `INCOMPLETE_PAID_REQUEST` | Wallet already has a paid request in `settling`, `settled`, or `review`. |
 | `409` | `ALREADY_REGISTERED` | Wallet already has a registered Lightning Box alias (error body also includes `"user"`). |
 | `409` | `ALIAS_TAKEN` | Requested Lightning Box alias is already registered to another wallet. |
+| `409` | `DUPLICATE_PAYMENT_HASH` | An invoice with this payment hash has already been used for a custodial withdrawal. |
+| `409` | `PAYMENT_HASH_ALREADY_USED` | Dunder's lnd node already has a payment on record for this payment hash. |
+| `409` | `WITHDRAWAL_IN_PROGRESS` | The user already has a custodial withdrawal in `reserved`, `sent`, or `unknown`. |
 | `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds 16 KiB. |
 | `429` | `RATE_LIMITED` | Per-IP or per-wallet request rate limit exceeded (`Retry-After` header set). |
 | `429` | `TOO_MANY_UNPAID_REQUESTS` | Wallet already has `limits.maxUnpaidRequestsPerPubkey` unexpired `registered` requests. |
 | `500` | `INTERNAL_ERROR` | Unexpected internal error (details are logged on the server, never returned). |
 | `503` | `PRODUCT_DISABLED` | Requested product (`receive` or `purchase`) or channel opening is switched off in config or paused by an admin. |
 | `503` | `BOX_PAUSED` | Lightning Box is currently paused by an admin. |
+| `503` | `WITHDRAWALS_DISABLED` | Custodial withdrawals are switched off in config (`lightningBox.custodial.withdrawalsEnabled: false`). |
+| `503` | `WITHDRAWALS_PAUSED` | Custodial withdrawals are currently paused by an admin. |
 | `503` | `FEE_TOO_HIGH` | Current on-chain fee estimate, at the rate a channel open would use (one sat/vB above lnd's estimate), exceeds `onChainFee.maxFeeSat` or `onChainFee.maxFeeRateSatPerVbyte`. |
 | `503` | `INSUFFICIENT_BALANCE` | Dunder's confirmed on-chain balance (minus anchor reserve and committed capacity) does not cover the channel and its fee. |
 | `503` | `SERVICE_UNAVAILABLE` | lnd call failed or timed out, product cannot quote a non-zero invoice, or the replay table is full (includes `Retry-After` when busy). |

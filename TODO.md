@@ -153,13 +153,13 @@ Lightning Addresses for wallets, in the same process as the LSP. The design is i
 
 This is where funds leave. The rules are in docs/lightning-box.md under "Custodial money rules".
 
-- [ ] `box_withdrawal` with its allowed moves, one in progress per user, and the balance check enforced by the database
-- [ ] `POST /api/v1/box/withdraw`: the invoice must be an ordinary one that pays the user's own node, have an amount within the balance, expire within the accepted window, and have a payment hash lnd has no payment for
-- [ ] `lightningBox.custodial.withdrawalsEnabled` and the withdrawals pause flag in `box_setting`; `DecodePayReq`, `SendPaymentV2` and `TrackPaymentV2` in the custodial permissions file
-- [ ] One worker owns every payout: mark as sent, `SendPaymentV2` with a zero fee limit and one part, record the final status; an unknown result is resolved with `TrackPaymentV2` and never by sending again; a status counts only if lnd's payment carries the same invoice and amount; a payment lnd does not know leaves the withdrawal `unknown`, its amount still taken from the balance, for an admin
-- [ ] Deployment guide: the procedure in docs/lightning-box.md under "Restoring a backup" (a restored database must never pay out again), and lnd's payment history must be kept for as long as the custodial inbox is in use
-- [ ] End-to-end: a withdrawal is paid and the balance drops by exactly that amount; an invoice for another node, an amount over the balance, the same invoice twice, an invoice lnd has already paid and two withdrawals at once are refused; Dunder restarts between marking as sent and the result; a withdrawal marked as sent that lnd has no payment for stays `unknown` across restarts with its amount still taken from the balance
-- [ ] End-to-end: what Dunder pays out to a user never exceeds what it finally received for that user
+- [x] `box_withdrawal` with its allowed moves, one in progress per user, and the balance check enforced by the database
+- [x] `POST /api/v1/box/withdraw`: the invoice must be an ordinary one that pays the user's own node, have an amount within the balance, expire within the accepted window, and have a payment hash lnd has no payment for
+- [x] `lightningBox.custodial.withdrawalsEnabled` and the withdrawals pause flag in `box_setting`; `DecodePayReq`, `SendPaymentV2` and `TrackPaymentV2` in the custodial permissions file
+- [x] One worker owns every payout: mark as sent, `SendPaymentV2` with a zero fee limit and one part, record the final status; an unknown result is resolved with `TrackPaymentV2` and never by sending again; a status counts only if lnd's payment carries the same invoice and amount; a payment lnd does not know leaves the withdrawal `unknown`, its amount still taken from the balance, for an admin
+- [x] Deployment guide: the procedure in docs/lightning-box.md under "Restoring a backup" (a restored database must never pay out again), and lnd's payment history must be kept for as long as the custodial inbox is in use
+- [x] End-to-end: a withdrawal is paid and the balance drops by exactly that amount; an invoice for another node, an amount over the balance, the same invoice twice, an invoice lnd has already paid and two withdrawals at once are refused; Dunder restarts between marking as sent and the result; a withdrawal marked as sent that lnd has no payment for stays `unknown` across restarts with its amount still taken from the balance
+- [x] End-to-end: what Dunder pays out to a user never exceeds what it finally received for that user
 
 ### LB5. Admin API
 

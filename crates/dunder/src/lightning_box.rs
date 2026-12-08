@@ -29,19 +29,22 @@ use ::lightning_box::ws::{
     WS_ACCEPT_GUID,
 };
 use ::lightning_box::{
-    Alias, AliasError, BoxUser, CustodialLimits, InsertPaymentOutcome, InsertUserOutcome,
-    MAX_CUSTODIAL_COMMENT_CHARS, MIN_CUSTODIAL_SENDABLE_MSAT, NewBoxPayment, custodial_metadata,
-    store,
+    Alias, AliasError, BoxUser, BoxWithdrawal, CustodialLimits, InsertPaymentOutcome,
+    InsertUserOutcome, InsertWithdrawalOutcome, LndWithdrawalReport, MAX_CUSTODIAL_COMMENT_CHARS,
+    MIN_CUSTODIAL_SENDABLE_MSAT, NewBoxPayment, NewBoxWithdrawal, WithdrawalInvoiceError,
+    custodial_metadata, is_valid_withdrawal_payment_request_text, store,
+    validate_withdrawal_invoice,
 };
 
 use crate::box_payments::DEFAULT_CUSTODIAL_POLL_INTERVAL;
+use crate::box_withdrawals::DEFAULT_WITHDRAWAL_POLL_INTERVAL;
 use crate::client_ip::ClientKey;
 use crate::hex;
 use crate::http::{
     HttpState, error_response, internal_error_response, json_response, verify_wallet_post,
     verify_wallet_request,
 };
-use crate::lnd::AddInvoiceParams;
+use crate::lnd::{AddInvoiceParams, LndError};
 use crate::preimage::Preimage;
 use crate::random;
 use crate::rate_limit::FixedWindowLimiter;
@@ -49,6 +52,7 @@ use crate::time;
 
 pub const PATH_BOX_STATUS: &str = "/api/v1/box/status";
 pub const PATH_BOX_REGISTER: &str = "/api/v1/box/register";
+pub const PATH_BOX_WITHDRAW: &str = "/api/v1/box/withdraw";
 pub const PATH_BOX_CONNECT: &str = "/api/v1/box/connect";
 pub const PATH_WELL_KNOWN_LNURLP_PREFIX: &str = "/.well-known/lnurlp/";
 pub const PATH_BOX_PAY_PREFIX: &str = "/api/v1/box/pay/";
@@ -80,7 +84,7 @@ pub enum PayMode {
     Custodial,
 }
 
-/// Injectable timings for Lightning Box connections, forwarding, and the custodial worker
+/// Injectable timings for Lightning Box connections, forwarding, and the custodial workers
 /// (overridden in tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LightningBoxTimings {
@@ -90,6 +94,7 @@ pub struct LightningBoxTimings {
     pub write_timeout: Duration,
     pub forward_timeout: Duration,
     pub custodial_poll_interval: Duration,
+    pub withdrawal_poll_interval: Duration,
 }
 
 impl Default for LightningBoxTimings {
@@ -101,6 +106,7 @@ impl Default for LightningBoxTimings {
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             forward_timeout: DEFAULT_FORWARD_TIMEOUT,
             custodial_poll_interval: DEFAULT_CUSTODIAL_POLL_INTERVAL,
+            withdrawal_poll_interval: DEFAULT_WITHDRAWAL_POLL_INTERVAL,
         }
     }
 }
@@ -219,23 +225,38 @@ impl WsTaskRegistry {
     }
 }
 
-/// Runtime pause switch for Lightning Box, loaded from `box_setting.paused` at startup.
-/// The admin API that changes it comes with a later milestone.
+/// Runtime pause switches for Lightning Box, loaded from `box_setting` at startup alongside
+/// the config file's `withdrawalsEnabled` flag. The admin API that changes the runtime flags
+/// comes with a later milestone.
 #[derive(Debug, Clone)]
 pub struct LightningBoxSwitch {
     paused: Arc<AtomicBool>,
+    withdrawals_config_enabled: bool,
+    withdrawals_paused: Arc<AtomicBool>,
 }
 
 impl LightningBoxSwitch {
-    pub fn new(paused: bool) -> Self {
+    pub fn new(paused: bool, withdrawals_config_enabled: bool, withdrawals_paused: bool) -> Self {
         Self {
             paused: Arc::new(AtomicBool::new(paused)),
+            withdrawals_config_enabled,
+            withdrawals_paused: Arc::new(AtomicBool::new(withdrawals_paused)),
         }
     }
 
     /// Runtime pause flag persisted in `box_setting.paused`.
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
+    }
+
+    /// Config file value (`lightningBox.custodial.withdrawalsEnabled`, default `true`).
+    pub const fn withdrawals_config_enabled(&self) -> bool {
+        self.withdrawals_config_enabled
+    }
+
+    /// Runtime pause flag persisted in `box_setting.withdrawals_paused`.
+    pub fn is_withdrawals_paused(&self) -> bool {
+        self.withdrawals_paused.load(Ordering::Acquire)
     }
 }
 
@@ -271,6 +292,7 @@ pub struct LightningBoxRuntime {
     pub ws_tasks: WsTaskRegistry,
     pub custodial: Option<CustodialRuntime>,
     pub custodial_wake: Arc<Notify>,
+    pub withdrawal_wake: Arc<Notify>,
 }
 
 #[derive(Deserialize)]
@@ -281,6 +303,12 @@ struct BoxStatusData {}
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BoxRegisterData {
     alias: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BoxWithdrawData {
+    payment_request: String,
 }
 
 #[derive(Deserialize)]
@@ -312,12 +340,52 @@ impl BoxUserView {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct BoxLatestWithdrawalView {
+    id: i64,
+    amount_msat: i64,
+    state: &'static str,
+    failure: Option<&'static str>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl BoxLatestWithdrawalView {
+    fn from_withdrawal(w: BoxWithdrawal) -> Self {
+        Self {
+            id: w.id,
+            amount_msat: w.amount_msat,
+            state: w.state.as_str(),
+            failure: w.failure.map(|f| f.as_str()),
+            created_at: w.created_at,
+            updated_at: w.updated_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BoxWithdrawalCreatedView {
+    id: i64,
+    amount_msat: i64,
+    state: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BoxWithdrawResponse {
+    status: &'static str,
+    withdrawal: BoxWithdrawalCreatedView,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct BoxStatusRegisteredResponse {
     status: &'static str,
     paused: bool,
     registered: bool,
     user: BoxUserView,
     balance_msat: u64,
+    latest_withdrawal: Option<BoxLatestWithdrawalView>,
 }
 
 #[derive(Serialize)]
@@ -451,7 +519,8 @@ pub(crate) async fn handle_status(state: &HttpState, body: &[u8]) -> Response<Fu
                 return Ok(None);
             };
             let balance_msat = store::get_user_balance_msat(conn, user.id)?;
-            Ok(Some((user, balance_msat)))
+            let latest_withdrawal = store::get_latest_withdrawal_for_user(conn, user.id)?;
+            Ok(Some((user, balance_msat, latest_withdrawal)))
         })
         .await
     {
@@ -463,7 +532,7 @@ pub(crate) async fn handle_status(state: &HttpState, body: &[u8]) -> Response<Fu
     };
 
     let paused = lb.switch.is_paused();
-    if let Some((user, balance_msat)) = user_and_balance {
+    if let Some((user, balance_msat, latest_withdrawal)) = user_and_balance {
         let Ok(balance_msat) = u64::try_from(balance_msat) else {
             log::error!(
                 "negative balance_msat={balance_msat} for user_id={}",
@@ -479,6 +548,7 @@ pub(crate) async fn handle_status(state: &HttpState, body: &[u8]) -> Response<Fu
                 registered: true,
                 user: BoxUserView::from_user(user, &lb.domain),
                 balance_msat,
+                latest_withdrawal: latest_withdrawal.map(BoxLatestWithdrawalView::from_withdrawal),
             },
         );
     }
@@ -640,6 +710,315 @@ pub(crate) async fn handle_register(state: &HttpState, body: &[u8]) -> Response<
         Ok(RegisterInsert::Outcome(InsertUserOutcome::AliasTaken)) => alias_taken_response(),
         Err(err) => {
             log::error!("failed to insert box_user during /api/v1/box/register: {err}");
+            internal_error_response()
+        }
+    }
+}
+
+fn withdrawals_disabled_response() -> Response<Full<Bytes>> {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "WITHDRAWALS_DISABLED",
+        "Custodial withdrawals are currently disabled.",
+        None,
+    )
+}
+
+fn withdrawals_paused_response() -> Response<Full<Bytes>> {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "WITHDRAWALS_PAUSED",
+        "Custodial withdrawals are currently paused.",
+        None,
+    )
+}
+
+fn withdrawal_invoice_error_response(err: WithdrawalInvoiceError) -> Response<Full<Bytes>> {
+    match err {
+        WithdrawalInvoiceError::WrongDestination => error_response(
+            StatusCode::BAD_REQUEST,
+            "WRONG_DESTINATION",
+            "Invoice destination does not match this wallet's public key.",
+            None,
+        ),
+        WithdrawalInvoiceError::InvalidPaymentHash => error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_INVOICE",
+            "Invoice has an invalid payment hash.",
+            None,
+        ),
+        WithdrawalInvoiceError::MissingPaymentAddress => error_response(
+            StatusCode::BAD_REQUEST,
+            "MISSING_PAYMENT_ADDRESS",
+            "Invoice must include a payment address.",
+            None,
+        ),
+        WithdrawalInvoiceError::BlindedPathNotSupported => error_response(
+            StatusCode::BAD_REQUEST,
+            "BLINDED_PATH_NOT_SUPPORTED",
+            "Invoices with blinded paths are not supported.",
+            None,
+        ),
+        WithdrawalInvoiceError::AmpNotSupported => error_response(
+            StatusCode::BAD_REQUEST,
+            "AMP_NOT_SUPPORTED",
+            "AMP invoices are not supported.",
+            None,
+        ),
+        WithdrawalInvoiceError::UnknownRequiredFeature => error_response(
+            StatusCode::BAD_REQUEST,
+            "UNSUPPORTED_FEATURE",
+            "Invoice requires a feature that lnd does not recognise.",
+            None,
+        ),
+        WithdrawalInvoiceError::MissingAmount => error_response(
+            StatusCode::BAD_REQUEST,
+            "MISSING_AMOUNT",
+            "Invoice must specify an amount greater than zero.",
+            None,
+        ),
+        WithdrawalInvoiceError::ExceedsBalance => error_response(
+            StatusCode::BAD_REQUEST,
+            "EXCEEDS_BALANCE",
+            "Invoice amount exceeds your custodial balance.",
+            None,
+        ),
+        WithdrawalInvoiceError::ExpiryOutOfRange => error_response(
+            StatusCode::BAD_REQUEST,
+            "EXPIRY_OUT_OF_RANGE",
+            "Invoice must expire between 2 minutes and 24 hours from now.",
+            None,
+        ),
+        WithdrawalInvoiceError::CltvDeltaOutOfRange => error_response(
+            StatusCode::BAD_REQUEST,
+            "CLTV_DELTA_TOO_HIGH",
+            "Invoice final CLTV delta must be between 1 and 300 blocks.",
+            None,
+        ),
+    }
+}
+
+/// Handles `POST /api/v1/box/withdraw`. Validates the wallet's BOLT 11 invoice, stores a
+/// `reserved` `box_withdrawal` row atomically, and wakes the payout worker. Never calls
+/// `SendPaymentV2`.
+pub(crate) async fn handle_withdraw(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {
+    let Some(lb) = &state.lightning_box else {
+        return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", None);
+    };
+
+    // 1. Shared signed-request checks; public key must belong to a registered user.
+    let verified =
+        match verify_wallet_post::<BoxWithdrawData, _>(state, body, PATH_BOX_WITHDRAW, |_| Ok(()))
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+    let lookup_pubkey = verified.pubkey.clone();
+    let user = match state
+        .db
+        .call(move |conn| Ok(store::get_user_by_pubkey(conn, &lookup_pubkey)?))
+        .await
+    {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "NOT_REGISTERED",
+                "This wallet does not have a registered Lightning Box account.",
+                None,
+            );
+        }
+        Err(err) => {
+            log::error!("failed to look up box_user for /api/v1/box/withdraw: {err}");
+            return internal_error_response();
+        }
+    };
+
+    // 2. Withdrawals must be enabled in config and not paused at runtime.
+    if !lb.switch.withdrawals_config_enabled() {
+        return withdrawals_disabled_response();
+    }
+    if lb.switch.is_withdrawals_paused() {
+        return withdrawals_paused_response();
+    }
+
+    // 3. A wallet with no balance has nothing to withdraw, and is answered without a call
+    //    to lnd.
+    let user_id = user.id;
+    let balance_msat = match state
+        .db
+        .call(move |conn| Ok(store::get_user_balance_msat(conn, user_id)?))
+        .await
+    {
+        Ok(bal) => bal,
+        Err(err) => {
+            log::error!("failed to read balance for user_id={user_id} during withdraw: {err}");
+            return internal_error_response();
+        }
+    };
+    if balance_msat <= 0 {
+        return withdrawal_invoice_error_response(WithdrawalInvoiceError::ExceedsBalance);
+    }
+
+    // 4. Validate raw payment request text before passing it to lnd's `DecodePayReq`.
+    let payment_request = verified.data.payment_request;
+    if !is_valid_withdrawal_payment_request_text(&payment_request) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_INVOICE",
+            "paymentRequest must be 1 to 2,048 lower-case ASCII letters and digits.",
+            None,
+        );
+    }
+
+    let decoded = match state.lnd.decode_pay_req(&payment_request).await {
+        Ok(d) => d,
+        Err(LndError::Rpc {
+            from_lnd: true,
+            code: 2 | 3,
+            message,
+            ..
+        }) => {
+            log::debug!("DecodePayReq refused withdrawal invoice: {message}");
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_INVOICE",
+                "Could not decode BOLT 11 invoice.",
+                None,
+            );
+        }
+        Err(err) => {
+            log::error!("DecodePayReq failed during /api/v1/box/withdraw: {err}");
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "Lightning node is temporarily unavailable.",
+                None,
+            );
+        }
+    };
+
+    // 5. Validate all invoice fields against the design's rules and the balance read above.
+    //    The balance is checked again when the row is stored.
+    let validated = match validate_withdrawal_invoice(
+        &decoded,
+        &user.pubkey,
+        balance_msat,
+        time::unix_now_secs(),
+    ) {
+        Ok(v) => v,
+        Err(err) => return withdrawal_invoice_error_response(err),
+    };
+
+    // 6. No withdrawal exists with this payment hash, and lnd knows no payment for it.
+    let hash_for_db = validated.payment_hash.clone();
+    match state
+        .db
+        .call(move |conn| Ok(store::get_withdrawal_by_hash(conn, &hash_for_db)?))
+        .await
+    {
+        Ok(Some(_)) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "DUPLICATE_PAYMENT_HASH",
+                "An invoice with this payment hash has already been used for a withdrawal.",
+                None,
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            log::error!("failed to check withdrawal payment_hash during withdraw: {err}");
+            return internal_error_response();
+        }
+    }
+
+    let Ok(hash_vec) = hex::decode(&validated.payment_hash) else {
+        return internal_error_response();
+    };
+    let Ok(hash_bytes): Result<[u8; 32], _> = hash_vec.try_into() else {
+        return internal_error_response();
+    };
+
+    match state.lnd.track_payment_once(&hash_bytes).await {
+        LndWithdrawalReport::NotFound => {}
+        LndWithdrawalReport::Payment(_) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "PAYMENT_HASH_ALREADY_USED",
+                "Dunder's Lightning node already has a payment for this payment hash.",
+                None,
+            );
+        }
+        LndWithdrawalReport::NoAnswer => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                "Unable to verify payment hash with Lightning node right now.",
+                None,
+            );
+        }
+    }
+
+    // 7. Atomically re-check pause, one-in-progress, hash uniqueness, and balance, then insert.
+    //    The worker is woken inside the database job, which runs to its end even when this
+    //    request is dropped: a stored row that nobody woke the worker for would wait.
+    let new_withdrawal = NewBoxWithdrawal {
+        user_id: user.id,
+        payment_hash: validated.payment_hash,
+        payment_request,
+        amount_msat: validated.amount_msat,
+        expires_at: validated.expires_at,
+        created_at: time::unix_now_secs(),
+    };
+    let wake = Arc::clone(&lb.withdrawal_wake);
+    match state
+        .db
+        .call(move |conn| {
+            let outcome = store::insert_withdrawal(conn, &new_withdrawal)?;
+            if matches!(outcome, InsertWithdrawalOutcome::Inserted(_)) {
+                wake.notify_one();
+            }
+            Ok(outcome)
+        })
+        .await
+    {
+        Ok(InsertWithdrawalOutcome::Inserted(w)) => json_response(
+            StatusCode::OK,
+            &BoxWithdrawResponse {
+                status: "OK",
+                withdrawal: BoxWithdrawalCreatedView {
+                    id: w.id,
+                    amount_msat: w.amount_msat,
+                    state: w.state.as_str(),
+                },
+            },
+        ),
+        Ok(InsertWithdrawalOutcome::Paused) => withdrawals_paused_response(),
+        Ok(InsertWithdrawalOutcome::WithdrawalInProgress) => error_response(
+            StatusCode::CONFLICT,
+            "WITHDRAWAL_IN_PROGRESS",
+            "Another withdrawal is already in progress for this account.",
+            None,
+        ),
+        Ok(InsertWithdrawalOutcome::DuplicatePaymentHash) => error_response(
+            StatusCode::CONFLICT,
+            "DUPLICATE_PAYMENT_HASH",
+            "An invoice with this payment hash has already been used for a withdrawal.",
+            None,
+        ),
+        Ok(InsertWithdrawalOutcome::InsufficientBalance) => error_response(
+            StatusCode::BAD_REQUEST,
+            "EXCEEDS_BALANCE",
+            "Invoice amount exceeds your custodial balance.",
+            None,
+        ),
+        Err(err) => {
+            log::error!(
+                "failed to insert box_withdrawal for user_id={}: {err}",
+                user.id
+            );
             internal_error_response()
         }
     }

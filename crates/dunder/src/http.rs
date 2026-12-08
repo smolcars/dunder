@@ -37,7 +37,7 @@ use crate::fees::{self, ChannelTerms, FeeError, FeeEstimate};
 use crate::hex;
 use crate::lightning_box::{
     self, LightningBoxRuntime, PATH_BOX_CONNECT, PATH_BOX_PAY_PREFIX, PATH_BOX_REGISTER,
-    PATH_BOX_STATUS, PATH_WELL_KNOWN_LNURLP_PREFIX, PayMode,
+    PATH_BOX_STATUS, PATH_BOX_WITHDRAW, PATH_WELL_KNOWN_LNURLP_PREFIX, PayMode,
 };
 use crate::lnd::{HoldInvoiceParams, Lnd, LndError, NodeInfo};
 use crate::preimage::Preimage;
@@ -513,6 +513,7 @@ enum Route<'a> {
     Claim,
     BoxStatus,
     BoxRegister,
+    BoxWithdraw,
     BoxConnect,
     LnurlPayTerms { name: &'a str },
     LnurlPayCallback { pay_id: &'a str, mode: PayMode },
@@ -531,6 +532,7 @@ impl<'a> Route<'a> {
             PATH_CLAIM => return Some(Self::Claim),
             PATH_BOX_STATUS if lightning_box_enabled => return Some(Self::BoxStatus),
             PATH_BOX_REGISTER if lightning_box_enabled => return Some(Self::BoxRegister),
+            PATH_BOX_WITHDRAW if lightning_box_enabled => return Some(Self::BoxWithdraw),
             PATH_BOX_CONNECT if lightning_box_enabled => return Some(Self::BoxConnect),
             _ => {}
         }
@@ -575,7 +577,8 @@ impl<'a> Route<'a> {
             | Self::CheckStatus
             | Self::Claim
             | Self::BoxStatus
-            | Self::BoxRegister => Method::POST,
+            | Self::BoxRegister
+            | Self::BoxWithdraw => Method::POST,
         }
     }
 
@@ -592,7 +595,8 @@ impl<'a> Route<'a> {
             | Self::CheckStatus
             | Self::Claim
             | Self::BoxStatus
-            | Self::BoxRegister => "POST, OPTIONS",
+            | Self::BoxRegister
+            | Self::BoxWithdraw => "POST, OPTIONS",
         }
     }
 }
@@ -779,6 +783,13 @@ async fn dispatch_request(
                 Err(resp) => return resp,
             };
             lightning_box::handle_register(&state, &body).await
+        }
+        Route::BoxWithdraw => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            lightning_box::handle_withdraw(&state, &body).await
         }
         Route::BoxConnect => {
             let key = client_key.unwrap_or_else(|| ClientKey::from_ip(peer_addr.ip()));

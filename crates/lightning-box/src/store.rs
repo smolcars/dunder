@@ -7,6 +7,10 @@ use crate::custodial::{
     BoxHtlcResolution, BoxHtlcResolutionUpdate, BoxPayment, BoxPaymentHtlc, BoxPaymentState,
     FinalityDecision, MAX_CUSTODIAL_COMMENT_CHARS, NewBoxPaymentHtlc, decide_finality,
 };
+use crate::withdrawal::{
+    BoxWithdrawal, BoxWithdrawalFailure, BoxWithdrawalState, LndPaymentFailureReason,
+    is_valid_withdrawal_payment_request_text,
+};
 
 /// Errors returned by custodial store operations.
 #[derive(Debug)]
@@ -185,10 +189,25 @@ pub fn insert_user(
 
 /// Reads the persisted runtime pause flag from `box_setting`.
 pub fn is_paused(conn: &Connection) -> rusqlite::Result<bool> {
-    let paused: i64 = conn.query_row("SELECT paused FROM box_setting WHERE id = 1", [], |row| {
-        row.get(0)
-    })?;
-    match paused {
+    read_setting_flag(
+        conn,
+        "SELECT paused FROM box_setting WHERE id = 1",
+        "paused",
+    )
+}
+
+/// Reads the persisted runtime withdrawals pause flag from `box_setting`.
+pub fn is_withdrawals_paused(conn: &Connection) -> rusqlite::Result<bool> {
+    read_setting_flag(
+        conn,
+        "SELECT withdrawals_paused FROM box_setting WHERE id = 1",
+        "withdrawals_paused",
+    )
+}
+
+fn read_setting_flag(conn: &Connection, sql: &str, column: &str) -> rusqlite::Result<bool> {
+    let flag: i64 = conn.query_row(sql, [], |row| row.get(0))?;
+    match flag {
         0 => Ok(false),
         1 => Ok(true),
         other => Err(rusqlite::Error::FromSqlConversionFailure(
@@ -196,7 +215,7 @@ pub fn is_paused(conn: &Connection) -> rusqlite::Result<bool> {
             rusqlite::types::Type::Integer,
             Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("invalid box_setting.paused value {other}"),
+                format!("invalid box_setting.{column} value {other}"),
             )),
         )),
     }
@@ -242,18 +261,50 @@ pub struct ApplyBoxResolutionsOutcome {
     pub no_part_pending: bool,
 }
 
-/// Summary of custodial funds and unfinished payments checked at startup when Lightning Box
-/// is switched off.
+/// Summary of custodial funds, unfinished payments, and unfinished withdrawals checked at
+/// startup when Lightning Box is switched off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustodialStateSummary {
     pub total_balance_msat: i64,
     pub unfinished_payments: u64,
+    pub unfinished_withdrawals: u64,
 }
 
 impl CustodialStateSummary {
     pub const fn has_funds_or_unfinished(&self) -> bool {
-        self.total_balance_msat > 0 || self.unfinished_payments > 0
+        self.total_balance_msat > 0
+            || self.unfinished_payments > 0
+            || self.unfinished_withdrawals > 0
     }
+}
+
+/// Fields for inserting a new `reserved` `box_withdrawal` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewBoxWithdrawal {
+    pub user_id: i64,
+    pub payment_hash: String,
+    pub payment_request: String,
+    pub amount_msat: i64,
+    pub expires_at: i64,
+    pub created_at: i64,
+}
+
+/// Outcome of attempting to insert a new custodial withdrawal inside one `IMMEDIATE` transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertWithdrawalOutcome {
+    Inserted(BoxWithdrawal),
+    Paused,
+    WithdrawalInProgress,
+    DuplicatePaymentHash,
+    InsufficientBalance,
+}
+
+/// Outcome of moving a `reserved` withdrawal row to `sent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkSentOutcome {
+    MarkedSent,
+    Paused,
+    NotReserved,
 }
 
 fn decode_payment_row(row: &rusqlite::Row<'_>) -> Result<BoxPayment, StoreError> {
@@ -358,9 +409,79 @@ fn query_non_negative_sum(
     Ok(sum)
 }
 
-/// What Dunder owes or may come to owe `user_id` for the per-user balance limit:
-/// credited payments (LB4 subtracts `paid` withdrawals here), plus invoice amounts of the user's
-/// `unpaid`, `settled` and `review` payments.
+fn decode_withdrawal_row(row: &rusqlite::Row<'_>) -> Result<BoxWithdrawal, StoreError> {
+    let id: i64 = row.get(0)?;
+    let user_id: i64 = row.get(1)?;
+    let payment_hash: String = row.get(2)?;
+    let payment_request: String = row.get(3)?;
+    let amount_msat: i64 = row.get(4)?;
+    let state_str: String = row.get(5)?;
+    let failure_raw: Option<String> = row.get(6)?;
+    let lnd_reason_raw: Option<String> = row.get(7)?;
+    let expires_at: i64 = row.get(8)?;
+    let unknown_since: Option<i64> = row.get(9)?;
+    let created_at: i64 = row.get(10)?;
+    let updated_at: i64 = row.get(11)?;
+
+    let state = BoxWithdrawalState::parse(&state_str).ok_or_else(|| {
+        StoreError::CorruptData(format!(
+            "unknown box_withdrawal.state {state_str:?} on withdrawal {id}"
+        ))
+    })?;
+    let failure = failure_raw
+        .map(|s| {
+            BoxWithdrawalFailure::parse(&s).ok_or_else(|| {
+                StoreError::CorruptData(format!(
+                    "unknown box_withdrawal.failure {s:?} on withdrawal {id}"
+                ))
+            })
+        })
+        .transpose()?;
+    let lnd_failure_reason = lnd_reason_raw
+        .map(|s| {
+            LndPaymentFailureReason::parse(&s).ok_or_else(|| {
+                StoreError::CorruptData(format!(
+                    "unknown box_withdrawal.lnd_failure_reason {s:?} on withdrawal {id}"
+                ))
+            })
+        })
+        .transpose()?;
+
+    Ok(BoxWithdrawal {
+        id,
+        user_id,
+        payment_hash,
+        payment_request,
+        amount_msat,
+        state,
+        failure,
+        lnd_failure_reason,
+        expires_at,
+        unknown_since,
+        created_at,
+        updated_at,
+    })
+}
+
+fn checked_net_non_negative(
+    credited: i64,
+    withdrawn: i64,
+    ctx: &'static str,
+) -> Result<i64, StoreError> {
+    let net = credited
+        .checked_sub(withdrawn)
+        .ok_or(StoreError::Overflow(ctx))?;
+    if net < 0 {
+        return Err(StoreError::CorruptData(format!(
+            "negative {ctx}: credited={credited} withdrawn={withdrawn}"
+        )));
+    }
+    Ok(net)
+}
+
+/// What Dunder owes or may come to owe `user_id` for the per-user new-invoice limit:
+/// credited payments minus `paid` withdrawals, plus invoice amounts of the user's `unpaid`,
+/// `settled` and `review` payments. Withdrawals not yet `paid` do not free room.
 fn user_exposure_msat(conn: &Connection, user_id: i64) -> Result<i64, StoreError> {
     let credited = query_non_negative_sum(
         conn,
@@ -370,6 +491,14 @@ fn user_exposure_msat(conn: &Connection, user_id: i64) -> Result<i64, StoreError
         &[&user_id],
         "user credited payments",
     )?;
+    let paid_withdrawals = query_non_negative_sum(
+        conn,
+        "SELECT COALESCE(SUM(amount_msat), 0)
+         FROM box_withdrawal
+         WHERE user_id = ?1 AND state = 'paid'",
+        &[&user_id],
+        "user paid withdrawals",
+    )?;
     let in_flight = query_non_negative_sum(
         conn,
         "SELECT COALESCE(SUM(amount_msat), 0)
@@ -378,14 +507,15 @@ fn user_exposure_msat(conn: &Connection, user_id: i64) -> Result<i64, StoreError
         &[&user_id],
         "user in-flight payments",
     )?;
-    credited
+    let net_credited = checked_net_non_negative(credited, paid_withdrawals, "user net credited")?;
+    net_credited
         .checked_add(in_flight)
         .ok_or(StoreError::Overflow("user exposure"))
 }
 
-/// What Dunder owes or may come to owe across all users for the total balance limit:
-/// credited payments (LB4 subtracts `paid` withdrawals here), plus invoice amounts of `settled` and
-/// `review` payments (`unpaid` invoices are intentionally excluded).
+/// What Dunder owes or may come to owe across all users for the total new-invoice limit:
+/// credited payments minus `paid` withdrawals, plus invoice amounts of `settled` and `review`
+/// payments (`unpaid` invoices are intentionally excluded).
 fn total_exposure_msat(conn: &Connection) -> Result<i64, StoreError> {
     let credited = query_non_negative_sum(
         conn,
@@ -395,6 +525,14 @@ fn total_exposure_msat(conn: &Connection) -> Result<i64, StoreError> {
         &[],
         "total credited payments",
     )?;
+    let paid_withdrawals = query_non_negative_sum(
+        conn,
+        "SELECT COALESCE(SUM(amount_msat), 0)
+         FROM box_withdrawal
+         WHERE state = 'paid'",
+        &[],
+        "total paid withdrawals",
+    )?;
     let in_flight = query_non_negative_sum(
         conn,
         "SELECT COALESCE(SUM(amount_msat), 0)
@@ -403,22 +541,33 @@ fn total_exposure_msat(conn: &Connection) -> Result<i64, StoreError> {
         &[],
         "total in-flight payments",
     )?;
-    credited
+    let net_credited = checked_net_non_negative(credited, paid_withdrawals, "total net credited")?;
+    net_credited
         .checked_add(in_flight)
         .ok_or(StoreError::Overflow("total exposure"))
 }
 
-/// `user_id`'s custodial balance in millisatoshi, computed from the stored rows: the sum of
-/// `credited_msat` over the user's `credited` payments. Withdrawals (LB4) are subtracted here.
+/// `user_id`'s withdrawable custodial balance in millisatoshi, computed from stored rows:
+/// the sum of `credited_msat` over the user's `credited` payments minus the sum of
+/// `amount_msat` over their withdrawals in `reserved`, `sent`, `unknown` or `paid`.
 pub fn get_user_balance_msat(conn: &Connection, user_id: i64) -> Result<i64, StoreError> {
-    query_non_negative_sum(
+    let credited = query_non_negative_sum(
         conn,
         "SELECT COALESCE(SUM(credited_msat), 0)
          FROM box_payment
          WHERE user_id = ?1 AND state = 'credited'",
         &[&user_id],
-        "user credited balance",
-    )
+        "user credited payments",
+    )?;
+    let withdrawn = query_non_negative_sum(
+        conn,
+        "SELECT COALESCE(SUM(amount_msat), 0)
+         FROM box_withdrawal
+         WHERE user_id = ?1 AND state IN ('reserved', 'sent', 'unknown', 'paid')",
+        &[&user_id],
+        "user committed withdrawals",
+    )?;
+    checked_net_non_negative(credited, withdrawn, "user withdrawable balance")
 }
 
 /// Computes how much room (in msat) remains under `user_id`'s `max_balance_msat` limit,
@@ -443,34 +592,59 @@ pub fn user_balance_room_msat(
     }
 }
 
-/// Reports whether the database holds any custodial balance or unfinished payment
-/// (`unpaid`, `settled`, or `review`), used by the startup check when Lightning Box is off.
+/// Reports whether the database holds any custodial balance, unfinished payment
+/// (`unpaid`, `settled`, or `review`), or unfinished withdrawal (`reserved`, `sent`, or
+/// `unknown`), used by the startup check when Lightning Box is off.
 pub fn custodial_state_summary(conn: &Connection) -> Result<CustodialStateSummary, StoreError> {
-    let total_balance_msat = query_non_negative_sum(
+    let total_credited = query_non_negative_sum(
         conn,
         "SELECT COALESCE(SUM(credited_msat), 0)
          FROM box_payment
          WHERE state = 'credited'",
         &[],
-        "total credited balance",
+        "total credited payments",
     )?;
+    let total_withdrawn = query_non_negative_sum(
+        conn,
+        "SELECT COALESCE(SUM(amount_msat), 0)
+         FROM box_withdrawal
+         WHERE state IN ('reserved', 'sent', 'unknown', 'paid')",
+        &[],
+        "total committed withdrawals",
+    )?;
+    let total_balance_msat =
+        checked_net_non_negative(total_credited, total_withdrawn, "total custodial balance")?;
 
-    let unfinished_raw: i64 = conn.query_row(
+    let unfinished_payments_raw: i64 = conn.query_row(
         "SELECT COUNT(*)
          FROM box_payment
          WHERE state IN ('unpaid', 'settled', 'review')",
         [],
         |row| row.get(0),
     )?;
-    let unfinished_payments = u64::try_from(unfinished_raw).map_err(|_| {
+    let unfinished_payments = u64::try_from(unfinished_payments_raw).map_err(|_| {
         StoreError::CorruptData(format!(
-            "negative unfinished payment count {unfinished_raw}"
+            "negative unfinished payment count {unfinished_payments_raw}"
+        ))
+    })?;
+
+    let unfinished_withdrawals_raw: i64 = conn.query_row(
+        "SELECT COUNT(*)
+         FROM box_withdrawal
+         WHERE state IN ('reserved', 'sent', 'unknown')",
+        [],
+        |row| row.get(0),
+    )?;
+    let unfinished_withdrawals = u64::try_from(unfinished_withdrawals_raw).map_err(|_| {
+        StoreError::CorruptData(format!(
+            "negative unfinished withdrawal count {unfinished_withdrawals_raw}"
         ))
     })?;
 
     Ok(CustodialStateSummary {
         total_balance_msat,
         unfinished_payments,
+        unfinished_withdrawals,
     })
 }
 
@@ -912,6 +1086,310 @@ pub fn delete_expired_payment(conn: &Connection, payment_id: i64) -> Result<bool
         params![payment_id],
     )?;
     Ok(deleted == 1)
+}
+
+/// Inserts a new `reserved` `box_withdrawal` row in one `BEGIN IMMEDIATE` transaction after
+/// checking in Rust that withdrawals are not paused, the user has no withdrawal in progress,
+/// the payment hash is new, and the amount is within the user's balance.
+pub fn insert_withdrawal(
+    conn: &mut Connection,
+    withdrawal: &NewBoxWithdrawal,
+) -> Result<InsertWithdrawalOutcome, StoreError> {
+    if withdrawal.amount_msat <= 0 {
+        return Err(StoreError::InvalidInput("amount_msat must be positive"));
+    }
+    if !is_valid_withdrawal_payment_request_text(&withdrawal.payment_request) {
+        return Err(StoreError::InvalidInput(
+            "invalid withdrawal payment_request",
+        ));
+    }
+    if withdrawal.payment_hash.len() != 64
+        || !withdrawal
+            .payment_hash
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(StoreError::InvalidInput("invalid withdrawal payment_hash"));
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    if is_withdrawals_paused(&tx)? {
+        return Ok(InsertWithdrawalOutcome::Paused);
+    }
+
+    let in_progress: bool = tx
+        .query_row(
+            "SELECT 1 FROM box_withdrawal
+             WHERE user_id = ?1 AND state IN ('reserved', 'sent', 'unknown')
+             LIMIT 1",
+            params![withdrawal.user_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if in_progress {
+        return Ok(InsertWithdrawalOutcome::WithdrawalInProgress);
+    }
+
+    let hash_exists: bool = tx
+        .query_row(
+            "SELECT 1 FROM box_withdrawal WHERE payment_hash = ?1 LIMIT 1",
+            params![withdrawal.payment_hash],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if hash_exists {
+        return Ok(InsertWithdrawalOutcome::DuplicatePaymentHash);
+    }
+
+    let balance_msat = get_user_balance_msat(&tx, withdrawal.user_id)?;
+    if withdrawal.amount_msat > balance_msat {
+        return Ok(InsertWithdrawalOutcome::InsufficientBalance);
+    }
+
+    tx.execute(
+        "INSERT INTO box_withdrawal (
+            user_id, payment_hash, payment_request, amount_msat, state,
+            failure, lnd_failure_reason, expires_at, unknown_since,
+            created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, 'reserved', NULL, NULL, ?5, NULL, ?6, ?6)",
+        params![
+            withdrawal.user_id,
+            withdrawal.payment_hash,
+            withdrawal.payment_request,
+            withdrawal.amount_msat,
+            withdrawal.expires_at,
+            withdrawal.created_at,
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    tx.commit()?;
+
+    Ok(InsertWithdrawalOutcome::Inserted(BoxWithdrawal {
+        id,
+        user_id: withdrawal.user_id,
+        payment_hash: withdrawal.payment_hash.clone(),
+        payment_request: withdrawal.payment_request.clone(),
+        amount_msat: withdrawal.amount_msat,
+        state: BoxWithdrawalState::Reserved,
+        failure: None,
+        lnd_failure_reason: None,
+        expires_at: withdrawal.expires_at,
+        unknown_since: None,
+        created_at: withdrawal.created_at,
+        updated_at: withdrawal.created_at,
+    }))
+}
+
+/// Moves a `reserved` withdrawal row to `sent`.
+///
+/// The database trigger refuses the move to `sent` while `box_setting.withdrawals_paused = 1`;
+/// in that case this function returns `Ok(MarkSentOutcome::Paused)` so the payout worker can
+/// mark the row `failed` (`not_sent`) without calling lnd.
+pub fn mark_sent(
+    conn: &mut Connection,
+    withdrawal_id: i64,
+    now_secs: i64,
+) -> Result<MarkSentOutcome, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match tx.execute(
+        "UPDATE box_withdrawal
+         SET state = 'sent', updated_at = ?1
+         WHERE id = ?2 AND state = 'reserved'",
+        params![now_secs, withdrawal_id],
+    ) {
+        Ok(1) => {
+            tx.commit()?;
+            Ok(MarkSentOutcome::MarkedSent)
+        }
+        Ok(_) => {
+            tx.commit()?;
+            Ok(MarkSentOutcome::NotReserved)
+        }
+        Err(rusqlite::Error::SqliteFailure(err, msg))
+            if err.code == ErrorCode::ConstraintViolation
+                && err.extended_code == ffi::SQLITE_CONSTRAINT_TRIGGER =>
+        {
+            if is_withdrawals_paused(&tx)? {
+                Ok(MarkSentOutcome::Paused)
+            } else {
+                Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, msg)))
+            }
+        }
+        Err(err) => Err(StoreError::Sqlite(err)),
+    }
+}
+
+/// Moves a `sent` or `unknown` withdrawal row to `paid`.
+pub fn mark_paid(
+    conn: &mut Connection,
+    withdrawal_id: i64,
+    now_secs: i64,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE box_withdrawal
+         SET state = 'paid', updated_at = ?1
+         WHERE id = ?2 AND state IN ('sent', 'unknown')",
+        params![now_secs, withdrawal_id],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
+/// Moves a `reserved` withdrawal row to `failed` with `failure = 'not_sent'`.
+pub fn mark_failed_not_sent(
+    conn: &mut Connection,
+    withdrawal_id: i64,
+    now_secs: i64,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE box_withdrawal
+         SET state = 'failed', failure = 'not_sent', updated_at = ?1
+         WHERE id = ?2 AND state = 'reserved'",
+        params![now_secs, withdrawal_id],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
+/// Moves a `sent` or `unknown` withdrawal row to `failed` with `failure = 'lnd_failed'` and
+/// lnd's reported failure reason.
+pub fn mark_lnd_failed(
+    conn: &mut Connection,
+    withdrawal_id: i64,
+    reason: LndPaymentFailureReason,
+    now_secs: i64,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE box_withdrawal
+         SET state = 'failed', failure = 'lnd_failed', lnd_failure_reason = ?1, updated_at = ?2
+         WHERE id = ?3 AND state IN ('sent', 'unknown')",
+        params![reason.as_str(), now_secs, withdrawal_id],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
+/// Moves a `sent` withdrawal row to `unknown`, recording `unknown_since` on that first move.
+/// Calling it on an already-`unknown` row leaves `unknown_since` untouched and returns `false`.
+pub fn mark_unknown(
+    conn: &mut Connection,
+    withdrawal_id: i64,
+    now_secs: i64,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE box_withdrawal
+         SET state = 'unknown', unknown_since = ?1, updated_at = ?1
+         WHERE id = ?2 AND state = 'sent'",
+        params![now_secs, withdrawal_id],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
+/// At start-up, before the HTTP server accepts requests, moves every `reserved` withdrawal
+/// row to `failed` (`not_sent`).
+pub fn fail_reserved_at_startup(conn: &mut Connection, now_secs: i64) -> Result<usize, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE box_withdrawal
+         SET state = 'failed', failure = 'not_sent', updated_at = ?1
+         WHERE state = 'reserved'",
+        params![now_secs],
+    )?;
+    tx.commit()?;
+    Ok(changed)
+}
+
+const WITHDRAWAL_SELECT_COLUMNS: &str = "id, user_id, payment_hash, payment_request, amount_msat,
+    state, failure, lnd_failure_reason, expires_at, unknown_since, created_at, updated_at";
+
+/// Looks up one `box_withdrawal` row by id.
+pub fn get_withdrawal(
+    conn: &Connection,
+    withdrawal_id: i64,
+) -> Result<Option<BoxWithdrawal>, StoreError> {
+    let sql = format!("SELECT {WITHDRAWAL_SELECT_COLUMNS} FROM box_withdrawal WHERE id = ?1");
+    let row = conn
+        .query_row(&sql, params![withdrawal_id], |row| {
+            Ok(decode_withdrawal_row(row))
+        })
+        .optional()?;
+    row.transpose()
+}
+
+/// Looks up one `box_withdrawal` row by lower-case 64-character hex payment hash.
+pub fn get_withdrawal_by_hash(
+    conn: &Connection,
+    payment_hash: &str,
+) -> Result<Option<BoxWithdrawal>, StoreError> {
+    let sql =
+        format!("SELECT {WITHDRAWAL_SELECT_COLUMNS} FROM box_withdrawal WHERE payment_hash = ?1");
+    let row = conn
+        .query_row(&sql, params![payment_hash], |row| {
+            Ok(decode_withdrawal_row(row))
+        })
+        .optional()?;
+    row.transpose()
+}
+
+/// Returns the user's most recent withdrawal row (`id DESC`), if any.
+pub fn get_latest_withdrawal_for_user(
+    conn: &Connection,
+    user_id: i64,
+) -> Result<Option<BoxWithdrawal>, StoreError> {
+    let sql = format!(
+        "SELECT {WITHDRAWAL_SELECT_COLUMNS}
+         FROM box_withdrawal
+         WHERE user_id = ?1
+         ORDER BY id DESC
+         LIMIT 1"
+    );
+    let row = conn
+        .query_row(&sql, params![user_id], |row| Ok(decode_withdrawal_row(row)))
+        .optional()?;
+    row.transpose()
+}
+
+/// Lists all `reserved` withdrawals oldest first (`id ASC`), for the payout worker.
+pub fn list_reserved_withdrawals(conn: &Connection) -> Result<Vec<BoxWithdrawal>, StoreError> {
+    let sql = format!(
+        "SELECT {WITHDRAWAL_SELECT_COLUMNS}
+         FROM box_withdrawal
+         WHERE state = 'reserved'
+         ORDER BY id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| Ok(decode_withdrawal_row(row)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row??);
+    }
+    Ok(out)
+}
+
+/// Lists all `sent` and `unknown` withdrawals oldest first (`id ASC`), for the payout worker's
+/// tracking resolver.
+pub fn list_unresolved_withdrawals(conn: &Connection) -> Result<Vec<BoxWithdrawal>, StoreError> {
+    let sql = format!(
+        "SELECT {WITHDRAWAL_SELECT_COLUMNS}
+         FROM box_withdrawal
+         WHERE state IN ('sent', 'unknown')
+         ORDER BY id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| Ok(decode_withdrawal_row(row)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row??);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1981,6 +2459,7 @@ mod tests {
             Some(CustodialStateSummary {
                 total_balance_msat: 0,
                 unfinished_payments: 0,
+                unfinished_withdrawals: 0,
             })
         );
 
@@ -2014,5 +2493,567 @@ mod tests {
             Err(err) => panic!("custodial_state_summary: {err}"),
         };
         assert!(!summary.has_funds_or_unfinished());
+    }
+
+    fn credit_user(
+        conn: &mut Connection,
+        user_id: i64,
+        hash_byte: u8,
+        amount_msat: i64,
+        htlc_base: u64,
+    ) {
+        let p = insert_unpaid(conn, user_id, hash_byte, amount_msat, 1_700_000_000);
+        assert!(matches!(
+            settle_payment_with_htlcs(
+                conn,
+                p.id,
+                &[NewBoxPaymentHtlc {
+                    chan_id: 9_000 + htlc_base,
+                    htlc_index: 1,
+                    amount_msat,
+                }],
+                1_700_000_010,
+            ),
+            Ok(true)
+        ));
+        assert!(matches!(
+            apply_payment_htlc_resolutions(
+                conn,
+                p.id,
+                &[BoxHtlcResolutionUpdate {
+                    chan_id: 9_000 + htlc_base,
+                    htlc_index: 1,
+                    resolution: BoxHtlcResolution::Settled,
+                    offchain: true,
+                }],
+                1_700_000_020,
+            ),
+            Ok(ApplyBoxResolutionsOutcome {
+                moved_to_credited: Some(_),
+                ..
+            })
+        ));
+    }
+
+    fn new_withdrawal(user_id: i64, hash_byte: u8, amount_msat: i64) -> NewBoxWithdrawal {
+        NewBoxWithdrawal {
+            user_id,
+            payment_hash: payment_hash(hash_byte),
+            payment_request: format!("lnbc{amount_msat}n1test{hash_byte}"),
+            amount_msat,
+            expires_at: 1_700_003_600,
+            created_at: 1_700_000_100,
+        }
+    }
+
+    fn seed_withdrawal_in_state(
+        conn: &mut Connection,
+        user_id: i64,
+        hash_byte: u8,
+        amount_msat: i64,
+        state: BoxWithdrawalState,
+    ) -> BoxWithdrawal {
+        let w = match insert_withdrawal(conn, &new_withdrawal(user_id, hash_byte, amount_msat)) {
+            Ok(InsertWithdrawalOutcome::Inserted(w)) => w,
+            other => panic!("insert withdrawal {hash_byte}: {other:?}"),
+        };
+        match state {
+            BoxWithdrawalState::Reserved => w,
+            BoxWithdrawalState::Sent => {
+                assert_eq!(
+                    mark_sent(conn, w.id, 1_700_000_110).ok(),
+                    Some(MarkSentOutcome::MarkedSent)
+                );
+                match get_withdrawal(conn, w.id) {
+                    Ok(Some(row)) => row,
+                    other => panic!("load sent withdrawal: {other:?}"),
+                }
+            }
+            BoxWithdrawalState::Unknown => {
+                assert_eq!(
+                    mark_sent(conn, w.id, 1_700_000_110).ok(),
+                    Some(MarkSentOutcome::MarkedSent)
+                );
+                assert_eq!(mark_unknown(conn, w.id, 1_700_000_120).ok(), Some(true));
+                match get_withdrawal(conn, w.id) {
+                    Ok(Some(row)) => row,
+                    other => panic!("load unknown withdrawal: {other:?}"),
+                }
+            }
+            BoxWithdrawalState::Paid => {
+                assert_eq!(
+                    mark_sent(conn, w.id, 1_700_000_110).ok(),
+                    Some(MarkSentOutcome::MarkedSent)
+                );
+                assert_eq!(mark_paid(conn, w.id, 1_700_000_120).ok(), Some(true));
+                match get_withdrawal(conn, w.id) {
+                    Ok(Some(row)) => row,
+                    other => panic!("load paid withdrawal: {other:?}"),
+                }
+            }
+            BoxWithdrawalState::Failed => {
+                assert_eq!(
+                    mark_failed_not_sent(conn, w.id, 1_700_000_110).ok(),
+                    Some(true)
+                );
+                match get_withdrawal(conn, w.id) {
+                    Ok(Some(row)) => row,
+                    other => panic!("load failed withdrawal: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn withdrawal_database_rules_and_transitions() {
+        let mut conn = open_test_db();
+        assert_eq!(is_withdrawals_paused(&conn), Ok(false));
+
+        let alice = create_user(&mut conn, "alice", 'a');
+        let bob = create_user(&mut conn, "bob1", 'b');
+        let admin_pk = pubkey("03", 'f');
+
+        credit_user(&mut conn, alice.id, 1, 50_000, 1);
+        credit_user(&mut conn, bob.id, 2, 50_000, 2);
+
+        // 1. Over-balance withdrawal refused both by Rust and directly by SQL trigger.
+        assert_eq!(
+            insert_withdrawal(&mut conn, &new_withdrawal(alice.id, 10, 50_001)).ok(),
+            Some(InsertWithdrawalOutcome::InsufficientBalance)
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO box_withdrawal (
+                    user_id, payment_hash, payment_request, amount_msat, state,
+                    expires_at, created_at, updated_at
+                 ) VALUES (?1, ?2, 'lnbc50001n1direct', 50001, 'reserved', 1700003600, 1700000100, 1700000100)",
+                params![alice.id, payment_hash(10)]
+            )
+            .is_err()
+        );
+
+        // NUL byte, uppercase in payment_request, or lnd_failure_reason while not lnd_failed refused by CHECK.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_withdrawal (
+                    user_id, payment_hash, payment_request, amount_msat, state,
+                    lnd_failure_reason, expires_at, created_at, updated_at
+                 ) VALUES (?1, ?2, 'lnbc10n1badreason', 1000, 'reserved', 'FAILURE_REASON_TIMEOUT', 1700003600, 1700000100, 1700000100)",
+                params![alice.id, payment_hash(10)]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO box_withdrawal (
+                    user_id, payment_hash, payment_request, amount_msat, state,
+                    expires_at, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 1000, 'reserved', 1700003600, 1700000100, 1700000100)",
+                params![alice.id, payment_hash(10), "lnbc10n1\0evil"]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO box_withdrawal (
+                    user_id, payment_hash, payment_request, amount_msat, state,
+                    expires_at, created_at, updated_at
+                 ) VALUES (?1, ?2, 'LNBC10N1UPPER', 1000, 'reserved', 1700003600, 1700000100, 1700000100)",
+                params![alice.id, payment_hash(10)]
+            )
+            .is_err()
+        );
+
+        // 2. Insert a valid 30_000 msat withdrawal. Balance drops to 20_000, while
+        // user_balance_room_msat (new-invoice limit) still counts all 50_000 until paid!
+        let w1 = match insert_withdrawal(&mut conn, &new_withdrawal(alice.id, 11, 30_000)) {
+            Ok(InsertWithdrawalOutcome::Inserted(w)) => w,
+            other => panic!("w1 insert: {other:?}"),
+        };
+        assert_eq!(get_user_balance_msat(&conn, alice.id).ok(), Some(20_000));
+        assert_eq!(
+            user_balance_room_msat(&conn, alice.id, 60_000).ok(),
+            Some(10_000)
+        );
+        assert_eq!(
+            custodial_state_summary(&conn).ok(),
+            Some(CustodialStateSummary {
+                total_balance_msat: 70_000,
+                unfinished_payments: 0,
+                unfinished_withdrawals: 1,
+            })
+        );
+
+        // 3. Second in-progress withdrawal for same user refused (Rust and SQL unique index).
+        assert_eq!(
+            insert_withdrawal(&mut conn, &new_withdrawal(alice.id, 12, 5_000)).ok(),
+            Some(InsertWithdrawalOutcome::WithdrawalInProgress)
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO box_withdrawal (
+                    user_id, payment_hash, payment_request, amount_msat, state,
+                    expires_at, created_at, updated_at
+                 ) VALUES (?1, ?2, 'lnbc5000n1second', 5000, 'reserved', 1700003600, 1700000100, 1700000100)",
+                params![alice.id, payment_hash(12)]
+            )
+            .is_err()
+        );
+
+        // 4. Pause prevents both inserting a withdrawal and moving reserved -> sent.
+        assert!(
+            conn.execute(
+                "UPDATE box_setting SET withdrawals_paused = 1 WHERE id = 1",
+                []
+            )
+            .is_ok()
+        );
+        assert_eq!(is_withdrawals_paused(&conn), Ok(true));
+        assert_eq!(
+            insert_withdrawal(&mut conn, &new_withdrawal(bob.id, 13, 5_000)).ok(),
+            Some(InsertWithdrawalOutcome::Paused)
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO box_withdrawal (
+                    user_id, payment_hash, payment_request, amount_msat, state,
+                    expires_at, created_at, updated_at
+                 ) VALUES (?1, ?2, 'lnbc5000n1paused', 5000, 'reserved', 1700003600, 1700000100, 1700000100)",
+                params![bob.id, payment_hash(13)]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            mark_sent(&mut conn, w1.id, 1_700_000_110).ok(),
+            Some(MarkSentOutcome::Paused)
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET state = 'sent', updated_at = 1700000110 WHERE id = ?1",
+                params![w1.id]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_setting SET withdrawals_paused = 0 WHERE id = 1",
+                []
+            )
+            .is_ok()
+        );
+
+        // 5. Move w1 reserved -> sent -> unknown. Balance stays 20_000; unknown_since is fixed;
+        // second withdrawal still refused while unknown.
+        assert_eq!(
+            mark_sent(&mut conn, w1.id, 1_700_000_120).ok(),
+            Some(MarkSentOutcome::MarkedSent)
+        );
+        assert_eq!(
+            mark_unknown(&mut conn, w1.id, 1_700_000_130).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            mark_unknown(&mut conn, w1.id, 1_700_000_999).ok(),
+            Some(false)
+        );
+        let w1_unknown = match get_withdrawal(&conn, w1.id) {
+            Ok(Some(row)) => row,
+            other => panic!("load w1 unknown: {other:?}"),
+        };
+        assert_eq!(w1_unknown.unknown_since, Some(1_700_000_130));
+        assert_eq!(get_user_balance_msat(&conn, alice.id).ok(), Some(20_000));
+        assert_eq!(
+            insert_withdrawal(&mut conn, &new_withdrawal(alice.id, 14, 1_000)).ok(),
+            Some(InsertWithdrawalOutcome::WithdrawalInProgress)
+        );
+        // Changing unknown_since or fixed terms (including id via rowid) is refused; delete is refused.
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET unknown_since = 1700000999 WHERE id = ?1",
+                params![w1.id]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET amount_msat = 1 WHERE id = ?1",
+                params![w1.id]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET rowid = 99999 WHERE id = ?1",
+                params![w1.id]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute("DELETE FROM box_withdrawal WHERE id = ?1", params![w1.id])
+                .is_err()
+        );
+        assert!(
+            conn.execute("DELETE FROM box_user WHERE id = ?1", params![alice.id])
+                .is_err()
+        );
+        // A user with a withdrawal and no payment row cannot be replaced by another under the
+        // same id either. The balance rule is taken away so that such a row can be written.
+        let mut only_withdrawal = open_test_db();
+        let carol = create_user(&mut only_withdrawal, "carol", 'c');
+        assert!(
+            only_withdrawal
+                .execute_batch("DROP TRIGGER trg_box_withdrawal_before_insert;")
+                .is_ok()
+        );
+        assert!(
+            only_withdrawal
+                .execute(
+                    "INSERT INTO box_withdrawal (user_id, payment_hash, payment_request,
+                        amount_msat, state, expires_at, created_at, updated_at)
+                     VALUES (?1, ?2, 'lnbc1', 1000, 'reserved', 1700000600, 1700000000, 1700000000)",
+                    params![carol.id, "ab".repeat(32)]
+                )
+                .is_ok()
+        );
+        assert!(
+            only_withdrawal
+                .execute(
+                    "INSERT OR REPLACE INTO box_user (id, alias, pubkey, pay_id, created_at)
+                     VALUES (?1, 'mallory', ?2, ?3, 1700000000)",
+                    params![carol.id, pubkey("03", 'f'), "f".repeat(32)]
+                )
+                .is_err()
+        );
+
+        // 6. Failure reasons from disallowed states & `admin` requiring its box_admin_action row.
+        // `not_sent` from `unknown` -> refused.
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET state = 'failed', failure = 'not_sent', updated_at = 1700000140 WHERE id = ?1",
+                params![w1.id]
+            )
+            .is_err()
+        );
+        // `lnd_failed` with NULL or FAILURE_REASON_NONE -> refused.
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET state = 'failed', failure = 'lnd_failed', lnd_failure_reason = NULL, updated_at = 1700000140 WHERE id = ?1",
+                params![w1.id]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET state = 'failed', failure = 'lnd_failed', lnd_failure_reason = 'FAILURE_REASON_NONE', updated_at = 1700000140 WHERE id = ?1",
+                params![w1.id]
+            )
+            .is_err()
+        );
+        // `admin` from `unknown` WITHOUT a fail_withdrawal action row -> refused.
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET state = 'failed', failure = 'admin', updated_at = 1700000140 WHERE id = ?1",
+                params![w1.id]
+            )
+            .is_err()
+        );
+        // fail_withdrawal action missing either admin statement -> refused.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 0, 1, ?2, 'ops', 1700000140)",
+                params![w1.id, admin_pk]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 1, NULL, ?2, 'ops', 1700000140)",
+                params![w1.id, admin_pk]
+            )
+            .is_err()
+        );
+        // Insert valid fail_withdrawal action row, then `admin` failure succeeds and balance returns to 50_000!
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 1, 1, ?2, 'ops', 1700000140)",
+                params![w1.id, admin_pk]
+            )
+            .is_ok()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET state = 'failed', failure = 'admin', updated_at = 1700000141 WHERE id = ?1",
+                params![w1.id]
+            )
+            .is_ok()
+        );
+        assert_eq!(get_user_balance_msat(&conn, alice.id).ok(), Some(50_000));
+
+        // 7. Reused payment_hash is refused even after the earlier withdrawal failed, and even for another user.
+        assert_eq!(
+            insert_withdrawal(&mut conn, &new_withdrawal(alice.id, 11, 1_000)).ok(),
+            Some(InsertWithdrawalOutcome::DuplicatePaymentHash)
+        );
+        assert_eq!(
+            insert_withdrawal(&mut conn, &new_withdrawal(bob.id, 11, 1_000)).ok(),
+            Some(InsertWithdrawalOutcome::DuplicatePaymentHash)
+        );
+
+        // 8. `lnd_failed` and `admin` from `reserved`, and `not_sent` and `admin` from `sent`, are refused.
+        let w_res =
+            seed_withdrawal_in_state(&mut conn, bob.id, 20, 5_000, BoxWithdrawalState::Reserved);
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET state = 'failed', failure = 'lnd_failed', lnd_failure_reason = 'FAILURE_REASON_NO_ROUTE', updated_at = 1700000200 WHERE id = ?1",
+                params![w_res.id]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET state = 'failed', failure = 'admin', updated_at = 1700000200 WHERE id = ?1",
+                params![w_res.id]
+            )
+            .is_err()
+        );
+        // fail_withdrawal action refused for a non-unknown withdrawal.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 1, 1, ?2, 'ops', 1700000200)",
+                params![w_res.id, admin_pk]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            mark_sent(&mut conn, w_res.id, 1_700_000_205).ok(),
+            Some(MarkSentOutcome::MarkedSent)
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET state = 'failed', failure = 'not_sent', updated_at = 1700000210 WHERE id = ?1",
+                params![w_res.id]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_withdrawal SET state = 'failed', failure = 'admin', updated_at = 1700000210 WHERE id = ?1",
+                params![w_res.id]
+            )
+            .is_err()
+        );
+        // Moving bob's withdrawal to `paid` frees room under max_balance_msat for new invoices too!
+        assert_eq!(
+            mark_paid(&mut conn, w_res.id, 1_700_000_215).ok(),
+            Some(true)
+        );
+        assert_eq!(get_user_balance_msat(&conn, bob.id).ok(), Some(45_000));
+        assert_eq!(
+            user_balance_room_msat(&conn, bob.id, 60_000).ok(),
+            Some(15_000)
+        );
+
+        // 9. Exhaustive 5x5 state transition matrix on box_withdrawal.
+        let mut next_hash: u8 = 50;
+        for from in BoxWithdrawalState::ALL {
+            for to in BoxWithdrawalState::ALL {
+                let row = seed_withdrawal_in_state(&mut conn, alice.id, next_hash, 1_000, from);
+                next_hash += 1;
+
+                let (failure, lnd_reason, unknown_since): (
+                    Option<&str>,
+                    Option<&str>,
+                    Option<i64>,
+                ) = match (from, to) {
+                    (BoxWithdrawalState::Reserved, BoxWithdrawalState::Failed) => {
+                        (Some("not_sent"), None, row.unknown_since)
+                    }
+                    (
+                        BoxWithdrawalState::Sent | BoxWithdrawalState::Unknown,
+                        BoxWithdrawalState::Failed,
+                    ) => (
+                        Some("lnd_failed"),
+                        Some("FAILURE_REASON_NO_ROUTE"),
+                        row.unknown_since,
+                    ),
+                    (_, BoxWithdrawalState::Failed) => (Some("not_sent"), None, row.unknown_since),
+                    (_, BoxWithdrawalState::Unknown) => {
+                        (None, None, Some(row.unknown_since.unwrap_or(1_700_000_500)))
+                    }
+                    _ => (None, None, row.unknown_since),
+                };
+
+                let res = conn.execute(
+                    "UPDATE box_withdrawal
+                     SET state = ?1, failure = ?2, lnd_failure_reason = ?3, unknown_since = ?4, updated_at = 1700000500
+                     WHERE id = ?5",
+                    params![to.as_str(), failure, lnd_reason, unknown_since, row.id],
+                );
+                assert_eq!(
+                    res.is_ok(),
+                    from.can_transition_to(to),
+                    "withdrawal transition {from} -> {to} mismatch: {res:?}"
+                );
+
+                // Clean up active row so the next iteration can insert for alice.
+                if let Ok(Some(cur)) = get_withdrawal(&conn, row.id) {
+                    match cur.state {
+                        BoxWithdrawalState::Reserved => {
+                            assert_eq!(
+                                mark_failed_not_sent(&mut conn, cur.id, 1_700_000_600).ok(),
+                                Some(true)
+                            );
+                        }
+                        BoxWithdrawalState::Sent | BoxWithdrawalState::Unknown => {
+                            assert_eq!(
+                                mark_lnd_failed(
+                                    &mut conn,
+                                    cur.id,
+                                    LndPaymentFailureReason::NoRoute,
+                                    1_700_000_600
+                                )
+                                .ok(),
+                                Some(true)
+                            );
+                        }
+                        BoxWithdrawalState::Paid | BoxWithdrawalState::Failed => {}
+                    }
+                }
+            }
+        }
+
+        // 10. fail_reserved_at_startup fails reserved rows and leaves sent rows untouched.
+        let r_alice = seed_withdrawal_in_state(
+            &mut conn,
+            alice.id,
+            200,
+            1_000,
+            BoxWithdrawalState::Reserved,
+        );
+        let s_bob =
+            seed_withdrawal_in_state(&mut conn, bob.id, 201, 1_000, BoxWithdrawalState::Sent);
+        assert_eq!(
+            fail_reserved_at_startup(&mut conn, 1_700_000_700).ok(),
+            Some(1)
+        );
+        assert!(matches!(
+            get_withdrawal(&conn, r_alice.id),
+            Ok(Some(BoxWithdrawal {
+                state: BoxWithdrawalState::Failed,
+                failure: Some(BoxWithdrawalFailure::NotSent),
+                ..
+            }))
+        ));
+        assert!(matches!(
+            get_withdrawal(&conn, s_bob.id),
+            Ok(Some(BoxWithdrawal {
+                state: BoxWithdrawalState::Sent,
+                ..
+            }))
+        ));
     }
 }

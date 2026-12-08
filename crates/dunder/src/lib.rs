@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod box_payments;
+pub mod box_withdrawals;
 pub mod cache;
 pub mod channels;
 pub mod client_ip;
@@ -58,6 +59,7 @@ pub enum AppError {
     LightningBoxDisabledWithCustodialState {
         total_balance_msat: i64,
         unfinished_payments: u64,
+        unfinished_withdrawals: u64,
     },
 }
 
@@ -77,11 +79,13 @@ impl fmt::Display for AppError {
             Self::LightningBoxDisabledWithCustodialState {
                 total_balance_msat,
                 unfinished_payments,
+                unfinished_withdrawals,
             } => write!(
                 f,
                 "cannot start with lightningBox.enabled off (or lightningBox omitted): \
-                 database still holds {total_balance_msat} msat in custodial balances and \
-                 {unfinished_payments} unfinished custodial payment(s) (unpaid, settled, or review); \
+                 database still holds {total_balance_msat} msat in custodial balances, \
+                 {unfinished_payments} unfinished custodial payment(s) (unpaid, settled, or review), \
+                 and {unfinished_withdrawals} unfinished custodial withdrawal(s) (reserved, sent, or unknown); \
                  keep lightningBox.enabled true (and set lightningBox.custodial.enabled to false to stop new custodial payments)"
             ),
         }
@@ -204,11 +208,13 @@ pub struct AppHandle {
     channel_shutdown_tx: Option<oneshot::Sender<()>>,
     policy_shutdown_tx: Option<oneshot::Sender<()>>,
     box_payment_shutdown_tx: Option<oneshot::Sender<()>>,
+    box_withdrawal_shutdown_tx: Option<oneshot::Sender<()>>,
     http_task: JoinHandle<()>,
     payment_task: JoinHandle<()>,
     channel_task: JoinHandle<()>,
     policy_task: Option<JoinHandle<()>>,
     box_payment_task: Option<JoinHandle<()>>,
+    box_withdrawal_task: Option<JoinHandle<()>>,
     box_payment_passes: Option<Arc<AtomicU64>>,
 }
 
@@ -303,10 +309,21 @@ impl App {
         // `lightning_box_domain` is `Some` exactly when Lightning Box is enabled: validation
         // refuses an enabled config without a usable domain.
         let lightning_box = if let Some(domain) = config.lightning_box_domain() {
-            let box_paused = db
-                .call(|conn| Ok(::lightning_box::store::is_paused(conn)?))
+            let (box_paused, withdrawals_paused) = db
+                .call(|conn| {
+                    Ok((
+                        ::lightning_box::store::is_paused(conn)?,
+                        ::lightning_box::store::is_withdrawals_paused(conn)?,
+                    ))
+                })
                 .await?;
-            let switch = LightningBoxSwitch::new(box_paused);
+            let withdrawals_config_enabled = config
+                .lightning_box
+                .as_ref()
+                .and_then(|lb| lb.custodial.as_ref())
+                .is_none_or(|c| c.withdrawals_enabled);
+            let switch =
+                LightningBoxSwitch::new(box_paused, withdrawals_config_enabled, withdrawals_paused);
             let reserved_aliases = config
                 .lightning_box
                 .as_ref()
@@ -345,9 +362,11 @@ impl App {
                     })
                 });
             log::info!(
-                "lightning box enabled (domain={domain} max_connections={max_connections} custodial_enabled={} runtime_paused={})",
+                "lightning box enabled (domain={domain} max_connections={max_connections} custodial_enabled={} withdrawals_enabled={} runtime_paused={} withdrawals_paused={})",
                 custodial.is_some(),
-                switch.is_paused()
+                switch.withdrawals_config_enabled(),
+                switch.is_paused(),
+                switch.is_withdrawals_paused(),
             );
             Some(LightningBoxRuntime {
                 domain,
@@ -358,6 +377,7 @@ impl App {
                 ws_tasks: WsTaskRegistry::new(),
                 custodial,
                 custodial_wake: Arc::new(Notify::new()),
+                withdrawal_wake: Arc::new(Notify::new()),
             })
         } else {
             let custodial_state = db
@@ -368,6 +388,7 @@ impl App {
                 return Err(AppError::LightningBoxDisabledWithCustodialState {
                     total_balance_msat: custodial_state.total_balance_msat,
                     unfinished_payments: custodial_state.unfinished_payments,
+                    unfinished_withdrawals: custodial_state.unfinished_withdrawals,
                 });
             }
             None
@@ -403,6 +424,22 @@ impl App {
             opening_switch.config_enabled(),
             opening_switch.is_paused(),
         );
+
+        if lightning_box.is_some() {
+            let now_secs = time::unix_now_secs();
+            let failed_reserved = db
+                .call(move |conn| {
+                    Ok(::lightning_box::store::fail_reserved_at_startup(
+                        conn, now_secs,
+                    )?)
+                })
+                .await?;
+            if failed_reserved > 0 {
+                log::info!(
+                    "failed {failed_reserved} reserved lightning box withdrawal(s) at startup (not_sent)"
+                );
+            }
+        }
 
         let listener = TcpListener::bind(&config.listen_addr)
             .await
@@ -506,6 +543,32 @@ impl App {
                 (None, None, None)
             };
 
+        let (box_withdrawal_shutdown_tx, box_withdrawal_task) = if let Some(ref lb) = lightning_box
+        {
+            let (tx, rx) = oneshot::channel();
+            let bw_db = db.clone();
+            let bw_lnd = lnd.clone();
+            let bw_hub = lb.hub.clone();
+            let bw_wake = Arc::clone(&lb.withdrawal_wake);
+            let withdrawals_config_enabled = lb.switch.withdrawals_config_enabled();
+            let poll_interval = lb.timings.withdrawal_poll_interval;
+            let task = tokio::spawn(async move {
+                box_withdrawals::run_worker(
+                    withdrawals_config_enabled,
+                    poll_interval,
+                    bw_db,
+                    bw_lnd,
+                    bw_hub,
+                    bw_wake,
+                    rx,
+                )
+                .await;
+            });
+            (Some(tx), Some(task))
+        } else {
+            (None, None)
+        };
+
         let server_db = db.clone();
         let server_lnd = lnd.clone();
         let server_node_info = node_info.clone();
@@ -542,11 +605,13 @@ impl App {
             channel_shutdown_tx: Some(channel_shutdown_tx),
             policy_shutdown_tx,
             box_payment_shutdown_tx,
+            box_withdrawal_shutdown_tx,
             http_task,
             payment_task,
             channel_task,
             policy_task,
             box_payment_task,
+            box_withdrawal_task,
             box_payment_passes,
         })
     }
@@ -592,6 +657,9 @@ impl AppHandle {
         if let Some(tx) = self.box_payment_shutdown_tx.take() {
             let _ = tx.send(());
         }
+        if let Some(tx) = self.box_withdrawal_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
         let policy_fut = async {
             match self.policy_task.take() {
                 Some(task) => task.await,
@@ -604,18 +672,26 @@ impl AppHandle {
                 None => Ok(()),
             }
         };
-        let (http_res, payment_res, channel_res, policy_res, box_payment_res) = tokio::join!(
+        let box_withdrawal_fut = async {
+            match self.box_withdrawal_task.take() {
+                Some(task) => task.await,
+                None => Ok(()),
+            }
+        };
+        let (http_res, payment_res, channel_res, policy_res, box_payment_res, box_withdrawal_res) = tokio::join!(
             self.http_task,
             self.payment_task,
             self.channel_task,
             policy_fut,
-            box_payment_fut
+            box_payment_fut,
+            box_withdrawal_fut
         );
         let stopped = http_res
             .and(payment_res)
             .and(channel_res)
             .and(policy_res)
             .and(box_payment_res)
+            .and(box_withdrawal_res)
             .map_err(AppError::Shutdown);
         // The HTTP, payment, and channel tasks are gone, but a database write one of them
         // submitted may still be queued or running. Wait for it, so nothing is written

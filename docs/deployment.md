@@ -30,8 +30,13 @@ Dunder checks what it can at startup and refuses to start with a clear error if 
   - The Lightning Box custodial inbox does not need them either. Anyone can ask for a custodial invoice, and each request creates one in `lnd`; once such an invoice has expired and `lnd` has cancelled it, Dunder deletes that one invoice itself (`DeleteCanceledInvoice`), so they do not pile up and the LSP's cancelled hold invoices stay where they are.
 - `requireinterceptor` — with this enabled, `lnd` stalls or fails every forward whenever Dunder is stopped, including payments to wallets' channels; without it, `lnd` forwards normally while Dunder is down.
 
+**Never delete `lnd`'s payment history while the custodial inbox is in use:**
+
+- Never run `lncli deletepayments` (or otherwise clear `lnd`'s payment records) for as long as the Lightning Box custodial inbox is in use — including for withdrawals that are already `paid`. Dunder relies on `lnd`'s payment history to resolve any payout whose answer was lost (`TrackPaymentV2`), and recovery from a restored database relies on `lnd`'s complete payment history to know what was paid out after the backup was taken. A payout deleted from `lnd` and missing from a restored database leaves no record anywhere and would be paid a second time (see [docs/lightning-box.md](lightning-box.md#withdrawals)).
+
 **Other lnd notes:**
 
+- Leave `max-cltv-expiry` at its default (`2016` blocks) when the Lightning Box custodial inbox is in use. Dunder accepts withdrawal invoices with a final CLTV delta of up to 300 blocks; an `lnd` whose limit is not above 303 refuses to pay such an invoice before it records the payment, and the withdrawal then waits for an admin as `unknown`.
 - Leave `max-commit-fee-rate-anchors` at its default (`10` sat/vB). If you raise it, raise `receive.extraChannelCapacitySat` as well (`281` sat per sat/vB plus `2,000` sat; see [docs/design.md](design.md)).
 - Dunder trusts exactly the certificate in `lnd.tlsCertPath` and no other; it does not check the name in it against `lnd.grpcAddress`. So `lnd`'s certificate needs no extra names (`tlsextraip`, `tlsextradomain`) for Dunder, whatever address Dunder reaches it at. When `lnd` renews its certificate, copy the new `tls.cert` to Dunder and restart Dunder.
 - If Dunder connects to `lnd` at an address other than `127.0.0.1` (a Docker bridge address, a container name), `lnd` must listen there: add an `rpclisten` line for that interface.
@@ -48,7 +53,7 @@ bake_dir="$(mktemp -d)" && (umask 077 && lncli bakemacaroon \
   $(grep -Ev '^[[:space:]]*(#|$)' deploy/lnd-macaroon-permissions.txt))
 ```
 
-If you enable the Lightning Box custodial inbox (`lightningBox.custodial.enabled: true`), bake the macaroon from **both** [deploy/lnd-macaroon-permissions.txt](../deploy/lnd-macaroon-permissions.txt) and [deploy/lnd-macaroon-permissions-custodial.txt](../deploy/lnd-macaroon-permissions-custodial.txt) (which adds `uri:/lnrpc.Lightning/AddInvoice` for receiving custodial payments and `uri:/lnrpc.Lightning/DeleteCanceledInvoice` for removing its own expired invoices):
+If you enable the Lightning Box custodial inbox (`lightningBox.custodial.enabled: true`), bake the macaroon from **both** [deploy/lnd-macaroon-permissions.txt](../deploy/lnd-macaroon-permissions.txt) and [deploy/lnd-macaroon-permissions-custodial.txt](../deploy/lnd-macaroon-permissions-custodial.txt) (which adds `uri:/lnrpc.Lightning/AddInvoice` for receiving custodial payments, `uri:/lnrpc.Lightning/DeleteCanceledInvoice` for removing its own expired invoices, and `uri:/lnrpc.Lightning/DecodePayReq`, `uri:/routerrpc.Router/SendPaymentV2` and `uri:/routerrpc.Router/TrackPaymentV2` for withdrawals):
 
 ```sh
 bake_dir="$(mktemp -d)" && (umask 077 && lncli bakemacaroon \
@@ -58,7 +63,7 @@ bake_dir="$(mktemp -d)" && (umask 077 && lncli bakemacaroon \
     deploy/lnd-macaroon-permissions-custodial.txt))
 ```
 
-Keep the custodial permissions on the macaroon for as long as any custodial balance or unfinished custodial payment remains in the database, even after switching `lightningBox.custodial.enabled` off. Nodes that do not use the custodial inbox should keep baking from `deploy/lnd-macaroon-permissions.txt` alone.
+Keep the custodial permissions on the macaroon for as long as any custodial balance, unfinished custodial payment, or unfinished withdrawal remains in the database, even after switching `lightningBox.custodial.enabled` off. Nodes that do not use the custodial inbox should keep baking from `deploy/lnd-macaroon-permissions.txt` alone so their macaroon cannot send payments.
 
 Bake into a new private directory, as above, and never straight onto the place Dunder reads it from: `lncli` writes the file with the permissions the shell's `umask` leaves (on most systems readable by every user of the machine), and when the file already exists it keeps that file's old permissions, whatever the `umask`. The private directory and the `umask 077` each keep the new file private on their own. From there, `install` puts it in place with the owner and mode you name, replacing an older file instead of writing into it; the commands are in [Running with Docker](#4-running-with-docker) and [Running without Docker](#5-running-without-docker-systemd), and they end by deleting `$bake_dir`. Bake the whole list, also when `nodePolicy.rejectPublicToPublicForwards` is off: it is the list the end-to-end tests run with.
 
@@ -79,7 +84,7 @@ Start from [config.example.json](../config.example.json). Every section is summa
 - `lnd.grpcAddress`, `lnd.tlsCertPath`, `lnd.macaroonPath`, `lnd.publicNodeAddress`: how Dunder connects to `lnd` and the `host:port` advertised to wallets in `/api/v1/info`.
 - `limits.trustedProxies`: IP address(es) or CIDR(s) of your reverse proxy (e.g. `["127.0.0.1"]` for a local proxy, `["172.30.0.2"]` with [deploy/compose.yaml](../deploy/compose.yaml), or Docker's bridge address with `docker run -p`; see [Running with Docker](#4-running-with-docker)).
 - `dashboard` (optional): set `"dashboard": { "dir": "/usr/share/dunder/dashboard" }` to serve the web dashboard at `/admin/`. Omit it to disable the static dashboard.
-- `lightningBox` (optional): Lightning Addresses (`enabled`, optional bare lower-case `domain` defaulting to the host of `publicDomain`, `reservedAliases`, `maxConnections`, default `10000`, range `1..=100000`, and optional `custodial`). Omit it or set `"enabled": false` to leave all Lightning Box routes off (`404`); Dunder refuses to start with `lightningBox` switched off while the database holds custodial balances or unfinished custodial payments (`unpaid`, `settled`, or `review`).
+- `lightningBox` (optional): Lightning Addresses (`enabled`, optional bare lower-case `domain` defaulting to the host of `publicDomain`, `reservedAliases`, `maxConnections`, default `10000`, range `1..=100000`, and optional `custodial`). Omit it or set `"enabled": false` to leave all Lightning Box routes off (`404`); Dunder refuses to start with `lightningBox` switched off while the database holds custodial balances, unfinished custodial payments (`unpaid`, `settled`, or `review`), or unfinished withdrawals (`reserved`, `sent`, or `unknown`).
 
 **Settings that guard funds (review before going live):**
 
@@ -90,7 +95,7 @@ Start from [config.example.json](../config.example.json). Every section is summa
 - `invoice`: `expirySecs`, `finalCltvDelta`, `maxHoldSecs`, and `minHtlcExpiryBlocks` (at least `19`; `lnd` auto-cancels held HTLCs 18 blocks before expiry).
 - `limits`: `maxUnpaidRequestsPerPubkey`, `signedRequestsPerPubkeyPerMinute`, and `requestsPerIpPerMinute`.
 - `nodePolicy.rejectPublicToPublicForwards`: whether to register the HTLC interceptor that rejects forwards between two public channels.
-- `lightningBox.custodial` (optional; absent or `"enabled": false` keeps the custodial inbox off): `maxPaymentSat`, `maxBalanceSat`, and `maxTotalBalanceSat` (`0 < maxPaymentSat <= maxBalanceSat <= maxTotalBalanceSat`, msat within `2^53 - 1`), `maxUnpaidInvoicesPerUser` (default `20`), `invoicesPerIpPerMinute` (default `10`), and `invoiceExpirySecs` (default `600`, range `60..=86400`). Remember these bound new invoices (an overpayment or concurrent paid invoices can push a balance above `maxBalanceSat` or `maxTotalBalanceSat`; see [docs/lightning-box.md](lightning-box.md)). Keep `lightningBox.enabled` on while winding down custodial balances; switch `lightningBox.custodial.enabled` to `false` to stop accepting new custodial payments while still crediting payments already made.
+- `lightningBox.custodial` (optional; absent or `"enabled": false` keeps the custodial inbox off): `withdrawalsEnabled` (default `true`; set to `false` to refuse new withdrawals and stop sending payouts, especially before starting Dunder on a restored database), `maxPaymentSat`, `maxBalanceSat`, and `maxTotalBalanceSat` (`0 < maxPaymentSat <= maxBalanceSat <= maxTotalBalanceSat`, msat within `2^53 - 1`), `maxUnpaidInvoicesPerUser` (default `20`), `invoicesPerIpPerMinute` (default `10`), and `invoiceExpirySecs` (default `600`, range `60..=86400`). Remember these bound new invoices (an overpayment or concurrent paid invoices can push a balance above `maxBalanceSat` or `maxTotalBalanceSat`; see [docs/lightning-box.md](lightning-box.md)). Keep `lightningBox.enabled` on while winding down custodial balances; switch `lightningBox.custodial.enabled` to `false` to stop accepting new custodial payments while still crediting payments already made and letting users withdraw existing balances.
 
 ## 3. Reverse proxy
 
@@ -438,7 +443,7 @@ sudo systemctl stop dunder
 - every payment part's finality (`request_htlc`);
 - every channel open attempt and its channel baselines (`channel_open_attempt`);
 - admin accounts, SHA-256-hashed sessions, the append-only `admin_action` audit log, and the persisted runtime channel-opening pause switch (`runtime_setting`);
-- Lightning Box users (`box_user`), runtime pause (`box_setting`), incoming custodial payments (`box_payment`), their HTLC part finality (`box_payment_htlc`), and Lightning Box admin actions (`box_admin_action`).
+- Lightning Box users (`box_user`), runtime pause switches (`box_setting`), incoming custodial payments (`box_payment`), their HTLC part finality (`box_payment_htlc`), custodial withdrawals (`box_withdrawal`), and Lightning Box admin actions (`box_admin_action`).
 
 Dunder creates and enforces mode `0600` on `dunder.db`, `dunder.db-wal`, `dunder.db-shm`, and `dunder.db.lock`. Only one Dunder process may use a database at a time (enforced by a file lock on `dunder.db.lock`).
 
@@ -506,6 +511,25 @@ To read the untouched copy without starting Dunder on it (`sqlite3` as in [Backi
 sqlite3 -readonly copy.db "SELECT id, kind, state, pubkey, payment_hash FROM channel_request ORDER BY id;"
 sqlite3 -readonly copy.db "SELECT request_id, id, state, channel_point FROM channel_open_attempt ORDER BY request_id;"
 ```
+
+#### Restoring a backup with the Lightning Box custodial inbox
+
+An older database backup is just as dangerous for custodial balances as for the LSP, because `dunder.db` goes back in time while `lnd` does not (see [Restoring a backup in docs/lightning-box.md](lightning-box.md#restoring-a-backup)):
+
+- A balance withdrawn after the backup appears in the restored database again with no record of the withdrawal. Because the wallet creates a fresh invoice with a new payment hash, nothing in `lnd` would stop Dunder from paying it a second time.
+- Custodial payments credited after the backup, and users registered after it, are missing from the restored database.
+- The runtime pause switches live in `box_setting`, so restoring an older backup can turn a pause **off**.
+
+**A restored database must never pay out again.** Before starting Dunder on one:
+
+1. **Stop every Dunder that uses this `lnd`, then restart `lnd`:** that includes the Dunder that ran on the lost or older database; make sure it cannot start again (`sudo systemctl disable --now dunder`, or remove the container). Then restart `lnd`, and only after that read its payment list in step 4. A payout Dunder asked for in its last moments can be inside `lnd` without being in `lncli listpayments` yet; the restart ends such a call, and after it every payout `lnd` made or is still making is in the list. Reading the list earlier can miss one, and paying that wallet by hand then pays it twice.
+2. **Keep an untouched copy first:** run `sqlite3 /path/to/restored/dunder.db ".backup /path/to/copy.db"` before starting Dunder. At start-up Dunder moves every `reserved` withdrawal to `failed` (`not_sent`), even though `lnd` may have paid one of them after the backup was taken; the untouched copy preserves what the backup actually recorded.
+3. **Disable payouts and new custodial receipts in `config.json`:** set `"withdrawalsEnabled": false` and `"enabled": false` under `lightningBox.custodial` (alongside `"openingEnabled": false` under `channel` for the LSP) and leave them off for as long as that restored database is used. Dunder will then refuse new withdrawals, send no payouts, and issue no new custodial invoices, while still crediting payments whose invoices exist in the restored database.
+4. **Reconcile each user's net balance by hand from `lnd`, not from the restored database:**
+   - **Received (`lncli listinvoices`):** every custodial invoice created by Dunder carries the memo `lightning-box <66-hex-wallet-pubkey>` in `lnd`'s record. Group settled custodial invoices by that **public key** — never by alias, because a user registered after the backup is absent from the restored database and another wallet could have registered that alias since. Count the amount actually paid, and remember that a `SETTLED` invoice is not yet final until every HTLC part is final (`LookupHtlcResolution`, which `lncli` does not expose; an on-chain claim requires the same judgement as a payment in `review`).
+   - **Paid out (`lncli listpayments --include_incomplete`):** include `--include_incomplete` because plain `lncli listpayments` omits in-flight payments. Match withdrawals in the untouched copy by payment hash; any other payment to that wallet's public key is a withdrawal unless you sent it manually for another reason (such as an LSP refund). Treat an in-flight payment as neither paid nor free until `lnd` reaches a final status, and pay nothing to that wallet before it does.
+   - **Read every page of both lists:** both commands return 100 entries at a time, newest first. Walk all the way back to the first entry by passing `--index_offset` set to the previous page's `first_index_offset` until a page comes back empty, and sum over the user's **entire** history (not just after the backup timestamp: an older invoice can have been paid after the backup, and stopping early can omit a withdrawal and pay it twice). This only works if `lnd`'s payment history was never deleted (`lncli deletepayments`); if it was, `lnd` cannot show what was paid out and nothing should be paid without another authoritative payout record.
+5. **Settle by hand and start fresh:** cross-check the pre-backup period against `copy.db`, pay any verified owed amounts manually outside Dunder (Dunder has no action to record external payments or withdrawals into a restored database), and start again on a fresh database.
 
 The better protection is not to need this: back up often, keep the database on storage that survives the loss of the machine, and when moving hosts move the live database instead of restoring an old copy: stop Dunder **and make sure it cannot start again on the old host** (`sudo systemctl disable --now dunder`, or remove the container), copy the whole data directory, then start it on the new host. A Dunder that comes back on the old host, after a reboot for example, runs on a database that is out of date from that moment and can pay twice.
 

@@ -13,18 +13,28 @@ use lnd_grpc_rust::invoicesrpc::{
     AddHoldInvoiceRequest, CancelInvoiceMsg, SettleInvoiceMsg, SubscribeSingleInvoiceRequest,
 };
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState as ProtoInvoiceState;
+use lnd_grpc_rust::lnrpc::payment::PaymentStatus as ProtoPaymentStatus;
 use lnd_grpc_rust::lnrpc::{
     AddressType, ChannelPoint as ProtoChannelPoint, ClosedChannelsRequest, CommitmentType,
     DelCanceledInvoiceReq, DisconnectPeerRequest, EstimateFeeRequest, GetInfoRequest,
     Initiator as ProtoInitiator, Invoice as ProtoInvoice,
     InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest, ListInvoiceRequest,
     ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest, OpenChannelRequest,
+    PayReqString, Payment as ProtoPayment, PaymentFailureReason as ProtoPaymentFailureReason,
     PaymentHash, PendingChannelsRequest, VerifyMessageRequest, WalletBalanceRequest,
     WalletBalanceResponse,
 };
-use lnd_grpc_rust::routerrpc::{ForwardHtlcInterceptRequest, ForwardHtlcInterceptResponse};
+use lnd_grpc_rust::routerrpc::{
+    ForwardHtlcInterceptRequest, ForwardHtlcInterceptResponse, SendPaymentRequest,
+    TrackPaymentRequest,
+};
 use lnd_grpc_rust::{ConnectOptions, LndClient, LndClientError};
 use tokio::sync::{OnceCell, mpsc};
+
+use ::lightning_box::{
+    DecodedPayReq, DecodedPayReqFeature, LndPaymentFailureReason, LndWithdrawalReport,
+    ObservedLndPayment, ObservedLndPaymentStatus,
+};
 
 use crate::config::{ChannelConfig, LndConfig};
 use crate::fees::{self, FeeEstimate};
@@ -122,6 +132,12 @@ const GRPC_CODE_OUT_OF_RANGE: i32 = 11;
 
 /// Page size used when paginating `ListInvoices`.
 const LIST_INVOICES_PAGE_SIZE: u64 = 100;
+
+/// Payment timeout passed to `SendPaymentV2` for Lightning Box withdrawals (60 seconds).
+const WITHDRAWAL_SEND_TIMEOUT_SECS: i32 = 60;
+
+/// Maximum wall-clock time Dunder waits for a final message on `SendPaymentV2` (90 seconds).
+const WITHDRAWAL_SEND_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug)]
 pub enum LndError {
@@ -1064,6 +1080,159 @@ impl Lnd {
         Ok(())
     }
 
+    /// Decodes a BOLT 11 invoice via lnd's `DecodePayReq`, returning the fields validated
+    /// before accepting a Lightning Box custodial withdrawal.
+    pub async fn decode_pay_req(&self, payment_request: &str) -> Result<DecodedPayReq, LndError> {
+        let mut client = self.client.clone();
+        let req = PayReqString {
+            pay_req: payment_request.to_string(),
+        };
+        let resp = self
+            .with_timeout("DecodePayReq", async move {
+                client.lightning().decode_pay_req(req).await
+            })
+            .await?
+            .into_inner();
+
+        let features = resp
+            .features
+            .into_iter()
+            .map(|(bit, feat)| DecodedPayReqFeature {
+                bit,
+                is_required: feat.is_required,
+                is_known: feat.is_known,
+            })
+            .collect();
+
+        Ok(DecodedPayReq {
+            destination: resp.destination,
+            payment_hash: resp.payment_hash,
+            amount_msat: resp.num_msat,
+            timestamp: resp.timestamp,
+            expiry: resp.expiry,
+            cltv_expiry: resp.cltv_expiry,
+            payment_addr: resp.payment_addr,
+            has_blinded_paths: !resp.blinded_paths.is_empty(),
+            features,
+        })
+    }
+
+    /// Sends one custodial withdrawal payout via `routerrpc.Router/SendPaymentV2` with
+    /// `fee_limit_msat = 0`, `max_parts = 1`, `allow_self_payment = false`,
+    /// `timeout_seconds = 60`, and `no_inflight_updates = true`.
+    ///
+    /// Waits up to 90 seconds for one final payment status. Any gRPC error, closed stream,
+    /// or timeout is returned as [`LndWithdrawalReport::NoAnswer`] so the caller leaves the
+    /// withdrawal `unknown` and resolves it by tracking.
+    pub async fn send_payment(&self, payment_request: &str) -> LndWithdrawalReport {
+        let mut client = self.client.clone();
+        let req = SendPaymentRequest {
+            payment_request: payment_request.to_string(),
+            fee_limit_msat: 0,
+            max_parts: 1,
+            allow_self_payment: false,
+            timeout_seconds: WITHDRAWAL_SEND_TIMEOUT_SECS,
+            no_inflight_updates: true,
+            ..Default::default()
+        };
+
+        let fut = async move {
+            let mut stream = match Box::pin(client.router().send_payment_v2(req)).await {
+                Ok(resp) => resp.into_inner(),
+                Err(status) => {
+                    log::warn!(
+                        "lnd RPC SendPaymentV2 failed (code {}): {}",
+                        status.code() as i32,
+                        status.message()
+                    );
+                    return LndWithdrawalReport::NoAnswer;
+                }
+            };
+
+            loop {
+                match stream.message().await {
+                    Ok(Some(payment)) => {
+                        let observed = parse_observed_payment(payment);
+                        if !matches!(
+                            observed.status,
+                            ObservedLndPaymentStatus::Initiated
+                                | ObservedLndPaymentStatus::InFlight
+                        ) {
+                            return LndWithdrawalReport::Payment(observed);
+                        }
+                    }
+                    Ok(None) => {
+                        log::warn!(
+                            "lnd RPC SendPaymentV2 stream ended without a final payment status"
+                        );
+                        return LndWithdrawalReport::NoAnswer;
+                    }
+                    Err(status) => {
+                        log::warn!(
+                            "lnd RPC SendPaymentV2 stream failed (code {}): {}",
+                            status.code() as i32,
+                            status.message()
+                        );
+                        return LndWithdrawalReport::NoAnswer;
+                    }
+                }
+            }
+        };
+
+        match tokio::time::timeout(WITHDRAWAL_SEND_WAIT_TIMEOUT, Box::pin(fut)).await {
+            Ok(report) => report,
+            Err(_) => {
+                log::warn!(
+                    "lnd RPC SendPaymentV2 timed out after {}s waiting for final status",
+                    WITHDRAWAL_SEND_WAIT_TIMEOUT.as_secs()
+                );
+                LndWithdrawalReport::NoAnswer
+            }
+        }
+    }
+
+    /// Reads one payment status update from `routerrpc.Router/TrackPaymentV2`
+    /// (`no_inflight_updates = false`) within `lnd.callTimeoutSecs` and drops the stream.
+    ///
+    /// Recognises "lnd knows no such payment" strictly by gRPC status `NOT_FOUND` received
+    /// from lnd (never by inspecting error text); every other error or timeout returns
+    /// [`LndWithdrawalReport::NoAnswer`].
+    pub async fn track_payment_once(&self, payment_hash: &[u8; 32]) -> LndWithdrawalReport {
+        let mut client = self.client.clone();
+        let req = TrackPaymentRequest {
+            payment_hash: payment_hash.to_vec(),
+            no_inflight_updates: false,
+        };
+        let call_timeout = self.call_timeout;
+
+        let fut = async move {
+            let mut stream = match Box::pin(client.router().track_payment_v2(req)).await {
+                Ok(resp) => resp.into_inner(),
+                Err(status) => return classify_track_payment_status(status),
+            };
+
+            match stream.message().await {
+                Ok(Some(payment)) => LndWithdrawalReport::Payment(parse_observed_payment(payment)),
+                Ok(None) => {
+                    log::warn!("lnd RPC TrackPaymentV2 stream ended without a message");
+                    LndWithdrawalReport::NoAnswer
+                }
+                Err(status) => classify_track_payment_status(status),
+            }
+        };
+
+        match tokio::time::timeout(call_timeout, Box::pin(fut)).await {
+            Ok(report) => report,
+            Err(_) => {
+                log::warn!(
+                    "lnd RPC TrackPaymentV2 timed out after {}s",
+                    call_timeout.as_secs()
+                );
+                LndWithdrawalReport::NoAnswer
+            }
+        }
+    }
+
     /// Returns the node's current block height via `GetInfo`.
     pub async fn block_height(&self) -> Result<u32, LndError> {
         Ok(self.get_info().await?.block_height)
@@ -1801,6 +1970,59 @@ fn parse_proto_initiator(raw: i32) -> ChannelInitiator {
         Ok(ProtoInitiator::Local) => ChannelInitiator::Local,
         Ok(ProtoInitiator::Remote) => ChannelInitiator::Remote,
         Ok(ProtoInitiator::Unknown | ProtoInitiator::Both) | Err(_) => ChannelInitiator::Unknown,
+    }
+}
+
+fn classify_track_payment_status(status: LndClientError) -> LndWithdrawalReport {
+    let from_lnd = std::error::Error::source(&status).is_none();
+    if from_lnd && status.code() as i32 == GRPC_CODE_NOT_FOUND {
+        LndWithdrawalReport::NotFound
+    } else {
+        log::warn!(
+            "lnd RPC TrackPaymentV2 failed (code {} from_lnd={from_lnd}): {}",
+            status.code() as i32,
+            status.message()
+        );
+        LndWithdrawalReport::NoAnswer
+    }
+}
+
+fn parse_observed_payment(payment: ProtoPayment) -> ObservedLndPayment {
+    let status = match ProtoPaymentStatus::try_from(payment.status) {
+        Ok(ProtoPaymentStatus::Initiated) => ObservedLndPaymentStatus::Initiated,
+        Ok(ProtoPaymentStatus::InFlight) => ObservedLndPaymentStatus::InFlight,
+        Ok(ProtoPaymentStatus::Succeeded) => ObservedLndPaymentStatus::Succeeded,
+        Ok(ProtoPaymentStatus::Failed) => ObservedLndPaymentStatus::Failed,
+        #[allow(deprecated)]
+        Ok(ProtoPaymentStatus::Unknown) | Err(_) => ObservedLndPaymentStatus::Other,
+    };
+
+    let failure_reason = match ProtoPaymentFailureReason::try_from(payment.failure_reason) {
+        Ok(ProtoPaymentFailureReason::FailureReasonTimeout) => {
+            Some(LndPaymentFailureReason::Timeout)
+        }
+        Ok(ProtoPaymentFailureReason::FailureReasonNoRoute) => {
+            Some(LndPaymentFailureReason::NoRoute)
+        }
+        Ok(ProtoPaymentFailureReason::FailureReasonError) => Some(LndPaymentFailureReason::Error),
+        Ok(ProtoPaymentFailureReason::FailureReasonIncorrectPaymentDetails) => {
+            Some(LndPaymentFailureReason::IncorrectPaymentDetails)
+        }
+        Ok(ProtoPaymentFailureReason::FailureReasonInsufficientBalance) => {
+            Some(LndPaymentFailureReason::InsufficientBalance)
+        }
+        Ok(ProtoPaymentFailureReason::FailureReasonCanceled) => {
+            Some(LndPaymentFailureReason::Canceled)
+        }
+        Ok(ProtoPaymentFailureReason::FailureReasonNone) | Err(_) => None,
+    };
+
+    ObservedLndPayment {
+        status,
+        payment_hash: payment.payment_hash,
+        payment_request: payment.payment_request,
+        value_msat: payment.value_msat,
+        failure_reason,
     }
 }
 

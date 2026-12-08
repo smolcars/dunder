@@ -54,6 +54,7 @@
     "maxConnections": 10000,
     "custodial": {
       "enabled": false,
+      "withdrawalsEnabled": true,
       "maxPaymentSat": 100000,
       "maxBalanceSat": 500000,
       "maxTotalBalanceSat": 10000000,
