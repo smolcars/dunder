@@ -8,9 +8,8 @@ use ::lightning_box::{
     MIN_WITHDRAWAL_SEND_EXPIRY_SECS, MarkSentOutcome, WithdrawalOutcome, decide_withdrawal_outcome,
     store,
 };
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
-use tokio::time::Instant;
 
 use crate::client_ip::ClientKey;
 use crate::db::{Db, DbError};
@@ -22,67 +21,60 @@ use crate::time;
 /// via `TrackPaymentV2` (10 seconds).
 pub const DEFAULT_WITHDRAWAL_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Maximum number of withdrawal payouts in flight concurrently.
+/// At most this many payment calls wait for lnd's answer at once.
 const MAX_IN_FLIGHT_PAYOUTS: usize = 4;
+
+/// How long the dispatcher waits before it reads the `reserved` rows again after the
+/// database failed to list them.
+const DISPATCH_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Maximum time shutdown waits for active payout tasks to stop waiting on `SendPaymentV2`
 /// and finish any in-progress SQLite write before aborting stragglers.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// RAII guard keeping a withdrawal id marked as in-flight for the lifetime of its payout task.
-///
-/// Released automatically on normal return, cancellation, drop, or panic, and drops the
-/// semaphore permit before waking the worker so a waiting `reserved` row or a `sent` row
-/// left behind by a panicked task is picked up immediately.
+/// The ids of the withdrawals whose payout task is running.
+type InFlight = Arc<Mutex<HashSet<i64>>>;
+
+/// Keeps a withdrawal id marked as in flight for the lifetime of its payout task, however
+/// the task ends (return, cancellation, panic), and then wakes the dispatcher, which has a
+/// free place, and the tracker, which may have a row to follow.
 struct InFlightGuard {
     id: i64,
-    in_flight: Arc<Mutex<HashSet<i64>>>,
-    wake: Arc<Notify>,
-    permit: Option<OwnedSemaphorePermit>,
+    in_flight: InFlight,
+    dispatch_wake: Arc<Notify>,
+    track_wake: Arc<Notify>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        {
-            let mut set = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            set.remove(&self.id);
-        }
-        // Release the concurrency slot before waking the worker loop.
-        drop(self.permit.take());
-        self.wake.notify_one();
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+        self.dispatch_wake.notify_one();
+        self.track_wake.notify_one();
     }
 }
 
-fn is_in_flight(in_flight: &Mutex<HashSet<i64>>, id: i64) -> bool {
+fn is_in_flight(in_flight: &InFlight, id: i64) -> bool {
     in_flight
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains(&id)
 }
 
-fn in_flight_is_empty(in_flight: &Mutex<HashSet<i64>>) -> bool {
-    in_flight
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty()
-}
-
-/// Runs the Lightning Box custodial withdrawal payout worker.
+/// Runs the Lightning Box custodial withdrawal payout worker: two loops side by side, so
+/// that following old payments never keeps a new withdrawal waiting.
 ///
-/// - When `withdrawals_config_enabled` is true, picks up `reserved` rows oldest first (at
-///   most 4 payouts in flight at once), moves each to `sent` before calling `SendPaymentV2`
-///   at most once, and records what [`decide_withdrawal_outcome`] decides.
-/// - When `withdrawals_config_enabled` is false, sends nothing, and still resolves any
-///   existing `sent` or `unknown` rows.
-/// - Every `poll_interval` (default 10 seconds) while any row is `sent` or `unknown`, calls
-///   `TrackPaymentV2` once for each `unknown` row and each `sent` row with no call in flight
-///   in this process.
-/// - On shutdown, stops taking new rows and leaves any `sent` payout for the next start to
+/// - The dispatcher (only when `withdrawals_config_enabled`) takes `reserved` rows oldest
+///   first, at most 4 payment calls waiting for an answer at once, moves each to `sent`
+///   before calling `SendPaymentV2` at most once, and records what
+///   [`decide_withdrawal_outcome`] decides.
+/// - The tracker calls `TrackPaymentV2` once for each `unknown` row and each `sent` row with
+///   no call in flight in this process, at start-up and then every `poll_interval` (default
+///   10 seconds) while there is such a row.
+/// - On shutdown, no new row is taken and a `sent` payout is left for the next start to
 ///   resolve by tracking.
-#[allow(clippy::too_many_arguments)]
 pub async fn run_worker(
     withdrawals_config_enabled: bool,
     poll_interval: Duration,
@@ -92,156 +84,41 @@ pub async fn run_worker(
     wake: Arc<Notify>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
-    let semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT_PAYOUTS));
-    let in_flight: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
+    let in_flight: InFlight = Arc::new(Mutex::new(HashSet::new()));
+    let track_wake = Arc::new(Notify::new());
     let (task_shutdown_tx, task_shutdown_rx) = watch::channel(false);
     let mut payout_tasks: JoinSet<()> = JoinSet::new();
-    let mut last_resolve: Option<Instant> = None;
 
-    loop {
-        while payout_tasks.try_join_next().is_some() {}
-
-        if shutdown_rx.try_recv().is_ok() {
-            break;
-        }
-
-        // 1. Dispatch `reserved` rows oldest first when withdrawals are enabled in config.
-        if withdrawals_config_enabled {
-            let reserved = tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => break,
-                res = db.call(|conn| Ok(store::list_reserved_withdrawals(conn)?)) => match res {
-                    Ok(rows) => rows,
-                    Err(DbError::Closed) => break,
-                    Err(err) => {
-                        log::warn!("lightning box withdrawal worker failed to list reserved rows: {err}");
-                        Vec::new()
-                    }
-                }
-            };
-
-            for row in reserved {
-                if is_in_flight(&in_flight, row.id) {
-                    continue;
-                }
-                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
-                    break;
-                };
-                {
-                    let mut set = in_flight
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    set.insert(row.id);
-                }
-                let guard = InFlightGuard {
-                    id: row.id,
-                    in_flight: Arc::clone(&in_flight),
-                    wake: Arc::clone(&wake),
-                    permit: Some(permit),
-                };
-                payout_tasks.spawn(run_single_payout(
-                    row,
-                    db.clone(),
-                    lnd.clone(),
-                    hub.clone(),
-                    guard,
-                    task_shutdown_rx.clone(),
-                ));
+    {
+        let dispatcher = async {
+            if withdrawals_config_enabled {
+                dispatch_loop(
+                    &db,
+                    &lnd,
+                    &hub,
+                    &in_flight,
+                    &wake,
+                    &track_wake,
+                    &mut payout_tasks,
+                    &task_shutdown_rx,
+                )
+                .await;
+            } else {
+                std::future::pending::<()>().await;
             }
-        }
-
-        // 2. Check for `sent` and `unknown` rows that need tracking.
-        let unresolved = tokio::select! {
+        };
+        let tracker = track_loop(poll_interval, &db, &lnd, &hub, &in_flight, &track_wake);
+        // Either loop returns only when the database is closed.
+        tokio::select! {
             biased;
-            _ = &mut shutdown_rx => break,
-            res = db.call(|conn| Ok(store::list_unresolved_withdrawals(conn)?)) => match res {
-                Ok(rows) => rows,
-                Err(DbError::Closed) => break,
-                Err(err) => {
-                    log::warn!("lightning box withdrawal worker failed to list unresolved rows: {err}");
-                    // Retry after the poll interval.
-                    tokio::select! {
-                        biased;
-                        _ = &mut shutdown_rx => break,
-                        Some(_) = payout_tasks.join_next(), if !payout_tasks.is_empty() => {}
-                        () = wake.notified() => {}
-                        () = tokio::time::sleep(poll_interval) => {}
-                    }
-                    continue;
-                }
-            }
-        };
-
-        let actionable: Vec<BoxWithdrawal> = unresolved
-            .iter()
-            .filter(|row| {
-                row.state == BoxWithdrawalState::Unknown || !is_in_flight(&in_flight, row.id)
-            })
-            .cloned()
-            .collect();
-
-        let should_resolve = !actionable.is_empty()
-            && last_resolve.is_none_or(|last| last.elapsed() >= poll_interval);
-
-        let has_unresolved = if should_resolve {
-            let resolve_res = tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => break,
-                res = Box::pin(resolve_unresolved(&db, &lnd, &hub, &actionable)) => res,
-            };
-            if matches!(resolve_res, ResolvePassOutcome::DbClosed) {
-                break;
-            }
-            last_resolve = Some(Instant::now());
-            // Re-check whether any unresolved row remains after this pass.
-            match db
-                .call(|conn| Ok(store::list_unresolved_withdrawals(conn)?))
-                .await
-            {
-                Ok(rows) => !rows.is_empty(),
-                Err(DbError::Closed) => break,
-                Err(_) => true,
-            }
-        } else {
-            !unresolved.is_empty()
-        };
-
-        if !has_unresolved && in_flight_is_empty(&in_flight) {
-            last_resolve = None;
-            tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => break,
-                Some(_) = payout_tasks.join_next(), if !payout_tasks.is_empty() => {}
-                () = wake.notified() => {}
-            }
-            continue;
-        }
-
-        if has_unresolved {
-            let wait_dur = match last_resolve {
-                Some(last) => poll_interval.saturating_sub(last.elapsed()),
-                None => poll_interval,
-            };
-            tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => break,
-                Some(_) = payout_tasks.join_next(), if !payout_tasks.is_empty() => {}
-                () = wake.notified() => {}
-                () = tokio::time::sleep(wait_dur) => {}
-            }
-        } else {
-            // Only `reserved` rows are transitioning in-flight; wait for a task or wake.
-            tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => break,
-                Some(_) = payout_tasks.join_next(), if !payout_tasks.is_empty() => {}
-                () = wake.notified() => {}
-            }
+            _ = &mut shutdown_rx => {}
+            () = Box::pin(dispatcher) => {}
+            () = Box::pin(tracker) => {}
         }
     }
 
-    // Stop taking new rows; tell any in-flight `SendPaymentV2` call to stop waiting so
-    // shutdown finishes promptly and leaves already-`sent` rows for the next start.
+    // Tell any in-flight `SendPaymentV2` call to stop waiting so shutdown finishes promptly
+    // and leaves already-`sent` rows for the next start.
     let _ = task_shutdown_tx.send(true);
     if !payout_tasks.is_empty() {
         let drain = async { while payout_tasks.join_next().await.is_some() {} };
@@ -260,60 +137,149 @@ pub async fn run_worker(
     log::info!("lightning box withdrawal worker stopped cleanly");
 }
 
-enum ResolvePassOutcome {
-    Completed,
-    DbClosed,
-}
-
-async fn resolve_unresolved(
+/// Starts a payout task for each `reserved` row, oldest first, while there is a free place.
+/// It runs again when a task ends or a new row is stored. Marking a row as in flight and
+/// starting its task happen without an await between them, so dropping this future cannot
+/// separate the two.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_loop(
     db: &Db,
     lnd: &Lnd,
     hub: &Hub<ClientKey>,
-    rows: &[BoxWithdrawal],
-) -> ResolvePassOutcome {
-    for row in rows {
-        let Ok(hash_vec) = hex::decode(&row.payment_hash) else {
-            log::error!(
-                "box_withdrawal_id={} has corrupt payment_hash {:?}",
-                row.id,
-                row.payment_hash
-            );
-            continue;
-        };
-        let Ok(hash_bytes): Result<[u8; 32], _> = hash_vec.try_into() else {
-            log::error!(
-                "box_withdrawal_id={} has non-32-byte payment_hash {:?}",
-                row.id,
-                row.payment_hash
-            );
-            continue;
+    in_flight: &InFlight,
+    wake: &Arc<Notify>,
+    track_wake: &Arc<Notify>,
+    payout_tasks: &mut JoinSet<()>,
+    task_shutdown: &watch::Receiver<bool>,
+) {
+    loop {
+        while payout_tasks.try_join_next().is_some() {}
+
+        let reserved = match db
+            .call(|conn| Ok(store::list_reserved_withdrawals(conn)?))
+            .await
+        {
+            Ok(rows) => rows,
+            Err(DbError::Closed) => return,
+            Err(err) => {
+                log::warn!("lightning box withdrawal worker failed to list reserved rows: {err}");
+                tokio::time::sleep(DISPATCH_RETRY_DELAY).await;
+                continue;
+            }
         };
 
-        let report = lnd.track_payment_once(&hash_bytes).await;
-        let outcome = decide_withdrawal_outcome(row, &report);
-        let now_secs = time::unix_now_secs();
-        let closed = match outcome {
-            WithdrawalOutcome::Paid => record_paid(db, hub, row, now_secs).await,
-            WithdrawalOutcome::Failed(reason) => {
-                record_lnd_failed(db, hub, row, reason, now_secs).await
-            }
-            WithdrawalOutcome::Wait => false,
-            WithdrawalOutcome::Unknown { mismatch } => {
-                if mismatch {
-                    log_payment_mismatch(row, &report);
+        for row in reserved {
+            {
+                let mut set = in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if set.len() >= MAX_IN_FLIGHT_PAYOUTS {
+                    break;
                 }
-                if row.state == BoxWithdrawalState::Sent {
-                    record_unknown(db, row, now_secs).await
-                } else {
-                    false
+                // A row whose task is running is still `reserved` until that task has
+                // marked it `sent`.
+                if !set.insert(row.id) {
+                    continue;
                 }
             }
-        };
-        if closed {
-            return ResolvePassOutcome::DbClosed;
+            let guard = InFlightGuard {
+                id: row.id,
+                in_flight: Arc::clone(in_flight),
+                dispatch_wake: Arc::clone(wake),
+                track_wake: Arc::clone(track_wake),
+            };
+            payout_tasks.spawn(run_single_payout(
+                row,
+                db.clone(),
+                lnd.clone(),
+                hub.clone(),
+                guard,
+                task_shutdown.clone(),
+            ));
+        }
+
+        tokio::select! {
+            Some(_) = payout_tasks.join_next(), if !payout_tasks.is_empty() => {}
+            () = wake.notified() => {}
         }
     }
-    ResolvePassOutcome::Completed
+}
+
+/// Follows `unknown` rows, and `sent` rows that no payout task of this process owns (left by
+/// a restart), with `TrackPaymentV2`. With no such row it waits until a payout task ends.
+async fn track_loop(
+    poll_interval: Duration,
+    db: &Db,
+    lnd: &Lnd,
+    hub: &Hub<ClientKey>,
+    in_flight: &InFlight,
+    track_wake: &Notify,
+) {
+    loop {
+        let unresolved = match db
+            .call(|conn| Ok(store::list_unresolved_withdrawals(conn)?))
+            .await
+        {
+            Ok(rows) => rows,
+            Err(DbError::Closed) => return,
+            Err(err) => {
+                log::warn!("lightning box withdrawal worker failed to list unresolved rows: {err}");
+                tokio::time::sleep(poll_interval).await;
+                continue;
+            }
+        };
+        if unresolved.is_empty() {
+            track_wake.notified().await;
+            continue;
+        }
+
+        for row in &unresolved {
+            // A `sent` row whose payment call is still running belongs to that call.
+            if row.state == BoxWithdrawalState::Sent && is_in_flight(in_flight, row.id) {
+                continue;
+            }
+            if track_withdrawal(db, lnd, hub, row).await {
+                return;
+            }
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+/// Asks lnd once what became of `row`'s payment and records the answer. Returns `true` if
+/// the database handle is closed.
+async fn track_withdrawal(db: &Db, lnd: &Lnd, hub: &Hub<ClientKey>, row: &BoxWithdrawal) -> bool {
+    let Some(hash_bytes) = hex::decode(&row.payment_hash)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+    else {
+        log::error!(
+            "box_withdrawal_id={} has corrupt payment_hash {:?}",
+            row.id,
+            row.payment_hash
+        );
+        return false;
+    };
+
+    let report = lnd.track_payment_once(&hash_bytes).await;
+    let now_secs = time::unix_now_secs();
+    match decide_withdrawal_outcome(row, &report) {
+        WithdrawalOutcome::Paid => record_paid(db, hub, row, now_secs).await,
+        WithdrawalOutcome::Failed(reason) => {
+            record_lnd_failed(db, hub, row, reason, now_secs).await
+        }
+        WithdrawalOutcome::Wait => false,
+        WithdrawalOutcome::Unknown { mismatch } => {
+            if mismatch {
+                log_payment_mismatch(row, &report);
+            }
+            if row.state == BoxWithdrawalState::Sent {
+                record_unknown(db, row, now_secs).await
+            } else {
+                false
+            }
+        }
+    }
 }
 
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {

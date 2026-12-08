@@ -1111,7 +1111,7 @@ impl Lnd {
             timestamp: resp.timestamp,
             expiry: resp.expiry,
             cltv_expiry: resp.cltv_expiry,
-            has_payment_addr: !resp.payment_addr.is_empty(),
+            payment_addr: resp.payment_addr,
             has_blinded_paths: !resp.blinded_paths.is_empty(),
             features,
         })

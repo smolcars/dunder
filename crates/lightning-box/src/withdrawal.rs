@@ -305,7 +305,8 @@ pub struct DecodedPayReq {
     pub timestamp: i64,
     pub expiry: i64,
     pub cltv_expiry: i64,
-    pub has_payment_addr: bool,
+    /// The invoice's payment address as lnd reports it: 32 zero bytes when it has none.
+    pub payment_addr: Vec<u8>,
     pub has_blinded_paths: bool,
     pub features: Vec<DecodedPayReqFeature>,
 }
@@ -351,7 +352,7 @@ pub fn validate_withdrawal_invoice(
     if !is_lower_hex_64(&decoded.payment_hash) {
         return Err(WithdrawalInvoiceError::InvalidPaymentHash);
     }
-    if !decoded.has_payment_addr {
+    if decoded.payment_addr.len() != 32 || decoded.payment_addr.iter().all(|b| *b == 0) {
         return Err(WithdrawalInvoiceError::MissingPaymentAddress);
     }
     if decoded.has_blinded_paths {
@@ -706,7 +707,7 @@ mod tests {
             timestamp: now - 10,
             expiry: 600,
             cltv_expiry: 40,
-            has_payment_addr: true,
+            payment_addr: vec![7; 32],
             has_blinded_paths: false,
             features: vec![
                 DecodedPayReqFeature {
@@ -776,9 +777,18 @@ mod tests {
                 WithdrawalInvoiceError::InvalidPaymentHash,
             ),
             (
+                // What lnd's `DecodePayReq` returns for an invoice without one.
                 "missing payment address",
                 DecodedPayReq {
-                    has_payment_addr: false,
+                    payment_addr: vec![0; 32],
+                    ..valid()
+                },
+                WithdrawalInvoiceError::MissingPaymentAddress,
+            ),
+            (
+                "empty payment address",
+                DecodedPayReq {
+                    payment_addr: Vec::new(),
                     ..valid()
                 },
                 WithdrawalInvoiceError::MissingPaymentAddress,
