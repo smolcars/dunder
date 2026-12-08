@@ -156,7 +156,7 @@ This is where funds leave. The rules are in docs/lightning-box.md under "Custodi
 - [ ] `box_withdrawal` with its allowed moves, one in progress per user, and the balance check enforced by the database
 - [ ] `POST /api/v1/box/withdraw`: the invoice must be an ordinary one that pays the user's own node, have an amount within the balance, expire within the accepted window, and have a payment hash lnd has no payment for
 - [ ] `lightningBox.custodial.withdrawalsEnabled` and the withdrawals pause flag in `box_setting`; `DecodePayReq`, `SendPaymentV2` and `TrackPaymentV2` in the custodial permissions file
-- [ ] One worker owns every payout: mark as sent, `SendPaymentV2` with a zero fee limit and one part, record the final status; an unknown result is resolved with `TrackPaymentV2` and never by sending again; a payment lnd does not know leaves the withdrawal `unknown`, its amount still taken from the balance, for an admin
+- [ ] One worker owns every payout: mark as sent, `SendPaymentV2` with a zero fee limit and one part, record the final status; an unknown result is resolved with `TrackPaymentV2` and never by sending again; a status counts only if lnd's payment carries the same invoice and amount; a payment lnd does not know leaves the withdrawal `unknown`, its amount still taken from the balance, for an admin
 - [ ] Deployment guide: a restored database must never pay out again (`withdrawalsEnabled` off for as long as it is in use), and lnd's payment history must be kept
 - [ ] End-to-end: a withdrawal is paid and the balance drops by exactly that amount; an invoice for another node, an amount over the balance, the same invoice twice, an invoice lnd has already paid and two withdrawals at once are refused; Dunder restarts between marking as sent and the result; a withdrawal marked as sent that lnd has no payment for stays `unknown` across restarts with its amount still taken from the balance
 - [ ] End-to-end: what Dunder pays out to a user never exceeds what it finally received for that user
@@ -166,7 +166,7 @@ This is where funds leave. The rules are in docs/lightning-box.md under "Custodi
 - [ ] Pause and resume Lightning Box and withdrawals, persisted, recorded in `box_admin_action`
 - [ ] Users: paged list with search, detail with payments and withdrawals, connected or not; block, unblock, remove
 - [ ] Custodial: paged payments and withdrawals, credit a payment in `review`, record as failed a withdrawal lnd has no payment for
-- [ ] End-to-end: `fail-withdrawal` is refused while lnd has the payment or the invoice has not been expired long enough, and returns the amount to the balance when allowed; a pause stops registration, forwarding and payouts
+- [ ] End-to-end: `fail-withdrawal` is refused while lnd has the payment, while the invoice has not been expired long enough, and without the admin's two statements (lnd restarted, payment history intact), and returns the amount to the balance when allowed; a pause stops registration, forwarding and payouts
 - [ ] Overview: switch states, users, connected wallets, total owed, payments in review, withdrawals with an unknown result, forwarding counts since start
 - [ ] Daily statistics: registrations, custodial payments, withdrawals
 - [ ] docs/admin-api.md
