@@ -1176,28 +1176,32 @@ function isDailyStatsDay(value: unknown): boolean {
   );
 }
 
-function isPositiveInt(value: unknown): value is number {
-  return isInt(value) && value >= 1;
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 }
 
-function isOptPositiveInt(value: unknown): boolean {
-  return value === null || isPositiveInt(value);
+function isOptPositiveSafeInt(value: unknown): boolean {
+  return value === null || isPositiveSafeInt(value);
 }
 
-function isOptNonNegInt(value: unknown): boolean {
-  return value === null || isNonNegInt(value);
+function isNonNegSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isOptNonNegSafeInt(value: unknown): boolean {
+  return value === null || isNonNegSafeInt(value);
 }
 
 function isBoxUser(value: unknown): boolean {
   return (
     isRecord(value) &&
-    isPositiveInt(value["id"]) &&
+    isPositiveSafeInt(value["id"]) &&
     isStr(value["alias"]) &&
     isStr(value["pubkey"]) &&
     isBool(value["blocked"]) &&
     isInt(value["createdAt"]) &&
     isBool(value["connected"]) &&
-    isNonNegInt(value["balanceMsat"])
+    isNonNegSafeInt(value["balanceMsat"])
   );
 }
 
@@ -1206,7 +1210,7 @@ function isBoxPaymentPart(value: unknown): boolean {
     isRecord(value) &&
     isUnsignedDecimalString(value["chanId"]) &&
     isUnsignedDecimalString(value["htlcIndex"]) &&
-    isNonNegInt(value["amountMsat"]) &&
+    isNonNegSafeInt(value["amountMsat"]) &&
     isOneOf(HTLC_RESOLUTIONS, value["resolution"]) &&
     isOptBool(value["offchain"])
   );
@@ -1225,14 +1229,14 @@ function isBoxPayment(value: unknown): boolean {
       ? isArrayOf(value["parts"], isBoxPaymentPart)
       : value["parts"] === null;
   return (
-    isPositiveInt(value["id"]) &&
-    isPositiveInt(value["userId"]) &&
+    isPositiveSafeInt(value["id"]) &&
+    isPositiveSafeInt(value["userId"]) &&
     isStr(value["paymentHash"]) &&
-    isNonNegInt(value["amountMsat"]) &&
+    isNonNegSafeInt(value["amountMsat"]) &&
     isOptStr(value["comment"]) &&
     isOptInt(value["lndAddIndex"]) &&
     isInt(value["expiresAt"]) &&
-    isOptNonNegInt(value["creditedMsat"]) &&
+    isOptNonNegSafeInt(value["creditedMsat"]) &&
     isInt(value["createdAt"]) &&
     isInt(value["updatedAt"]) &&
     partsValid
@@ -1240,17 +1244,39 @@ function isBoxPayment(value: unknown): boolean {
 }
 
 function isBoxWithdrawal(value: unknown): boolean {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const state = value["state"];
+  if (!isOneOf(BOX_WITHDRAWAL_STATES, state)) {
+    return false;
+  }
+  const failure = value["failure"];
+  const failureValid =
+    state === "failed" ? isOneOf(BOX_WITHDRAWAL_FAILURES, failure) : failure === null;
+  if (!failureValid) {
+    return false;
+  }
+  const lndFailureReason = value["lndFailureReason"];
+  const lndFailureReasonValid =
+    failure === "lnd_failed" ? isStr(lndFailureReason) : lndFailureReason === null;
+  if (!lndFailureReasonValid) {
+    return false;
+  }
+  const unknownSince = value["unknownSince"];
+  const unknownSinceValid =
+    state === "unknown" || failure === "admin"
+      ? isInt(unknownSince)
+      : state === "reserved" || state === "sent" || failure === "not_sent"
+        ? unknownSince === null
+        : isOptInt(unknownSince);
   return (
-    isRecord(value) &&
-    isPositiveInt(value["id"]) &&
-    isPositiveInt(value["userId"]) &&
+    isPositiveSafeInt(value["id"]) &&
+    isPositiveSafeInt(value["userId"]) &&
     isStr(value["paymentHash"]) &&
-    isNonNegInt(value["amountMsat"]) &&
-    isOneOf(BOX_WITHDRAWAL_STATES, value["state"]) &&
-    (value["failure"] === null || isOneOf(BOX_WITHDRAWAL_FAILURES, value["failure"])) &&
-    isOptStr(value["lndFailureReason"]) &&
+    isNonNegSafeInt(value["amountMsat"]) &&
     isInt(value["expiresAt"]) &&
-    isOptInt(value["unknownSince"]) &&
+    unknownSinceValid &&
     isInt(value["createdAt"]) &&
     isInt(value["updatedAt"])
   );
@@ -1259,15 +1285,15 @@ function isBoxWithdrawal(value: unknown): boolean {
 function isBoxAdminAction(value: unknown): boolean {
   return (
     isRecord(value) &&
-    isPositiveInt(value["id"]) &&
+    isPositiveSafeInt(value["id"]) &&
     isOneOf(BOX_ADMIN_ACTION_KINDS, value["action"]) &&
     isStr(value["adminPubkey"]) &&
     isStr(value["adminName"]) &&
     isOptStr(value["userPubkey"]) &&
     isOptStr(value["userAlias"]) &&
-    isOptPositiveInt(value["paymentId"]) &&
-    isOptPositiveInt(value["withdrawalId"]) &&
-    isOptNonNegInt(value["amountMsat"]) &&
+    isOptPositiveSafeInt(value["paymentId"]) &&
+    isOptPositiveSafeInt(value["withdrawalId"]) &&
+    isOptNonNegSafeInt(value["amountMsat"]) &&
     isOptBool(value["lndRestarted"]) &&
     isOptBool(value["paymentHistoryIntact"]) &&
     isOptStr(value["note"]) &&
@@ -1286,10 +1312,10 @@ function isBoxDailyStatsDay(value: unknown): boolean {
     isNonNegInt(value["usersRegistered"]) &&
     isRecord(pc) &&
     isNonNegInt(pc["count"]) &&
-    isNonNegInt(pc["creditedMsat"]) &&
+    isNonNegSafeInt(pc["creditedMsat"]) &&
     isRecord(wp) &&
     isNonNegInt(wp["count"]) &&
-    isNonNegInt(wp["amountMsat"])
+    isNonNegSafeInt(wp["amountMsat"])
   );
 }
 
@@ -1446,7 +1472,7 @@ export const responseShapes = {
       isRecord(connections) &&
       isNonNegInt(connections["authenticated"]) &&
       isNonNegInt(connections["unauthenticated"]) &&
-      isNonNegInt(body["totalOwedMsat"]) &&
+      isNonNegSafeInt(body["totalOwedMsat"]) &&
       isRecord(payments) &&
       isNonNegInt(payments["unpaid"]) &&
       isNonNegInt(payments["settled"]) &&
@@ -1463,7 +1489,7 @@ export const responseShapes = {
     );
   },
   boxUsersList: (body: Body): boolean =>
-    isArrayOf(body["users"], isBoxUser) && isOptPositiveInt(body["nextBeforeId"]),
+    isArrayOf(body["users"], isBoxUser) && isOptPositiveSafeInt(body["nextBeforeId"]),
   boxUserDetail: (body: Body): boolean =>
     isBoxUser(body["user"]) &&
     isArrayOf(body["payments"], isBoxPayment) &&
@@ -1471,11 +1497,11 @@ export const responseShapes = {
     isArrayOf(body["withdrawals"], isBoxWithdrawal) &&
     isBool(body["withdrawalsTruncated"]),
   boxPaymentsList: (body: Body): boolean =>
-    isArrayOf(body["payments"], isBoxPayment) && isOptPositiveInt(body["nextBeforeId"]),
+    isArrayOf(body["payments"], isBoxPayment) && isOptPositiveSafeInt(body["nextBeforeId"]),
   boxWithdrawalsList: (body: Body): boolean =>
-    isArrayOf(body["withdrawals"], isBoxWithdrawal) && isOptPositiveInt(body["nextBeforeId"]),
+    isArrayOf(body["withdrawals"], isBoxWithdrawal) && isOptPositiveSafeInt(body["nextBeforeId"]),
   boxActionsList: (body: Body): boolean =>
-    isArrayOf(body["actions"], isBoxAdminAction) && isOptPositiveInt(body["nextBeforeId"]),
+    isArrayOf(body["actions"], isBoxAdminAction) && isOptPositiveSafeInt(body["nextBeforeId"]),
   boxDailyStats: (body: Body): boolean =>
     isInt(body["days"]) &&
     body["days"] >= 1 &&
@@ -1501,17 +1527,17 @@ export const responseShapes = {
     isBool(body["changed"]) &&
     (body["changed"] ? isBoxAdminAction(body["action"]) : body["action"] === null),
   removeBoxUser: (body: Body): boolean =>
-    isPositiveInt(body["userId"]) &&
+    isPositiveSafeInt(body["userId"]) &&
     isStr(body["alias"]) &&
     isStr(body["pubkey"]) &&
     isBoxAdminAction(body["action"]),
   creditBoxPayment: (body: Body): boolean =>
     isBoxPayment(body["payment"]) &&
-    isNonNegInt(body["balanceMsat"]) &&
+    isNonNegSafeInt(body["balanceMsat"]) &&
     isBoxAdminAction(body["action"]),
   failBoxWithdrawal: (body: Body): boolean =>
     isBoxWithdrawal(body["withdrawal"]) &&
-    isNonNegInt(body["balanceMsat"]) &&
+    isNonNegSafeInt(body["balanceMsat"]) &&
     isBoxAdminAction(body["action"]),
 } as const;
 
@@ -2346,10 +2372,20 @@ export function getBoxUserDetail(
     {
       method: "GET",
       signal,
-      verifyBody: (detail) =>
-        detail.user.id === id
-          ? null
-          : `Unexpected answer: asked for user #${id}, but received user #${detail.user.id}.`,
+      verifyBody: (detail) => {
+        if (detail.user.id !== id) {
+          return `Unexpected answer: asked for user #${id}, but received user #${detail.user.id}.`;
+        }
+        const foreignPayment = detail.payments.find((p) => p.userId !== id);
+        if (foreignPayment !== undefined) {
+          return `Unexpected answer: asked for user #${id}, but payment #${foreignPayment.id} belongs to user #${foreignPayment.userId}.`;
+        }
+        const foreignWithdrawal = detail.withdrawals.find((w) => w.userId !== id);
+        if (foreignWithdrawal !== undefined) {
+          return `Unexpected answer: asked for user #${id}, but withdrawal #${foreignWithdrawal.id} belongs to user #${foreignWithdrawal.userId}.`;
+        }
+        return null;
+      },
     },
   );
 }
@@ -2592,11 +2628,17 @@ export function removeBoxUser(
   );
 }
 
+export interface ExpectedBoxPaymentCredit {
+  readonly userId: number;
+  readonly paymentHash: string;
+}
+
 export function creditBoxPayment(
   id: number,
   amountMsat: number,
   note: string,
   actingAdmin: string,
+  expected: ExpectedBoxPaymentCredit,
 ): Promise<WriteOutcome<CreditBoxPaymentResponse>> {
   if (!Number.isSafeInteger(id) || id < 1) {
     return Promise.resolve({
@@ -2625,14 +2667,23 @@ export function creditBoxPayment(
       actingAdmin,
       matchesExpected: (data) =>
         data.payment.id === id &&
+        data.payment.userId === expected.userId &&
+        data.payment.paymentHash === expected.paymentHash &&
         data.payment.state === "credited" &&
         data.payment.creditedMsat === amountMsat &&
         data.action.action === "credit_payment" &&
         data.action.paymentId === id &&
         data.action.amountMsat === amountMsat &&
+        data.action.note === note &&
         data.action.adminPubkey === actingAdmin,
     },
   );
+}
+
+export interface ExpectedBoxWithdrawalFail {
+  readonly userId: number;
+  readonly paymentHash: string;
+  readonly amountMsat: number;
 }
 
 export function failBoxWithdrawal(
@@ -2641,6 +2692,7 @@ export function failBoxWithdrawal(
   paymentHistoryIntact: boolean,
   note: string,
   actingAdmin: string,
+  expected: ExpectedBoxWithdrawalFail,
 ): Promise<WriteOutcome<FailBoxWithdrawalResponse>> {
   if (!Number.isSafeInteger(id) || id < 1) {
     return Promise.resolve({
@@ -2660,12 +2712,16 @@ export function failBoxWithdrawal(
       actingAdmin,
       matchesExpected: (data) =>
         data.withdrawal.id === id &&
+        data.withdrawal.userId === expected.userId &&
+        data.withdrawal.paymentHash === expected.paymentHash &&
+        data.withdrawal.amountMsat === expected.amountMsat &&
         data.withdrawal.state === "failed" &&
         data.withdrawal.failure === "admin" &&
         data.action.action === "fail_withdrawal" &&
         data.action.withdrawalId === id &&
         data.action.lndRestarted === true &&
         data.action.paymentHistoryIntact === true &&
+        data.action.note === note &&
         data.action.adminPubkey === actingAdmin,
     },
   );

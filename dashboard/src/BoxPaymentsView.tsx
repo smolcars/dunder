@@ -64,6 +64,7 @@ export interface BoxPaymentsViewProps {
 interface CreditDraft {
   readonly paymentId: number;
   readonly userId: number;
+  readonly paymentHash: string;
   readonly invoiceAmountMsat: number;
   readonly settledSumMsat: number;
   readonly amountMsatInput: string;
@@ -73,6 +74,7 @@ interface CreditDraft {
 interface CreditPayload {
   readonly paymentId: number;
   readonly userId: number;
+  readonly paymentHash: string;
   readonly settledSumMsat: number;
   readonly amountMsat: number;
   readonly note: string;
@@ -298,6 +300,7 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
       createEditingState<CreditDraft>({
         paymentId: payment.id,
         userId: payment.userId,
+        paymentHash: payment.paymentHash,
         invoiceAmountMsat: payment.amountMsat,
         settledSumMsat: elig.settledSumMsat,
         amountMsatInput: "",
@@ -370,6 +373,7 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
       enterReview(currentForm, {
         paymentId: draft.paymentId,
         userId: draft.userId,
+        paymentHash: draft.paymentHash,
         settledSumMsat: draft.settledSumMsat,
         amountMsat: amountCheck.msat,
         note: noteCheck.value,
@@ -402,6 +406,10 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
       payload.amountMsat,
       payload.note,
       payload.actingAdmin.pubkey,
+      {
+        userId: payload.userId,
+        paymentHash: payload.paymentHash,
+      },
     );
 
     if (!submissions.isCurrent(token)) {
@@ -655,6 +663,8 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
                       <dd class="mono">
                         <a href={boxUserDetailHash(payload().userId)}>User #{payload().userId}</a>
                       </dd>
+                      <dt>Payment hash</dt>
+                      <dd class="mono">{payload().paymentHash}</dd>
                       <dt>Credit amount</dt>
                       <dd>
                         <strong>{formatMsatAsSat(payload().amountMsat)}</strong>{" "}

@@ -73,7 +73,7 @@ interface FailWithdrawalDraft {
   readonly amountMsat: number;
   readonly createdAt: number;
   readonly expiresAt: number;
-  readonly unknownSince: number | null;
+  readonly unknownSince: number;
   readonly lndRestarted: boolean;
   readonly paymentHistoryIntact: boolean;
   readonly note: string;
@@ -85,7 +85,7 @@ interface FailWithdrawalPayload {
   readonly paymentHash: string;
   readonly amountMsat: number;
   readonly createdAt: number;
-  readonly unknownSince: number | null;
+  readonly unknownSince: number;
   readonly lndRestarted: boolean;
   readonly paymentHistoryIntact: boolean;
   readonly note: string;
@@ -297,7 +297,7 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
    * Opens the "Record as failed" form with both checkboxes strictly unticked every time.
    */
   const openFailForm = (w: BoxWithdrawal): void => {
-    if (unknownLocked() || !getBoxWithdrawalFailEligibility(w).offered) {
+    if (unknownLocked() || !getBoxWithdrawalFailEligibility(w).offered || w.unknownSince === null) {
       return;
     }
     submissions.invalidate();
@@ -408,6 +408,11 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
       payload.paymentHistoryIntact,
       payload.note,
       payload.actingAdmin.pubkey,
+      {
+        userId: payload.userId,
+        paymentHash: payload.paymentHash,
+        amountMsat: payload.amountMsat,
+      },
     );
 
     if (!submissions.isCurrent(token)) {
@@ -574,11 +579,7 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
                       <dt>Created</dt>
                       <dd>{formatLocalDateTime(editing().draft.createdAt)}</dd>
                       <dt>Unknown since</dt>
-                      <dd>
-                        {editing().draft.unknownSince !== null
-                          ? formatLocalDateTime(editing().draft.unknownSince!)
-                          : "—"}
-                      </dd>
+                      <dd>{formatLocalDateTime(editing().draft.unknownSince)}</dd>
                       <dt>Invoice expires</dt>
                       <dd>{formatLocalDateTime(editing().draft.expiresAt)}</dd>
                       <dt>10-minute grace ends</dt>
@@ -613,15 +614,10 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
                           />
                           <span>
                             lnd has been stopped and started again <strong>after</strong>{" "}
-                            <Show
-                              when={editing().draft.unknownSince !== null}
-                              fallback="this withdrawal became unknown"
-                            >
-                              <span class="mono">
-                                {formatLocalDateTime(editing().draft.unknownSince!)}
-                              </span>{" "}
-                              (unknown since)
-                            </Show>
+                            <span class="mono">
+                              {formatLocalDateTime(editing().draft.unknownSince)}
+                            </span>{" "}
+                            (unknown since)
                           </span>
                         </label>
 
@@ -719,19 +715,13 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
                       <dt>Created</dt>
                       <dd>{formatLocalDateTime(payload().createdAt)}</dd>
                       <dt>Unknown since</dt>
-                      <dd>
-                        {payload().unknownSince !== null
-                          ? formatLocalDateTime(payload().unknownSince!)
-                          : "—"}
-                      </dd>
+                      <dd>{formatLocalDateTime(payload().unknownSince)}</dd>
                       <dt>Statements</dt>
                       <dd>
                         <div>
                           lnd stopped and started again after{" "}
-                          {payload().unknownSince !== null
-                            ? formatLocalDateTime(payload().unknownSince!)
-                            : "withdrawal became unknown"}
-                          : <strong>{payload().lndRestarted ? "Yes" : "No"}</strong>
+                          {formatLocalDateTime(payload().unknownSince)}:{" "}
+                          <strong>{payload().lndRestarted ? "Yes" : "No"}</strong>
                         </div>
                         <div>
                           lnd payment history not deleted, reset, or replaced since{" "}

@@ -231,10 +231,15 @@ describe("Lightning Box action eligibility rules", () => {
     }
   });
 
-  it("offers Record as failed only for unknown withdrawals", () => {
+  it("offers Record as failed only for unknown withdrawals with unknownSince", () => {
     const unknownRes = getBoxWithdrawalFailEligibility(makeWithdrawal({ state: "unknown" }));
     assert.equal(unknownRes.offered, true);
     assert.equal(unknownRes.eligibleAtUnix, 1_731_629_400 + 600);
+
+    const missingUnknownSince = getBoxWithdrawalFailEligibility(
+      makeWithdrawal({ state: "unknown", unknownSince: null }),
+    );
+    assert.equal(missingUnknownSince.offered, false);
 
     for (const state of ["reserved", "sent", "paid", "failed"] as const) {
       const res = getBoxWithdrawalFailEligibility(makeWithdrawal({ state }));

@@ -91,7 +91,7 @@ export function sumSettledPartsMsat(parts: readonly BoxPaymentPart[]): number | 
     if (part.resolution !== "settled") {
       continue;
     }
-    if (!Number.isInteger(part.amountMsat) || part.amountMsat < 0) {
+    if (!Number.isSafeInteger(part.amountMsat) || part.amountMsat < 0) {
       return null;
     }
     total += BigInt(part.amountMsat);
@@ -144,14 +144,18 @@ export interface BoxWithdrawalFailEligibility {
 }
 
 /**
- * Offers the "Record as failed" action only for withdrawals in `unknown` state.
- * The server enforces the 10-minute post-expiry grace (`expiresAt + 600`) and checks lnd.
+ * Offers the "Record as failed" action only for withdrawals in `unknown` state that carry
+ * an `unknownSince` timestamp. The server enforces the 10-minute post-expiry grace
+ * (`expiresAt + 600`) and checks lnd.
  */
 export function getBoxWithdrawalFailEligibility(
   withdrawal: BoxWithdrawal,
 ): BoxWithdrawalFailEligibility {
   return {
-    offered: withdrawal.state === "unknown",
+    offered:
+      withdrawal.state === "unknown" &&
+      withdrawal.unknownSince !== null &&
+      Number.isSafeInteger(withdrawal.unknownSince),
     eligibleAtUnix: withdrawal.expiresAt + WITHDRAWAL_FAIL_EXPIRY_GRACE_SECS,
   };
 }

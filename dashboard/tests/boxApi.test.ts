@@ -7,6 +7,7 @@ import {
   failBoxWithdrawal,
   getBoxUserDetail,
   getBoxUsers,
+  getBoxWithdrawals,
   removeBoxUser,
   responseShapes,
   setBoxPaused,
@@ -417,6 +418,234 @@ describe("Lightning Box response shapes", () => {
       false,
     );
   });
+
+  it("enforces box_withdrawal schema invariants for failure, lndFailureReason, and unknownSince", async () => {
+    const validRows = [
+      {
+        ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN,
+        state: "reserved",
+        failure: null,
+        lndFailureReason: null,
+        unknownSince: null,
+      },
+      {
+        ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN,
+        state: "sent",
+        failure: null,
+        lndFailureReason: null,
+        unknownSince: null,
+      },
+      SAMPLE_BOX_WITHDRAWAL_UNKNOWN,
+      {
+        ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN,
+        state: "paid",
+        unknownSince: null,
+      },
+      {
+        ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN,
+        state: "paid",
+        unknownSince: 1_731_628_890,
+      },
+      {
+        ...SAMPLE_BOX_WITHDRAWAL_FAILED,
+        failure: "not_sent",
+        lndFailureReason: null,
+        unknownSince: null,
+      },
+      {
+        ...SAMPLE_BOX_WITHDRAWAL_FAILED,
+        failure: "lnd_failed",
+        lndFailureReason: "FAILURE_REASON_NO_ROUTE",
+        unknownSince: null,
+      },
+      {
+        ...SAMPLE_BOX_WITHDRAWAL_FAILED,
+        failure: "lnd_failed",
+        lndFailureReason: "FAILURE_REASON_TIMEOUT",
+        unknownSince: 1_731_628_890,
+      },
+      SAMPLE_BOX_WITHDRAWAL_FAILED,
+    ];
+    assert.equal(
+      responseShapes.boxWithdrawalsList({
+        status: "OK",
+        withdrawals: validRows,
+        nextBeforeId: null,
+      }),
+      true,
+    );
+
+    const invalidRows = [
+      // unknown without unknownSince
+      { ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, unknownSince: null },
+      // failed without failure
+      { ...SAMPLE_BOX_WITHDRAWAL_FAILED, failure: null },
+      // non-failed with failure
+      { ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, state: "paid", failure: "admin" },
+      { ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, failure: "not_sent" },
+      // lnd_failed without lndFailureReason
+      { ...SAMPLE_BOX_WITHDRAWAL_FAILED, failure: "lnd_failed", lndFailureReason: null },
+      // non-lnd_failed with lndFailureReason
+      { ...SAMPLE_BOX_WITHDRAWAL_FAILED, failure: "admin", lndFailureReason: "FAILURE_REASON_TIMEOUT" },
+      { ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, lndFailureReason: "FAILURE_REASON_TIMEOUT" },
+      // reserved / sent / not_sent with non-null unknownSince
+      { ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, state: "reserved", unknownSince: 1_731_628_890 },
+      { ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, state: "sent", unknownSince: 1_731_628_890 },
+      { ...SAMPLE_BOX_WITHDRAWAL_FAILED, failure: "not_sent", unknownSince: 1_731_628_890 },
+      // admin failure without unknownSince
+      { ...SAMPLE_BOX_WITHDRAWAL_FAILED, failure: "admin", unknownSince: null },
+    ];
+    for (const bad of invalidRows) {
+      assert.equal(
+        responseShapes.boxWithdrawalsList({
+          status: "OK",
+          withdrawals: [bad],
+          nextBeforeId: null,
+        }),
+        false,
+        `expected withdrawal shape to be refused: ${JSON.stringify(bad)}`,
+      );
+    }
+
+    // Also verified end-to-end through getBoxWithdrawals
+    const restore = mockFetchJson(200, {
+      status: "OK",
+      withdrawals: [{ ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, unknownSince: null }],
+      nextBeforeId: null,
+    });
+    try {
+      let caught: unknown = null;
+      try {
+        await getBoxWithdrawals({});
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof ApiError);
+      assert.equal(caught.code, "INVALID_RESPONSE");
+    } finally {
+      restore();
+    }
+  });
+
+  it("refuses ids, cursors, and msat amounts above Number.MAX_SAFE_INTEGER", () => {
+    const unsafeInt = Number.MAX_SAFE_INTEGER + 1;
+    // Unsafe ids
+    assert.equal(
+      responseShapes.boxUsersList({
+        status: "OK",
+        users: [{ ...SAMPLE_BOX_USER, id: unsafeInt }],
+        nextBeforeId: null,
+      }),
+      false,
+    );
+    assert.equal(
+      responseShapes.boxPaymentsList({
+        status: "OK",
+        payments: [{ ...SAMPLE_BOX_PAYMENT_REVIEW, id: unsafeInt }],
+        nextBeforeId: null,
+      }),
+      false,
+    );
+    assert.equal(
+      responseShapes.boxPaymentsList({
+        status: "OK",
+        payments: [{ ...SAMPLE_BOX_PAYMENT_REVIEW, userId: unsafeInt }],
+        nextBeforeId: null,
+      }),
+      false,
+    );
+    assert.equal(
+      responseShapes.boxWithdrawalsList({
+        status: "OK",
+        withdrawals: [{ ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, id: unsafeInt }],
+        nextBeforeId: null,
+      }),
+      false,
+    );
+    assert.equal(
+      responseShapes.boxActionsList({
+        status: "OK",
+        actions: [{ ...SAMPLE_BOX_ACTION, id: unsafeInt }],
+        nextBeforeId: null,
+      }),
+      false,
+    );
+    assert.equal(
+      responseShapes.boxActionsList({
+        status: "OK",
+        actions: [{ ...SAMPLE_BOX_ACTION, withdrawalId: unsafeInt }],
+        nextBeforeId: null,
+      }),
+      false,
+    );
+    assert.equal(
+      responseShapes.removeBoxUser({
+        status: "OK",
+        userId: unsafeInt,
+        alias: "alice1",
+        pubkey: USER_PUBKEY,
+        action: { ...SAMPLE_BOX_ACTION, action: "remove_user", withdrawalId: null },
+      }),
+      false,
+    );
+
+    // Unsafe cursors
+    assert.equal(
+      responseShapes.boxUsersList({ status: "OK", users: [], nextBeforeId: unsafeInt }),
+      false,
+    );
+    assert.equal(
+      responseShapes.boxPaymentsList({ status: "OK", payments: [], nextBeforeId: unsafeInt }),
+      false,
+    );
+    assert.equal(
+      responseShapes.boxWithdrawalsList({ status: "OK", withdrawals: [], nextBeforeId: unsafeInt }),
+      false,
+    );
+    assert.equal(
+      responseShapes.boxActionsList({ status: "OK", actions: [], nextBeforeId: unsafeInt }),
+      false,
+    );
+
+    // Unsafe msat amounts
+    assert.equal(
+      responseShapes.boxOverview({ ...SAMPLE_BOX_OVERVIEW, totalOwedMsat: unsafeInt }),
+      false,
+    );
+    assert.equal(
+      responseShapes.boxUsersList({
+        status: "OK",
+        users: [{ ...SAMPLE_BOX_USER, balanceMsat: unsafeInt }],
+        nextBeforeId: null,
+      }),
+      false,
+    );
+    assert.equal(
+      responseShapes.boxPaymentsList({
+        status: "OK",
+        payments: [{ ...SAMPLE_BOX_PAYMENT_REVIEW, amountMsat: unsafeInt }],
+        nextBeforeId: null,
+      }),
+      false,
+    );
+    assert.equal(
+      responseShapes.boxWithdrawalsList({
+        status: "OK",
+        withdrawals: [{ ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, amountMsat: unsafeInt }],
+        nextBeforeId: null,
+      }),
+      false,
+    );
+    assert.equal(
+      responseShapes.creditBoxPayment({
+        status: "OK",
+        payment: SAMPLE_BOX_PAYMENT_CREDITED,
+        balanceMsat: unsafeInt,
+        action: { ...SAMPLE_BOX_ACTION, action: "credit_payment", paymentId: 15, withdrawalId: null },
+      }),
+      false,
+    );
+  });
 });
 
 describe("Lightning Box API target verification and error classification", () => {
@@ -443,8 +672,8 @@ describe("Lightning Box API target verification and error classification", () =>
     }
   });
 
-  it("refuses user detail response naming a different user id", async () => {
-    const restore = mockFetchJson(200, {
+  it("refuses user detail response naming a different user id or foreign payments/withdrawals", async () => {
+    const restore1 = mockFetchJson(200, {
       status: "OK",
       user: { ...SAMPLE_BOX_USER, id: 99 },
       payments: [],
@@ -462,7 +691,51 @@ describe("Lightning Box API target verification and error classification", () =>
       assert.ok(caught instanceof Error);
       assert.match(caught.message, /asked for user #7/);
     } finally {
-      restore();
+      restore1();
+    }
+
+    const restore2 = mockFetchJson(200, {
+      status: "OK",
+      user: SAMPLE_BOX_USER,
+      payments: [{ ...SAMPLE_BOX_PAYMENT_REVIEW, userId: 99 }],
+      paymentsTruncated: false,
+      withdrawals: [],
+      withdrawalsTruncated: false,
+    });
+    try {
+      let caught: unknown = null;
+      try {
+        await getBoxUserDetail(7);
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof ApiError);
+      assert.equal(caught.code, "INVALID_RESPONSE");
+      assert.match(caught.message, /belongs to user #99/);
+    } finally {
+      restore2();
+    }
+
+    const restore3 = mockFetchJson(200, {
+      status: "OK",
+      user: SAMPLE_BOX_USER,
+      payments: [],
+      paymentsTruncated: false,
+      withdrawals: [{ ...SAMPLE_BOX_WITHDRAWAL_UNKNOWN, userId: 99 }],
+      withdrawalsTruncated: false,
+    });
+    try {
+      let caught: unknown = null;
+      try {
+        await getBoxUserDetail(7);
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof ApiError);
+      assert.equal(caught.code, "INVALID_RESPONSE");
+      assert.match(caught.message, /belongs to user #99/);
+    } finally {
+      restore3();
     }
   });
 
@@ -471,10 +744,25 @@ describe("Lightning Box API target verification and error classification", () =>
       status: "OK",
       payment: { ...SAMPLE_BOX_PAYMENT_CREDITED, id: 999 },
       balanceMsat: 45_000,
-      action: { ...SAMPLE_BOX_ACTION, action: "credit_payment", paymentId: 15, amountMsat: 45_000 },
+      action: {
+        ...SAMPLE_BOX_ACTION,
+        action: "credit_payment",
+        paymentId: 15,
+        withdrawalId: null,
+        amountMsat: 45_000,
+        lndRestarted: null,
+        paymentHistoryIntact: null,
+        note: "on-chain sweep minus fee",
+      },
     });
     try {
-      const outcome = await creditBoxPayment(15, 45_000, "on-chain sweep minus fee", ADMIN_PUBKEY);
+      const outcome = await creditBoxPayment(
+        15,
+        45_000,
+        "on-chain sweep minus fee",
+        ADMIN_PUBKEY,
+        { userId: 7, paymentHash: PAY_HASH },
+      );
       assert.equal(outcome.kind, "unknown");
     } finally {
       restore1();
@@ -482,9 +770,13 @@ describe("Lightning Box API target verification and error classification", () =>
 
     const restore2 = mockFetchJson(200, {
       status: "OK",
-      withdrawal: { ...SAMPLE_BOX_WITHDRAWAL_FAILED, failure: "lnd_failed" },
+      withdrawal: {
+        ...SAMPLE_BOX_WITHDRAWAL_FAILED,
+        failure: "lnd_failed",
+        lndFailureReason: "FAILURE_REASON_TIMEOUT",
+      },
       balanceMsat: 50_000,
-      action: SAMPLE_BOX_ACTION,
+      action: { ...SAMPLE_BOX_ACTION, note: "restarted lnd and checked history" },
     });
     try {
       const outcome = await failBoxWithdrawal(
@@ -493,6 +785,7 @@ describe("Lightning Box API target verification and error classification", () =>
         true,
         "restarted lnd and checked history",
         ADMIN_PUBKEY,
+        { userId: 7, paymentHash: PAY_HASH, amountMsat: 25_000 },
       );
       assert.equal(outcome.kind, "unknown");
     } finally {
@@ -554,49 +847,92 @@ describe("Lightning Box API target verification and error classification", () =>
     }
   });
 
-  it("sends exact JSON body for creditBoxPayment", async () => {
+  it("sends exact JSON body for creditBoxPayment and rejects mismatched answers", async () => {
     const original = globalThis.fetch;
     let capturedUrl = "";
     let capturedBody: unknown = null;
     let capturedAdmin: string | null = null;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      capturedUrl = String(input);
-      capturedBody = init?.body ? JSON.parse(String(init.body)) : null;
-      const headers = new Headers(init?.headers);
-      capturedAdmin = headers.get("Dunder-Acting-Admin");
-      return new Response(
-        JSON.stringify({
-          status: "OK",
-          payment: SAMPLE_BOX_PAYMENT_CREDITED,
-          balanceMsat: 45_000,
-          action: {
-            ...SAMPLE_BOX_ACTION,
-            action: "credit_payment",
-            paymentId: 15,
-            withdrawalId: null,
-            amountMsat: 45_000,
-            lndRestarted: null,
-            paymentHistoryIntact: null,
-            note: "On-chain claim confirmed 12 blocks deep minus sweep fee",
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
+    const creditNote = "On-chain claim confirmed 12 blocks deep minus sweep fee";
+    const goodCreditAction = {
+      ...SAMPLE_BOX_ACTION,
+      action: "credit_payment",
+      paymentId: 15,
+      withdrawalId: null,
+      amountMsat: 45_000,
+      lndRestarted: null,
+      paymentHistoryIntact: null,
+      note: creditNote,
+    };
+    const captureFetch = (status: number, body: unknown) => {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        capturedUrl = String(input);
+        capturedBody = init?.body ? JSON.parse(String(init.body)) : null;
+        const headers = new Headers(init?.headers);
+        capturedAdmin = headers.get("Dunder-Acting-Admin");
+        return new Response(JSON.stringify(body), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+    };
+
     try {
-      const outcome = await creditBoxPayment(
-        15,
-        45_000,
-        "On-chain claim confirmed 12 blocks deep minus sweep fee",
-        ADMIN_PUBKEY,
-      );
+      captureFetch(200, {
+        status: "OK",
+        payment: SAMPLE_BOX_PAYMENT_CREDITED,
+        balanceMsat: 45_000,
+        action: goodCreditAction,
+      });
+      const outcome = await creditBoxPayment(15, 45_000, creditNote, ADMIN_PUBKEY, {
+        userId: 7,
+        paymentHash: PAY_HASH,
+      });
       assert.equal(outcome.kind, "done");
       assert.equal(capturedUrl, "/admin/api/box/payments/15/credit");
       assert.equal(capturedAdmin, ADMIN_PUBKEY);
       assert.deepEqual(capturedBody, {
         amountMsat: 45_000,
-        note: "On-chain claim confirmed 12 blocks deep minus sweep fee",
+        note: creditNote,
       });
+
+      const badCreditAnswers = [
+        // different userId
+        {
+          status: "OK",
+          payment: { ...SAMPLE_BOX_PAYMENT_CREDITED, userId: 99 },
+          balanceMsat: 45_000,
+          action: goodCreditAction,
+        },
+        // different paymentHash
+        {
+          status: "OK",
+          payment: { ...SAMPLE_BOX_PAYMENT_CREDITED, paymentHash: "2".repeat(64) },
+          balanceMsat: 45_000,
+          action: goodCreditAction,
+        },
+        // different creditedMsat
+        {
+          status: "OK",
+          payment: { ...SAMPLE_BOX_PAYMENT_CREDITED, creditedMsat: 10_000 },
+          balanceMsat: 45_000,
+          action: goodCreditAction,
+        },
+        // different action.note
+        {
+          status: "OK",
+          payment: SAMPLE_BOX_PAYMENT_CREDITED,
+          balanceMsat: 45_000,
+          action: { ...goodCreditAction, note: "some other note" },
+        },
+      ];
+      for (const bad of badCreditAnswers) {
+        captureFetch(200, bad);
+        const res = await creditBoxPayment(15, 45_000, creditNote, ADMIN_PUBKEY, {
+          userId: 7,
+          paymentHash: PAY_HASH,
+        });
+        assert.equal(res.kind, "unknown");
+      }
     } finally {
       globalThis.fetch = original;
     }
@@ -607,6 +943,7 @@ describe("Lightning Box API target verification and error classification", () =>
     let capturedUrl = "";
     let capturedBody: unknown = null;
     let capturedAdmin: string | null = null;
+    const expectedWithdrawal = { userId: 7, paymentHash: PAY_HASH, amountMsat: 25_000 };
     const captureFetch = (status: number, body: unknown) => {
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         capturedUrl = String(input);
@@ -634,6 +971,7 @@ describe("Lightning Box API target verification and error classification", () =>
         true,
         "Restarted lnd at 12:00 UTC",
         ADMIN_PUBKEY,
+        expectedWithdrawal,
       );
       assert.equal(ok.kind, "done");
       assert.equal(capturedUrl, "/admin/api/box/withdrawals/9/fail");
@@ -656,6 +994,7 @@ describe("Lightning Box API target verification and error classification", () =>
         true,
         "Not restarted yet",
         ADMIN_PUBKEY,
+        expectedWithdrawal,
       );
       assert.equal(refused.kind, "refused");
       assert.deepEqual(capturedBody, {
@@ -664,7 +1003,7 @@ describe("Lightning Box API target verification and error classification", () =>
         note: "Not restarted yet",
       });
 
-      // Rejects 200 answer for another withdrawal or with a statement not recorded as true
+      // Rejects 200 answer for another withdrawal, user, hash, amount, note, or unrecorded statement
       const badAnswers = [
         {
           status: "OK",
@@ -674,9 +1013,33 @@ describe("Lightning Box API target verification and error classification", () =>
         },
         {
           status: "OK",
+          withdrawal: { ...SAMPLE_BOX_WITHDRAWAL_FAILED, userId: 99 },
+          balanceMsat: 50_000,
+          action: SAMPLE_BOX_ACTION,
+        },
+        {
+          status: "OK",
+          withdrawal: { ...SAMPLE_BOX_WITHDRAWAL_FAILED, paymentHash: "2".repeat(64) },
+          balanceMsat: 50_000,
+          action: SAMPLE_BOX_ACTION,
+        },
+        {
+          status: "OK",
+          withdrawal: { ...SAMPLE_BOX_WITHDRAWAL_FAILED, amountMsat: 99_000 },
+          balanceMsat: 50_000,
+          action: SAMPLE_BOX_ACTION,
+        },
+        {
+          status: "OK",
           withdrawal: SAMPLE_BOX_WITHDRAWAL_FAILED,
           balanceMsat: 50_000,
           action: { ...SAMPLE_BOX_ACTION, withdrawalId: 99 },
+        },
+        {
+          status: "OK",
+          withdrawal: SAMPLE_BOX_WITHDRAWAL_FAILED,
+          balanceMsat: 50_000,
+          action: { ...SAMPLE_BOX_ACTION, note: "different note" },
         },
         {
           status: "OK",
@@ -705,6 +1068,7 @@ describe("Lightning Box API target verification and error classification", () =>
           true,
           "Restarted lnd at 12:00 UTC",
           ADMIN_PUBKEY,
+          expectedWithdrawal,
         );
         assert.equal(outcome.kind, "unknown");
       }
