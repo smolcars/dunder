@@ -38,6 +38,18 @@ const NAV_ITEMS: readonly NavItem[] = [
   },
   { href: "#/actions", label: "Actions", matches: (v) => v === "actions" },
   { href: "#/statistics", label: "Statistics", matches: (v) => v === "statistics" },
+  {
+    href: "#/box",
+    label: "Lightning Box",
+    matches: (v) =>
+      v === "box-overview" ||
+      v === "box-users" ||
+      v === "box-user-detail" ||
+      v === "box-payments" ||
+      v === "box-withdrawals" ||
+      v === "box-actions" ||
+      v === "box-statistics",
+  },
   { href: "#/admins", label: "Admins", matches: (v) => v === "admins" },
 ];
 

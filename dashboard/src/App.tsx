@@ -2,6 +2,7 @@ import { Match, Show, Switch, createMemo, createSignal, onSettled } from "solid-
 
 import { ActionsView } from "./ActionsView.tsx";
 import { AdminsView } from "./AdminsView.tsx";
+import { BoxSection } from "./BoxSection.tsx";
 import {
   ApiError,
   type LoginCompleteAuthenticatedResponse,
@@ -22,7 +23,13 @@ import { OverviewView } from "./OverviewView.tsx";
 import { PendingChannelsView } from "./PendingChannelsView.tsx";
 import { RequestDetailView } from "./RequestDetailView.tsx";
 import { RequestsView } from "./RequestsView.tsx";
-import { type DashboardRoute, parseHashRoute, routeToHash, routesEqual } from "./router.ts";
+import {
+  type DashboardRoute,
+  isBoxRoute,
+  parseHashRoute,
+  routeToHash,
+  routesEqual,
+} from "./router.ts";
 import {
   describeLogoutNotice,
   describeSessionEndedNotice,
@@ -416,6 +423,11 @@ export function App() {
     return r.view === "statistics" ? r : null;
   });
 
+  const boxRoute = createMemo(() => {
+    const r = route();
+    return isBoxRoute(r) ? r : null;
+  });
+
   const notFoundRoute = createMemo(() => {
     const r = route();
     return r.view === "not-found" ? r : null;
@@ -581,6 +593,18 @@ export function App() {
               </Match>
               <Match when={statisticsRoute()}>
                 {(r) => <StatisticsView days={r().days} onLoaded={refreshSessionDeadlines} />}
+              </Match>
+              <Match when={boxRoute()}>
+                {(r) => (
+                  <BoxSection
+                    route={r()}
+                    actingAdmin={signedIn().session.admin}
+                    unknownOutcomes={signedIn().unknownOutcomes}
+                    onSessionUpdated={adoptSession}
+                    onLoaded={refreshSessionDeadlines}
+                    onActingAdminMismatch={handleActingAdminMismatch}
+                  />
+                )}
               </Match>
               <Match when={route().view === "admins"}>
                 <AdminsView

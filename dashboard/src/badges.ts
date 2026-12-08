@@ -6,6 +6,9 @@
 
 import type {
   AdminActionKind,
+  BoxAdminActionKind,
+  BoxPaymentState,
+  BoxWithdrawalState,
   ChannelJudgement,
   HtlcResolution,
   OpenAttemptState,
@@ -169,4 +172,55 @@ export function parsePayoutMemoAttemptId(memo: string): string | null {
   }
   const rest = memo.slice(prefix.length);
   return /^[0-9a-f]{32}$/.test(rest) ? rest : null;
+}
+
+export function boxPaymentStateTone(state: BoxPaymentState): PillTone {
+  switch (state) {
+    case "credited":
+      return "status-ok";
+    case "review":
+      return "status-danger";
+    case "settled":
+      return "status-warn";
+    case "unpaid":
+    case "expired":
+      return "status-neutral";
+  }
+}
+
+export function boxWithdrawalStateTone(state: BoxWithdrawalState): PillTone {
+  switch (state) {
+    case "paid":
+      return "status-ok";
+    case "unknown":
+      return "status-danger";
+    case "reserved":
+    case "sent":
+      return "status-warn";
+    case "failed":
+      return "status-neutral";
+  }
+}
+
+export function boxActionKindLabel(action: BoxAdminActionKind): string {
+  switch (action) {
+    case "pause":
+      return "Pause Lightning Box";
+    case "resume":
+      return "Resume Lightning Box";
+    case "pause_withdrawals":
+      return "Pause withdrawals";
+    case "resume_withdrawals":
+      return "Resume withdrawals";
+    case "block_user":
+      return "Block user";
+    case "unblock_user":
+      return "Unblock user";
+    case "remove_user":
+      return "Remove user";
+    case "credit_payment":
+      return "Credit payment";
+    case "fail_withdrawal":
+      return "Record withdrawal failed";
+  }
 }

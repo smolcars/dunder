@@ -3,7 +3,15 @@
  * (`docs/admin-api.md`, "Error codes"), plus the standard message for uncertain write outcomes.
  */
 
-export type UnknownOutcomePage = "overview" | "request" | "open-attempt" | "admins";
+export type UnknownOutcomePage =
+  | "overview"
+  | "request"
+  | "open-attempt"
+  | "admins"
+  | "box-overview"
+  | "box-user"
+  | "box-payments"
+  | "box-withdrawals";
 
 export const UNKNOWN_OUTCOME_MESSAGE =
   'It is not known whether this was recorded. Dunder stops answering after 45 seconds, but a write it had already begun can still complete later, so waiting never makes "not recorded" certain. Do not repeat the action before checking.';
@@ -13,6 +21,14 @@ const UNKNOWN_CHECK_WHERE: Readonly<Record<UnknownOutcomePage, string>> = {
   request: "Check the request's state and its recorded actions below before doing anything else.",
   "open-attempt": "Check the attempt's state and channels below before doing anything else.",
   admins: "Check the list of admins below before doing anything else.",
+  "box-overview":
+    "Check the Lightning Box switches and status on the Lightning Box overview before doing anything else.",
+  "box-user":
+    "Check this user's status and the Lightning Box actions log before doing anything else.",
+  "box-payments":
+    "Check the payment's state and the Lightning Box actions log before doing anything else.",
+  "box-withdrawals":
+    "Check the withdrawal's state and the Lightning Box actions log before doing anything else.",
 };
 
 export function formatUnknownOutcomeMessage(page: UnknownOutcomePage): string {
@@ -90,6 +106,16 @@ export const WRITE_ERROR_SENTENCES: Readonly<Record<string, string>> = {
     "lnd still has the invoice for this request; the payment worker handles it.",
   INVOICE_TOO_LARGE:
     "lnd has the invoice, but it is too large for Dunder to read. Nothing was written; see docs/design.md.",
+  USER_HAS_RECORDS:
+    "This user has custodial payments or withdrawals on record and cannot be removed. Expired payment rows count too; Dunder deletes them about a day after they expired once lnd no longer has the invoice.",
+  PAYMENT_NOT_IN_REVIEW: "This payment is no longer in review.",
+  CREDIT_AMOUNT_EXCEEDS_SETTLED:
+    "The credit amount exceeds the sum of this payment's settled parts. Nothing was recorded.",
+  WITHDRAWAL_NOT_UNKNOWN: "This withdrawal is no longer in unknown state.",
+  WITHDRAWAL_NOT_EXPIRED_LONG_ENOUGH:
+    "This withdrawal's invoice has not been expired for at least 10 minutes yet. Nothing was recorded.",
+  LND_HAS_PAYMENT:
+    "lnd has a payment on record for this withdrawal's payment hash. Nothing was recorded.",
   LND_UNAVAILABLE:
     "Dunder got no usable answer from lnd (unreachable, timed out, or refused). Nothing was recorded.",
   PAYLOAD_TOO_LARGE: "The request body exceeded Dunder's 16 KiB size limit.",
@@ -107,21 +133,54 @@ export const POSSIBLE_DUPLICATE_SEND_NOTE =
  * when the action has already been recorded: by another admin, by the same admin in another
  * tab, from the command line, or by an earlier copy of the same request that a browser sent
  * again by itself after its connection dropped. The note therefore says nothing about who
- * recorded it or when. False for
- * the refusals that say nothing about that (`400`, `403`, `413`, `415`, `429`,
- * `503 LND_UNAVAILABLE`, `ACTING_ADMIN_MISMATCH`), and for `LAST_ADMIN`: removing an admin
- * that is already gone is answered `404` (or `401` for one's own key), never `LAST_ADMIN`.
+ * recorded it or when.
+ *
+ * False for refusals that say nothing about a recorded copy (`400`, `403`, `413`, `415`,
+ * `429`, `503 LND_UNAVAILABLE`), and for the `409` codes in `NON_DUPLICATE_CONFLICT_CODES`:
+ * - `ACTING_ADMIN_MISMATCH` (wrong session in the browser);
+ * - `LAST_ADMIN` (removing an already-gone admin is `404` or `401`, never `LAST_ADMIN`);
+ * - `USER_HAS_RECORDS` (removing an already-gone user is `404`, never `USER_HAS_RECORDS`);
+ * - `CREDIT_AMOUNT_EXCEEDS_SETTLED` (an already-credited payment is `PAYMENT_NOT_IN_REVIEW`);
+ * - `WITHDRAWAL_NOT_EXPIRED_LONG_ENOUGH` and `LND_HAS_PAYMENT` (an already-failed withdrawal
+ *   is `WITHDRAWAL_NOT_UNKNOWN`).
+ *
+ * Keep this function for the duplicate-send note only; use `refusalShouldReload` to decide
+ * whether the page should reload after a refusal.
  */
+const NON_DUPLICATE_CONFLICT_CODES = new Set([
+  "ACTING_ADMIN_MISMATCH",
+  "LAST_ADMIN",
+  "USER_HAS_RECORDS",
+  "CREDIT_AMOUNT_EXCEEDS_SETTLED",
+  "WITHDRAWAL_NOT_EXPIRED_LONG_ENOUGH",
+  "LND_HAS_PAYMENT",
+]);
+
 export function refusalMayFollowRecordedCopy(refusal: {
   readonly httpStatus: number;
   readonly code: string;
 }): boolean {
   return (
-    refusal.code !== "ACTING_ADMIN_MISMATCH" &&
-    refusal.code !== "LAST_ADMIN" &&
+    !NON_DUPLICATE_CONFLICT_CODES.has(refusal.code) &&
     (refusal.httpStatus === 409 ||
       refusal.httpStatus === 404 ||
       refusal.code === "ADMIN_ALREADY_EXISTS")
+  );
+}
+
+/**
+ * True for every `404` and `409` refusal other than `ACTING_ADMIN_MISMATCH` (which restarts
+ * the signed-in view instead). The page reloads after all of these even when the duplicate
+ * note is omitted (for example, after `409 LND_HAS_PAYMENT` the payout worker may have moved
+ * the withdrawal to `paid`).
+ */
+export function refusalShouldReload(refusal: {
+  readonly httpStatus: number;
+  readonly code: string;
+}): boolean {
+  return (
+    refusal.code !== "ACTING_ADMIN_MISMATCH" &&
+    (refusal.httpStatus === 404 || refusal.httpStatus === 409)
   );
 }
 

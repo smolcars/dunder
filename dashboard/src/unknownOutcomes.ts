@@ -14,13 +14,21 @@ export type UnknownOutcomeTarget =
   | { readonly page: "overview" }
   | { readonly page: "request"; readonly id: number }
   | { readonly page: "open-attempt"; readonly id: string }
-  | { readonly page: "admins" };
+  | { readonly page: "admins" }
+  | { readonly page: "box-overview" }
+  | { readonly page: "box-user"; readonly id: number }
+  | { readonly page: "box-payments" }
+  | { readonly page: "box-withdrawals" };
 
 export interface PendingUnknownOutcome {
   readonly kind: "unknown";
   readonly badge: string;
   readonly subject: string;
   readonly summary: string;
+  /** For list views (Lightning Box payments and withdrawals), the row id whose write outcome is unknown. */
+  readonly rowId?: number;
+  /** Optional detail shown beneath `summary` (e.g. if a targeted reload could not find the row). */
+  readonly detail?: string | null;
 }
 
 export function unknownOutcomeKey(target: UnknownOutcomeTarget): string {
@@ -33,6 +41,14 @@ export function unknownOutcomeKey(target: UnknownOutcomeTarget): string {
       return `open-attempt:${target.id}`;
     case "admins":
       return "admins";
+    case "box-overview":
+      return "box-overview";
+    case "box-user":
+      return `box-user:${target.id}`;
+    case "box-payments":
+      return "box-payments";
+    case "box-withdrawals":
+      return "box-withdrawals";
   }
 }
 
