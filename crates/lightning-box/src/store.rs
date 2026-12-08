@@ -861,25 +861,43 @@ pub fn expire_payment(
     Ok(changed == 1)
 }
 
-/// Lists up to `limit` `expired` payments with an id above `after_id` whose
-/// `updated_at <= cutoff_secs`, in id order, as `(id, payment_hash)`: rows that are due to be
-/// deleted.
+/// An `expired` payment that is due to be deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredPayment {
+    pub id: i64,
+    pub updated_at: i64,
+    pub payment_hash: String,
+}
+
+/// Lists up to `limit` `expired` payments whose `updated_at <= cutoff_secs`, oldest first,
+/// starting behind the row with `after = (updated_at, id)`. An `expired` row never changes,
+/// so that pair is a stable position, and the partial index on `updated_at` leads straight
+/// to it. The index is named in the query because SQLite otherwise reads every `expired` row
+/// and sorts them.
 pub fn list_expired_payments_before(
     conn: &Connection,
     cutoff_secs: i64,
-    after_id: i64,
+    after: Option<(i64, i64)>,
     limit: u32,
-) -> Result<Vec<(i64, String)>, StoreError> {
+) -> Result<Vec<ExpiredPayment>, StoreError> {
+    let (after_updated_at, after_id) = after.unwrap_or((i64::MIN, i64::MIN));
     let mut stmt = conn.prepare(
-        "SELECT id, payment_hash
-         FROM box_payment
-         WHERE state = 'expired' AND updated_at <= ?1 AND id > ?2
-         ORDER BY id ASC
-         LIMIT ?3",
+        "SELECT id, updated_at, payment_hash
+         FROM box_payment INDEXED BY idx_box_payment_expired_updated_at
+         WHERE state = 'expired' AND updated_at <= ?1 AND (updated_at, id) > (?2, ?3)
+         ORDER BY updated_at ASC, id ASC
+         LIMIT ?4",
     )?;
-    let rows = stmt.query_map(params![cutoff_secs, after_id, limit], |row| {
-        Ok((row.get(0)?, row.get(1)?))
-    })?;
+    let rows = stmt.query_map(
+        params![cutoff_secs, after_updated_at, after_id, limit],
+        |row| {
+            Ok(ExpiredPayment {
+                id: row.get(0)?,
+                updated_at: row.get(1)?,
+                payment_hash: row.get(2)?,
+            })
+        },
+    )?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
@@ -1389,16 +1407,31 @@ mod tests {
             expire_payment(&conn, p_unpaid.id, true, 1_700_000_500),
             Ok(true)
         ));
-        let due_early = match list_expired_payments_before(&conn, 1_700_000_499, 0, 100) {
+        let due_early = match list_expired_payments_before(&conn, 1_700_000_499, None, 100) {
             Ok(rows) => rows,
             Err(err) => panic!("list expired: {err}"),
         };
         assert!(!due_early.is_empty());
-        assert!(due_early.iter().all(|(id, _)| *id != p_unpaid.id));
-        assert!(matches!(
-            list_expired_payments_before(&conn, 1_700_000_500, 0, 100),
-            Ok(ref rows) if rows.iter().any(|(id, _)| *id == p_unpaid.id)
-        ));
+        assert!(due_early.iter().all(|row| row.id != p_unpaid.id));
+        let due = match list_expired_payments_before(&conn, 1_700_000_500, None, 100) {
+            Ok(rows) => rows,
+            Err(err) => panic!("list expired: {err}"),
+        };
+        assert!(due.len() >= 2 && due.iter().any(|row| row.id == p_unpaid.id));
+        // Going on behind each row in turn visits every row once, in the same order.
+        let mut paged = Vec::new();
+        let mut after = None;
+        loop {
+            match list_expired_payments_before(&conn, 1_700_000_500, after, 1) {
+                Ok(page) if page.is_empty() => break,
+                Ok(page) => {
+                    after = page.last().map(|row| (row.updated_at, row.id));
+                    paged.extend(page);
+                }
+                Err(err) => panic!("list expired page: {err}"),
+            }
+        }
+        assert_eq!(paged, due);
         assert!(matches!(
             delete_expired_payment(&conn, p_unpaid.id),
             Ok(true)

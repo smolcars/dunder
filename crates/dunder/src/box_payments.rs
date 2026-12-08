@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -21,16 +22,14 @@ use crate::time;
 /// Default poll interval while any custodial payment needs attention (5 seconds).
 pub const DEFAULT_CUSTODIAL_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// How often an idle worker still runs a pass, so that the last `expired` rows are deleted
-/// when their 24 hours are over although nothing else is happening.
-const IDLE_PASS_INTERVAL: Duration = Duration::from_secs(60 * 60);
-
-/// How many old `expired` rows one pass reads, how long it may spend on them (each row
-/// costs one or two calls to lnd), and how long after going through all of them the worker
-/// starts again.
+/// The sweep of old `expired` rows: how many rows one pass reads, how long a pass may go on
+/// starting on another row, how long one of its calls to lnd may take (a row costs one or
+/// two), and how long after going through all rows the worker starts again. An idle worker
+/// wakes for that.
 const EXPIRED_SWEEP_BATCH: u32 = 100;
 const EXPIRED_SWEEP_BUDGET: Duration = Duration::from_secs(1);
-const EXPIRED_SWEEP_INTERVAL: Duration = IDLE_PASS_INTERVAL;
+const EXPIRED_SWEEP_CALL_TIMEOUT: Duration = Duration::from_secs(1);
+const EXPIRED_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Extra seconds added to `lnd.callTimeoutSecs` before expiring an `unpaid` custodial
 /// payment that lnd has no invoice for.
@@ -110,7 +109,8 @@ fn decode_payment_hash(row: &BoxPayment) -> Result<[u8; 32], AdvanceError> {
 /// Runs a pass at startup and then every `poll_interval` (default 5 seconds) while the store
 /// lists any row to examine (`unpaid`, `settled`, or `review` with a `pending` part) or old
 /// `expired` rows are still being deleted. With nothing to do it waits for a wake (a new custodial invoice row was stored) and
-/// otherwise runs once an hour. A wake does not shorten the wait while there is work: the
+/// otherwise runs when the next sweep of old `expired` rows is due, an hour after the last.
+/// A wake does not shorten the wait while there is work: the
 /// invoice request is public, and it must not decide how often lnd is asked.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_worker(
@@ -153,7 +153,7 @@ pub async fn run_worker(
                 biased;
                 _ = &mut shutdown_rx => break,
                 () = wake.notified() => {}
-                () = tokio::time::sleep(IDLE_PASS_INTERVAL) => {}
+                () = tokio::time::sleep_until(expired_sweep.next_round_at.into()) => {}
             }
         }
     }
@@ -243,27 +243,40 @@ async fn run_pass(
 /// `EXPIRED_SWEEP_INTERVAL` after the last one ended. So rows that cannot be deleted yet do
 /// not keep the sweep from the rows behind them, and cost lnd one look-up each per round.
 struct ExpiredSweep {
-    /// The last row this round has dealt with; 0 at the start of a round.
-    after_id: i64,
-    /// lnd refused to delete a cancelled invoice in this round (a macaroon without the
+    /// `(updated_at, id)` of the last row this round has dealt with; `None` before its first.
+    after: Option<(i64, i64)>,
+    /// lnd did not delete a cancelled invoice in this round (a macaroon without the
     /// permission, for one). The rest of the round only deletes rows whose invoice is gone.
-    deletion_refused: bool,
+    deletion_failed: bool,
     next_round_at: Instant,
 }
 
 impl ExpiredSweep {
     fn new() -> Self {
         Self {
-            after_id: 0,
-            deletion_refused: false,
+            after: None,
+            deletion_failed: false,
             next_round_at: Instant::now(),
         }
     }
 
     fn end_round(&mut self) {
-        self.after_id = 0;
-        self.deletion_refused = false;
+        self.after = None;
+        self.deletion_failed = false;
         self.next_round_at = Instant::now() + EXPIRED_SWEEP_INTERVAL;
+    }
+}
+
+/// One of the sweep's calls to lnd, given up on after `EXPIRED_SWEEP_CALL_TIMEOUT`. Giving up
+/// is safe for a deletion too: the row stays, and the next round asks lnd again.
+async fn sweep_call<T>(call: impl Future<Output = Result<T, LndError>>) -> Result<T, String> {
+    match tokio::time::timeout(EXPIRED_SWEEP_CALL_TIMEOUT, call).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err(format!(
+            "no answer within {} ms",
+            EXPIRED_SWEEP_CALL_TIMEOUT.as_millis()
+        )),
     }
 }
 
@@ -274,24 +287,23 @@ impl ExpiredSweep {
 /// stays.
 ///
 /// Returns whether the round has more rows to go through, so that the worker comes back
-/// after its poll interval and not after an idle hour.
+/// after its poll interval.
 async fn delete_old_expired_payments(
     db: &Db,
     lnd: &Lnd,
     sweep: &mut ExpiredSweep,
 ) -> Result<bool, DbError> {
-    let started = Instant::now();
-    if sweep.after_id == 0 && started < sweep.next_round_at {
+    if sweep.after.is_none() && Instant::now() < sweep.next_round_at {
         return Ok(false);
     }
     let cutoff = time::unix_now_secs().saturating_sub(EXPIRED_PAYMENT_RETENTION_SECS);
-    let after_id = sweep.after_id;
+    let after = sweep.after;
     let due = match db
         .call(move |conn| {
             Ok(store::list_expired_payments_before(
                 conn,
                 cutoff,
-                after_id,
+                after,
                 EXPIRED_SWEEP_BATCH,
             )?)
         })
@@ -306,31 +318,34 @@ async fn delete_old_expired_payments(
         }
     };
     let last_page = due.len() < EXPIRED_SWEEP_BATCH as usize;
+    // Counted from here, so that a slow listing cannot leave a pass without any row done.
+    let started = Instant::now();
 
-    for (payment_id, payment_hash) in due {
+    for row in due {
         if started.elapsed() >= EXPIRED_SWEEP_BUDGET {
             return Ok(true);
         }
-        let Some(hash_bytes) = hex::decode(&payment_hash)
+        let payment_id = row.id;
+        let Some(hash_bytes) = hex::decode(&row.payment_hash)
             .ok()
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
         else {
             log::error!("corrupt payment_hash on expired box_payment_id={payment_id}");
-            sweep.after_id = payment_id;
+            sweep.after = Some((row.updated_at, payment_id));
             continue;
         };
-        let invoice_gone = match lnd.lookup_invoice(&hash_bytes).await {
+        let invoice_gone = match sweep_call(lnd.lookup_invoice(&hash_bytes)).await {
             Ok(InvoiceLookup::NotFound) => true,
             Ok(InvoiceLookup::Found(inv)) => match inv.state {
-                LndInvoiceState::Cancelled if sweep.deletion_refused => false,
+                LndInvoiceState::Cancelled if sweep.deletion_failed => false,
                 LndInvoiceState::Cancelled => {
-                    match lnd.delete_canceled_invoice(&payment_hash).await {
+                    match sweep_call(lnd.delete_canceled_invoice(&row.payment_hash)).await {
                         Ok(()) => true,
                         Err(err) => {
                             log::warn!(
                                 "cannot delete cancelled custodial invoices from lnd, so their expired rows are kept (box_payment_id={payment_id}): {err}"
                             );
-                            sweep.deletion_refused = true;
+                            sweep.deletion_failed = true;
                             false
                         }
                     }
@@ -340,7 +355,8 @@ async fn delete_old_expired_payments(
                 LndInvoiceState::Open => false,
                 LndInvoiceState::Accepted | LndInvoiceState::Settled => {
                     log::error!(
-                        "lnd holds a payment for the invoice of expired box_payment_id={payment_id} payment_hash={payment_hash}; it was not credited and needs a person"
+                        "lnd holds a payment for the invoice of expired box_payment_id={payment_id} payment_hash={}; it was not credited and needs a person",
+                        row.payment_hash
                     );
                     false
                 }
@@ -348,7 +364,8 @@ async fn delete_old_expired_payments(
             // An answer too large to read is an invoice with many parts, so with payments.
             Ok(InvoiceLookup::TooLarge) => {
                 log::error!(
-                    "lnd holds payments for the invoice of expired box_payment_id={payment_id} payment_hash={payment_hash}; they were not credited and need a person"
+                    "lnd holds payments for the invoice of expired box_payment_id={payment_id} payment_hash={}; they were not credited and need a person",
+                    row.payment_hash
                 );
                 false
             }
@@ -358,7 +375,7 @@ async fn delete_old_expired_payments(
                 return Ok(false);
             }
         };
-        sweep.after_id = payment_id;
+        sweep.after = Some((row.updated_at, payment_id));
         if !invoice_gone {
             continue;
         }
