@@ -14,7 +14,11 @@ export type UnknownOutcomeTarget =
   | { readonly page: "overview" }
   | { readonly page: "request"; readonly id: number }
   | { readonly page: "open-attempt"; readonly id: string }
-  | { readonly page: "admins" };
+  | { readonly page: "admins" }
+  | { readonly page: "box-overview" }
+  | { readonly page: "box-user"; readonly id: number }
+  | { readonly page: "box-payments" }
+  | { readonly page: "box-withdrawals" };
 
 export interface PendingUnknownOutcome {
   readonly kind: "unknown";
@@ -33,6 +37,14 @@ export function unknownOutcomeKey(target: UnknownOutcomeTarget): string {
       return `open-attempt:${target.id}`;
     case "admins":
       return "admins";
+    case "box-overview":
+      return "box-overview";
+    case "box-user":
+      return `box-user:${target.id}`;
+    case "box-payments":
+      return "box-payments";
+    case "box-withdrawals":
+      return "box-withdrawals";
   }
 }
 

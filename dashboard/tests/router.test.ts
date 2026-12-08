@@ -3,6 +3,13 @@ import { describe, it } from "node:test";
 
 import {
   actionsHash,
+  boxActionsHash,
+  boxOverviewHash,
+  boxPaymentsHash,
+  boxStatisticsHash,
+  boxUserDetailHash,
+  boxUsersHash,
+  boxWithdrawalsHash,
   openAttemptDetailHash,
   openAttemptsHash,
   parseHashRoute,
@@ -73,6 +80,69 @@ describe("hash route parser", () => {
     assert.deepEqual(parseHashRoute(statisticsHash(90)), { view: "statistics", days: 90 });
 
     assert.deepEqual(parseHashRoute("#/admins"), { view: "admins" });
+
+    // Lightning Box routes
+    assert.deepEqual(parseHashRoute(boxOverviewHash()), { view: "box-overview" });
+    assert.deepEqual(parseHashRoute("#/box/users"), {
+      view: "box-users",
+      q: null,
+      beforeId: null,
+    });
+    assert.deepEqual(parseHashRoute(boxUsersHash({ q: "alice", beforeId: 10 })), {
+      view: "box-users",
+      q: "alice",
+      beforeId: 10,
+    });
+    assert.deepEqual(parseHashRoute("#/box/users?q=Alice"), {
+      view: "box-users",
+      q: "alice",
+      beforeId: null,
+    });
+    assert.deepEqual(parseHashRoute(boxUsersHash({ q: VALID_PUBKEY })), {
+      view: "box-users",
+      q: VALID_PUBKEY,
+      beforeId: null,
+    });
+    assert.deepEqual(parseHashRoute(boxUserDetailHash(7)), {
+      view: "box-user-detail",
+      id: 7,
+    });
+    assert.deepEqual(parseHashRoute("#/box/payments"), {
+      view: "box-payments",
+      state: null,
+      userId: null,
+      beforeId: null,
+    });
+    assert.deepEqual(
+      parseHashRoute(boxPaymentsHash({ state: "review", userId: 7, beforeId: 20 })),
+      {
+        view: "box-payments",
+        state: "review",
+        userId: 7,
+        beforeId: 20,
+      },
+    );
+    assert.deepEqual(parseHashRoute("#/box/withdrawals"), {
+      view: "box-withdrawals",
+      state: null,
+      userId: null,
+      beforeId: null,
+    });
+    assert.deepEqual(
+      parseHashRoute(boxWithdrawalsHash({ state: "unknown", userId: 7, beforeId: 12 })),
+      {
+        view: "box-withdrawals",
+        state: "unknown",
+        userId: 7,
+        beforeId: 12,
+      },
+    );
+    assert.deepEqual(parseHashRoute("#/box/actions"), { view: "box-actions", beforeId: null });
+    assert.deepEqual(parseHashRoute(boxActionsHash(5)), { view: "box-actions", beforeId: 5 });
+    assert.deepEqual(parseHashRoute("#/box/statistics"), { view: "box-statistics", days: 30 });
+    assert.deepEqual(parseHashRoute(boxStatisticsHash(7)), { view: "box-statistics", days: 7 });
+    assert.deepEqual(parseHashRoute(boxStatisticsHash(30)), { view: "box-statistics", days: 30 });
+    assert.deepEqual(parseHashRoute(boxStatisticsHash(90)), { view: "box-statistics", days: 90 });
   });
 
   it("refuses malformed ids, unknown filters, bad hex, duplicates, and unexpected queries", () => {
@@ -136,6 +206,43 @@ describe("hash route parser", () => {
       `#/admins?pubkey=${VALID_PUBKEY}`,
       "#/requests/42?action=refund&amount=5000",
       `#/open-attempts/${VALID_ATTEMPT_ID}?channel=${"a".repeat(64)}:0`,
+      // Invalid Lightning Box routes, ids, queries, trailing slashes
+      "#/box/",
+      "#/box?paused=true",
+      "#/box/unknown",
+      "#/box/users/",
+      "#/box/users/0",
+      "#/box/users/-1",
+      "#/box/users/01",
+      "#/box/users/abc",
+      "#/box/users/7/extra",
+      "#/box/users/7?action=block",
+      "#/box/users?q=",
+      `#/box/users?q=${VALID_PUBKEY.toUpperCase()}`,
+      "#/box/users?q=toolongaliasprefix",
+      "#/box/users?q=bad_alias",
+      "#/box/users?beforeId=0",
+      "#/box/users?foo=bar",
+      "#/box/payments/",
+      "#/box/payments/15",
+      "#/box/payments?state=bogus",
+      "#/box/payments?userId=0",
+      "#/box/payments?userId=abc",
+      "#/box/payments?beforeId=0",
+      "#/box/payments?credit=1",
+      "#/box/withdrawals/",
+      "#/box/withdrawals/9",
+      "#/box/withdrawals?state=bogus",
+      "#/box/withdrawals?userId=0",
+      "#/box/withdrawals?beforeId=0",
+      "#/box/withdrawals?fail=1",
+      "#/box/actions/",
+      "#/box/actions?beforeId=0",
+      "#/box/actions?foo=1",
+      "#/box/statistics/",
+      "#/box/statistics?days=14",
+      "#/box/statistics?days=0",
+      "#/box/statistics?foo=1",
     ];
 
     for (const hash of refused) {
@@ -165,6 +272,14 @@ describe("hash route parser", () => {
       actionsHash(12),
       statisticsHash(7),
       "#/admins",
+      boxOverviewHash(),
+      boxUsersHash({ q: "alice", beforeId: 10 }),
+      boxUsersHash({ q: VALID_PUBKEY }),
+      boxUserDetailHash(7),
+      boxPaymentsHash({ state: "review", userId: 7, beforeId: 20 }),
+      boxWithdrawalsHash({ state: "unknown", userId: 7, beforeId: 12 }),
+      boxActionsHash(5),
+      boxStatisticsHash(90),
     ];
     for (const hash of roundTrips) {
       const parsed = parseHashRoute(hash);

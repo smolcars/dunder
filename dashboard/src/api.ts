@@ -93,6 +93,40 @@ export const ADMIN_ACTION_KINDS = [
 ] as const;
 export type AdminActionKind = (typeof ADMIN_ACTION_KINDS)[number];
 
+export const BOX_PAYMENT_STATES = [
+  "unpaid",
+  "settled",
+  "credited",
+  "review",
+  "expired",
+] as const;
+export type BoxPaymentState = (typeof BOX_PAYMENT_STATES)[number];
+
+export const BOX_WITHDRAWAL_STATES = [
+  "reserved",
+  "sent",
+  "unknown",
+  "paid",
+  "failed",
+] as const;
+export type BoxWithdrawalState = (typeof BOX_WITHDRAWAL_STATES)[number];
+
+export const BOX_WITHDRAWAL_FAILURES = ["not_sent", "lnd_failed", "admin"] as const;
+export type BoxWithdrawalFailure = (typeof BOX_WITHDRAWAL_FAILURES)[number];
+
+export const BOX_ADMIN_ACTION_KINDS = [
+  "pause",
+  "resume",
+  "pause_withdrawals",
+  "resume_withdrawals",
+  "block_user",
+  "unblock_user",
+  "remove_user",
+  "credit_payment",
+  "fail_withdrawal",
+] as const;
+export type BoxAdminActionKind = (typeof BOX_ADMIN_ACTION_KINDS)[number];
+
 export type BaselinePoints = readonly string[] | string;
 
 export function isRawBaseline(value: BaselinePoints): value is string {
@@ -448,6 +482,226 @@ export interface MarkAttemptOpenedResponse {
   readonly openAttempt: AdminOpenAttempt;
   readonly request: AdminRequest;
   readonly action: AdminAction;
+}
+
+// --- Lightning Box types ---
+
+export interface BoxOverviewDisabledResponse {
+  readonly status: "OK";
+  readonly enabled: false;
+}
+
+export interface BoxOverviewUsers {
+  readonly total: number;
+  readonly blocked: number;
+}
+
+export interface BoxOverviewConnections {
+  readonly authenticated: number;
+  readonly unauthenticated: number;
+}
+
+export interface BoxOverviewPayments {
+  readonly unpaid: number;
+  readonly settled: number;
+  readonly review: number;
+}
+
+export interface BoxOverviewWithdrawals {
+  readonly reserved: number;
+  readonly sent: number;
+  readonly unknown: number;
+}
+
+export interface BoxOverviewForwarding {
+  readonly answered: number;
+  readonly refusedByWallet: number;
+  readonly timedOut: number;
+  readonly walletOffline: number;
+}
+
+export interface BoxOverviewEnabledResponse {
+  readonly status: "OK";
+  readonly enabled: true;
+  readonly custodialEnabled: boolean;
+  readonly withdrawalsEnabled: boolean;
+  readonly paused: boolean;
+  readonly withdrawalsPaused: boolean;
+  readonly users: BoxOverviewUsers;
+  readonly connections: BoxOverviewConnections;
+  readonly totalOwedMsat: number;
+  readonly payments: BoxOverviewPayments;
+  readonly withdrawals: BoxOverviewWithdrawals;
+  readonly forwarding: BoxOverviewForwarding;
+}
+
+export type BoxOverviewResponse = BoxOverviewDisabledResponse | BoxOverviewEnabledResponse;
+
+export interface BoxUser {
+  readonly id: number;
+  readonly alias: string;
+  readonly pubkey: string;
+  readonly blocked: boolean;
+  readonly createdAt: number;
+  readonly connected: boolean;
+  readonly balanceMsat: number;
+}
+
+export interface BoxUsersListResponse {
+  readonly status: "OK";
+  readonly users: readonly BoxUser[];
+  readonly nextBeforeId: number | null;
+}
+
+export interface BoxPaymentPart {
+  /** Unsigned 64-bit decimal string (never converted to a JS number). */
+  readonly chanId: string;
+  /** Unsigned 64-bit decimal string (never converted to a JS number). */
+  readonly htlcIndex: string;
+  readonly amountMsat: number;
+  readonly resolution: HtlcResolution;
+  /** `null` while pending, `true` in channel, `false` on-chain. */
+  readonly offchain: boolean | null;
+}
+
+export interface BoxPayment {
+  readonly id: number;
+  readonly userId: number;
+  readonly paymentHash: string;
+  readonly amountMsat: number;
+  readonly comment: string | null;
+  readonly state: BoxPaymentState;
+  readonly lndAddIndex: number | null;
+  readonly expiresAt: number;
+  readonly creditedMsat: number | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly parts: readonly BoxPaymentPart[] | null;
+}
+
+export interface BoxWithdrawal {
+  readonly id: number;
+  readonly userId: number;
+  readonly paymentHash: string;
+  readonly amountMsat: number;
+  readonly state: BoxWithdrawalState;
+  readonly failure: BoxWithdrawalFailure | null;
+  readonly lndFailureReason: string | null;
+  readonly expiresAt: number;
+  readonly unknownSince: number | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface BoxUserDetailResponse {
+  readonly status: "OK";
+  readonly user: BoxUser;
+  readonly payments: readonly BoxPayment[];
+  readonly paymentsTruncated: boolean;
+  readonly withdrawals: readonly BoxWithdrawal[];
+  readonly withdrawalsTruncated: boolean;
+}
+
+export interface BoxPaymentsListResponse {
+  readonly status: "OK";
+  readonly payments: readonly BoxPayment[];
+  readonly nextBeforeId: number | null;
+}
+
+export interface BoxWithdrawalsListResponse {
+  readonly status: "OK";
+  readonly withdrawals: readonly BoxWithdrawal[];
+  readonly nextBeforeId: number | null;
+}
+
+export interface BoxAdminAction {
+  readonly id: number;
+  readonly action: BoxAdminActionKind;
+  readonly adminPubkey: string;
+  readonly adminName: string;
+  readonly userPubkey: string | null;
+  readonly userAlias: string | null;
+  readonly paymentId: number | null;
+  readonly withdrawalId: number | null;
+  readonly amountMsat: number | null;
+  readonly lndRestarted: boolean | null;
+  readonly paymentHistoryIntact: boolean | null;
+  readonly note: string | null;
+  readonly createdAt: number;
+}
+
+export interface BoxActionsListResponse {
+  readonly status: "OK";
+  readonly actions: readonly BoxAdminAction[];
+  readonly nextBeforeId: number | null;
+}
+
+export interface BoxDailyPayments {
+  readonly count: number;
+  readonly creditedMsat: number;
+}
+
+export interface BoxDailyWithdrawals {
+  readonly count: number;
+  readonly amountMsat: number;
+}
+
+export interface BoxDailyStatsDay {
+  readonly dayStartUnix: number;
+  readonly usersRegistered: number;
+  readonly paymentsCredited: BoxDailyPayments;
+  readonly withdrawalsPaid: BoxDailyWithdrawals;
+}
+
+export interface BoxDailyStatsResponse {
+  readonly status: "OK";
+  readonly days: number;
+  readonly generatedAt: number;
+  readonly daily: readonly BoxDailyStatsDay[];
+}
+
+export interface SetBoxPausedResponse {
+  readonly status: "OK";
+  readonly paused: boolean;
+  readonly changed: boolean;
+  readonly action: BoxAdminAction | null;
+}
+
+export interface SetBoxWithdrawalsPausedResponse {
+  readonly status: "OK";
+  readonly withdrawalsEnabled: boolean;
+  readonly withdrawalsPaused: boolean;
+  readonly changed: boolean;
+  readonly action: BoxAdminAction | null;
+}
+
+export interface SetBoxUserBlockedResponse {
+  readonly status: "OK";
+  readonly user: BoxUser;
+  readonly changed: boolean;
+  readonly action: BoxAdminAction | null;
+}
+
+export interface RemoveBoxUserResponse {
+  readonly status: "OK";
+  readonly userId: number;
+  readonly alias: string;
+  readonly pubkey: string;
+  readonly action: BoxAdminAction;
+}
+
+export interface CreditBoxPaymentResponse {
+  readonly status: "OK";
+  readonly payment: BoxPayment;
+  readonly balanceMsat: number;
+  readonly action: BoxAdminAction;
+}
+
+export interface FailBoxWithdrawalResponse {
+  readonly status: "OK";
+  readonly withdrawal: BoxWithdrawal;
+  readonly balanceMsat: number;
+  readonly action: BoxAdminAction;
 }
 
 export class ApiError extends Error {
@@ -922,6 +1176,123 @@ function isDailyStatsDay(value: unknown): boolean {
   );
 }
 
+function isPositiveInt(value: unknown): value is number {
+  return isInt(value) && value >= 1;
+}
+
+function isOptPositiveInt(value: unknown): boolean {
+  return value === null || isPositiveInt(value);
+}
+
+function isOptNonNegInt(value: unknown): boolean {
+  return value === null || isNonNegInt(value);
+}
+
+function isBoxUser(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isPositiveInt(value["id"]) &&
+    isStr(value["alias"]) &&
+    isStr(value["pubkey"]) &&
+    isBool(value["blocked"]) &&
+    isInt(value["createdAt"]) &&
+    isBool(value["connected"]) &&
+    isNonNegInt(value["balanceMsat"])
+  );
+}
+
+function isBoxPaymentPart(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isUnsignedDecimalString(value["chanId"]) &&
+    isUnsignedDecimalString(value["htlcIndex"]) &&
+    isNonNegInt(value["amountMsat"]) &&
+    isOneOf(HTLC_RESOLUTIONS, value["resolution"]) &&
+    isOptBool(value["offchain"])
+  );
+}
+
+function isBoxPayment(value: unknown): boolean {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const state = value["state"];
+  if (!isOneOf(BOX_PAYMENT_STATES, state)) {
+    return false;
+  }
+  const partsValid =
+    state === "settled" || state === "review"
+      ? isArrayOf(value["parts"], isBoxPaymentPart)
+      : value["parts"] === null;
+  return (
+    isPositiveInt(value["id"]) &&
+    isPositiveInt(value["userId"]) &&
+    isStr(value["paymentHash"]) &&
+    isNonNegInt(value["amountMsat"]) &&
+    isOptStr(value["comment"]) &&
+    isOptInt(value["lndAddIndex"]) &&
+    isInt(value["expiresAt"]) &&
+    isOptNonNegInt(value["creditedMsat"]) &&
+    isInt(value["createdAt"]) &&
+    isInt(value["updatedAt"]) &&
+    partsValid
+  );
+}
+
+function isBoxWithdrawal(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isPositiveInt(value["id"]) &&
+    isPositiveInt(value["userId"]) &&
+    isStr(value["paymentHash"]) &&
+    isNonNegInt(value["amountMsat"]) &&
+    isOneOf(BOX_WITHDRAWAL_STATES, value["state"]) &&
+    (value["failure"] === null || isOneOf(BOX_WITHDRAWAL_FAILURES, value["failure"])) &&
+    isOptStr(value["lndFailureReason"]) &&
+    isInt(value["expiresAt"]) &&
+    isOptInt(value["unknownSince"]) &&
+    isInt(value["createdAt"]) &&
+    isInt(value["updatedAt"])
+  );
+}
+
+function isBoxAdminAction(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isPositiveInt(value["id"]) &&
+    isOneOf(BOX_ADMIN_ACTION_KINDS, value["action"]) &&
+    isStr(value["adminPubkey"]) &&
+    isStr(value["adminName"]) &&
+    isOptStr(value["userPubkey"]) &&
+    isOptStr(value["userAlias"]) &&
+    isOptPositiveInt(value["paymentId"]) &&
+    isOptPositiveInt(value["withdrawalId"]) &&
+    isOptNonNegInt(value["amountMsat"]) &&
+    isOptBool(value["lndRestarted"]) &&
+    isOptBool(value["paymentHistoryIntact"]) &&
+    isOptStr(value["note"]) &&
+    isInt(value["createdAt"])
+  );
+}
+
+function isBoxDailyStatsDay(value: unknown): boolean {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const pc = value["paymentsCredited"];
+  const wp = value["withdrawalsPaid"];
+  return (
+    isInt(value["dayStartUnix"]) &&
+    isNonNegInt(value["usersRegistered"]) &&
+    isRecord(pc) &&
+    isNonNegInt(pc["count"]) &&
+    isNonNegInt(pc["creditedMsat"]) &&
+    isRecord(wp) &&
+    isNonNegInt(wp["count"]) &&
+    isNonNegInt(wp["amountMsat"])
+  );
+}
+
 /**
  * For each endpoint the page uses: does a `status: "OK"` body have the fields the page
  * reads? A body without them is not that endpoint's answer (something in front of Dunder
@@ -1052,6 +1423,96 @@ export const responseShapes = {
   adminsList: (body: Body): boolean => isArrayOf(body["admins"], isAdminRecord),
   addAdmin: (body: Body): boolean => isAdminRecord(body["admin"]),
   deleteAdmin: (body: Body): boolean => isStr(body["pubkey"]),
+  boxOverview: (body: Body): boolean => {
+    if (body["enabled"] === false) {
+      return true;
+    }
+    if (body["enabled"] !== true) {
+      return false;
+    }
+    const users = body["users"];
+    const connections = body["connections"];
+    const payments = body["payments"];
+    const withdrawals = body["withdrawals"];
+    const forwarding = body["forwarding"];
+    return (
+      isBool(body["custodialEnabled"]) &&
+      isBool(body["withdrawalsEnabled"]) &&
+      isBool(body["paused"]) &&
+      isBool(body["withdrawalsPaused"]) &&
+      isRecord(users) &&
+      isNonNegInt(users["total"]) &&
+      isNonNegInt(users["blocked"]) &&
+      isRecord(connections) &&
+      isNonNegInt(connections["authenticated"]) &&
+      isNonNegInt(connections["unauthenticated"]) &&
+      isNonNegInt(body["totalOwedMsat"]) &&
+      isRecord(payments) &&
+      isNonNegInt(payments["unpaid"]) &&
+      isNonNegInt(payments["settled"]) &&
+      isNonNegInt(payments["review"]) &&
+      isRecord(withdrawals) &&
+      isNonNegInt(withdrawals["reserved"]) &&
+      isNonNegInt(withdrawals["sent"]) &&
+      isNonNegInt(withdrawals["unknown"]) &&
+      isRecord(forwarding) &&
+      isNonNegInt(forwarding["answered"]) &&
+      isNonNegInt(forwarding["refusedByWallet"]) &&
+      isNonNegInt(forwarding["timedOut"]) &&
+      isNonNegInt(forwarding["walletOffline"])
+    );
+  },
+  boxUsersList: (body: Body): boolean =>
+    isArrayOf(body["users"], isBoxUser) && isOptPositiveInt(body["nextBeforeId"]),
+  boxUserDetail: (body: Body): boolean =>
+    isBoxUser(body["user"]) &&
+    isArrayOf(body["payments"], isBoxPayment) &&
+    isBool(body["paymentsTruncated"]) &&
+    isArrayOf(body["withdrawals"], isBoxWithdrawal) &&
+    isBool(body["withdrawalsTruncated"]),
+  boxPaymentsList: (body: Body): boolean =>
+    isArrayOf(body["payments"], isBoxPayment) && isOptPositiveInt(body["nextBeforeId"]),
+  boxWithdrawalsList: (body: Body): boolean =>
+    isArrayOf(body["withdrawals"], isBoxWithdrawal) && isOptPositiveInt(body["nextBeforeId"]),
+  boxActionsList: (body: Body): boolean =>
+    isArrayOf(body["actions"], isBoxAdminAction) && isOptPositiveInt(body["nextBeforeId"]),
+  boxDailyStats: (body: Body): boolean =>
+    isInt(body["days"]) &&
+    body["days"] >= 1 &&
+    body["days"] <= 90 &&
+    isInt(body["generatedAt"]) &&
+    isArrayOf(body["daily"], isBoxDailyStatsDay) &&
+    isConsecutiveUtcDaysEndingAt(
+      body["daily"] as readonly { readonly dayStartUnix: number }[],
+      body["days"],
+      body["generatedAt"],
+    ),
+  setBoxPaused: (body: Body): boolean =>
+    isBool(body["paused"]) &&
+    isBool(body["changed"]) &&
+    (body["changed"] ? isBoxAdminAction(body["action"]) : body["action"] === null),
+  setBoxWithdrawalsPaused: (body: Body): boolean =>
+    isBool(body["withdrawalsEnabled"]) &&
+    isBool(body["withdrawalsPaused"]) &&
+    isBool(body["changed"]) &&
+    (body["changed"] ? isBoxAdminAction(body["action"]) : body["action"] === null),
+  setBoxUserBlocked: (body: Body): boolean =>
+    isBoxUser(body["user"]) &&
+    isBool(body["changed"]) &&
+    (body["changed"] ? isBoxAdminAction(body["action"]) : body["action"] === null),
+  removeBoxUser: (body: Body): boolean =>
+    isPositiveInt(body["userId"]) &&
+    isStr(body["alias"]) &&
+    isStr(body["pubkey"]) &&
+    isBoxAdminAction(body["action"]),
+  creditBoxPayment: (body: Body): boolean =>
+    isBoxPayment(body["payment"]) &&
+    isNonNegInt(body["balanceMsat"]) &&
+    isBoxAdminAction(body["action"]),
+  failBoxWithdrawal: (body: Body): boolean =>
+    isBoxWithdrawal(body["withdrawal"]) &&
+    isNonNegInt(body["balanceMsat"]) &&
+    isBoxAdminAction(body["action"]),
 } as const;
 
 function isAbort(err: unknown): boolean {
@@ -1807,6 +2268,394 @@ export function removeAdmin(
       actingAdmin,
       notifyUnauthorized,
       matchesExpected: (data) => data.pubkey === pubkey,
+    },
+  );
+}
+
+// --- Lightning Box API calls ---
+
+export function getBoxOverview(signal?: AbortSignal): Promise<BoxOverviewResponse> {
+  return apiRequest<BoxOverviewResponse>("/admin/api/box/overview", responseShapes.boxOverview, {
+    method: "GET",
+    signal,
+  });
+}
+
+export interface BoxUsersQueryParams {
+  readonly q?: string | null;
+  readonly beforeId?: number | null;
+  readonly limit?: number;
+}
+
+export function getBoxUsers(
+  params: BoxUsersQueryParams,
+  signal?: AbortSignal,
+): Promise<BoxUsersListResponse> {
+  const parts: string[] = [];
+  if (params.q !== undefined && params.q !== null) {
+    if (!/^[0-9a-f]{66}$/.test(params.q) && !/^[A-Za-z0-9]{1,16}$/.test(params.q)) {
+      return Promise.reject(
+        new ApiError(400, "INVALID_REQUEST", "Invalid Lightning Box user search filter."),
+      );
+    }
+    parts.push(`q=${params.q}`);
+  }
+  if (params.beforeId !== undefined && params.beforeId !== null) {
+    if (!Number.isSafeInteger(params.beforeId) || params.beforeId < 1) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid beforeId cursor."));
+    }
+    parts.push(`beforeId=${params.beforeId}`);
+  }
+  if (params.limit !== undefined) {
+    if (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 100) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid page limit."));
+    }
+    parts.push(`limit=${params.limit}`);
+  }
+  const path = parts.length > 0 ? `/admin/api/box/users?${parts.join("&")}` : "/admin/api/box/users";
+  return apiRequest<BoxUsersListResponse>(path, responseShapes.boxUsersList, {
+    method: "GET",
+    signal,
+  });
+}
+
+export function getBoxUserDetail(
+  id: number,
+  signal?: AbortSignal,
+): Promise<BoxUserDetailResponse> {
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid user id."));
+  }
+  return apiRequest<BoxUserDetailResponse>(
+    `/admin/api/box/users/${id}`,
+    responseShapes.boxUserDetail,
+    {
+      method: "GET",
+      signal,
+      verifyBody: (detail) =>
+        detail.user.id === id
+          ? null
+          : `Unexpected answer: asked for user #${id}, but received user #${detail.user.id}.`,
+    },
+  );
+}
+
+export interface BoxPaymentsQueryParams {
+  readonly state?: BoxPaymentState | null;
+  readonly userId?: number | null;
+  readonly beforeId?: number | null;
+  readonly limit?: number;
+}
+
+export function getBoxPayments(
+  params: BoxPaymentsQueryParams,
+  signal?: AbortSignal,
+): Promise<BoxPaymentsListResponse> {
+  const parts: string[] = [];
+  if (params.state !== undefined && params.state !== null) {
+    parts.push(`state=${params.state}`);
+  }
+  if (params.userId !== undefined && params.userId !== null) {
+    if (!Number.isSafeInteger(params.userId) || params.userId < 1) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid userId filter."));
+    }
+    parts.push(`userId=${params.userId}`);
+  }
+  if (params.beforeId !== undefined && params.beforeId !== null) {
+    if (!Number.isSafeInteger(params.beforeId) || params.beforeId < 1) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid beforeId cursor."));
+    }
+    parts.push(`beforeId=${params.beforeId}`);
+  }
+  if (params.limit !== undefined) {
+    if (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 100) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid page limit."));
+    }
+    parts.push(`limit=${params.limit}`);
+  }
+  const path =
+    parts.length > 0 ? `/admin/api/box/payments?${parts.join("&")}` : "/admin/api/box/payments";
+  return apiRequest<BoxPaymentsListResponse>(path, responseShapes.boxPaymentsList, {
+    method: "GET",
+    signal,
+  });
+}
+
+export interface BoxWithdrawalsQueryParams {
+  readonly state?: BoxWithdrawalState | null;
+  readonly userId?: number | null;
+  readonly beforeId?: number | null;
+  readonly limit?: number;
+}
+
+export function getBoxWithdrawals(
+  params: BoxWithdrawalsQueryParams,
+  signal?: AbortSignal,
+): Promise<BoxWithdrawalsListResponse> {
+  const parts: string[] = [];
+  if (params.state !== undefined && params.state !== null) {
+    parts.push(`state=${params.state}`);
+  }
+  if (params.userId !== undefined && params.userId !== null) {
+    if (!Number.isSafeInteger(params.userId) || params.userId < 1) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid userId filter."));
+    }
+    parts.push(`userId=${params.userId}`);
+  }
+  if (params.beforeId !== undefined && params.beforeId !== null) {
+    if (!Number.isSafeInteger(params.beforeId) || params.beforeId < 1) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid beforeId cursor."));
+    }
+    parts.push(`beforeId=${params.beforeId}`);
+  }
+  if (params.limit !== undefined) {
+    if (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 100) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid page limit."));
+    }
+    parts.push(`limit=${params.limit}`);
+  }
+  const path =
+    parts.length > 0
+      ? `/admin/api/box/withdrawals?${parts.join("&")}`
+      : "/admin/api/box/withdrawals";
+  return apiRequest<BoxWithdrawalsListResponse>(path, responseShapes.boxWithdrawalsList, {
+    method: "GET",
+    signal,
+  });
+}
+
+export function getBoxActions(
+  params: ActionsQueryParams,
+  signal?: AbortSignal,
+): Promise<BoxActionsListResponse> {
+  const parts: string[] = [];
+  if (params.beforeId !== undefined && params.beforeId !== null) {
+    if (!Number.isSafeInteger(params.beforeId) || params.beforeId < 1) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid beforeId cursor."));
+    }
+    parts.push(`beforeId=${params.beforeId}`);
+  }
+  if (params.limit !== undefined) {
+    if (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 100) {
+      return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid page limit."));
+    }
+    parts.push(`limit=${params.limit}`);
+  }
+  const path =
+    parts.length > 0 ? `/admin/api/box/actions?${parts.join("&")}` : "/admin/api/box/actions";
+  return apiRequest<BoxActionsListResponse>(path, responseShapes.boxActionsList, {
+    method: "GET",
+    signal,
+  });
+}
+
+export function getBoxDailyStats(
+  days: number,
+  signal?: AbortSignal,
+): Promise<BoxDailyStatsResponse> {
+  if (!Number.isSafeInteger(days) || days < 1 || days > 90) {
+    return Promise.reject(
+      new ApiError(400, "INVALID_REQUEST", "days must be an integer between 1 and 90."),
+    );
+  }
+  return apiRequest<BoxDailyStatsResponse>(
+    `/admin/api/box/stats/daily?days=${days}`,
+    responseShapes.boxDailyStats,
+    {
+      method: "GET",
+      signal,
+    },
+  );
+}
+
+export function setBoxPaused(
+  paused: boolean,
+  note: string | null,
+  actingAdmin: string,
+): Promise<WriteOutcome<SetBoxPausedResponse>> {
+  const body: Record<string, unknown> = note === null ? { paused } : { paused, note };
+  const expectedAction: BoxAdminActionKind = paused ? "pause" : "resume";
+  return apiWrite<SetBoxPausedResponse>("/admin/api/box/paused", responseShapes.setBoxPaused, {
+    method: "POST",
+    body,
+    actingAdmin,
+    matchesExpected: (data) =>
+      data.paused === paused &&
+      (!data.changed ||
+        (data.action !== null &&
+          data.action.action === expectedAction &&
+          data.action.adminPubkey === actingAdmin)),
+  });
+}
+
+export function setBoxWithdrawalsPaused(
+  paused: boolean,
+  note: string | null,
+  actingAdmin: string,
+): Promise<WriteOutcome<SetBoxWithdrawalsPausedResponse>> {
+  const body: Record<string, unknown> = note === null ? { paused } : { paused, note };
+  const expectedAction: BoxAdminActionKind = paused ? "pause_withdrawals" : "resume_withdrawals";
+  return apiWrite<SetBoxWithdrawalsPausedResponse>(
+    "/admin/api/box/withdrawals-paused",
+    responseShapes.setBoxWithdrawalsPaused,
+    {
+      method: "POST",
+      body,
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.withdrawalsPaused === paused &&
+        (!data.changed ||
+          (data.action !== null &&
+            data.action.action === expectedAction &&
+            data.action.adminPubkey === actingAdmin)),
+    },
+  );
+}
+
+export function setBoxUserBlocked(
+  id: number,
+  blocked: boolean,
+  note: string | null,
+  actingAdmin: string,
+): Promise<WriteOutcome<SetBoxUserBlockedResponse>> {
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return Promise.resolve({
+      kind: "refused",
+      httpStatus: 400,
+      code: "INVALID_REQUEST",
+      explanation: describeWriteErrorCode("INVALID_REQUEST"),
+      reason: "Invalid user id.",
+    });
+  }
+  const body: Record<string, unknown> = note === null ? {} : { note };
+  const expectedAction: BoxAdminActionKind = blocked ? "block_user" : "unblock_user";
+  const verb = blocked ? "block" : "unblock";
+  return apiWrite<SetBoxUserBlockedResponse>(
+    `/admin/api/box/users/${id}/${verb}`,
+    responseShapes.setBoxUserBlocked,
+    {
+      method: "POST",
+      body,
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.user.id === id &&
+        data.user.blocked === blocked &&
+        (!data.changed ||
+          (data.action !== null &&
+            data.action.action === expectedAction &&
+            data.action.adminPubkey === actingAdmin)),
+    },
+  );
+}
+
+export function removeBoxUser(
+  id: number,
+  note: string | null,
+  actingAdmin: string,
+): Promise<WriteOutcome<RemoveBoxUserResponse>> {
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return Promise.resolve({
+      kind: "refused",
+      httpStatus: 400,
+      code: "INVALID_REQUEST",
+      explanation: describeWriteErrorCode("INVALID_REQUEST"),
+      reason: "Invalid user id.",
+    });
+  }
+  const body: Record<string, unknown> = note === null ? {} : { note };
+  return apiWrite<RemoveBoxUserResponse>(
+    `/admin/api/box/users/${id}/remove`,
+    responseShapes.removeBoxUser,
+    {
+      method: "POST",
+      body,
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.userId === id &&
+        data.action.action === "remove_user" &&
+        data.action.adminPubkey === actingAdmin,
+    },
+  );
+}
+
+export function creditBoxPayment(
+  id: number,
+  amountMsat: number,
+  note: string | null,
+  actingAdmin: string,
+): Promise<WriteOutcome<CreditBoxPaymentResponse>> {
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return Promise.resolve({
+      kind: "refused",
+      httpStatus: 400,
+      code: "INVALID_REQUEST",
+      explanation: describeWriteErrorCode("INVALID_REQUEST"),
+      reason: "Invalid payment id.",
+    });
+  }
+  if (!Number.isSafeInteger(amountMsat) || amountMsat < 0) {
+    return Promise.resolve({
+      kind: "refused",
+      httpStatus: 400,
+      code: "INVALID_REQUEST",
+      explanation: describeWriteErrorCode("INVALID_REQUEST"),
+      reason: "Credit amount must be a non-negative integer in millisatoshi.",
+    });
+  }
+  const body: Record<string, unknown> = note === null ? { amountMsat } : { amountMsat, note };
+  return apiWrite<CreditBoxPaymentResponse>(
+    `/admin/api/box/payments/${id}/credit`,
+    responseShapes.creditBoxPayment,
+    {
+      method: "POST",
+      body,
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.payment.id === id &&
+        data.payment.state === "credited" &&
+        data.payment.creditedMsat === amountMsat &&
+        data.action.action === "credit_payment" &&
+        data.action.paymentId === id &&
+        data.action.amountMsat === amountMsat &&
+        data.action.adminPubkey === actingAdmin,
+    },
+  );
+}
+
+export function failBoxWithdrawal(
+  id: number,
+  note: string | null,
+  actingAdmin: string,
+): Promise<WriteOutcome<FailBoxWithdrawalResponse>> {
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return Promise.resolve({
+      kind: "refused",
+      httpStatus: 400,
+      code: "INVALID_REQUEST",
+      explanation: describeWriteErrorCode("INVALID_REQUEST"),
+      reason: "Invalid withdrawal id.",
+    });
+  }
+  const body: Record<string, unknown> =
+    note === null
+      ? { lndRestarted: true, paymentHistoryIntact: true }
+      : { lndRestarted: true, paymentHistoryIntact: true, note };
+  return apiWrite<FailBoxWithdrawalResponse>(
+    `/admin/api/box/withdrawals/${id}/fail`,
+    responseShapes.failBoxWithdrawal,
+    {
+      method: "POST",
+      body,
+      actingAdmin,
+      matchesExpected: (data) =>
+        data.withdrawal.id === id &&
+        data.withdrawal.state === "failed" &&
+        data.withdrawal.failure === "admin" &&
+        data.action.action === "fail_withdrawal" &&
+        data.action.withdrawalId === id &&
+        data.action.lndRestarted === true &&
+        data.action.paymentHistoryIntact === true &&
+        data.action.adminPubkey === actingAdmin,
     },
   );
 }
