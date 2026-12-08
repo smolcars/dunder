@@ -26,19 +26,25 @@ WORKDIR /src
 # so source-only edits reuse this layer.
 COPY Cargo.toml Cargo.lock ./
 COPY crates/dunder/Cargo.toml crates/dunder/Cargo.toml
+COPY crates/lightning-box/Cargo.toml crates/lightning-box/Cargo.toml
 COPY crates/e2e/Cargo.toml crates/e2e/Cargo.toml
-RUN mkdir -p crates/dunder/src crates/e2e/src \
+RUN mkdir -p crates/dunder/src crates/lightning-box/src crates/e2e/src \
     && printf 'fn main() {}\n' > crates/dunder/src/main.rs \
     && : > crates/dunder/src/lib.rs \
+    && : > crates/lightning-box/src/lib.rs \
     && : > crates/e2e/src/lib.rs \
     && cargo build --release --locked --bin dunder \
-    && rm -rf crates/dunder/src \
+    && rm -rf crates/dunder/src crates/lightning-box/src \
         target/release/.fingerprint/dunder-* \
+        target/release/.fingerprint/lightning-box-* \
         target/release/deps/libdunder* \
+        target/release/deps/liblightning_box* \
         target/release/deps/dunder* \
         target/release/dunder*
 
 # Application layer: build the real dunder binary and prepare runtime directories.
+COPY crates/lightning-box/migrations crates/lightning-box/migrations
+COPY crates/lightning-box/src crates/lightning-box/src
 COPY crates/dunder/migrations crates/dunder/migrations
 COPY crates/dunder/src crates/dunder/src
 RUN cargo build --release --locked --bin dunder \

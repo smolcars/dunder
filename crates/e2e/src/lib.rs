@@ -9,8 +9,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use dunder::config::{
-    ChannelConfig, Config, InvoiceConfig, LimitsConfig, LndConfig as DunderLndConfig,
-    NodePolicyConfig, OnChainFeeConfig, PurchaseConfig, ReceiveConfig,
+    ChannelConfig, Config, InvoiceConfig, LightningBoxConfig, LimitsConfig,
+    LndConfig as DunderLndConfig, NodePolicyConfig, OnChainFeeConfig, PurchaseConfig,
+    ReceiveConfig,
 };
 use dunder::payments::PaymentWorkerTimings;
 use dunder::{App, AppError, AppHandle};
@@ -1664,6 +1665,16 @@ pub async fn write_dunder_config(
     alias: &str,
     dir: &Path,
 ) -> Result<(Config, PathBuf), BoxError> {
+    write_dunder_config_with_lightning_box(cluster, alias, dir, None).await
+}
+
+/// Same as [`write_dunder_config`], with an optional `lightningBox` config section.
+pub async fn write_dunder_config_with_lightning_box(
+    cluster: &TestCluster,
+    alias: &str,
+    dir: &Path,
+    lightning_box: Option<LightningBoxConfig>,
+) -> Result<(Config, PathBuf), BoxError> {
     let node = cluster
         .node(alias)
         .ok_or_else(|| format!("unknown node alias {alias:?}"))?;
@@ -1722,6 +1733,7 @@ pub async fn write_dunder_config(
             reject_public_to_public_forwards: true,
         },
         dashboard: None,
+        lightning_box,
     };
 
     let json = serde_json::to_string_pretty(&config)?;

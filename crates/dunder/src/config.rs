@@ -104,12 +104,24 @@ pub struct Config {
     pub node_policy: NodePolicyConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dashboard: Option<DashboardConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightning_box: Option<LightningBoxConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DashboardConfig {
     pub dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LightningBoxConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub reserved_aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +328,19 @@ impl Config {
     /// Returns true iff `publicDomain` uses the `https` scheme.
     pub fn is_https_public_origin(&self) -> bool {
         matches!(parse_http_origin(&self.public_domain), Ok(("https", _)))
+    }
+
+    /// Returns the bare lower-case domain used for Lightning Addresses
+    /// (`lightningBox.domain`, or the host of `publicDomain` by default), and `None` when
+    /// Lightning Box is absent or switched off. This is the one place that decides whether
+    /// Lightning Box is on.
+    pub fn lightning_box_domain(&self) -> Option<String> {
+        let lb = self.lightning_box.as_ref().filter(|lb| lb.enabled)?;
+        if let Some(domain) = &lb.domain {
+            Some(domain.clone())
+        } else {
+            extract_http_origin_bare_host(&self.public_domain)
+        }
     }
 
     /// Validates all fields and returns every detected error together.
@@ -544,6 +569,33 @@ impl Config {
             errors.push("dashboard.dir must not be empty".to_string());
         }
 
+        // lightningBox (optional)
+        if let Some(lb) = &self.lightning_box {
+            if let Some(domain) = &lb.domain {
+                if !is_valid_lightning_box_domain(domain) {
+                    errors.push(format!(
+                        "lightningBox.domain must be a bare lower-case host name without scheme, port, path or whitespace, got {domain:?}"
+                    ));
+                }
+            } else if lb.enabled
+                && parse_http_origin(&self.public_domain).is_ok()
+                && extract_http_origin_bare_host(&self.public_domain).is_none()
+            {
+                errors.push(format!(
+                    "lightningBox.domain must be set when publicDomain ({:?}) does not have a bare host name",
+                    self.public_domain
+                ));
+            }
+
+            for alias in &lb.reserved_aliases {
+                if let Err(err) = ::lightning_box::Alias::parse(alias) {
+                    errors.push(format!(
+                        "lightningBox.reservedAliases entry {alias:?} is not a valid alias: {err}"
+                    ));
+                }
+            }
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
@@ -613,6 +665,51 @@ pub(crate) fn extract_http_origin_host(value: &str) -> Option<String> {
         .map(|(_, authority)| authority)
 }
 
+/// Extracts the bare lower-case host name (no port, no IPv6 brackets) from a validated
+/// `http://` or `https://` origin URL, if it is a valid Lightning Address domain.
+fn extract_http_origin_bare_host(value: &str) -> Option<String> {
+    let (_, authority) = parse_http_origin(value).ok()?;
+    if authority.starts_with('[') {
+        return None;
+    }
+    let host = authority
+        .split_once(':')
+        .map_or(authority.as_str(), |(h, _)| h);
+    if is_valid_lightning_box_domain(host) {
+        Some(host.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_valid_lightning_box_domain(value: &str) -> bool {
+    if value.is_empty() || value.len() > 253 {
+        return false;
+    }
+    let labels_ok = value.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    // A payer's wallet builds `https://<domain>/.well-known/lnurlp/<alias>`, and a URL
+    // parser reads a host that ends in a number as an IPv4 address.
+    labels_ok && (!host_ends_in_number(value) || value.parse::<std::net::Ipv4Addr>().is_ok())
+}
+
+/// The URL standard's ends-in-a-number check: the last label is all decimal digits, or
+/// `0x` followed only by hex digits. `0xdunder` is an ordinary name.
+fn host_ends_in_number(host: &str) -> bool {
+    let last_label = host.rsplit('.').next().unwrap_or(host).to_ascii_lowercase();
+    last_label.bytes().all(|b| b.is_ascii_digit())
+        || last_label
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn parse_http_origin(value: &str) -> Result<(&'static str, String), HttpOriginError> {
     let (scheme, default_port, rest) = if let Some(rest) = value.strip_prefix("https://") {
         ("https", 443u16, rest)
@@ -673,14 +770,7 @@ fn parse_http_origin(value: &str) -> Result<(&'static str, String), HttpOriginEr
 
     // A URL parser reads a host whose last label is a number as an IPv4 address and
     // rewrites it (`127.1` becomes `127.0.0.1`), so only the full dotted form is accepted.
-    // "A number" is what the URL standard's ends-in-a-number check calls one: all decimal
-    // digits, or `0x` followed only by hex digits. `0xdunder` is an ordinary name.
-    let last_label = host.rsplit('.').next().unwrap_or(host).to_ascii_lowercase();
-    let looks_numeric = last_label.bytes().all(|b| b.is_ascii_digit())
-        || last_label
-            .strip_prefix("0x")
-            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
-    if looks_numeric && host.parse::<std::net::Ipv4Addr>().is_err() {
+    if host_ends_in_number(host) && host.parse::<std::net::Ipv4Addr>().is_err() {
         return Err(HttpOriginError::Invalid);
     }
 
@@ -1051,5 +1141,81 @@ mod tests {
                 "expected {good:?} to pass validation"
             );
         }
+    }
+
+    #[test]
+    fn validates_lightning_box_domain_and_reserved_aliases() {
+        // The example ships with Lightning Box off, which means no domain.
+        let mut cfg = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+        assert_eq!(cfg.lightning_box_domain(), None);
+        cfg.lightning_box.as_mut().unwrap().enabled = true;
+
+        // Default domain derives from publicDomain without port.
+        assert_eq!(
+            cfg.lightning_box_domain().as_deref(),
+            Some("dunder.example.com")
+        );
+        cfg.public_domain = "https://dunder.example.com:8443".to_string();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(
+            cfg.lightning_box_domain().as_deref(),
+            Some("dunder.example.com")
+        );
+
+        // IPv6 publicDomain without explicit lightningBox.domain is refused when enabled,
+        // and accepted once an explicit bare domain is set.
+        cfg.public_domain = "https://[::1]:8443".to_string();
+        assert!(cfg.validate().is_err());
+        cfg.lightning_box.as_mut().unwrap().domain = Some("box.example.com".to_string());
+        assert!(cfg.validate().is_ok());
+        assert_eq!(
+            cfg.lightning_box_domain().as_deref(),
+            Some("box.example.com")
+        );
+
+        // Invalid lightningBox.domain values are refused.
+        for bad_domain in [
+            "",
+            "Dunder.Example.com",
+            "https://dunder.example.com",
+            "dunder.example.com:8443",
+            "dunder.example.com/path",
+            "dunder.example.com ",
+            ".dunder.example.com",
+            "dunder..example.com",
+            "-bad.example.com",
+            "[::1]",
+            "box.123",
+            "box.0x1f",
+        ] {
+            let mut bad = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+            bad.lightning_box.as_mut().unwrap().domain = Some(bad_domain.to_string());
+            let ConfigError::Validation(problems) = bad.validate().unwrap_err() else {
+                panic!("expected validation error for domain {bad_domain:?}");
+            };
+            assert!(
+                problems.iter().any(|p| p.contains("lightningBox.domain")),
+                "expected lightningBox.domain error for {bad_domain:?}, got {problems:#?}"
+            );
+        }
+
+        // Invalid reservedAliases entry fails with a message naming the entry.
+        for bad_alias in ["abc", "bad_alias", "café", "0123456789abcdefg"] {
+            let mut bad = Config::parse_json(EXAMPLE_CONFIG).unwrap();
+            bad.lightning_box.as_mut().unwrap().reserved_aliases = vec![bad_alias.to_string()];
+            let ConfigError::Validation(problems) = bad.validate().unwrap_err() else {
+                panic!("expected validation error for reserved alias {bad_alias:?}");
+            };
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("lightningBox.reservedAliases") && p.contains(bad_alias)),
+                "expected error naming {bad_alias:?}, got {problems:#?}"
+            );
+        }
+
+        // An absent section switches Lightning Box off as well.
+        cfg.lightning_box = None;
+        assert_eq!(cfg.lightning_box_domain(), None);
     }
 }

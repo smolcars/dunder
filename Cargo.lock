@@ -420,6 +420,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lightning-box",
  "lnd_grpc_rust",
  "log",
  "openssl",
@@ -1184,6 +1185,13 @@ dependencies = [
  "cc",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "lightning-box"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
 ]
 
 [[package]]

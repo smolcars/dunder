@@ -36,6 +36,7 @@ use crate::db::{
 use crate::eligibility::{self, EligibilityError};
 use crate::fees::{self, ChannelTerms, FeeError, FeeEstimate};
 use crate::hex;
+use crate::lightning_box::{self, LightningBoxRuntime, PATH_BOX_REGISTER, PATH_BOX_STATUS};
 use crate::lnd::{HoldInvoiceParams, Lnd, LndError, NodeInfo};
 use crate::preimage::Preimage;
 use crate::rate_limit::{
@@ -194,6 +195,7 @@ pub(crate) struct HttpState {
     pub(crate) admin_node_cache: SingleFlightCache<(), AdminNodeSnapshot, ()>,
     pub(crate) admin_daily_stats_cache: SingleFlightCache<u32, AdminDailyStats, ()>,
     dashboard: Option<Arc<DashboardAssets>>,
+    pub(crate) lightning_box: Option<LightningBoxRuntime>,
 }
 
 type PeerCounts = Arc<Mutex<HashMap<ClientKey, usize>>>;
@@ -293,6 +295,7 @@ pub struct ServeConfig {
     pub started: Instant,
     pub login_secret: [u8; 32],
     pub dashboard: Option<Arc<DashboardAssets>>,
+    pub lightning_box: Option<LightningBoxRuntime>,
 }
 
 /// Starts the HTTP server on `listener` and runs until `shutdown_rx` fires,
@@ -314,6 +317,7 @@ pub async fn serve(
         started,
         login_secret,
         dashboard,
+        lightning_box,
     } = serve_cfg;
     let expected_domain = config.public_domain_host().unwrap_or_default();
     let expected_origin = config.public_origin().unwrap_or_default();
@@ -352,6 +356,7 @@ pub async fn serve(
             ADMIN_DAILY_STATS_ERROR_CACHE_TTL,
         ),
         dashboard,
+        lightning_box,
         login_approvals: LoginApprovalStore::new(login_secret, MAX_LOGIN_APPROVALS, LOGIN_TTL_SECS),
         config,
         expected_domain,
@@ -475,11 +480,13 @@ enum Route {
     Purchase,
     CheckStatus,
     Claim,
+    BoxStatus,
+    BoxRegister,
 }
 
 impl Route {
     /// Matches the exact raw path without percent-decoding or trailing-slash tolerance.
-    fn match_exact(raw_path: &str) -> Option<Self> {
+    fn match_exact(raw_path: &str, lightning_box_enabled: bool) -> Option<Self> {
         match raw_path {
             PATH_INFO => Some(Self::Info),
             PATH_SERVICE_STATUS => Some(Self::ServiceStatus),
@@ -488,6 +495,8 @@ impl Route {
             PATH_PURCHASE => Some(Self::Purchase),
             PATH_CHECK_STATUS => Some(Self::CheckStatus),
             PATH_CLAIM => Some(Self::Claim),
+            PATH_BOX_STATUS if lightning_box_enabled => Some(Self::BoxStatus),
+            PATH_BOX_REGISTER if lightning_box_enabled => Some(Self::BoxRegister),
             _ => None,
         }
     }
@@ -495,14 +504,24 @@ impl Route {
     const fn method(self) -> Method {
         match self {
             Self::Info | Self::ServiceStatus | Self::EstimateFee => Method::GET,
-            Self::Register | Self::Purchase | Self::CheckStatus | Self::Claim => Method::POST,
+            Self::Register
+            | Self::Purchase
+            | Self::CheckStatus
+            | Self::Claim
+            | Self::BoxStatus
+            | Self::BoxRegister => Method::POST,
         }
     }
 
     const fn allow_header(self) -> &'static str {
         match self {
             Self::Info | Self::ServiceStatus | Self::EstimateFee => "GET, OPTIONS",
-            Self::Register | Self::Purchase | Self::CheckStatus | Self::Claim => "POST, OPTIONS",
+            Self::Register
+            | Self::Purchase
+            | Self::CheckStatus
+            | Self::Claim
+            | Self::BoxStatus
+            | Self::BoxRegister => "POST, OPTIONS",
         }
     }
 }
@@ -606,7 +625,7 @@ async fn dispatch_request(
         return dashboard::serve_request(dashboard, req.method(), raw_path);
     }
 
-    let Some(route) = Route::match_exact(raw_path) else {
+    let Some(route) = Route::match_exact(raw_path, state.lightning_box.is_some()) else {
         return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found.", None);
     };
 
@@ -658,6 +677,20 @@ async fn dispatch_request(
                 Err(resp) => return resp,
             };
             handle_claim(&state, &body).await
+        }
+        Route::BoxStatus => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            lightning_box::handle_status(&state, &body).await
+        }
+        Route::BoxRegister => {
+            let body = match read_request_body(req).await {
+                Ok(b) => b,
+                Err(resp) => return resp,
+            };
+            lightning_box::handle_register(&state, &body).await
         }
     }
 }
@@ -1115,7 +1148,7 @@ async fn handle_estimate_fee(state: &HttpState, query: Option<&str>) -> Response
     }
 }
 
-async fn verify_wallet_post<T, V>(
+pub(crate) async fn verify_wallet_post<T, V>(
     state: &HttpState,
     body: &[u8],
     endpoint: &'static str,
@@ -1884,31 +1917,46 @@ mod tests {
         assert!(!is_wallet_api_path("/"));
 
         // Exact routing: no trailing-slash tolerance, no percent-decoding.
-        assert_eq!(Route::match_exact("/api/v1/info"), Some(Route::Info));
-        assert_eq!(Route::match_exact("/api/v1/info/"), None);
-        assert_eq!(Route::match_exact("/api/v1/%69nfo"), None);
+        assert_eq!(Route::match_exact("/api/v1/info", false), Some(Route::Info));
+        assert_eq!(Route::match_exact("/api/v1/info/", false), None);
+        assert_eq!(Route::match_exact("/api/v1/%69nfo", false), None);
         assert_eq!(
-            Route::match_exact("/api/v1/service-status"),
+            Route::match_exact("/api/v1/service-status", false),
             Some(Route::ServiceStatus)
         );
         assert_eq!(
-            Route::match_exact("/api/v1/estimate-fee"),
+            Route::match_exact("/api/v1/estimate-fee", false),
             Some(Route::EstimateFee)
         );
         assert_eq!(
-            Route::match_exact("/api/v1/register"),
+            Route::match_exact("/api/v1/register", false),
             Some(Route::Register)
         );
         assert_eq!(
-            Route::match_exact("/api/v1/purchase"),
+            Route::match_exact("/api/v1/purchase", false),
             Some(Route::Purchase)
         );
         assert_eq!(
-            Route::match_exact("/api/v1/check-status"),
+            Route::match_exact("/api/v1/check-status", false),
             Some(Route::CheckStatus)
         );
-        assert_eq!(Route::match_exact("/api/v1/claim"), Some(Route::Claim));
-        assert_eq!(Route::match_exact("/api/v1/claim/"), None);
+        assert_eq!(
+            Route::match_exact("/api/v1/claim", false),
+            Some(Route::Claim)
+        );
+        assert_eq!(Route::match_exact("/api/v1/claim/", false), None);
+        assert_eq!(Route::match_exact("/api/v1/box/status", false), None);
+        assert_eq!(Route::match_exact("/api/v1/box/register", false), None);
+        assert_eq!(
+            Route::match_exact("/api/v1/box/status", true),
+            Some(Route::BoxStatus)
+        );
+        assert_eq!(
+            Route::match_exact("/api/v1/box/register", true),
+            Some(Route::BoxRegister)
+        );
+        assert_eq!(Route::match_exact("/api/v1/box/status/", true), None);
+        assert_eq!(Route::match_exact("/api/v1/box/%73tatus", true), None);
 
         // Request area classification: /admin/api/ always wins over dashboard, and with no
         // dashboard configured /admin paths fall through to Other (404).

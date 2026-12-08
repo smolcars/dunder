@@ -728,6 +728,41 @@ impl Lnd {
         Ok(self.list_peer_pubkeys().await?.contains(pubkey))
     }
 
+    /// Returns true if lnd has at least one open channel with `pubkey` (active or inactive,
+    /// public or private). Pending channels do not count.
+    pub async fn has_channel_with(&self, pubkey: &str) -> Result<bool, LndError> {
+        let peer_bytes = hex::decode(pubkey).map_err(|_| LndError::InvalidResponse {
+            method: "ListChannels",
+            details: format!("invalid peer pubkey hex {pubkey:?}"),
+        })?;
+        if peer_bytes.len() != 33 {
+            return Err(LndError::InvalidResponse {
+                method: "ListChannels",
+                details: format!("expected 33-byte peer pubkey, got {}", peer_bytes.len()),
+            });
+        }
+
+        let mut client = self.client.clone();
+        let resp = self
+            .with_timeout("ListChannels", async move {
+                client
+                    .lightning()
+                    .list_channels(ListChannelsRequest {
+                        active_only: false,
+                        inactive_only: false,
+                        public_only: false,
+                        private_only: false,
+                        peer: peer_bytes,
+                        peer_alias_lookup: false,
+                    })
+                    .await
+            })
+            .await?
+            .into_inner();
+
+        Ok(resp.channels.iter().any(|ch| ch.remote_pubkey == pubkey))
+    }
+
     /// Returns an unused Taproot (P2TR) address from lnd's default wallet account.
     ///
     /// Using `UNUSED_TAPROOT_PUBKEY` avoids consuming a fresh address on every call.

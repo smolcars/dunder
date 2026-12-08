@@ -49,7 +49,7 @@ A runtime switch can only switch off what the config file switched on, as with c
 
 ## Addresses and accounts
 
-- An alias is 4 to 16 characters of `a-z0-9`. Input is lower-cased before it is checked. An alias that is a valid node public key, or is listed in `lightningBox.reservedAliases`, is refused.
+- An alias is 4 to 16 characters of `a-z0-9`. Input is lower-cased with ASCII rules before it is checked (non-ASCII characters are refused, never folded). An alias listed in `lightningBox.reservedAliases` is refused.
 - One alias per wallet public key, one public key per alias. Neither can change. The database enforces both.
 - Registration is a signed wallet request (the same signed-message format as the rest of the wallet API: endpoint, domain, timestamp, nonce, checked with lnd's `VerifyMessage`).
 - The wallet must have an open channel with Dunder's node when it registers (`ListChannels` for that peer returns at least one channel). This ties addresses to Dunder's customers and makes taking many aliases cost a channel each.

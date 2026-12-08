@@ -306,6 +306,79 @@ Response (`200 OK`) when nothing is owed (no request in `settled` or `review`; u
 
 `retryAtUnix` is non-null only when `owed.status` is `"retryAfter"`.
 
+## Lightning Box
+
+Lightning Box routes are served only when `lightningBox.enabled` is `true` in Dunder's config. When the `lightningBox` section is absent or `enabled` is `false`, both paths are unknown paths: they return `404 NOT_FOUND` for every HTTP method including `OPTIONS` (or `429 RATE_LIMITED`, which comes before routing, as for any path under `/api/v1/`).
+
+### `POST /api/v1/box/status`
+
+Signed request checking whether the authenticated wallet has a registered Lightning Address and whether Lightning Box is currently paused. Makes no lnd call beyond signature verification for a wallet that is already registered.
+
+Signed `data`:
+
+```json
+{}
+```
+
+Response (`200 OK`) when registered:
+
+```json
+{
+  "status": "OK",
+  "paused": false,
+  "registered": true,
+  "user": {
+    "alias": "alice",
+    "address": "alice@dunder.example.com",
+    "pubkey": "02a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "blocked": false
+  }
+}
+```
+
+Response (`200 OK`) when not registered:
+
+```json
+{
+  "status": "OK",
+  "paused": false,
+  "registered": false,
+  "hasChannel": true
+}
+```
+
+`hasChannel` is `true` when Dunder's lnd node has at least one open channel (active or inactive, public or private) with the wallet; pending channels do not count.
+
+### `POST /api/v1/box/register`
+
+Signed request registering a Lightning Address (`alias@domain`) for the authenticated wallet. Each wallet public key may register at most one alias, and neither the alias nor the public key can change. The wallet must have at least one open channel with Dunder's node.
+
+Alias rules: ASCII uppercase letters are lower-cased before validation; the result must be 4 to 16 characters of `a-z` and `0-9` (non-ASCII characters are refused, never folded) and must not be in `lightningBox.reservedAliases`.
+
+Signed `data`:
+
+```json
+{
+  "alias": "alice"
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "user": {
+    "alias": "alice",
+    "address": "alice@dunder.example.com",
+    "pubkey": "02a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "blocked": false
+  }
+}
+```
+
+When the wallet is already registered, Dunder returns `409 Conflict` with `"code": "ALREADY_REGISTERED"` and includes the existing `"user"` object in the error body.
+
 ## Error codes
 
 All errors have the shape:
@@ -327,17 +400,23 @@ All errors have the shape:
 | `400` | `AMOUNT_OUT_OF_RANGE` | Requested `amountSat` on `/register` is below the current minimum or above `receive.maxPaymentSat`. |
 | `400` | `CAPACITY_OUT_OF_RANGE` | Requested `capacitySat` on `/purchase` is outside `[purchase.minChannelCapacitySat, purchase.maxChannelCapacitySat]`. |
 | `400` | `PEER_NOT_CONNECTED` | Wallet is not currently connected to Dunder's Lightning node as a peer. |
+| `400` | `INVALID_ALIAS` | Requested Lightning Box alias is not 4 to 16 ASCII letters/digits (`a-z0-9`). |
+| `400` | `ALIAS_RESERVED` | Requested Lightning Box alias is listed in `lightningBox.reservedAliases`. |
 | `401` | `INVALID_SIGNATURE` | Signature is malformed or does not recover to `pubkey`. |
-| `404` | `NOT_FOUND` | Unknown path (including wrong casing, trailing slashes, or percent-encoded paths). |
+| `403` | `NO_CHANNEL` | Wallet has no open channel with Dunder's Lightning node (required for `/api/v1/box/register`). |
+| `404` | `NOT_FOUND` | Unknown path (including wrong casing, trailing slashes, percent-encoded paths, or Lightning Box routes when disabled). |
 | `405` | `METHOD_NOT_ALLOWED` | Known path called with the wrong HTTP method (`Allow` header lists valid methods). |
 | `408` | `REQUEST_TIMEOUT` | Client timed out while sending the request body. |
 | `409` | `REPLAYED_REQUEST` | The same `(pubkey, message)` was already accepted within the replay window. |
 | `409` | `INCOMPLETE_PAID_REQUEST` | Wallet already has a paid request in `settling`, `settled`, or `review`. |
+| `409` | `ALREADY_REGISTERED` | Wallet already has a registered Lightning Box alias (error body also includes `"user"`). |
+| `409` | `ALIAS_TAKEN` | Requested Lightning Box alias is already registered to another wallet. |
 | `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds 16 KiB. |
 | `429` | `RATE_LIMITED` | Per-IP or per-wallet request rate limit exceeded (`Retry-After` header set). |
 | `429` | `TOO_MANY_UNPAID_REQUESTS` | Wallet already has `limits.maxUnpaidRequestsPerPubkey` unexpired `registered` requests. |
 | `500` | `INTERNAL_ERROR` | Unexpected internal error (details are logged on the server, never returned). |
 | `503` | `PRODUCT_DISABLED` | Requested product (`receive` or `purchase`) or channel opening is switched off in config or paused by an admin. |
+| `503` | `BOX_PAUSED` | Lightning Box is currently paused by an admin. |
 | `503` | `FEE_TOO_HIGH` | Current on-chain fee estimate, at the rate a channel open would use (one sat/vB above lnd's estimate), exceeds `onChainFee.maxFeeSat` or `onChainFee.maxFeeRateSatPerVbyte`. |
 | `503` | `INSUFFICIENT_BALANCE` | Dunder's confirmed on-chain balance (minus anchor reserve and committed capacity) does not cover the channel and its fee. |
 | `503` | `SERVICE_UNAVAILABLE` | lnd call failed or timed out, product cannot quote a non-zero invoice, or the replay table is full (includes `Retry-After` when busy). |
