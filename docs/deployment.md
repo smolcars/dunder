@@ -94,7 +94,7 @@ What Dunder requires from the reverse proxy (see [docs/admin-api.md](admin-api.m
 4. **If Lightning Box is enabled:**
    - **Pass WebSocket upgrades** on `/api/v1/box/connect` (`Upgrade` and `Connection` headers, and a read timeout above Dunder's 70-second idle timeout so Dunder's 30-second pings keep connections open).
    - **Route `/.well-known/lnurlp/` on `lightningBox.domain` to Dunder.** If `lightningBox.domain` is the same host as `publicDomain`, the existing proxy rule already covers it; if it is a separate domain, add a site block for that domain forwarding `/.well-known/lnurlp/` to Dunder (with `X-Forwarded-For` set).
-   - **Raise open-file (`NOFILE`) limits** on both Dunder and the reverse proxy to match `lightningBox.maxConnections` (each connected wallet holds a socket in both processes). The default `maxConnections` is `10000`; `deploy/dunder.service` and `deploy/compose.yaml` set `16384` open files, which covers the default with headroom. Raise both if you increase `maxConnections` above `10000`.
+   - **Raise open-file (`NOFILE`) limits** on both Dunder and the reverse proxy for `lightningBox.maxConnections`. A connected wallet holds one socket in Dunder and two in the proxy (one to the wallet, one to Dunder). The default `maxConnections` is `10000`; `deploy/dunder.service` and `deploy/compose.yaml` give Dunder `16384` open files and `deploy/compose.yaml` gives Caddy `32768`, which covers the default with headroom. Raise both if you increase `maxConnections`, the proxy's to more than twice that number.
 
 What breaks if proxy settings are wrong:
 

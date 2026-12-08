@@ -60,12 +60,6 @@ pub struct PayerDataField {
     mandatory: bool,
 }
 
-impl PayerDataField {
-    pub const fn mandatory(self) -> bool {
-        self.mandatory
-    }
-}
-
 /// Validated LUD-18 `payerData` specification (only `name` and `identifier` are allowed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct PayerDataSpec {
@@ -76,14 +70,6 @@ pub struct PayerDataSpec {
 }
 
 impl PayerDataSpec {
-    pub const fn name(&self) -> Option<PayerDataField> {
-        self.name
-    }
-
-    pub const fn identifier(&self) -> Option<PayerDataField> {
-        self.identifier
-    }
-
     pub const fn is_empty(&self) -> bool {
         self.name.is_none() && self.identifier.is_none()
     }
@@ -187,9 +173,6 @@ impl WalletMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
     MalformedJson,
-    UnknownType,
-    MissingField(&'static str),
-    UnexpectedField,
     IntegerOutOfRange(&'static str),
     InvalidSendableRange,
     InvalidMetadata,
@@ -202,10 +185,9 @@ pub enum ProtocolError {
 impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MalformedJson => write!(f, "wallet message is not a valid JSON object"),
-            Self::UnknownType => write!(f, "unknown wallet message type"),
-            Self::MissingField(field) => write!(f, "missing required field {field}"),
-            Self::UnexpectedField => write!(f, "unexpected field for wallet message type"),
+            Self::MalformedJson => {
+                write!(f, "wallet message is not a JSON object of a known shape")
+            }
             Self::IntegerOutOfRange(field) => {
                 write!(f, "integer field {field} exceeds 2^53 - 1")
             }
@@ -254,6 +236,8 @@ impl std::error::Error for ProtocolError {}
 /// object level), wrong JSON types (including floats and negatives), integers above
 /// `2^53 - 1`, and any violation of the forwarding rules.
 pub fn parse_wallet_message(input: &str) -> Result<WalletMessage, ProtocolError> {
+    // serde also reads a derived enum or struct from a JSON array, so the object is asked
+    // for here.
     let first = input
         .bytes()
         .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
@@ -263,71 +247,70 @@ pub fn parse_wallet_message(input: &str) -> Result<WalletMessage, ProtocolError>
 
     let raw: RawWalletMessage =
         serde_json::from_str(input).map_err(|_| ProtocolError::MalformedJson)?;
+    match raw {
+        RawWalletMessage::PayResponse {
+            id,
+            min_sendable_msat,
+            max_sendable_msat,
+            metadata,
+            comment_allowed,
+            payer_data,
+        } => validate_pay_response(
+            checked_id(id)?,
+            min_sendable_msat,
+            max_sendable_msat,
+            metadata,
+            comment_allowed.unwrap_or(0),
+            payer_data,
+        )
+        .map(WalletMessage::PayResponse),
+        RawWalletMessage::InvoiceResponse {
+            id,
+            payment_request,
+            success_message,
+        } => validate_invoice_response(checked_id(id)?, payment_request, success_message)
+            .map(WalletMessage::InvoiceResponse),
+        RawWalletMessage::Error { id, reason } => {
+            validate_error_response(checked_id(id)?, reason).map(WalletMessage::Error)
+        }
+    }
+}
 
-    let msg_type = raw.msg_type.ok_or(ProtocolError::MissingField("type"))?;
-    let id = raw.id.ok_or(ProtocolError::MissingField("id"))?;
+fn checked_id(id: u64) -> Result<u64, ProtocolError> {
     if id > MAX_SAFE_INT {
         return Err(ProtocolError::IntegerOutOfRange("id"));
     }
+    Ok(id)
+}
 
-    match msg_type.as_str() {
-        "payResponse" => {
-            if raw.seen_payment_request || raw.seen_success_message || raw.seen_reason {
-                return Err(ProtocolError::UnexpectedField);
-            }
-            let min_sendable_msat = raw
-                .min_sendable_msat
-                .ok_or(ProtocolError::MissingField("minSendableMsat"))?;
-            let max_sendable_msat = raw
-                .max_sendable_msat
-                .ok_or(ProtocolError::MissingField("maxSendableMsat"))?;
-            let metadata = raw
-                .metadata
-                .ok_or(ProtocolError::MissingField("metadata"))?;
-            let comment_allowed = raw.comment_allowed.unwrap_or(0);
-            let validated = validate_pay_response(
-                id,
-                min_sendable_msat,
-                max_sendable_msat,
-                metadata,
-                comment_allowed,
-                raw.payer_data,
-            )?;
-            Ok(WalletMessage::PayResponse(validated))
-        }
-        "invoiceResponse" => {
-            if raw.seen_min_sendable
-                || raw.seen_max_sendable
-                || raw.seen_metadata
-                || raw.seen_comment_allowed
-                || raw.seen_payer_data
-                || raw.seen_reason
-            {
-                return Err(ProtocolError::UnexpectedField);
-            }
-            let payment_request = raw
-                .payment_request
-                .ok_or(ProtocolError::MissingField("paymentRequest"))?;
-            let validated = validate_invoice_response(id, payment_request, raw.success_message)?;
-            Ok(WalletMessage::InvoiceResponse(validated))
-        }
-        "error" => {
-            if raw.seen_min_sendable
-                || raw.seen_max_sendable
-                || raw.seen_metadata
-                || raw.seen_comment_allowed
-                || raw.seen_payer_data
-                || raw.seen_payment_request
-                || raw.seen_success_message
-            {
-                return Err(ProtocolError::UnexpectedField);
-            }
-            let reason = raw.reason.ok_or(ProtocolError::MissingField("reason"))?;
-            let validated = validate_error_response(id, reason)?;
-            Ok(WalletMessage::Error(validated))
-        }
-        _ => Err(ProtocolError::UnknownType),
-    }
+/// The wallet's messages as they are on the wire. The derive refuses an unknown `type`, an
+/// unknown or repeated key, a field of another message and a wrong JSON type; the tables in
+/// the tests hold it to that.
+#[derive(Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum RawWalletMessage {
+    PayResponse {
+        id: u64,
+        min_sendable_msat: u64,
+        max_sendable_msat: u64,
+        metadata: String,
+        comment_allowed: Option<u64>,
+        payer_data: Option<PayerDataSpec>,
+    },
+    InvoiceResponse {
+        id: u64,
+        payment_request: String,
+        success_message: Option<String>,
+    },
+    Error {
+        id: u64,
+        reason: String,
+    },
 }
 
 fn validate_pay_response(
@@ -411,169 +394,20 @@ fn validate_error_response(
     Ok(ValidatedErrorResponse { id, reason })
 }
 
+/// Text a wallet sends for a payer to read: 1 to `max_chars` characters, with no control
+/// character and no character that overrides the direction of the text around it (the
+/// Unicode bidirectional embeddings, overrides and isolates), since a payer's wallet shows
+/// it as coming from Dunder's domain.
 fn is_valid_short_text(text: &str, max_chars: usize) -> bool {
-    !text.is_empty() && !text.chars().any(char::is_control) && text.chars().count() <= max_chars
+    !text.is_empty()
+        && text.chars().count() <= max_chars
+        && !text.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
 }
 
-/// Custom deserializer that reads a JSON object directly via `deserialize_map`, rejecting
-/// non-objects, unknown fields, and duplicate keys (including duplicate optional/null keys)
-/// without buffering into `serde_json::Value` or serde's internal `Content`.
-struct RawWalletMessage {
-    msg_type: Option<String>,
-    id: Option<u64>,
-    min_sendable_msat: Option<u64>,
-    max_sendable_msat: Option<u64>,
-    metadata: Option<String>,
-    comment_allowed: Option<u64>,
-    payer_data: Option<PayerDataSpec>,
-    payment_request: Option<String>,
-    success_message: Option<String>,
-    reason: Option<String>,
-    seen_min_sendable: bool,
-    seen_max_sendable: bool,
-    seen_metadata: bool,
-    seen_comment_allowed: bool,
-    seen_payer_data: bool,
-    seen_payment_request: bool,
-    seen_success_message: bool,
-    seen_reason: bool,
-}
-
-impl<'de> Deserialize<'de> for RawWalletMessage {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct MsgVisitor;
-
-        impl<'de> Visitor<'de> for MsgVisitor {
-            type Value = RawWalletMessage;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a wallet message JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = RawWalletMessage {
-                    msg_type: None,
-                    id: None,
-                    min_sendable_msat: None,
-                    max_sendable_msat: None,
-                    metadata: None,
-                    comment_allowed: None,
-                    payer_data: None,
-                    payment_request: None,
-                    success_message: None,
-                    reason: None,
-                    seen_min_sendable: false,
-                    seen_max_sendable: false,
-                    seen_metadata: false,
-                    seen_comment_allowed: false,
-                    seen_payer_data: false,
-                    seen_payment_request: false,
-                    seen_success_message: false,
-                    seen_reason: false,
-                };
-                let mut seen_type = false;
-                let mut seen_id = false;
-
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "type" => {
-                            if seen_type {
-                                return Err(de::Error::duplicate_field("type"));
-                            }
-                            seen_type = true;
-                            out.msg_type = Some(map.next_value()?);
-                        }
-                        "id" => {
-                            if seen_id {
-                                return Err(de::Error::duplicate_field("id"));
-                            }
-                            seen_id = true;
-                            out.id = Some(map.next_value()?);
-                        }
-                        "minSendableMsat" => {
-                            if out.seen_min_sendable {
-                                return Err(de::Error::duplicate_field("minSendableMsat"));
-                            }
-                            out.seen_min_sendable = true;
-                            out.min_sendable_msat = Some(map.next_value()?);
-                        }
-                        "maxSendableMsat" => {
-                            if out.seen_max_sendable {
-                                return Err(de::Error::duplicate_field("maxSendableMsat"));
-                            }
-                            out.seen_max_sendable = true;
-                            out.max_sendable_msat = Some(map.next_value()?);
-                        }
-                        "metadata" => {
-                            if out.seen_metadata {
-                                return Err(de::Error::duplicate_field("metadata"));
-                            }
-                            out.seen_metadata = true;
-                            out.metadata = Some(map.next_value()?);
-                        }
-                        "commentAllowed" => {
-                            if out.seen_comment_allowed {
-                                return Err(de::Error::duplicate_field("commentAllowed"));
-                            }
-                            out.seen_comment_allowed = true;
-                            out.comment_allowed = map.next_value()?;
-                        }
-                        "payerData" => {
-                            if out.seen_payer_data {
-                                return Err(de::Error::duplicate_field("payerData"));
-                            }
-                            out.seen_payer_data = true;
-                            out.payer_data = map.next_value()?;
-                        }
-                        "paymentRequest" => {
-                            if out.seen_payment_request {
-                                return Err(de::Error::duplicate_field("paymentRequest"));
-                            }
-                            out.seen_payment_request = true;
-                            out.payment_request = Some(map.next_value()?);
-                        }
-                        "successMessage" => {
-                            if out.seen_success_message {
-                                return Err(de::Error::duplicate_field("successMessage"));
-                            }
-                            out.seen_success_message = true;
-                            out.success_message = map.next_value()?;
-                        }
-                        "reason" => {
-                            if out.seen_reason {
-                                return Err(de::Error::duplicate_field("reason"));
-                            }
-                            out.seen_reason = true;
-                            out.reason = Some(map.next_value()?);
-                        }
-                        _ => {
-                            return Err(de::Error::unknown_field(
-                                &key,
-                                &[
-                                    "type",
-                                    "id",
-                                    "minSendableMsat",
-                                    "maxSendableMsat",
-                                    "metadata",
-                                    "commentAllowed",
-                                    "payerData",
-                                    "paymentRequest",
-                                    "successMessage",
-                                    "reason",
-                                ],
-                            ));
-                        }
-                    }
-                }
-
-                Ok(out)
-            }
-        }
-
-        deserializer.deserialize_map(MsgVisitor)
-    }
-}
-
+// `payerData` and its fields are read by hand so that only a JSON object is accepted for
+// them: a derived struct would also be read from an array.
 impl<'de> Deserialize<'de> for PayerDataSpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct SpecVisitor;
@@ -891,6 +725,11 @@ mod tests {
                     .to_string(),
             ),
             (
+                "successMessage with a right-to-left override",
+                r#"{"type":"invoiceResponse","id":1,"paymentRequest":"lnbc1abc","successMessage":"paid \u202egnp.exe"}"#
+                    .to_string(),
+            ),
+            (
                 "successMessage with DEL control char",
                 "{\"type\":\"invoiceResponse\",\"id\":1,\"paymentRequest\":\"lnbc1abc\",\"successMessage\":\"hi\x7f\"}"
                     .to_string(),
@@ -943,6 +782,10 @@ mod tests {
             (
                 "reason with tab control char",
                 r#"{"type":"error","id":1,"reason":"bad\treason"}"#.to_string(),
+            ),
+            (
+                "reason with a bidirectional isolate",
+                r#"{"type":"error","id":1,"reason":"bad\u2066reason"}"#.to_string(),
             ),
             (
                 "reason with NUL control char",

@@ -7,8 +7,8 @@ use std::time::Duration;
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{
-    CONNECTION, HeaderValue, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
-    UPGRADE,
+    CACHE_CONTROL, CONNECTION, HeaderValue, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY,
+    SEC_WEBSOCKET_VERSION, UPGRADE,
 };
 use hyper::upgrade::OnUpgrade;
 use hyper::{Request, Response, StatusCode, Version};
@@ -376,14 +376,20 @@ fn box_paused_response() -> Response<Full<Bytes>> {
     )
 }
 
+/// Every LNURL-pay answer, also an error, is for one payer at one moment: a cache that
+/// kept it could hand a second payer an invoice that is already paid.
+fn lnurl_response<T: Serialize>(body: &T) -> Response<Full<Bytes>> {
+    let mut resp = json_response(StatusCode::OK, body);
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 fn lnurl_error_response(reason: &str) -> Response<Full<Bytes>> {
-    json_response(
-        StatusCode::OK,
-        &LnurlErrorBody {
-            status: "ERROR",
-            reason,
-        },
-    )
+    lnurl_response(&LnurlErrorBody {
+        status: "ERROR",
+        reason,
+    })
 }
 
 pub(crate) async fn handle_status(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {
@@ -847,17 +853,9 @@ async fn run_ws_connection(
                     got_auth_text = Some(text);
                     break;
                 }
-                Ok((consumed, Some(ClientFrame::Ping(payload)))) => {
-                    leftover_start += consumed;
-                    let pong = ws::encode_pong(&payload);
-                    if write_frame(&mut io, &pong, timings.write_timeout)
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                Ok((consumed, Some(ClientFrame::Pong(_)))) => {
+                // Nothing but the challenge is written before authentication, so a ping gets
+                // no pong here and no write can keep this loop from its deadline.
+                Ok((consumed, Some(ClientFrame::Ping(_) | ClientFrame::Pong(_)))) => {
                     leftover_start += consumed;
                 }
                 Ok((_, Some(ClientFrame::Close(_)))) => {
@@ -1008,6 +1006,10 @@ async fn run_ws_connection(
 
     // Authenticated read/write loop.
     loop {
+        // One read can hold many pings. Only the latest is answered, after the frames of
+        // that read are handled, so at most one write stands between two looks at the
+        // close signal.
+        let mut pong_due: Option<Vec<u8>> = None;
         while leftover_start < leftover_end {
             match decoder.feed(&read_buf[leftover_start..leftover_end]) {
                 Ok((consumed, Some(frame))) => {
@@ -1058,15 +1060,7 @@ async fn run_ws_connection(
                                 return;
                             }
                         },
-                        ClientFrame::Ping(payload) => {
-                            let pong = ws::encode_pong(&payload);
-                            if write_frame(&mut io, &pong, timings.write_timeout)
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
+                        ClientFrame::Ping(payload) => pong_due = Some(payload),
                         ClientFrame::Pong(_) => {}
                         ClientFrame::Close(_) => {
                             drop(auth_conn);
@@ -1098,6 +1092,13 @@ async fn run_ws_connection(
         }
         leftover_start = 0;
         leftover_end = 0;
+        if let Some(payload) = pong_due
+            && write_frame(&mut io, &ws::encode_pong(&payload), timings.write_timeout)
+                .await
+                .is_err()
+        {
+            return;
+        }
 
         let (outbound_rx, close_rx) = auth_conn.channels_mut();
         enum LoopEvent {
@@ -1113,8 +1114,10 @@ async fn run_ws_connection(
             reason = close_rx => LoopEvent::Closed(reason),
             outbound = outbound_rx.recv() => LoopEvent::Outbound(outbound),
             _ = ping_interval.tick() => LoopEvent::PingTick,
-            _ = &mut idle_deadline => LoopEvent::IdleTimeout,
+            // Before the idle deadline: data that has arrived counts, also when the
+            // deadline passed while a write was in progress.
             read_res = io.read(&mut read_buf) => LoopEvent::Read(read_res),
+            _ = &mut idle_deadline => LoopEvent::IdleTimeout,
         };
 
         match event {
@@ -1386,18 +1389,15 @@ pub(crate) async fn handle_lnurl_pay_terms(state: &HttpState, name: &str) -> Res
     );
     let comment_allowed = (resp.comment_allowed() > 0).then_some(resp.comment_allowed());
 
-    json_response(
-        StatusCode::OK,
-        &LnurlPayTermsResponse {
-            tag: "payRequest",
-            callback,
-            min_sendable: resp.min_sendable_msat(),
-            max_sendable: resp.max_sendable_msat(),
-            metadata: resp.metadata(),
-            comment_allowed,
-            payer_data: resp.payer_data(),
-        },
-    )
+    lnurl_response(&LnurlPayTermsResponse {
+        tag: "payRequest",
+        callback,
+        min_sendable: resp.min_sendable_msat(),
+        max_sendable: resp.max_sendable_msat(),
+        metadata: resp.metadata(),
+        comment_allowed,
+        payer_data: resp.payer_data(),
+    })
 }
 
 enum UserLookup {
@@ -1469,14 +1469,11 @@ pub(crate) async fn handle_lnurl_pay_callback(
         message: msg,
     });
 
-    json_response(
-        StatusCode::OK,
-        &LnurlPayInvoiceResponse {
-            pr: resp.payment_request(),
-            routes: &[],
-            success_action,
-        },
-    )
+    lnurl_response(&LnurlPayInvoiceResponse {
+        pr: resp.payment_request(),
+        routes: &[],
+        success_action,
+    })
 }
 
 #[cfg(test)]

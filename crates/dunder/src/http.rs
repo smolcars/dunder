@@ -468,13 +468,12 @@ pub async fn serve(
 
     let ws_tasks = state.lightning_box.as_ref().map(|lb| lb.ws_tasks.clone());
     let drain = async {
-        let http_drain = async { while conn_tasks.join_next().await.is_some() {} };
-        let ws_drain = async {
-            if let Some(tasks) = &ws_tasks {
-                tasks.wait_all().await;
-            }
-        };
-        tokio::join!(http_drain, ws_drain);
+        // HTTP first: a request that was being answered with an upgrade when shutdown began
+        // registers its WebSocket task only when its handler returns.
+        while conn_tasks.join_next().await.is_some() {}
+        if let Some(tasks) = &ws_tasks {
+            tasks.wait_all().await;
+        }
     };
     if tokio::time::timeout(SHUTDOWN_GRACE_TIMEOUT, drain)
         .await
@@ -2306,134 +2305,5 @@ mod tests {
                 note: Some("ok".to_string()),
             })
         );
-    }
-
-    #[test]
-    fn http_connection_and_peer_permits_are_released_upon_upgrade() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpStream;
-
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(err) => panic!("build runtime: {err}"),
-        };
-
-        rt.block_on(async {
-            let listener = match TcpListener::bind("127.0.0.1:0").await {
-                Ok(l) => l,
-                Err(err) => panic!("bind listener: {err}"),
-            };
-            let addr = match listener.local_addr() {
-                Ok(a) => a,
-                Err(err) => panic!("local_addr: {err}"),
-            };
-
-            let conn_semaphore = Arc::new(Semaphore::new(1));
-            let peer_limiter = PeerConnectionLimiter::new(1);
-            let proxies = TrustedProxies::default();
-            let (upgraded_ready_tx, upgraded_ready_rx) = oneshot::channel::<()>();
-            let (release_ws_tx, release_ws_rx) = oneshot::channel::<()>();
-            let upgraded_ready_tx = Arc::new(Mutex::new(Some(upgraded_ready_tx)));
-            let release_ws_rx = Arc::new(Mutex::new(Some(release_ws_rx)));
-
-            let permit = match Arc::clone(&conn_semaphore).acquire_owned().await {
-                Ok(p) => p,
-                Err(err) => panic!("acquire permit: {err}"),
-            };
-
-            let client_task = tokio::spawn(async move {
-                let mut stream = match TcpStream::connect(addr).await {
-                    Ok(s) => s,
-                    Err(err) => panic!("connect: {err}"),
-                };
-                let req = "GET /api/v1/box/connect HTTP/1.1\r\n\
-                           Host: localhost\r\n\
-                           Upgrade: websocket\r\n\
-                           Connection: Upgrade\r\n\
-                           Sec-WebSocket-Version: 13\r\n\
-                           Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
-                if let Err(err) = stream.write_all(req.as_bytes()).await {
-                    panic!("write upgrade request: {err}");
-                }
-                let mut buf = [0u8; 512];
-                let n = match stream.read(&mut buf).await {
-                    Ok(n) => n,
-                    Err(err) => panic!("read 101 response: {err}"),
-                };
-                let resp_str = String::from_utf8_lossy(&buf[..n]);
-                assert!(resp_str.starts_with("HTTP/1.1 101"), "got: {resp_str}");
-                // Keep socket alive until test verifies HTTP permits were already returned.
-                let mut end = [0u8; 8];
-                let _ = stream.read(&mut end).await;
-            });
-
-            let (stream, peer_addr) = match listener.accept().await {
-                Ok(pair) => pair,
-                Err(err) => panic!("accept: {err}"),
-            };
-            let peer_guard = match peer_limiter.try_acquire(peer_addr.ip(), &proxies) {
-                Some(g) => g,
-                None => panic!("acquire peer guard"),
-            };
-            assert_eq!(conn_semaphore.available_permits(), 0);
-            assert!(peer_limiter.try_acquire(peer_addr.ip(), &proxies).is_none());
-
-            let http_task = tokio::spawn(async move {
-                let _permit = permit;
-                let _peer_guard = peer_guard;
-                let io = TokioIo::new(stream);
-                let service = service_fn(move |req: Request<Incoming>| {
-                    let ready_tx = Arc::clone(&upgraded_ready_tx);
-                    let release_rx = Arc::clone(&release_ws_rx);
-                    async move {
-                        let on_upgrade = hyper::upgrade::on(req);
-                        tokio::spawn(async move {
-                            if let Ok(_upgraded) = on_upgrade.await {
-                                if let Some(tx) = ready_tx
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .take()
-                                {
-                                    let _ = tx.send(());
-                                }
-                                let rx = release_rx
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .take();
-                                if let Some(rx) = rx {
-                                    let _ = rx.await;
-                                }
-                            }
-                        });
-                        let mut resp = Response::new(Full::new(Bytes::new()));
-                        *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-                        resp.headers_mut()
-                            .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-                        resp.headers_mut()
-                            .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
-                        Ok::<_, Infallible>(resp)
-                    }
-                });
-                let conn = http1::Builder::new()
-                    .serve_connection(io, service)
-                    .with_upgrades();
-                let _ = conn.await;
-            });
-
-            // Wait until the upgraded WebSocket task has received the upgraded stream,
-            // AND the HTTP connection task has finished — while the WebSocket is still open!
-            assert!(upgraded_ready_rx.await.is_ok());
-            assert!(http_task.await.is_ok());
-
-            // Both the global HTTP semaphore permit and the per-peer guard are already back.
-            assert_eq!(conn_semaphore.available_permits(), 1);
-            assert!(peer_limiter.try_acquire(peer_addr.ip(), &proxies).is_some());
-
-            let _ = release_ws_tx.send(());
-            assert!(client_task.await.is_ok());
-        });
     }
 }

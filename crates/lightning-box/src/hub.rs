@@ -8,7 +8,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::protocol::{
-    MAX_SAFE_INT, ServerMessage, ValidatedInvoiceResponse, ValidatedPayResponse, WalletMessage,
+    ServerMessage, ValidatedInvoiceResponse, ValidatedPayResponse, WalletMessage,
 };
 
 /// Maximum number of concurrent not-yet-authenticated WebSocket connections.
@@ -454,40 +454,33 @@ impl<K: Eq + Hash + Clone> Hub<K> {
             if entry.pending.len() >= MAX_PENDING_QUESTIONS_PER_WALLET {
                 return Err(ForwardError::TooManyPendingQuestions);
             }
-            if entry.next_question_id > MAX_SAFE_INT {
-                if let Some(old) = state.authenticated.remove(pubkey) {
-                    dropped_entry = Some((old, CloseReason::QueueFull));
+            let id = entry.next_question_id;
+            let msg = build_msg(id);
+            match entry.tx.try_send(msg) {
+                Ok(()) => {
+                    entry.next_question_id += 1;
+                    let conn_id = entry.conn_id;
+                    let (tx, rx) = oneshot::channel();
+                    entry.pending.insert(id, wrap_tx(tx));
+                    Ok(PendingAnswer {
+                        hub: self.clone(),
+                        pubkey: pubkey.to_string(),
+                        conn_id,
+                        question_id: id,
+                        rx: Some(rx),
+                    })
                 }
-                Err(ForwardError::Disconnected)
-            } else {
-                let id = entry.next_question_id;
-                let msg = build_msg(id);
-                match entry.tx.try_send(msg) {
-                    Ok(()) => {
-                        entry.next_question_id += 1;
-                        let conn_id = entry.conn_id;
-                        let (tx, rx) = oneshot::channel();
-                        entry.pending.insert(id, wrap_tx(tx));
-                        Ok(PendingAnswer {
-                            hub: self.clone(),
-                            pubkey: pubkey.to_string(),
-                            conn_id,
-                            question_id: id,
-                            rx: Some(rx),
-                        })
+                Err(TrySendError::Full(_)) => {
+                    if let Some(old) = state.authenticated.remove(pubkey) {
+                        dropped_entry = Some((old, CloseReason::QueueFull));
                     }
-                    Err(TrySendError::Full(_)) => {
-                        if let Some(old) = state.authenticated.remove(pubkey) {
-                            dropped_entry = Some((old, CloseReason::QueueFull));
-                        }
-                        Err(ForwardError::Disconnected)
+                    Err(ForwardError::Disconnected)
+                }
+                Err(TrySendError::Closed(_)) => {
+                    if let Some(old) = state.authenticated.remove(pubkey) {
+                        dropped_entry = Some((old, CloseReason::Replaced));
                     }
-                    Err(TrySendError::Closed(_)) => {
-                        if let Some(old) = state.authenticated.remove(pubkey) {
-                            dropped_entry = Some((old, CloseReason::Replaced));
-                        }
-                        Err(ForwardError::Disconnected)
-                    }
+                    Err(ForwardError::Disconnected)
                 }
             }
         };
@@ -653,14 +646,6 @@ impl<K: Eq + Hash + Clone> AuthConnection<K> {
 
     pub fn pubkey(&self) -> &str {
         &self.pubkey
-    }
-
-    pub async fn recv_outbound(&mut self) -> Option<ServerMessage> {
-        self.rx.recv().await
-    }
-
-    pub fn close_rx_mut(&mut self) -> &mut oneshot::Receiver<CloseReason> {
-        &mut self.close_rx
     }
 
     pub fn channels_mut(
