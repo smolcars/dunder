@@ -8,12 +8,16 @@
  * The server always enforces every precondition inside the write transaction.
  */
 
+import { formatInteger, formatMsatAsSat } from "./amounts.ts";
 import type {
   BoxPayment,
   BoxPaymentPart,
   BoxUserDetailResponse,
   BoxWithdrawal,
 } from "./api.ts";
+import { describeLoadError, isNotFoundError } from "./loadError.ts";
+import type { RequestGuard } from "./stale.ts";
+import type { PendingUnknownOutcome, UnknownOutcomeStore } from "./unknownOutcomes.ts";
 
 /** Maximum Lightning Box alias length, matching `MAX_ALIAS_LEN` in `crates/lightning-box`. */
 export const MAX_BOX_ALIAS_LEN = 16;
@@ -183,4 +187,165 @@ export function getBoxUserRemoveEligibility(
     };
   }
   return { offered: true };
+}
+
+export type UnknownRowCheckResult<T> =
+  | { readonly release: true; readonly row: T }
+  | { readonly release: false };
+
+/**
+ * Computes the `beforeId` cursor for an unfiltered lookup that returns `rowId` first (`id < rowId + 1`).
+ * Returns `null` when `rowId === Number.MAX_SAFE_INTEGER` (newest page starts at the highest id).
+ */
+export function unknownRowLookupBeforeId(rowId: number): number | null {
+  return Number.isSafeInteger(rowId) && rowId >= 1 && rowId < Number.MAX_SAFE_INTEGER
+    ? rowId + 1
+    : null;
+}
+
+/**
+ * Decides whether a list reload answer may release an unknown-outcome lock for a specific row id.
+ * The lock may be released only when `expectedRowId` is a positive safe integer and the answer
+ * contains a row with that exact `id`.
+ */
+export function resolveUnknownRowCheck<T extends { readonly id: number }>(
+  expectedRowId: number | undefined,
+  rows: readonly T[],
+): UnknownRowCheckResult<T> {
+  if (
+    expectedRowId === undefined ||
+    !Number.isSafeInteger(expectedRowId) ||
+    expectedRowId < 1
+  ) {
+    return { release: false };
+  }
+  const match = rows.find((row) => row.id === expectedRowId);
+  if (match === undefined) {
+    return { release: false };
+  }
+  return { release: true, row: match };
+}
+
+export function describeCheckedBoxPaymentState(payment: BoxPayment): string {
+  if (payment.state === "credited") {
+    const amount =
+      payment.creditedMsat !== null
+        ? ` (${formatMsatAsSat(payment.creditedMsat)}, ${formatInteger(payment.creditedMsat)} msat)`
+        : "";
+    return `Payment #${payment.id} is now in state credited${amount}. Check the Lightning Box actions log to confirm what was recorded.`;
+  }
+  return `Payment #${payment.id} is currently in state ${payment.state} (not credited). Check the Lightning Box actions log before deciding what to do next.`;
+}
+
+export function describeCheckedBoxWithdrawalState(withdrawal: BoxWithdrawal): string {
+  if (withdrawal.state === "failed") {
+    const failure = withdrawal.failure !== null ? ` (${withdrawal.failure})` : "";
+    return `Withdrawal #${withdrawal.id} is now in state failed${failure}. Check the Lightning Box actions log to confirm what was recorded.`;
+  }
+  return `Withdrawal #${withdrawal.id} is currently in state ${withdrawal.state} (not failed). Check the Lightning Box actions log before deciding what to do next.`;
+}
+
+export interface UnknownBoxRowReloadOptions<T extends { readonly id: number }> {
+  readonly page: "box-payments" | "box-withdrawals";
+  readonly rowLabel: "payment" | "withdrawal";
+  readonly unknownOutcomes: UnknownOutcomeStore;
+  readonly guard: RequestGuard;
+  readonly fetchRows: (beforeId: number | null, signal: AbortSignal) => Promise<readonly T[]>;
+  readonly subjectForRow: (row: T) => string;
+  readonly describeRow: (row: T) => string;
+  readonly onLoaded: () => void;
+  readonly onNotFound?: () => void;
+  readonly setReloading: (loading: boolean) => void;
+  readonly setUnknownLocked: (locked: boolean) => void;
+  readonly setWriteNotice: (
+    notice:
+      | PendingUnknownOutcome
+      | {
+          readonly kind: "closed";
+          readonly badge: string;
+          readonly subject: string;
+          readonly summary: string;
+        },
+  ) => void;
+  readonly reloadCurrentList: () => void;
+}
+
+/**
+ * Shared "Load again" handler for Lightning Box list views (`BoxPaymentsView` and
+ * `BoxWithdrawalsView`): queries the unfiltered list starting at `beforeId = rowId + 1`,
+ * releases the unknown-outcome lock only when the answer contains that row, reports the
+ * row's current state, and triggers a reload of the current filtered list. If the row is
+ * absent or the lookup fails, the lock stays active and the banner explains why.
+ */
+export async function reloadUnknownBoxListRow<T extends { readonly id: number }>(
+  opts: UnknownBoxRowReloadOptions<T>,
+): Promise<void> {
+  const target = { page: opts.page } as const;
+  const pending = opts.unknownOutcomes.get(target);
+  if (pending === null) {
+    opts.setReloading(false);
+    return;
+  }
+  if (pending.rowId === undefined || !Number.isSafeInteger(pending.rowId) || pending.rowId < 1) {
+    const updated: PendingUnknownOutcome = {
+      ...pending,
+      detail: `Cannot identify which ${opts.rowLabel} to check. The lock remains active; check the Lightning Box actions log before taking further action.`,
+    };
+    opts.unknownOutcomes.set(target, updated);
+    opts.setWriteNotice(updated);
+    opts.setReloading(false);
+    return;
+  }
+
+  const rowId = pending.rowId;
+  const beforeId = unknownRowLookupBeforeId(rowId);
+  const { stamp, signal } = opts.guard.begin(`${opts.page}:unknown-check:${rowId}`);
+  opts.setReloading(true);
+
+  try {
+    const rows = await opts.fetchRows(beforeId, signal);
+    if (!opts.guard.isCurrent(stamp)) {
+      return;
+    }
+    opts.onLoaded();
+    opts.setReloading(false);
+
+    const check = resolveUnknownRowCheck(rowId, rows);
+    if (!check.release) {
+      const updated: PendingUnknownOutcome = {
+        ...pending,
+        detail: `Reload succeeded, but ${opts.rowLabel} #${rowId} was not in the response. The lock remains active; check the Lightning Box actions log before taking further action.`,
+      };
+      opts.unknownOutcomes.set(target, updated);
+      opts.setWriteNotice(updated);
+      return;
+    }
+
+    opts.unknownOutcomes.clear(target);
+    opts.setUnknownLocked(false);
+    opts.setWriteNotice({
+      kind: "closed",
+      badge: "State reloaded",
+      subject: opts.subjectForRow(check.row),
+      summary: opts.describeRow(check.row),
+    });
+    opts.reloadCurrentList();
+  } catch (err) {
+    if (!opts.guard.isCurrent(stamp)) {
+      return;
+    }
+    opts.setReloading(false);
+    if (isNotFoundError(err)) {
+      opts.onNotFound?.();
+    }
+    const message = describeLoadError(err, `Failed to check ${opts.rowLabel} #${rowId} on Dunder.`);
+    if (message !== null) {
+      const updated: PendingUnknownOutcome = {
+        ...pending,
+        detail: `Could not verify ${opts.rowLabel} #${rowId}: ${message} The lock remains active.`,
+      };
+      opts.unknownOutcomes.set(target, updated);
+      opts.setWriteNotice(updated);
+    }
+  }
 }

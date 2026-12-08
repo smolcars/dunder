@@ -14,7 +14,9 @@ import {
 import { boxWithdrawalStateTone } from "./badges.ts";
 import {
   WITHDRAWAL_FAIL_EXPIRY_GRACE_SECS,
+  describeCheckedBoxWithdrawalState,
   getBoxWithdrawalFailEligibility,
+  reloadUnknownBoxListRow,
 } from "./boxRules.ts";
 import { CopyButton } from "./CopyButton.tsx";
 import { shortenMiddle } from "./ids.ts";
@@ -120,10 +122,10 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
   const [reloadingAfterUnknown, setReloadingAfterUnknown] = createSignal(false);
 
   const guard = new RequestGuard();
+  const unknownCheckGuard = new RequestGuard();
   const confirmDelay = createConfirmDelay();
   const submissions = new SubmissionTracker();
   let lastLoadedKey: string | null = null;
-  let pendingUnknownUnlock = false;
 
   const setForm = (next: FailWithdrawalFormState | null): void => {
     currentForm = next;
@@ -132,6 +134,7 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
 
   onSettled(() => () => {
     guard.dispose();
+    unknownCheckGuard.dispose();
     confirmDelay.dispose();
     submissions.dispose();
   });
@@ -151,7 +154,6 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
     state: BoxWithdrawalState | null,
     userId: number | null,
     beforeId: number | null,
-    unlockUnknown = false,
   ): Promise<void> => {
     const { stamp, signal } = guard.begin(key);
     const keyChanged = key !== lastLoadedKey;
@@ -159,10 +161,6 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
       setData(null);
       setLoadedAt(null);
       closeFormSilently();
-    }
-    if (unlockUnknown) {
-      pendingUnknownUnlock = true;
-      setReloadingAfterUnknown(true);
     }
     setError(null);
     setLoading(true);
@@ -178,13 +176,6 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
       setError(null);
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
-
-      if (pendingUnknownUnlock) {
-        pendingUnknownUnlock = false;
-        unknownOutcomes.clear({ page: "box-withdrawals" });
-        setUnknownLocked(false);
-        setReloadingAfterUnknown(false);
-      }
 
       // Close open form if the withdrawal is no longer in `unknown` state on reload.
       if (
@@ -220,10 +211,6 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
         return;
-      }
-      if (pendingUnknownUnlock) {
-        pendingUnknownUnlock = false;
-        setReloadingAfterUnknown(false);
       }
       if (isNotFoundError(err)) {
         props.onNotFound?.();
@@ -461,11 +448,31 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
       badge: "Outcome not known",
       subject: `Record withdrawal #${payload.withdrawalId} as failed`,
       summary: formatUnknownOutcomeMessage("box-withdrawals"),
+      rowId: payload.withdrawalId,
     };
     unknownOutcomes.set({ page: "box-withdrawals" }, unknownNotice);
     setUnknownLocked(true);
     setWriteNotice(unknownNotice);
     setReloadTick((n) => n + 1);
+  };
+
+  const handleLoadAgainAfterUnknown = (): void => {
+    void reloadUnknownBoxListRow({
+      page: "box-withdrawals",
+      rowLabel: "withdrawal",
+      unknownOutcomes,
+      guard: unknownCheckGuard,
+      fetchRows: async (beforeId, signal) =>
+        (await getBoxWithdrawals({ state: null, userId: null, beforeId }, signal)).withdrawals,
+      subjectForRow: (row) => `Withdrawal #${row.id}`,
+      describeRow: describeCheckedBoxWithdrawalState,
+      onLoaded: props.onLoaded,
+      onNotFound: props.onNotFound,
+      setReloading: setReloadingAfterUnknown,
+      setUnknownLocked,
+      setWriteNotice,
+      reloadCurrentList: () => setReloadTick((n) => n + 1),
+    });
   };
 
   return (
@@ -494,14 +501,7 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
           <WriteOutcomeBanner
             notice={writeNotice()}
             onDismiss={unknownLocked() ? undefined : () => setWriteNotice(null)}
-            onLoadAgain={
-              unknownLocked()
-                ? () => {
-                    const key = `box-withdrawals:${props.state ?? ""}|${props.userId ?? ""}|${props.beforeId ?? ""}`;
-                    void runLoad(key, props.state, props.userId, props.beforeId, true);
-                  }
-                : undefined
-            }
+            onLoadAgain={unknownLocked() ? handleLoadAgainAfterUnknown : undefined}
             loadingAgain={reloadingAfterUnknown()}
           />
         </div>

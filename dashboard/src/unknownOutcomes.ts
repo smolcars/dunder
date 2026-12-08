@@ -25,6 +25,10 @@ export interface PendingUnknownOutcome {
   readonly badge: string;
   readonly subject: string;
   readonly summary: string;
+  /** For list views (Lightning Box payments and withdrawals), the row id whose write outcome is unknown. */
+  readonly rowId?: number;
+  /** Optional detail shown beneath `summary` (e.g. if a targeted reload could not find the row). */
+  readonly detail?: string | null;
 }
 
 export function unknownOutcomeKey(target: UnknownOutcomeTarget): string {

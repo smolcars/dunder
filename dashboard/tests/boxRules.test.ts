@@ -10,11 +10,18 @@ import type {
 } from "../src/api.ts";
 import {
   classifyBoxUserSearch,
+  describeCheckedBoxPaymentState,
+  describeCheckedBoxWithdrawalState,
   getBoxPaymentCreditEligibility,
   getBoxUserRemoveEligibility,
   getBoxWithdrawalFailEligibility,
   isBoxAliasSearch,
+  reloadUnknownBoxListRow,
+  resolveUnknownRowCheck,
+  unknownRowLookupBeforeId,
 } from "../src/boxRules.ts";
+import { RequestGuard } from "../src/stale.ts";
+import { UnknownOutcomeStore } from "../src/unknownOutcomes.ts";
 
 const VALID_PUBKEY = "02" + "a".repeat(64);
 const PAY_HASH = "1".repeat(64);
@@ -271,6 +278,120 @@ describe("Lightning Box action eligibility rules", () => {
     assert.equal(
       getBoxUserRemoveEligibility(makeUserDetail({ paymentsTruncated: true })).offered,
       false,
+    );
+  });
+});
+
+describe("Lightning Box unknown-outcome row check", () => {
+  it("releases the lock only when the answer contains the affected row id", () => {
+    const p14 = makePayment({ id: 14, state: "review" });
+    const p15 = makePayment({ id: 15, state: "credited", creditedMsat: 45_000, parts: null });
+
+    assert.deepEqual(resolveUnknownRowCheck(15, [p15, p14]), { release: true, row: p15 });
+    assert.deepEqual(resolveUnknownRowCheck(15, [p14]), { release: false });
+    assert.deepEqual(resolveUnknownRowCheck(15, []), { release: false });
+    assert.deepEqual(resolveUnknownRowCheck(undefined, [p15]), { release: false });
+    assert.deepEqual(resolveUnknownRowCheck(0, [p15]), { release: false });
+    assert.deepEqual(resolveUnknownRowCheck(Number.MAX_SAFE_INTEGER + 1, [p15]), {
+      release: false,
+    });
+
+    assert.equal(unknownRowLookupBeforeId(15), 16);
+    assert.equal(unknownRowLookupBeforeId(Number.MAX_SAFE_INTEGER), null);
+    assert.equal(unknownRowLookupBeforeId(0), null);
+  });
+
+  it("queries beforeId = rowId + 1, keeps the lock if the row is absent, and unlocks with state when found", async () => {
+    const store = new UnknownOutcomeStore();
+    const guard = new RequestGuard();
+    store.set(
+      { page: "box-withdrawals" },
+      {
+        kind: "unknown",
+        badge: "Outcome not known",
+        subject: "Record withdrawal #9 as failed",
+        summary: "Outcome not known.",
+        rowId: 9,
+      },
+    );
+
+    let locked = true;
+    let reloadedListCount = 0;
+    let lastBeforeId: number | null | undefined = undefined;
+    let lastNotice: { kind: string; summary: string; detail?: string | null } | null = null;
+
+    // 1. Answer without row #9 keeps the lock and reports it in detail
+    await reloadUnknownBoxListRow({
+      page: "box-withdrawals",
+      rowLabel: "withdrawal",
+      unknownOutcomes: store,
+      guard,
+      fetchRows: async (beforeId) => {
+        lastBeforeId = beforeId;
+        return [makeWithdrawal({ id: 8 })];
+      },
+      subjectForRow: (row) => `Withdrawal #${row.id}`,
+      describeRow: describeCheckedBoxWithdrawalState,
+      onLoaded: () => {},
+      setReloading: () => {},
+      setUnknownLocked: (v) => {
+        locked = v;
+      },
+      setWriteNotice: (n) => {
+        lastNotice = n;
+      },
+      reloadCurrentList: () => {
+        reloadedListCount += 1;
+      },
+    });
+    assert.equal(lastBeforeId, 10);
+    assert.equal(locked, true);
+    assert.equal(store.has({ page: "box-withdrawals" }), true);
+    assert.equal(reloadedListCount, 0);
+    assert.ok(lastNotice !== null);
+    assert.match((lastNotice as { detail?: string | null }).detail ?? "", /withdrawal #9 was not/);
+
+    // 2. Answer containing row #9 releases the lock, reports its current state, and reloads the list
+    const failedRow = makeWithdrawal({ id: 9, state: "failed", failure: "admin" });
+    await reloadUnknownBoxListRow({
+      page: "box-withdrawals",
+      rowLabel: "withdrawal",
+      unknownOutcomes: store,
+      guard,
+      fetchRows: async (beforeId) => {
+        lastBeforeId = beforeId;
+        return [failedRow];
+      },
+      subjectForRow: (row) => `Withdrawal #${row.id}`,
+      describeRow: describeCheckedBoxWithdrawalState,
+      onLoaded: () => {},
+      setReloading: () => {},
+      setUnknownLocked: (v) => {
+        locked = v;
+      },
+      setWriteNotice: (n) => {
+        lastNotice = n;
+      },
+      reloadCurrentList: () => {
+        reloadedListCount += 1;
+      },
+    });
+    assert.equal(lastBeforeId, 10);
+    assert.equal(locked, false);
+    assert.equal(store.has({ page: "box-withdrawals" }), false);
+    assert.equal(reloadedListCount, 1);
+    assert.match((lastNotice as { summary: string }).summary, /state failed \(admin\)/);
+
+    // Also verify payment state descriptions distinguish credited vs non-credited
+    assert.match(
+      describeCheckedBoxPaymentState(
+        makePayment({ id: 15, state: "credited", creditedMsat: 45_000, parts: null }),
+      ),
+      /state credited/,
+    );
+    assert.match(
+      describeCheckedBoxPaymentState(makePayment({ id: 15, state: "review" })),
+      /state review \(not credited\)/,
     );
   });
 });

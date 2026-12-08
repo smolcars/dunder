@@ -12,7 +12,12 @@ import {
   getBoxPayments,
 } from "./api.ts";
 import { boxPaymentStateTone, htlcOffchainLabel, htlcResolutionTone } from "./badges.ts";
-import { getBoxPaymentCreditEligibility, sumSettledPartsMsat } from "./boxRules.ts";
+import {
+  describeCheckedBoxPaymentState,
+  getBoxPaymentCreditEligibility,
+  reloadUnknownBoxListRow,
+  sumSettledPartsMsat,
+} from "./boxRules.ts";
 import { describeLoadError, isNotFoundError } from "./loadError.ts";
 import {
   boxPaymentsHash,
@@ -106,10 +111,10 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
   const [reloadingAfterUnknown, setReloadingAfterUnknown] = createSignal(false);
 
   const guard = new RequestGuard();
+  const unknownCheckGuard = new RequestGuard();
   const confirmDelay = createConfirmDelay();
   const submissions = new SubmissionTracker();
   let lastLoadedKey: string | null = null;
-  let pendingUnknownUnlock = false;
 
   const setForm = (next: CreditFormState | null): void => {
     currentForm = next;
@@ -118,6 +123,7 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
 
   onSettled(() => () => {
     guard.dispose();
+    unknownCheckGuard.dispose();
     confirmDelay.dispose();
     submissions.dispose();
   });
@@ -138,7 +144,6 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
     state: BoxPaymentState | null,
     userId: number | null,
     beforeId: number | null,
-    unlockUnknown = false,
   ): Promise<void> => {
     const { stamp, signal } = guard.begin(key);
     const keyChanged = key !== lastLoadedKey;
@@ -146,10 +151,6 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
       setData(null);
       setLoadedAt(null);
       closeFormSilently();
-    }
-    if (unlockUnknown) {
-      pendingUnknownUnlock = true;
-      setReloadingAfterUnknown(true);
     }
     setError(null);
     setLoading(true);
@@ -165,13 +166,6 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
       setError(null);
       setLoadedAt(formatClockTime(new Date()));
       setLoading(false);
-
-      if (pendingUnknownUnlock) {
-        pendingUnknownUnlock = false;
-        unknownOutcomes.clear({ page: "box-payments" });
-        setUnknownLocked(false);
-        setReloadingAfterUnknown(false);
-      }
 
       // If a credit form is open for a payment on this page, verify it is still eligible.
       if (
@@ -214,10 +208,6 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
         return;
-      }
-      if (pendingUnknownUnlock) {
-        pendingUnknownUnlock = false;
-        setReloadingAfterUnknown(false);
       }
       if (isNotFoundError(err)) {
         props.onNotFound?.();
@@ -458,11 +448,31 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
       badge: "Outcome not known",
       subject: `Credit payment #${payload.paymentId}`,
       summary: formatUnknownOutcomeMessage("box-payments"),
+      rowId: payload.paymentId,
     };
     unknownOutcomes.set({ page: "box-payments" }, unknownNotice);
     setUnknownLocked(true);
     setWriteNotice(unknownNotice);
     setReloadTick((n) => n + 1);
+  };
+
+  const handleLoadAgainAfterUnknown = (): void => {
+    void reloadUnknownBoxListRow({
+      page: "box-payments",
+      rowLabel: "payment",
+      unknownOutcomes,
+      guard: unknownCheckGuard,
+      fetchRows: async (beforeId, signal) =>
+        (await getBoxPayments({ state: null, userId: null, beforeId }, signal)).payments,
+      subjectForRow: (row) => `Payment #${row.id}`,
+      describeRow: describeCheckedBoxPaymentState,
+      onLoaded: props.onLoaded,
+      onNotFound: props.onNotFound,
+      setReloading: setReloadingAfterUnknown,
+      setUnknownLocked,
+      setWriteNotice,
+      reloadCurrentList: () => setReloadTick((n) => n + 1),
+    });
   };
 
   return (
@@ -491,14 +501,7 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
           <WriteOutcomeBanner
             notice={writeNotice()}
             onDismiss={unknownLocked() ? undefined : () => setWriteNotice(null)}
-            onLoadAgain={
-              unknownLocked()
-                ? () => {
-                    const key = `box-payments:${props.state ?? ""}|${props.userId ?? ""}|${props.beforeId ?? ""}`;
-                    void runLoad(key, props.state, props.userId, props.beforeId, true);
-                  }
-                : undefined
-            }
+            onLoadAgain={unknownLocked() ? handleLoadAgainAfterUnknown : undefined}
             loadingAgain={reloadingAfterUnknown()}
           />
         </div>
