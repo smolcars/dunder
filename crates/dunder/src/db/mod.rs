@@ -225,6 +225,10 @@ impl Db {
     ///
     /// Used by `dunder box audit` so it can safely inspect both an untouched backup copy
     /// (including one created with `sqlite3 ... ".backup"`) and a live database.
+    ///
+    /// The database file is never written. A copy of a write-ahead-log database is marked
+    /// as one too, and SQLite creates its `-wal` and `-shm` files beside it even for a
+    /// read-only connection, so the directory must be writable.
     pub fn open_read_only(path: &Path) -> Result<Connection, DbError> {
         let conn = Connection::open_with_flags(
             path,

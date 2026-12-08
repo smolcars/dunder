@@ -569,24 +569,24 @@ An older database backup is just as dangerous for custodial balances as for the 
      --database /path/to/copy.db \
      --macaroon "$audit_dir/audit.macaroon"
 
-   # With Docker (mount the untouched copy and audit macaroon read-only, with the same network
-   # flags you use to reach lnd, e.g. --network host):
+   # With Docker (the same network flags you use to reach lnd, e.g. --network host). The copy
+   # is in a directory of its own, mounted writable: see the note on the two extra files below.
    docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
      --network host \
      -v "$PWD/dunder-config/config.json:/etc/dunder/config.json:ro" \
      -v "$PWD/dunder-config/tls.cert:/etc/dunder/tls.cert:ro" \
      -v "$audit_dir/audit.macaroon:/etc/dunder/audit.macaroon:ro" \
-     -v /path/to/copy.db:/var/lib/dunder/copy.db:ro \
+     -v /path/to/audit-copy:/var/lib/dunder \
      ghcr.io/smolcars/dunder:vX.Y.Z \
      --config /etc/dunder/config.json box audit \
      --database /var/lib/dunder/copy.db \
      --macaroon /etc/dunder/audit.macaroon
    ```
-   The command is strictly **read-only** on both the database (it leaves `copy.db` byte-for-byte unchanged and runs no migrations) and `lnd`. It is also safe to run while Dunder is running on the same `lnd`, though numbers can move while it runs; after a restore, always run it after step 1 (every Dunder stopped and `lnd` restarted). If `lnd`'s lists cannot be read to the end, it fails (exit code `1`) rather than printing a partial report.
+   The command is **read-only** on both the database (it opens the file read-only, leaves `copy.db` byte-for-byte unchanged and runs no migrations) and `lnd`. One thing does appear on disk: Dunder's database uses SQLite's write-ahead log, a copy made with `.backup` or `cp` is marked the same way, and SQLite cannot read such a file without creating two files beside it, `copy.db-wal` and `copy.db-shm` (they hold no data of their own; delete them afterwards). So the directory that holds the copy must be writable by the user running the audit; in a read-only directory, or with the file alone mounted read-only into a container, the command fails with "attempt to write a readonly database". For Docker, put the copy in a directory of its own (`/path/to/audit-copy/copy.db`, owned by UID `65532`) and mount that directory. It is also safe to run while Dunder is running on the same `lnd`, though numbers can move while it runs; after a restore, always run it after step 1 (every Dunder stopped and `lnd` restarted). If `lnd`'s lists cannot be read to the end, it fails (exit code `1`) rather than printing a partial report.
    - **What it reports:** it pages through every invoice in `lnd` (`ListInvoices`), matches custodial invoices by their exact memo `lightning-box <66-lower-hex-pubkey>` (always by public key, never by alias), checks `LookupHtlcResolution` on every settled HTLC part, and pages through every payment in `lnd` (`ListPayments` with incomplete payments included). It prints a per-wallet table (`received_final_msat`, `received_not_final_msat`, `received_needs_review_msat`, `paid_out_msat`, `in_flight_msat`, `owed_by_lnd_msat = received_final - paid_out`, `db_balance_msat`, and `difference_msat`) followed by every payment hash that disagrees with the database. Exit code `0` means nothing needs a person; exit code `2` means something does.
    - **What it cannot judge (still requires a person):**
      - A succeeded or in-flight `lnd` payment to a wallet's public key with no withdrawal row is reported, not judged: it may be a withdrawal made after the backup, or a payment you sent manually for another reason (such as an LSP refund). Confirm before paying.
-     - Parts settled on-chain or lost (`received_needs_review_msat`) require the same manual judgement as a payment in `review` (check on-chain confirmation depth and claim fees).
+     - Parts settled on-chain or lost (`received_needs_review_msat`) require the same manual judgement as a payment in `review` (check on-chain confirmation depth and claim fees). A payment that an admin already credited from `review` keeps being listed, with its state and credited amount: the report counts only parts that settled in the channel as received, so that wallet's difference is the admin's credit and the exit code stays `2`.
      - Non-final received parts (`received_not_final_msat`) and in-flight payments (`in_flight_msat`) must reach a final status in `lnd` before paying anything to that wallet.
      - This only works if `lnd`'s payment history was never deleted (`lncli deletepayments`); if it was, `lnd` cannot show what was paid out and nothing should be paid without another authoritative payout record.
 5. **Settle by hand and start fresh:** use the audit report (and `copy.db` as a pre-backup cross-check) to pay any verified owed amounts manually outside Dunder (Dunder has no action to record external payments or withdrawals into a restored database), delete `$audit_dir`, and start again on a fresh database.
