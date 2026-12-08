@@ -1328,6 +1328,84 @@ button {
   font-weight: 600;
 }
 
+/* Lightning Box sub-navigation, parts sub-rows, and confirmation checkboxes */
+
+.subnav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 14px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.subnav-item {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border-radius: 4px;
+  font-size: 13px;
+  text-decoration: none;
+  color: var(--text);
+  border: 1px solid transparent;
+}
+
+.subnav-item:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.subnav-item.active {
+  font-weight: 600;
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.parts-subrow td {
+  background: var(--surface-muted);
+  padding: 8px 12px;
+}
+
+.parts-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.parts-subpanel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: 12px;
+}
+
+.checkbox-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.checkbox-row input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
 /* Mobile breakpoint (390px phone and small screens) */
 
 @media (max-width: 780px) {
