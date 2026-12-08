@@ -88,9 +88,15 @@ describe("hash route parser", () => {
       q: null,
       beforeId: null,
     });
-    assert.deepEqual(parseHashRoute(boxUsersHash({ q: "alice", beforeId: 10 })), {
+    assert.deepEqual(parseHashRoute(boxUsersHash({ q: "alice" })), {
       view: "box-users",
       q: "alice",
+      beforeId: null,
+    });
+    assert.equal(boxUsersHash({ q: "alice", beforeId: 10 }), "#/box/users?q=alice");
+    assert.deepEqual(parseHashRoute(boxUsersHash({ beforeId: 10 })), {
+      view: "box-users",
+      q: null,
       beforeId: 10,
     });
     assert.deepEqual(parseHashRoute("#/box/users?q=Alice"), {
@@ -98,10 +104,10 @@ describe("hash route parser", () => {
       q: "alice",
       beforeId: null,
     });
-    assert.deepEqual(parseHashRoute(boxUsersHash({ q: VALID_PUBKEY })), {
+    assert.deepEqual(parseHashRoute(boxUsersHash({ q: VALID_PUBKEY, beforeId: 10 })), {
       view: "box-users",
       q: VALID_PUBKEY,
-      beforeId: null,
+      beforeId: 10,
     });
     assert.deepEqual(parseHashRoute(boxUserDetailHash(7)), {
       view: "box-user-detail",
@@ -221,6 +227,8 @@ describe("hash route parser", () => {
       `#/box/users?q=${VALID_PUBKEY.toUpperCase()}`,
       "#/box/users?q=toolongaliasprefix",
       "#/box/users?q=bad_alias",
+      "#/box/users?q=alice&beforeId=10",
+      "#/box/users?beforeId=10&q=Alice",
       "#/box/users?beforeId=0",
       "#/box/users?foo=bar",
       "#/box/payments/",
@@ -273,8 +281,9 @@ describe("hash route parser", () => {
       statisticsHash(7),
       "#/admins",
       boxOverviewHash(),
-      boxUsersHash({ q: "alice", beforeId: 10 }),
-      boxUsersHash({ q: VALID_PUBKEY }),
+      boxUsersHash({ q: "alice" }),
+      boxUsersHash({ beforeId: 10 }),
+      boxUsersHash({ q: VALID_PUBKEY, beforeId: 10 }),
       boxUserDetailHash(7),
       boxPaymentsHash({ state: "review", userId: 7, beforeId: 20 }),
       boxWithdrawalsHash({ state: "unknown", userId: 7, beforeId: 12 }),

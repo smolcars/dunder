@@ -2292,15 +2292,29 @@ export function getBoxUsers(
   signal?: AbortSignal,
 ): Promise<BoxUsersListResponse> {
   const parts: string[] = [];
+  let isAliasSearch = false;
   if (params.q !== undefined && params.q !== null) {
-    if (!/^[0-9a-f]{66}$/.test(params.q) && !/^[A-Za-z0-9]{1,16}$/.test(params.q)) {
+    if (/^[0-9a-f]{66}$/.test(params.q)) {
+      parts.push(`q=${params.q}`);
+    } else if (/^[A-Za-z0-9]{1,16}$/.test(params.q)) {
+      isAliasSearch = true;
+      parts.push(`q=${params.q}`);
+    } else {
       return Promise.reject(
         new ApiError(400, "INVALID_REQUEST", "Invalid Lightning Box user search filter."),
       );
     }
-    parts.push(`q=${params.q}`);
   }
   if (params.beforeId !== undefined && params.beforeId !== null) {
+    if (isAliasSearch) {
+      return Promise.reject(
+        new ApiError(
+          400,
+          "INVALID_REQUEST",
+          "beforeId cannot be combined with an alias prefix search.",
+        ),
+      );
+    }
     if (!Number.isSafeInteger(params.beforeId) || params.beforeId < 1) {
       return Promise.reject(new ApiError(400, "INVALID_REQUEST", "Invalid beforeId cursor."));
     }

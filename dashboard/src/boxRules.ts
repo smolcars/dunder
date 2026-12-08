@@ -70,6 +70,18 @@ export function classifyBoxUserSearch(raw: string): BoxUserSearchClassification 
 }
 
 /**
+ * Returns true when `q` is a Lightning Box alias prefix search (alphabetical, unpaged)
+ * rather than an unfiltered list or exact 66-character public key lookup.
+ */
+export function isBoxAliasSearch(q: string | null): boolean {
+  if (q === null) {
+    return false;
+  }
+  const classified = classifyBoxUserSearch(q);
+  return classified.ok && classified.kind === "alias";
+}
+
+/**
  * Computes the exact sum of `amountMsat` across `settled` HTLC parts using BigInt arithmetic.
  * Returns `null` if any part amount is not an integer or the sum exceeds `Number.MAX_SAFE_INTEGER`.
  */

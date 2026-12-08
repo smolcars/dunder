@@ -13,6 +13,7 @@ import {
   getBoxPaymentCreditEligibility,
   getBoxUserRemoveEligibility,
   getBoxWithdrawalFailEligibility,
+  isBoxAliasSearch,
 } from "../src/boxRules.ts";
 
 const VALID_PUBKEY = "02" + "a".repeat(64);
@@ -163,6 +164,15 @@ describe("Lightning Box user search classification", () => {
       const res = classifyBoxUserSearch(raw);
       assert.equal(res.ok, false, `expected "${raw}" to be refused`);
     }
+  });
+
+  it("identifies alias prefix searches as unpaged while keeping unfiltered and pubkey searches paged", () => {
+    assert.equal(isBoxAliasSearch("alice"), true);
+    assert.equal(isBoxAliasSearch("Alice123"), true);
+    assert.equal(isBoxAliasSearch(null), false);
+    assert.equal(isBoxAliasSearch(""), false);
+    assert.equal(isBoxAliasSearch(VALID_PUBKEY), false);
+    assert.equal(isBoxAliasSearch("bad_alias"), false);
   });
 });
 

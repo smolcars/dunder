@@ -2,13 +2,15 @@ import { For, Show, createEffect, createMemo, createSignal, onSettled } from "so
 
 import { formatMsatAsSat } from "./amounts.ts";
 import { type BoxUsersListResponse, getBoxUsers } from "./api.ts";
-import { classifyBoxUserSearch } from "./boxRules.ts";
+import { classifyBoxUserSearch, isBoxAliasSearch } from "./boxRules.ts";
 import { CopyButton } from "./CopyButton.tsx";
 import { shortenMiddle } from "./ids.ts";
 import { describeLoadError } from "./loadError.ts";
 import { boxUserDetailHash, boxUsersHash, isValidPubkeyHex } from "./router.ts";
 import { RequestGuard } from "./stale.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
+
+const BOX_USERS_PAGE_LIMIT = 50;
 
 export interface BoxUsersViewProps {
   /** Called after a load has succeeded: the server has counted it as activity. */
@@ -46,7 +48,11 @@ export function BoxUsersView(props: BoxUsersViewProps) {
     setLoading(true);
 
     try {
-      const resp = await getBoxUsers({ q, beforeId }, signal);
+      const effectiveBeforeId = isBoxAliasSearch(q) ? null : beforeId;
+      const resp = await getBoxUsers(
+        { q, beforeId: effectiveBeforeId, limit: BOX_USERS_PAGE_LIMIT },
+        signal,
+      );
       if (!guard.isCurrent(stamp)) {
         return;
       }
@@ -108,6 +114,8 @@ export function BoxUsersView(props: BoxUsersViewProps) {
     navigate(boxUsersHash({}));
   };
 
+  const isAliasSearch = createMemo(() => isBoxAliasSearch(props.q));
+
   const activeSearchLabel = createMemo(() => {
     const q = props.q;
     if (q === null) {
@@ -115,7 +123,7 @@ export function BoxUsersView(props: BoxUsersViewProps) {
     }
     return isValidPubkeyHex(q)
       ? `Filtering by exact public key ${shortenMiddle(q)}.`
-      : `Filtering by alias prefix "${q}".`;
+      : `Filtering by alias prefix "${q}" (alphabetical order).`;
   });
 
   return (
@@ -179,7 +187,7 @@ export function BoxUsersView(props: BoxUsersViewProps) {
           {(label) => <p class="panel-meta filter-note">{label()}</p>}
         </Show>
 
-        <Show when={props.beforeId !== null}>
+        <Show when={props.beforeId !== null && !isAliasSearch()}>
           <p class="panel-meta filter-note">
             Showing older page (user id &lt; {props.beforeId}).{" "}
             <a href={boxUsersHash({ q: props.q })}>Back to newest</a>
@@ -278,23 +286,35 @@ export function BoxUsersView(props: BoxUsersViewProps) {
                   </div>
                 </Show>
 
-                <div class="pager">
-                  <Show when={props.beforeId !== null}>
-                    <a class="btn btn-sm" href={boxUsersHash({ q: props.q })}>
-                      Newest
-                    </a>
-                  </Show>
-                  <Show when={page().nextBeforeId}>
-                    {(nextId) => (
-                      <a
-                        class="btn btn-sm"
-                        href={boxUsersHash({ q: props.q, beforeId: nextId() })}
-                      >
-                        Older
+                <Show
+                  when={!isAliasSearch()}
+                  fallback={
+                    <Show when={page().users.length === BOX_USERS_PAGE_LIMIT}>
+                      <p class="panel-meta filter-note">
+                        These are the first {BOX_USERS_PAGE_LIMIT} matches in alphabetical order;
+                        type more of the alias to narrow the search.
+                      </p>
+                    </Show>
+                  }
+                >
+                  <div class="pager">
+                    <Show when={props.beforeId !== null}>
+                      <a class="btn btn-sm" href={boxUsersHash({ q: props.q })}>
+                        Newest
                       </a>
-                    )}
-                  </Show>
-                </div>
+                    </Show>
+                    <Show when={page().nextBeforeId}>
+                      {(nextId) => (
+                        <a
+                          class="btn btn-sm"
+                          href={boxUsersHash({ q: props.q, beforeId: nextId() })}
+                        >
+                          Older
+                        </a>
+                      )}
+                    </Show>
+                  </div>
+                </Show>
               </div>
             )}
           </Show>

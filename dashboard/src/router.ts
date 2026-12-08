@@ -17,7 +17,7 @@ import {
   REQUEST_STATES,
   type RequestState,
 } from "./api.ts";
-import { classifyBoxUserSearch } from "./boxRules.ts";
+import { classifyBoxUserSearch, isBoxAliasSearch } from "./boxRules.ts";
 
 export const STATS_WINDOWS = [7, 30, 90] as const;
 export type StatsWindowDays = (typeof STATS_WINDOWS)[number];
@@ -354,6 +354,7 @@ export function parseHashRoute(hash: string): DashboardRoute {
       return notFound(cleaned, params);
     }
     let q: string | null = null;
+    let qKind: "pubkey" | "alias" | null = null;
     let beforeId: number | null = null;
     for (const [key, value] of params) {
       if (key === "q") {
@@ -368,6 +369,7 @@ export function parseHashRoute(hash: string): DashboardRoute {
           );
         }
         q = classified.query;
+        qKind = classified.kind;
       } else if (key === "beforeId") {
         const parsed = parsePositiveSafeInt(value);
         if (parsed === null) {
@@ -377,6 +379,12 @@ export function parseHashRoute(hash: string): DashboardRoute {
       } else {
         return notFound(cleaned, `Unknown query parameter "${key}" for Lightning Box users.`);
       }
+    }
+    if (qKind === "alias" && beforeId !== null) {
+      return notFound(
+        cleaned,
+        "Alias prefix search is not paged and cannot be combined with beforeId.",
+      );
     }
     return { view: "box-users", q, beforeId };
   }
@@ -585,7 +593,11 @@ export function boxUsersHash(params: {
   if (params.q) {
     parts.push(`q=${params.q}`);
   }
-  if (params.beforeId !== undefined && params.beforeId !== null) {
+  if (
+    params.beforeId !== undefined &&
+    params.beforeId !== null &&
+    !isBoxAliasSearch(params.q ?? null)
+  ) {
     parts.push(`beforeId=${params.beforeId}`);
   }
   return parts.length > 0 ? `#/box/users?${parts.join("&")}` : "#/box/users";

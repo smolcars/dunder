@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  ApiError,
   creditBoxPayment,
   failBoxWithdrawal,
   getBoxUserDetail,
+  getBoxUsers,
   removeBoxUser,
   responseShapes,
   setBoxPaused,
@@ -418,6 +420,29 @@ describe("Lightning Box response shapes", () => {
 });
 
 describe("Lightning Box API target verification and error classification", () => {
+  it("refuses getBoxUsers with beforeId combined with an alias prefix without calling fetch", async () => {
+    const original = globalThis.fetch;
+    let called = false;
+    globalThis.fetch = (async () => {
+      called = true;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+    try {
+      let caught: unknown = null;
+      try {
+        await getBoxUsers({ q: "alice", beforeId: 10 });
+      } catch (err) {
+        caught = err;
+      }
+      assert.equal(called, false);
+      assert.ok(caught instanceof ApiError);
+      assert.equal(caught.httpStatus, 400);
+      assert.equal(caught.code, "INVALID_REQUEST");
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   it("refuses user detail response naming a different user id", async () => {
     const restore = mockFetchJson(200, {
       status: "OK",
