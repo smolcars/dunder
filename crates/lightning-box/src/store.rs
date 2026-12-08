@@ -2290,8 +2290,9 @@ pub fn get_box_overview(conn: &Connection) -> Result<BoxOverviewDb, StoreError> 
 
 const USER_SELECT_COLUMNS: &str = "id, alias, pubkey, pay_id, blocked, created_at";
 
-/// Lists Lightning Box users newest first (`id DESC`), paged by `before_id`, with an optional
-/// exact-pubkey or lower-case alphanumeric alias-prefix filter, plus each user's balance.
+/// Lists Lightning Box users with each user's balance: newest first (`id DESC`) and paged by
+/// `before_id`, or the one user with an exact public key, or the first `limit` users in
+/// alphabetical order whose alias starts with a prefix (no further page).
 pub fn list_users(
     conn: &Connection,
     filter: Option<BoxUserFilter<'_>>,
@@ -2343,26 +2344,23 @@ pub fn list_users(
             {
                 return Err(StoreError::InvalidInput("invalid alias prefix filter"));
             }
-            let pattern = format!("{prefix}%");
-            match before {
-                None => {
-                    let mut stmt = conn.prepare(&format!(
-                        "SELECT {USER_SELECT_COLUMNS} FROM box_user WHERE alias LIKE ?1 ORDER BY id DESC LIMIT ?2"
-                    ))?;
-                    for row in stmt.query_map(params![pattern, fetch_limit], decode_user_row)? {
-                        raw_users.push(row?);
-                    }
-                }
-                Some(cursor) => {
-                    let mut stmt = conn.prepare(&format!(
-                        "SELECT {USER_SELECT_COLUMNS} FROM box_user WHERE alias LIKE ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
-                    ))?;
-                    for row in
-                        stmt.query_map(params![pattern, cursor, fetch_limit], decode_user_row)?
-                    {
-                        raw_users.push(row?);
-                    }
-                }
+            if before.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "an alias search has no further page",
+                ));
+            }
+            // A range on the alias index, not LIKE: SQLite cannot use the index for LIKE
+            // here and would read every user. An alias has only the characters 0-9 and a-z
+            // (the table checks it), and '{' is the character after 'z', so the range holds
+            // exactly the aliases that start with the prefix. At most `limit` rows are read.
+            let row_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {USER_SELECT_COLUMNS} FROM box_user
+                 WHERE alias >= ?1 AND alias < ?1 || '{{'
+                 ORDER BY alias LIMIT ?2"
+            ))?;
+            for row in stmt.query_map(params![prefix, row_limit], decode_user_row)? {
+                raw_users.push(row?);
             }
         }
     }
@@ -5249,30 +5247,40 @@ mod tests {
             }
         );
 
-        // Users search & paging: prefix "alice" matches u2 then u1, rejects invalid chars.
+        // Alias search: the prefix "alice" matches u1 then u2 in alphabetical order and not
+        // "bob1"; at most `limit` rows and no further page; characters outside an alias and a
+        // page cursor are refused.
         assert!(list_users(&conn, Some(BoxUserFilter::AliasPrefix("al%")), None, 10).is_err());
-        let alice_page = match list_users(&conn, Some(BoxUserFilter::AliasPrefix("alice")), None, 1)
+        assert!(
+            list_users(
+                &conn,
+                Some(BoxUserFilter::AliasPrefix("alice")),
+                Some(u2.id),
+                10
+            )
+            .is_err()
+        );
+        let alice_page =
+            match list_users(&conn, Some(BoxUserFilter::AliasPrefix("alice")), None, 10) {
+                Ok(p) => p,
+                Err(err) => panic!("list alice: {err}"),
+            };
+        let aliases: Vec<&str> = alice_page
+            .users
+            .iter()
+            .map(|u| u.user.alias.as_str())
+            .collect();
+        assert_eq!(aliases, ["alice1", "alice2"]);
+        assert_eq!(alice_page.users[0].balance_msat, 35_000);
+        assert_eq!(alice_page.next_before_id, None);
+        let first_only = match list_users(&conn, Some(BoxUserFilter::AliasPrefix("alice")), None, 1)
         {
             Ok(p) => p,
-            Err(err) => panic!("list alice page 1: {err}"),
+            Err(err) => panic!("list alice limit 1: {err}"),
         };
-        assert_eq!(alice_page.users.len(), 1);
-        assert_eq!(alice_page.users[0].user.id, u2.id);
-        assert_eq!(alice_page.next_before_id, Some(u2.id));
-
-        let alice_page2 = match list_users(
-            &conn,
-            Some(BoxUserFilter::AliasPrefix("alice")),
-            alice_page.next_before_id,
-            10,
-        ) {
-            Ok(p) => p,
-            Err(err) => panic!("list alice page 2: {err}"),
-        };
-        assert_eq!(alice_page2.users.len(), 1);
-        assert_eq!(alice_page2.users[0].user.id, u1.id);
-        assert_eq!(alice_page2.users[0].balance_msat, 35_000);
-        assert_eq!(alice_page2.next_before_id, None);
+        assert_eq!(first_only.users.len(), 1);
+        assert_eq!(first_only.users[0].user.id, u1.id);
+        assert_eq!(first_only.next_before_id, None);
 
         // Exact pubkey search matches u3 only.
         let pk_page = match list_users(

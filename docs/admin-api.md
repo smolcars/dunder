@@ -929,12 +929,12 @@ Response (`200 OK`) when Lightning Box is enabled:
 
 ### `GET /admin/api/box/users`
 
-Lists registered Lightning Box users newest first (`id DESC`), with live connection state and computed withdrawable balance.
+Lists registered Lightning Box users newest first (`id DESC`), with live connection state and computed withdrawable balance. An alias search is the exception: it returns the first `limit` users in alphabetical order whose alias starts with the prefix, and has no further page (`nextBeforeId` is `null`); to see others, give a longer prefix.
 
 Query parameters (all optional):
 
 - `q`: search filter — either an exact 66-character lower-case hex public key, or an alias prefix of 1 to 16 ASCII letters and digits (folded to lower-case). Any other value returns `400` (`INVALID_REQUEST`).
-- `beforeId`: positive integer cursor; returns rows with `id < beforeId`.
+- `beforeId`: positive integer cursor; returns rows with `id < beforeId`. Not allowed together with an alias prefix (`400`, `INVALID_REQUEST`).
 - `limit`: integer `1` to `100` (default `50`).
 
 Response (`200 OK`):
@@ -1100,7 +1100,7 @@ Response (`200 OK`):
 
 ### `GET /admin/api/box/stats/daily`
 
-Returns per-UTC-day Lightning Box statistics over the last `days` UTC days ending with today (oldest first), with zeros on days with no activity. Cached in memory via `SingleFlightCache`, keyed by `days`, for **60 seconds** on success and **3 seconds** on error, with the same UTC day-rollover eviction as `GET /admin/api/stats/daily`.
+Returns per-UTC-day Lightning Box statistics over the last `days` UTC days ending with today (oldest first), with zeros on days with no activity. `usersRegistered` counts the users registered that day who still exist: removing a user lowers the number for the day they registered. `paymentsCredited` and `withdrawalsPaid` count by the day the payment was credited and the withdrawal was paid. Cached in memory via `SingleFlightCache`, keyed by `days`, for **60 seconds** on success and **3 seconds** on error, with the same UTC day-rollover eviction as `GET /admin/api/stats/daily`.
 
 Query parameters (all optional):
 
@@ -1290,6 +1290,11 @@ Request body:
   "note": "Restarted lnd at 12:00 UTC and verified payment history"
 }
 ```
+
+The two statements are the admin's word for what Dunder cannot check. Each has one exact meaning:
+
+- `lndRestarted`: lnd has been stopped and started again **after** the withdrawal's `unknownSince` time. A restart before that time does not count. The restart is what ends a `SendPaymentV2` call that lnd had received but not yet recorded; after it, no payment for the expired invoice can begin.
+- `paymentHistoryIntact`: lnd's payment history has not been deleted, reset or replaced (`DeleteAllPayments`, `DeletePayment`, a restored or new lnd database) at any time since the withdrawal was created (`createdAt`). If it has, lnd's answer "no such payment" proves nothing and the withdrawal must stay `unknown`.
 
 Checked in this order:
 

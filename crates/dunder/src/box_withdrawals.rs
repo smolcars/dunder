@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use crate::client_ip::ClientKey;
 use crate::db::{Db, DbError};
 use crate::hex;
+use crate::lightning_box::push_balance;
 use crate::lnd::Lnd;
 use crate::time;
 
@@ -430,42 +431,22 @@ fn log_payment_mismatch(row: &BoxWithdrawal, report: &LndWithdrawalReport) {
     }
 }
 
-fn notify_wallet_balance(
-    hub: &Hub<ClientKey>,
-    withdrawal_id: i64,
-    user_id: i64,
-    notify: Option<(String, i64)>,
-) {
-    if let Some((pubkey, balance_msat)) = notify {
-        if let Ok(balance_u64) = u64::try_from(balance_msat) {
-            hub.send_balance(&pubkey, balance_u64);
-        } else {
-            log::error!(
-                "box_withdrawal_id={withdrawal_id} negative balance_msat={balance_msat} for user_id={user_id}"
-            );
-        }
-    }
-}
-
 /// Returns `true` if the database handle is closed.
 async fn record_paid(db: &Db, hub: &Hub<ClientKey>, row: &BoxWithdrawal, now_secs: i64) -> bool {
     let id = row.id;
     let user_id = row.user_id;
+    let hub = hub.clone();
     match db
         .call(move |conn| {
             let moved = store::mark_paid(conn, id, now_secs)?;
-            let notify = if moved {
-                let user = store::get_user_by_id(conn, user_id)?;
-                let balance_msat = store::get_user_balance_msat(conn, user_id)?;
-                user.map(|u| (u.pubkey, balance_msat))
-            } else {
-                None
-            };
-            Ok((moved, notify))
+            if moved {
+                push_balance(conn, &hub, user_id);
+            }
+            Ok(moved)
         })
         .await
     {
-        Ok((true, notify)) => {
+        Ok(true) => {
             log::info!(
                 "box_withdrawal_id={} payment_hash={} amount_msat={} state {} -> paid",
                 row.id,
@@ -473,10 +454,9 @@ async fn record_paid(db: &Db, hub: &Hub<ClientKey>, row: &BoxWithdrawal, now_sec
                 row.amount_msat,
                 row.state
             );
-            notify_wallet_balance(hub, row.id, row.user_id, notify);
             false
         }
-        Ok((false, _)) => false,
+        Ok(false) => false,
         Err(DbError::Closed) => true,
         Err(err) => {
             log::error!(
@@ -499,21 +479,18 @@ async fn record_lnd_failed(
 ) -> bool {
     let id = row.id;
     let user_id = row.user_id;
+    let hub = hub.clone();
     match db
         .call(move |conn| {
             let moved = store::mark_lnd_failed(conn, id, reason, now_secs)?;
-            let notify = if moved {
-                let user = store::get_user_by_id(conn, user_id)?;
-                let balance_msat = store::get_user_balance_msat(conn, user_id)?;
-                user.map(|u| (u.pubkey, balance_msat))
-            } else {
-                None
-            };
-            Ok((moved, notify))
+            if moved {
+                push_balance(conn, &hub, user_id);
+            }
+            Ok(moved)
         })
         .await
     {
-        Ok((true, notify)) => {
+        Ok(true) => {
             log::info!(
                 "box_withdrawal_id={} payment_hash={} amount_msat={} state {} -> failed (lnd_failed: {reason})",
                 row.id,
@@ -521,10 +498,9 @@ async fn record_lnd_failed(
                 row.amount_msat,
                 row.state
             );
-            notify_wallet_balance(hub, row.id, row.user_id, notify);
             false
         }
-        Ok((false, _)) => false,
+        Ok(false) => false,
         Err(DbError::Closed) => true,
         Err(err) => {
             log::error!(
@@ -546,29 +522,25 @@ async fn record_failed_not_sent(
 ) {
     let id = row.id;
     let user_id = row.user_id;
+    let hub = hub.clone();
     match db
         .call(move |conn| {
             let moved = store::mark_failed_not_sent(conn, id, now_secs)?;
-            let notify = if moved {
-                let user = store::get_user_by_id(conn, user_id)?;
-                let balance_msat = store::get_user_balance_msat(conn, user_id)?;
-                user.map(|u| (u.pubkey, balance_msat))
-            } else {
-                None
-            };
-            Ok((moved, notify))
+            if moved {
+                push_balance(conn, &hub, user_id);
+            }
+            Ok(moved)
         })
         .await
     {
-        Ok((true, notify)) => {
+        Ok(true) => {
             log::info!(
                 "box_withdrawal_id={} payment_hash={} state reserved -> failed (not_sent: {note})",
                 row.id,
                 row.payment_hash
             );
-            notify_wallet_balance(hub, row.id, row.user_id, notify);
         }
-        Ok((false, _)) | Err(DbError::Closed) => {}
+        Ok(false) | Err(DbError::Closed) => {}
         Err(err) => {
             log::error!(
                 "box_withdrawal_id={} payment_hash={} failed to mark not_sent: {err}",

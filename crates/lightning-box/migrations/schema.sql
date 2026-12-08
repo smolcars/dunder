@@ -90,9 +90,10 @@ CREATE TABLE box_payment (
 
 CREATE INDEX idx_box_payment_user_id_state ON box_payment(user_id, state);
 CREATE INDEX idx_box_payment_user_id_id ON box_payment(user_id, id DESC);
--- With credited_msat, so that the sum over all credited payments, which every new custodial
--- invoice needs, is read from the index alone.
-CREATE INDEX idx_box_payment_state ON box_payment(state, credited_msat);
+-- With id second, so that the admin's list of the payments in one state is read newest first
+-- without sorting; with credited_msat, so that the sum over all credited payments, which
+-- every new custodial invoice needs, is read from the index alone.
+CREATE INDEX idx_box_payment_state ON box_payment(state, id, credited_msat);
 CREATE INDEX idx_box_payment_expired_updated_at
     ON box_payment(updated_at)
     WHERE state = 'expired';
@@ -187,6 +188,13 @@ CREATE INDEX idx_box_withdrawal_paid_updated_at
 -- Append-only audit log of Lightning Box admin actions.
 -- Admin pubkey/name and (for user actions) user pubkey/alias are copied as text (no FK to
 -- dunder's admin table, and no FK to box_user because a removed user's row is gone).
+--
+-- The checks below fix each kind's shape. For the two kinds that move money (credit_payment
+-- and fail_withdrawal), triggers also tie the row to the change: the change cannot happen
+-- without the row, and the row cannot be written unless the change is allowed at that moment.
+-- For the other kinds (the switches and the user actions) the row is a record only: the admin
+-- API writes it in the same transaction as the change, and nothing in the schema stops a row
+-- without a change.
 CREATE TABLE box_admin_action (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     action TEXT NOT NULL

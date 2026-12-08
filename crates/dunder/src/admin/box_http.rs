@@ -627,6 +627,11 @@ fn parse_box_users_query(query: Option<&str>) -> Option<BoxUsersQuery> {
         }
     }
 
+    // An alias search is answered in alphabetical order and has no further page.
+    if matches!(filter, Some(OwnedBoxUserFilter::AliasPrefix(_))) && before_id.is_some() {
+        return None;
+    }
+
     Some(BoxUsersQuery {
         filter,
         before_id,
@@ -1952,10 +1957,10 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_box_users_query(Some("q=Alice1&beforeId=42&limit=10")),
+            parse_box_users_query(Some("q=Alice1&limit=10")),
             Some(BoxUsersQuery {
                 filter: Some(OwnedBoxUserFilter::AliasPrefix("alice1".to_string())),
-                before_id: Some(42),
+                before_id: None,
                 limit: 10,
             })
         );
@@ -1978,6 +1983,7 @@ mod tests {
             &format!("q={too_long_alias}"),
             &format!("q={upper_pk}"),
             "q=alice&q=bob",
+            "q=alice&beforeId=42",
             "beforeId=0",
             "limit=0",
             "limit=101",
