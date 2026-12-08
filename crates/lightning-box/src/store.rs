@@ -861,21 +861,23 @@ pub fn expire_payment(
     Ok(changed == 1)
 }
 
-/// Lists up to `limit` `expired` payments whose `updated_at <= cutoff_secs`, oldest first,
-/// as `(id, payment_hash)`: the rows that are due to be deleted.
+/// Lists up to `limit` `expired` payments with an id above `after_id` whose
+/// `updated_at <= cutoff_secs`, in id order, as `(id, payment_hash)`: rows that are due to be
+/// deleted.
 pub fn list_expired_payments_before(
     conn: &Connection,
     cutoff_secs: i64,
+    after_id: i64,
     limit: u32,
 ) -> Result<Vec<(i64, String)>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, payment_hash
          FROM box_payment
-         WHERE state = 'expired' AND updated_at <= ?1
-         ORDER BY updated_at ASC, id ASC
-         LIMIT ?2",
+         WHERE state = 'expired' AND updated_at <= ?1 AND id > ?2
+         ORDER BY id ASC
+         LIMIT ?3",
     )?;
-    let rows = stmt.query_map(params![cutoff_secs, limit], |row| {
+    let rows = stmt.query_map(params![cutoff_secs, after_id, limit], |row| {
         Ok((row.get(0)?, row.get(1)?))
     })?;
     let mut out = Vec::new();
@@ -1387,14 +1389,14 @@ mod tests {
             expire_payment(&conn, p_unpaid.id, true, 1_700_000_500),
             Ok(true)
         ));
-        let due_early = match list_expired_payments_before(&conn, 1_700_000_499, 100) {
+        let due_early = match list_expired_payments_before(&conn, 1_700_000_499, 0, 100) {
             Ok(rows) => rows,
             Err(err) => panic!("list expired: {err}"),
         };
         assert!(!due_early.is_empty());
         assert!(due_early.iter().all(|(id, _)| *id != p_unpaid.id));
         assert!(matches!(
-            list_expired_payments_before(&conn, 1_700_000_500, 100),
+            list_expired_payments_before(&conn, 1_700_000_500, 0, 100),
             Ok(ref rows) if rows.iter().any(|(id, _)| *id == p_unpaid.id)
         ));
         assert!(matches!(
