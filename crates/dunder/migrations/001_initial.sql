@@ -76,10 +76,14 @@ CREATE TABLE request_htlc (
         REFERENCES channel_request(id),
     -- Stored as unsigned 64-bit decimal text because lnd alias channel IDs exceed
     -- SQLite's signed 64-bit INTEGER range.
+    -- One spelling per number (no leading zero), so that the primary key cannot hold the
+    -- same HTLC twice.
     chan_id TEXT NOT NULL
-        CHECK (length(chan_id) > 0 AND chan_id NOT GLOB '*[^0-9]*'),
+        CHECK (length(chan_id) BETWEEN 1 AND 20 AND chan_id NOT GLOB '*[^0-9]*'
+               AND (chan_id = '0' OR chan_id NOT GLOB '0*')),
     htlc_index TEXT NOT NULL
-        CHECK (length(htlc_index) > 0 AND htlc_index NOT GLOB '*[^0-9]*'),
+        CHECK (length(htlc_index) BETWEEN 1 AND 20 AND htlc_index NOT GLOB '*[^0-9]*'
+               AND (htlc_index = '0' OR htlc_index NOT GLOB '0*')),
     amount_msat INTEGER NOT NULL
         CHECK (amount_msat >= 0),
     expiry_height INTEGER NOT NULL

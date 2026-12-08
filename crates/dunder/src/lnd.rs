@@ -15,11 +15,12 @@ use lnd_grpc_rust::invoicesrpc::{
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState as ProtoInvoiceState;
 use lnd_grpc_rust::lnrpc::{
     AddressType, ChannelPoint as ProtoChannelPoint, ClosedChannelsRequest, CommitmentType,
-    DisconnectPeerRequest, EstimateFeeRequest, GetInfoRequest, Initiator as ProtoInitiator,
-    Invoice as ProtoInvoice, InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest,
-    ListInvoiceRequest, ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest,
-    OpenChannelRequest, PaymentHash, PendingChannelsRequest, VerifyMessageRequest,
-    WalletBalanceRequest, WalletBalanceResponse,
+    DelCanceledInvoiceReq, DisconnectPeerRequest, EstimateFeeRequest, GetInfoRequest,
+    Initiator as ProtoInitiator, Invoice as ProtoInvoice,
+    InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest, ListInvoiceRequest,
+    ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest, OpenChannelRequest,
+    PaymentHash, PendingChannelsRequest, VerifyMessageRequest, WalletBalanceRequest,
+    WalletBalanceResponse,
 };
 use lnd_grpc_rust::routerrpc::{ForwardHtlcInterceptRequest, ForwardHtlcInterceptResponse};
 use lnd_grpc_rust::{ConnectOptions, LndClient, LndClientError};
@@ -1046,6 +1047,21 @@ impl Lnd {
             payment_request: resp.payment_request,
             add_index: resp.add_index,
         })
+    }
+
+    /// Deletes one cancelled invoice from lnd (`DeleteCanceledInvoice`). lnd refuses an
+    /// invoice in any other state. Used for the custodial inbox's own expired invoices, so
+    /// that public invoice requests do not grow lnd's database without limit.
+    pub async fn delete_canceled_invoice(&self, payment_hash_hex: &str) -> Result<(), LndError> {
+        let mut client = self.client.clone();
+        let req = DelCanceledInvoiceReq {
+            invoice_hash: payment_hash_hex.to_string(),
+        };
+        self.with_timeout("DeleteCanceledInvoice", async move {
+            client.lightning().delete_canceled_invoice(req).await
+        })
+        .await?;
+        Ok(())
     }
 
     /// Returns the node's current block height via `GetInfo`.

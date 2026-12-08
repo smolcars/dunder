@@ -209,7 +209,6 @@ pub struct AppHandle {
     channel_task: JoinHandle<()>,
     policy_task: Option<JoinHandle<()>>,
     box_payment_task: Option<JoinHandle<()>>,
-    box_payment_wake: Option<Arc<Notify>>,
     box_payment_passes: Option<Arc<AtomicU64>>,
 }
 
@@ -478,7 +477,7 @@ impl App {
                 (None, None)
             };
 
-        let (box_payment_shutdown_tx, box_payment_task, box_payment_wake, box_payment_passes) =
+        let (box_payment_shutdown_tx, box_payment_task, box_payment_passes) =
             if let Some(ref lb) = lightning_box {
                 let (tx, rx) = oneshot::channel();
                 let bp_db = db.clone();
@@ -502,14 +501,9 @@ impl App {
                     )
                     .await;
                 });
-                (
-                    Some(tx),
-                    Some(task),
-                    Some(Arc::clone(&lb.custodial_wake)),
-                    Some(bp_passes),
-                )
+                (Some(tx), Some(task), Some(bp_passes))
             } else {
-                (None, None, None, None)
+                (None, None, None)
             };
 
         let server_db = db.clone();
@@ -553,7 +547,6 @@ impl App {
             channel_task,
             policy_task,
             box_payment_task,
-            box_payment_wake,
             box_payment_passes,
         })
     }
@@ -581,13 +574,6 @@ impl AppHandle {
         self.box_payment_passes
             .as_ref()
             .map_or(0, |counter| counter.load(Ordering::Acquire))
-    }
-
-    /// Wakes the custodial incoming-payment worker if Lightning Box is enabled.
-    pub fn wake_box_payment_worker(&self) {
-        if let Some(ref wake) = self.box_payment_wake {
-            wake.notify_one();
-        }
     }
 
     pub async fn shutdown(mut self) -> Result<(), AppError> {

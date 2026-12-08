@@ -126,7 +126,7 @@ For the invoice request Dunder:
 3. Calls lnd `AddInvoice` with that preimage, the amount, the hash of the metadata as description hash, the expiry (`custodial.invoiceExpirySecs`, default 600), and the memo `lightning-box <the user's public key>`. With a description hash given, lnd keeps the memo in its own record of the invoice and does not put it in the payment request, so the payer never sees it. It is there so that lnd's record says which wallet an invoice was made for even when Dunder's database is lost or restored from a backup ("Restoring a backup").
 4. Stores the payment request on the row and returns it.
 
-The row comes first so that a crash can leave a row without an invoice (it expires, nobody could pay it) but never an invoice that can be paid without a row.
+The row comes first so that a crash can leave a row without an invoice (it expires, nobody could pay it) but never an invoice that can be paid without a row. The expiry is counted from the moment the row is stored. The worker expires a row only if the row still is as the worker read it, with or without an invoice: a decision made before step 4 stored the invoice writes nothing, so a payer is never handed an invoice whose row has just been expired. And step 4 stores nothing on a row that is no longer `unpaid`; the payer then gets an error.
 
 Limits checked in step 2. They decide whether a new invoice is made; they are not a ceiling on what can arrive, because lnd accepts a payment of more than the invoice amount and Dunder credits what it received.
 
@@ -136,7 +136,7 @@ Limits checked in step 2. They decide whether a new invoice is made; they are no
 
 A withdrawal that is not yet `paid` does not make room, because it can still fail. An `unpaid` payment counts until lnd has shown that its invoice can no longer be paid, not until its expiry time, because lnd cancels an expired invoice a little after that time. Unpaid invoices are left out of the total over all users on purpose: the invoice request is public, and if they counted, a few requests could close the custodial inbox for everyone.
 
-The invoice request is public and each one creates an invoice in lnd, so custodial invoice requests have a rate limit of their own per client IP, `custodial.invoicesPerIpPerMinute` (default 10), on top of the general one. lnd keeps cancelled invoices unless it runs with `gc-canceled-invoices-on-the-fly`; see [deployment.md](deployment.md) for the trade-off with the LSP's hold invoices (which otherwise leave `gc-canceled-invoices-on-the-fly` off).
+The invoice request is public and each one creates an invoice in lnd, so custodial invoice requests have a rate limit of their own per client IP, `custodial.invoicesPerIpPerMinute` (default 10), on top of the general one. lnd keeps cancelled invoices, and the LSP needs it to (see [deployment.md](deployment.md)), so Dunder deletes its own: when a payment becomes `expired` because lnd cancelled its invoice, Dunder asks lnd to delete that one invoice (`DeleteCanceledInvoice`, which refuses an invoice in any other state). The row is written first. If the deletion fails the invoice stays in lnd, which costs space and nothing else.
 
 Dunder takes no fee on a custodial payment.
 
@@ -161,7 +161,7 @@ The database enforces both again, as it does for channel opening, so that a bug 
 
 Allowed moves: `unpaid` → `settled`, `expired`; `settled` → `credited`, `review`; `review` → `credited` (admin). `credited` and `expired` are final.
 
-One function advances a payment, as for a channel request: it reads the stored state and lnd's state and takes the next step, and it is safe to run at any time and any number of times. One worker runs it: at start-up, every 5 seconds while any payment is `unpaid` or `settled` or a payment in `review` has a `pending` part, and not at all otherwise. A pass learns which invoices are still open from `ListInvoices` with `pending_only = true`, and looks up the rows that list no longer has one by one.
+One function advances a payment, as for a channel request: it reads the stored state and lnd's state and takes the next step, and it is safe to run at any time and any number of times. One worker runs it: at start-up, and every 5 seconds while any payment is `unpaid` or `settled` or a payment in `review` has a `pending` part. With no such payment it waits until a new row is stored, and runs once an hour so that old `expired` rows are still deleted. A new row wakes a waiting worker and does not make a busy one run sooner: the invoice request is public, and it does not decide how often lnd is asked. A pass learns which invoices are still open from `ListInvoices` with `pending_only = true`, and looks up the rows that list no longer has one by one.
 
 - lnd's invoice state is the truth. A payment becomes `settled` only when lnd reports its invoice settled.
 - When it does, the parts are stored with the move to `settled`, in one transaction. The parts are the HTLCs lnd lists on the invoice in state `SETTLED`, as in the LSP: an invoice also lists the HTLCs of earlier attempts that were cancelled, and those are not parts of the payment.
@@ -237,9 +237,9 @@ The wallet learns the result from its own node, which receives the payment, and 
 
 ### What the database enforces
 
-- A user's alias and public key are unique and cannot change; a user with a payment or withdrawal row cannot be deleted; a user's pay id is unique and cannot change.
+- A user's alias and public key are unique and cannot change; a user with a payment or withdrawal row cannot be deleted, nor replaced by another row under the same id; a user's pay id is unique and cannot change.
 - The allowed moves for payments and withdrawals. A payment's user, hash, amount, comment and expiry, and a withdrawal's user, hash, invoice, amount and expiry, cannot change.
-- A payment part can only be recorded for a `settled` payment, starts `pending`, and only moves to `settled` or `failed`.
+- A payment part can only be recorded for a `settled` payment, starts `pending`, and only moves to `settled` or `failed`. A part is known by its channel id and HTLC index, each stored in one spelling only, so the same HTLC cannot be recorded twice.
 - `settled` → `credited` requires that no part is `pending`, every part is `settled` in the channel, and `credited_msat` equals their sum. `review` → `credited` requires that no part is `pending` and a matching `credit_payment` row in `box_admin_action` whose amount is between 0 and the sum of the settled parts.
 - `credited_msat` is set only on a `credited` row and never changes.
 - A withdrawal starts as `reserved`, only while `box_setting.withdrawals_paused = 0`, for an amount greater than zero and at most the user's balance at that moment. It moves to `sent` only while `withdrawals_paused = 0`. A `failed` withdrawal has a `failure` reason, which must be one allowed from the state it left: `not_sent` from `reserved` only, `lnd_failed` from `sent` or `unknown` only and only with one of lnd's failure reasons stored beside it, `admin` from `unknown` only and only with a matching `fail_withdrawal` row in `box_admin_action`.
@@ -258,12 +258,13 @@ An admin can never mark a withdrawal `paid`, and cannot fail one that lnd has a 
 
 ## lnd permissions
 
-Forwarding needs nothing beyond what Dunder already uses. The custodial inbox adds `AddInvoice` (receiving), and `DecodePayReq`, `SendPaymentV2` and `TrackPaymentV2` (withdrawing), kept in a second permissions file so that a Dunder without the custodial inbox still runs on a macaroon that cannot send a payment. Each milestone adds the permissions it uses to that file, and its end-to-end tests run on a macaroon baked from the two files. An operator who switches `custodial.enabled` off keeps the second file's permissions for as long as any balance or withdrawal is left. `SendCustomMessage` and `SubscribeCustomMessages`, which the original needed, are not used.
+Forwarding needs nothing beyond what Dunder already uses. The custodial inbox adds `AddInvoice` and `DeleteCanceledInvoice` (receiving), and `DecodePayReq`, `SendPaymentV2` and `TrackPaymentV2` (withdrawing), kept in a second permissions file so that a Dunder without the custodial inbox still runs on a macaroon that cannot send a payment. Each milestone adds the permissions it uses to that file, and its end-to-end tests run on a macaroon baked from the two files. An operator who switches `custodial.enabled` off keeps the second file's permissions for as long as any balance or withdrawal is left. `SendCustomMessage` and `SubscribeCustomMessages`, which the original needed, are not used.
 
 ## Known limits
 
 - **A user can move Dunder's liquidity for free.** Someone who pays their own address while their wallet is offline, then withdraws, has moved the amount from Dunder's other channels into the channel with their wallet at no cost. The limits bound the invoice amounts, not what is paid: lnd accepts more than an invoice asks for, so someone who overpays their own invoice moves more.
 - **The balance limits are limits on new invoices.** A balance can end up above `custodial.maxBalanceSat`, and the total above `custodial.maxTotalBalanceSat`, by an overpayment or by several invoices being paid at once.
+- **An invoice lnd creates after Dunder gave up on it has no row.** If lnd answers `AddInvoice` so late that the call timed out and the row has since expired (the expiry plus the lnd call timeout and 5 seconds), lnd can still create the invoice. No payer was given it: the request ended with an error. Someone who reads it from lnd and pays it pays Dunder's node, and Dunder credits nobody; the memo names the wallet it was meant for.
 - **Anyone can keep one user's custodial inbox full.** The invoice request is public, so someone who keeps a user's unpaid invoices at the limit stops others from paying that user while their wallet is offline. Forwarding to a connected wallet is not affected.
 - **A wallet that is connected but slow costs the payer 20 seconds**, and gets no custodial fall-back.
 - **A wallet that connects or disconnects between a payer's two requests** makes that payer start again.

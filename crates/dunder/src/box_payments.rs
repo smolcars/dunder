@@ -21,8 +21,9 @@ use crate::time;
 /// Default poll interval while any custodial payment needs attention (5 seconds).
 pub const DEFAULT_CUSTODIAL_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Minimum gap between consecutive passes so rapid invoice creation cannot spin back-to-back.
-const MIN_PASS_GAP: Duration = Duration::from_millis(100);
+/// How often an idle worker still runs a pass, so that the last `expired` rows are deleted
+/// when their 24 hours are over although nothing else is happening.
+const IDLE_PASS_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Extra seconds added to `lnd.callTimeoutSecs` before expiring an `unpaid` custodial
 /// payment that lnd has no invoice for.
@@ -99,10 +100,11 @@ fn decode_payment_hash(row: &BoxPayment) -> Result<[u8; 32], AdvanceError> {
 
 /// Runs the Lightning Box custodial incoming-payment worker.
 ///
-/// Runs a pass immediately at startup, whenever woken (e.g. a new custodial invoice row was
-/// stored), and every `poll_interval` (default 5 seconds) while the store lists any row to
-/// examine (`unpaid`, `settled`, or `review` with a `pending` part). When there is nothing
-/// to examine, it waits only for a wake or shutdown.
+/// Runs a pass at startup and then every `poll_interval` (default 5 seconds) while the store
+/// lists any row to examine (`unpaid`, `settled`, or `review` with a `pending` part). With
+/// nothing to examine it waits for a wake (a new custodial invoice row was stored) and
+/// otherwise runs once an hour. A wake does not shorten the wait while there is work: the
+/// invoice request is public, and it must not decide how often lnd is asked.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_worker(
     lnd_call_timeout_secs: u64,
@@ -115,7 +117,6 @@ pub async fn run_worker(
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     let not_found_grace_secs = lnd_call_timeout_secs.saturating_add(NOT_FOUND_EXPIRY_MARGIN_SECS);
-    let pass_gap = MIN_PASS_GAP.min(poll_interval);
 
     loop {
         let pass = tokio::select! {
@@ -132,29 +133,19 @@ pub async fn run_worker(
             PassOutcome::DbClosed => break,
         };
 
-        if !has_work {
+        if has_work {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => break,
+                () = tokio::time::sleep(poll_interval) => {}
+            }
+        } else {
             tokio::select! {
                 biased;
                 _ = &mut shutdown_rx => break,
                 () = wake.notified() => {}
+                () = tokio::time::sleep(IDLE_PASS_INTERVAL) => {}
             }
-            continue;
-        }
-
-        if !pass_gap.is_zero() {
-            tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => break,
-                () = tokio::time::sleep(pass_gap) => {}
-            }
-        }
-
-        let remaining = poll_interval.saturating_sub(pass_gap);
-        tokio::select! {
-            biased;
-            _ = &mut shutdown_rx => break,
-            () = wake.notified() => {}
-            () = tokio::time::sleep(remaining) => {}
         }
     }
 
@@ -285,6 +276,7 @@ async fn advance_payment(
     };
 
     let now_secs = time::unix_now_secs();
+    let cancelled_on_lnd = lnd_view == LndPaymentView::Cancelled;
     let step = decide_payment_step(&row, &lnd_view, now_secs, not_found_grace_secs);
     match step {
         CustodialPaymentStep::Wait => Ok(()),
@@ -300,8 +292,16 @@ async fn advance_payment(
         }
 
         CustodialPaymentStep::MarkExpired { reason } => {
+            let seen_with_invoice = row.lnd_add_index.is_some();
             let moved = db
-                .call(move |conn| Ok(store::expire_payment(conn, payment_id, now_secs)?))
+                .call(move |conn| {
+                    Ok(store::expire_payment(
+                        conn,
+                        payment_id,
+                        seen_with_invoice,
+                        now_secs,
+                    )?)
+                })
                 .await?;
             if moved {
                 log::info!(
@@ -309,6 +309,18 @@ async fn advance_payment(
                     row.id,
                     row.payment_hash
                 );
+                // The row is final, so the cancelled invoice is of no more use. lnd keeps
+                // cancelled invoices, and anyone can ask for a custodial invoice. If this
+                // fails the invoice stays in lnd, which costs space and nothing else.
+                if cancelled_on_lnd
+                    && let Err(err) = lnd.delete_canceled_invoice(&row.payment_hash).await
+                {
+                    log::debug!(
+                        "box_payment_id={} payment_hash={} could not delete the cancelled invoice from lnd: {err}",
+                        row.id,
+                        row.payment_hash
+                    );
+                }
             }
             Ok(())
         }

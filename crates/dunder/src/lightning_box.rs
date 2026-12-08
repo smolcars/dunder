@@ -1718,20 +1718,12 @@ async fn handle_custodial_pay_callback(
     let Ok(expiry_i64) = i64::try_from(custodial.invoice_expiry_secs) else {
         return lnurl_error_response("Service temporarily unavailable.");
     };
-    let created_at = time::unix_now_secs();
-    let expires_at = created_at.saturating_add(expiry_i64);
-
-    let new_payment = NewBoxPayment {
-        user_id: user.id,
-        payment_hash: payment_hash.clone(),
-        amount_msat,
-        comment: params.comment,
-        expires_at,
-        created_at,
-    };
+    let user_id = user.id;
+    let comment = params.comment;
     let limits = custodial.limits;
     let switch = lb.switch.clone();
     let hub = lb.hub.clone();
+    let wake = Arc::clone(&lb.custodial_wake);
     let pubkey_check = user.pubkey.clone();
     let payment = match state
         .db
@@ -1742,7 +1734,24 @@ async fn handle_custodial_pay_callback(
             if hub.is_connected(&pubkey_check) {
                 return Ok(CustodialInsertResult::WalletOnline);
             }
+            // The clock is read here and not before this job was queued, so that the
+            // expiry counts from the moment the row exists.
+            let created_at = time::unix_now_secs();
+            let new_payment = NewBoxPayment {
+                user_id,
+                payment_hash,
+                amount_msat,
+                comment,
+                expires_at: created_at.saturating_add(expiry_i64),
+                created_at,
+            };
             let outcome = store::insert_payment(conn, &new_payment, limits)?;
+            // Woken here, where the row was stored, and not by the handler: this job runs
+            // to its end even if the payer has gone and the handler is dropped, and a row
+            // nobody watches would keep its place under the user's limit.
+            if matches!(outcome, InsertPaymentOutcome::Inserted(_)) {
+                wake.notify_one();
+            }
             Ok(CustodialInsertResult::Outcome(outcome))
         })
         .await
@@ -1773,10 +1782,6 @@ async fn handle_custodial_pay_callback(
             return lnurl_error_response("Service temporarily unavailable.");
         }
     };
-
-    // Wake the worker as soon as the `unpaid` row exists so a failed or interrupted
-    // `AddInvoice` call still gets watched and expired (or settled if lnd created it).
-    lb.custodial_wake.notify_one();
 
     // Step 3: call lnd `AddInvoice` with the preimage, amount, metadata description hash,
     // expiry, and memo naming the user's public key.
@@ -1817,8 +1822,9 @@ async fn handle_custodial_pay_callback(
         }
     };
 
-    // Step 4: store payment_request and lnd_add_index on the row, wake the worker, and
-    // return the invoice.
+    // Step 4: store payment_request and lnd_add_index on the row and return the invoice.
+    // The worker meets the row at its next pass, within its poll interval; nobody can pay
+    // the invoice before this function has returned it.
     let payment_id = payment.id;
     let pr_to_store = added.payment_request.clone();
     let add_index = added.add_index;
@@ -1845,8 +1851,6 @@ async fn handle_custodial_pay_callback(
             return lnurl_error_response("Unable to create invoice right now.");
         }
     };
-
-    lb.custodial_wake.notify_one();
 
     if !stored {
         log::warn!(

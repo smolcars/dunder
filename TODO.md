@@ -144,7 +144,7 @@ Lightning Addresses for wallets, in the same process as the LSP. The design is i
 - [x] `box_payment` and its parts, with the allowed moves and the crediting rules enforced by the database
 - [x] Dunder answers LNURL-pay itself for a wallet that is not connected (`/api/v1/box/pay/<pay id>/custodial`): row first, then `AddInvoice` with a preimage Dunder made and the user's public key in the memo; limits per user and in total, and a rate limit per client IP on custodial invoices
 - [x] Dunder refuses to start with Lightning Box switched off while a balance or an unfinished payment exists
-- [x] Second lnd permissions file for the custodial inbox, starting with `AddInvoice`; the custodial end-to-end tests run on a macaroon baked from both files
+- [x] Second lnd permissions file for the custodial inbox, starting with `AddInvoice` and `DeleteCanceledInvoice`; the custodial end-to-end tests run on a macaroon baked from both files
 - [x] One worker advances payments from lnd's invoice state, records the settled parts, waits for each to be final, credits or sends to `review`, and keeps resolving the pending parts of a payment in `review`
 - [x] Balance in `status` and in the `ready` and `balance` messages
 - [x] End-to-end: a payment to an offline wallet is credited once final; an invoice over the balance limit is refused; Dunder restarts between payment and credit
@@ -180,7 +180,7 @@ This is where funds leave. The rules are in docs/lightning-box.md under "Custodi
 
 ### LB7. Operations
 
-- [ ] Deployment guide: the `lightningBox` config section, the reverse proxy route for `/.well-known/lnurlp/`, WebSocket pass-through, the open-file limit for many connections, the two macaroon permission files, lnd's `gc-canceled-invoices-on-the-fly`, backups now that Dunder holds balances
+- [ ] Deployment guide: the `lightningBox` config section, the reverse proxy route for `/.well-known/lnurlp/`, WebSocket pass-through, the open-file limit for many connections, the two macaroon permission files, backups now that Dunder holds balances
 - [ ] A way to bring a restored database back in line with lnd's payment history (today a person compares them by hand; see "Restoring a backup" in docs/lightning-box.md)
 - [ ] README and example config
 - [ ] Cutover notes: users of the original register again; nothing is migrated

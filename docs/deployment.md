@@ -27,7 +27,7 @@ Dunder checks what it can at startup and refuses to start with a clear error if 
 **Leave off:**
 
 - `gc-canceled-invoices-on-startup` and `gc-canceled-invoices-on-the-fly` — Dunder reads cancelled invoices from `lnd` to confirm the payer was refunded before marking an LSP request `cancelled`. If `lnd` deletes a cancelled hold invoice while a request is `settling`, Dunder leaves it `settling` until an admin resolves it via `cancel-settling`.
-  - **Note when using the Lightning Box custodial inbox:** each public custodial invoice request creates an invoice in `lnd`, and `lnd` keeps cancelled invoices unless `gc-canceled-invoices-on-the-fly=true` is enabled (`lightningBox.custodial.invoicesPerIpPerMinute` bounds the rate at which invoices can be created). Custodial `unpaid` invoices still expire cleanly if `lnd` garbage-collects cancelled invoices (once `expires_at` plus `lnd.callTimeoutSecs` plus 5 seconds has passed), but on a node that also runs the LSP, enabling `gc-canceled-invoices-on-the-fly` reintroduces the `settling` hold-invoice trade-off above. Leave it off when LSP channel sales are active, or enable it only if you accept occasionally resolving deleted cancelled `settling` hold invoices via `cancel-settling`.
+  - The Lightning Box custodial inbox does not need them either. Anyone can ask for a custodial invoice, and each request creates one in `lnd`; once such an invoice has expired and `lnd` has cancelled it, Dunder deletes that one invoice itself (`DeleteCanceledInvoice`), so they do not pile up and the LSP's cancelled hold invoices stay where they are.
 - `requireinterceptor` — with this enabled, `lnd` stalls or fails every forward whenever Dunder is stopped, including payments to wallets' channels; without it, `lnd` forwards normally while Dunder is down.
 
 **Other lnd notes:**
@@ -48,7 +48,7 @@ bake_dir="$(mktemp -d)" && (umask 077 && lncli bakemacaroon \
   $(grep -Ev '^[[:space:]]*(#|$)' deploy/lnd-macaroon-permissions.txt))
 ```
 
-If you enable the Lightning Box custodial inbox (`lightningBox.custodial.enabled: true`), bake the macaroon from **both** [deploy/lnd-macaroon-permissions.txt](../deploy/lnd-macaroon-permissions.txt) and [deploy/lnd-macaroon-permissions-custodial.txt](../deploy/lnd-macaroon-permissions-custodial.txt) (which adds `uri:/lnrpc.Lightning/AddInvoice` for receiving custodial payments):
+If you enable the Lightning Box custodial inbox (`lightningBox.custodial.enabled: true`), bake the macaroon from **both** [deploy/lnd-macaroon-permissions.txt](../deploy/lnd-macaroon-permissions.txt) and [deploy/lnd-macaroon-permissions-custodial.txt](../deploy/lnd-macaroon-permissions-custodial.txt) (which adds `uri:/lnrpc.Lightning/AddInvoice` for receiving custodial payments and `uri:/lnrpc.Lightning/DeleteCanceledInvoice` for removing its own expired invoices):
 
 ```sh
 bake_dir="$(mktemp -d)" && (umask 077 && lncli bakemacaroon \

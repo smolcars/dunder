@@ -89,17 +89,26 @@ CREATE INDEX idx_box_payment_state ON box_payment(state);
 CREATE INDEX idx_box_payment_expired_updated_at
     ON box_payment(updated_at)
     WHERE state = 'expired';
+-- Lets the sum over all credited payments, which every new custodial invoice needs, be
+-- read from the index alone.
+CREATE INDEX idx_box_payment_credited_msat
+    ON box_payment(credited_msat)
+    WHERE state = 'credited';
 
 CREATE TABLE box_payment_htlc (
     payment_id INTEGER NOT NULL
         REFERENCES box_payment(id),
     -- Stored as unsigned 64-bit decimal text because lnd alias channel IDs exceed
     -- SQLite's signed 64-bit INTEGER range.
+    -- One spelling per number (no leading zero), so that the primary key below cannot hold
+    -- the same HTLC twice.
     chan_id TEXT NOT NULL
-        CHECK (length(chan_id) > 0 AND chan_id NOT GLOB '*[^0-9]*'
+        CHECK (length(chan_id) BETWEEN 1 AND 20 AND chan_id NOT GLOB '*[^0-9]*'
+               AND (chan_id = '0' OR chan_id NOT GLOB '0*')
                AND instr(chan_id, char(0)) = 0),
     htlc_index TEXT NOT NULL
-        CHECK (length(htlc_index) > 0 AND htlc_index NOT GLOB '*[^0-9]*'
+        CHECK (length(htlc_index) BETWEEN 1 AND 20 AND htlc_index NOT GLOB '*[^0-9]*'
+               AND (htlc_index = '0' OR htlc_index NOT GLOB '0*')
                AND instr(htlc_index, char(0)) = 0),
     amount_msat INTEGER NOT NULL
         CHECK (amount_msat >= 0),
@@ -146,6 +155,17 @@ CREATE INDEX idx_box_admin_action_payment_id
 CREATE UNIQUE INDEX idx_box_admin_action_one_credit_per_payment
     ON box_admin_action(payment_id)
     WHERE action = 'credit_payment';
+
+-- A user with a payment cannot be deleted. The foreign key alone does not say that: it is
+-- checked when a statement ends, so INSERT OR REPLACE could swap in another user under the
+-- same id, and that user would own the payments. REPLACE runs this trigger because Dunder
+-- opens the database with recursive_triggers on.
+CREATE TRIGGER trg_box_user_before_delete
+BEFORE DELETE ON box_user
+BEGIN
+    SELECT RAISE(ABORT, 'box_user with a payment cannot be deleted')
+    WHERE EXISTS (SELECT 1 FROM box_payment WHERE user_id = OLD.id);
+END;
 
 CREATE TRIGGER trg_box_payment_before_insert
 BEFORE INSERT ON box_payment
@@ -196,23 +216,7 @@ BEGIN
         OR (OLD.state = 'review' AND NEW.state = 'credited')
     );
 
-    SELECT RAISE(ABORT, 'box_payment cannot become credited without recorded payment parts')
-    WHERE OLD.state = 'settled'
-      AND NEW.state = 'credited'
-      AND NOT EXISTS (
-          SELECT 1 FROM box_payment_htlc
-          WHERE payment_id = OLD.id
-      );
-
-    SELECT RAISE(ABORT, 'box_payment cannot become credited while a payment part is pending')
-    WHERE OLD.state = 'settled'
-      AND NEW.state = 'credited'
-      AND EXISTS (
-          SELECT 1 FROM box_payment_htlc
-          WHERE payment_id = OLD.id
-            AND resolution = 'pending'
-      );
-
+    -- A pending part is not 'settled', so this refuses it as well.
     SELECT RAISE(ABORT, 'box_payment cannot become credited unless every part settled off-chain')
     WHERE OLD.state = 'settled'
       AND NEW.state = 'credited'
@@ -222,6 +226,8 @@ BEGIN
             AND (resolution != 'settled' OR offchain != 1)
       );
 
+    -- With no part recorded the sum is NULL, which no credited_msat equals: a payment
+    -- without parts cannot be credited.
     SELECT RAISE(ABORT, 'box_payment credited_msat must equal the sum of its payment parts')
     WHERE OLD.state = 'settled'
       AND NEW.state = 'credited'

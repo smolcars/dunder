@@ -842,20 +842,22 @@ pub fn apply_payment_htlc_resolutions(
     })
 }
 
-/// Moves an `unpaid` `box_payment` row to `expired` inside a `BEGIN IMMEDIATE` transaction.
+/// Moves an `unpaid` `box_payment` row to `expired`, but only if it still is as the caller
+/// saw it: with or without an invoice. The worker decides from a row it read before it asked
+/// lnd. If the invoice request stored its invoice in between, the decision was made about a
+/// row that no longer exists, and nothing is written.
 pub fn expire_payment(
-    conn: &mut Connection,
+    conn: &Connection,
     payment_id: i64,
+    seen_with_invoice: bool,
     now_secs: i64,
 ) -> Result<bool, StoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let changed = tx.execute(
+    let changed = conn.execute(
         "UPDATE box_payment
          SET state = 'expired', updated_at = ?1
-         WHERE id = ?2 AND state = 'unpaid'",
-        params![now_secs, payment_id],
+         WHERE id = ?2 AND state = 'unpaid' AND (lnd_add_index IS NOT NULL) = ?3",
+        params![now_secs, payment_id, seen_with_invoice],
     )?;
-    tx.commit()?;
     Ok(changed == 1)
 }
 
@@ -1116,7 +1118,7 @@ mod tests {
             BoxPaymentState::Expired => {
                 let p = insert_unpaid(conn, user_id, hash_byte, 10_000, 1_700_000_000);
                 assert!(matches!(
-                    expire_payment(conn, p.id, 1_700_000_100),
+                    expire_payment(conn, p.id, false, 1_700_000_100),
                     Ok(true)
                 ));
                 match get_payment(conn, p.id) {
@@ -1307,6 +1309,19 @@ mod tests {
             conn.execute("DELETE FROM box_user WHERE id = ?1", params![alice.id])
                 .is_err()
         );
+        // Nor replaced by another user under the same id, who would then own the payments.
+        // The foreign key alone allows this: it only looks at the end of the statement.
+        assert!(
+            conn.execute(
+                "INSERT OR REPLACE INTO box_user (id, alias, pubkey, pay_id, created_at)
+                 VALUES (?1, 'mallory', ?2, ?3, 1700000000)",
+                params![alice.id, pubkey("03", 'f'), "f".repeat(32)]
+            )
+            .is_err()
+        );
+        assert!(
+            matches!(get_user_by_id(&conn, alice.id), Ok(Some(ref u)) if u.alias == alice.alias)
+        );
         assert!(conn.execute("DELETE FROM box_payment_htlc", []).is_err());
 
         // payment_request / lnd_add_index can be set once while unpaid and never changed.
@@ -1340,8 +1355,18 @@ mod tests {
         // Expire and delete older-than-cutoff works: older expired rows from the matrix
         // above (updated_at <= 1_700_000_400) are removed at cutoff 1_700_000_499 while
         // p_unpaid (expired at 1_700_000_500) survives until cutoff 1_700_000_500.
+        // A decision to expire that was made before the invoice was stored writes nothing:
+        // the payer may hold that invoice by now.
         assert!(matches!(
-            expire_payment(&mut conn, p_unpaid.id, 1_700_000_500),
+            expire_payment(&conn, p_unpaid.id, false, 1_700_000_500),
+            Ok(false)
+        ));
+        assert!(matches!(
+            get_payment(&conn, p_unpaid.id),
+            Ok(Some(ref p)) if p.state == BoxPaymentState::Unpaid
+        ));
+        assert!(matches!(
+            expire_payment(&conn, p_unpaid.id, true, 1_700_000_500),
             Ok(true)
         ));
         assert!(
@@ -1402,6 +1427,19 @@ mod tests {
             ),
             Ok(true)
         ));
+        // An HTLC has one spelling. With a leading zero it would be a second row for the
+        // same HTLC, and its amount would be credited twice.
+        for (chan_id, htlc_index) in [("0500", "1"), ("500", "01"), ("00", "7")] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO box_payment_htlc (payment_id, chan_id, htlc_index, amount_msat, resolution)
+                     VALUES (?1, ?2, ?3, 6000, 'pending')",
+                    params![p_guards.id, chan_id, htlc_index]
+                )
+                .is_err(),
+                "chan_id={chan_id} htlc_index={htlc_index} must be refused"
+            );
+        }
         // Both pending -> refused.
         assert!(
             conn.execute(
@@ -1736,7 +1774,10 @@ mod tests {
         );
 
         // 3. Expire p2 -> alice's unpaid count drops to 1 and exposure drops to 20_000.
-        assert!(matches!(expire_payment(&mut conn, p2.id, 1_500), Ok(true)));
+        assert!(matches!(
+            expire_payment(&conn, p2.id, false, 1_500),
+            Ok(true)
+        ));
         assert_eq!(
             user_balance_room_msat(&conn, alice.id, limits.max_balance_msat).ok(),
             Some(30_000)

@@ -1552,7 +1552,6 @@ async fn lightning_box_custodial_receiving_restart_and_limits() {
                 .await,
             "cancel pr3 on lnd",
         );
-        app.wake_box_payment_worker();
 
         let exp_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let hash3_hex = decoded3.payment_hash.clone();
@@ -1584,6 +1583,26 @@ async fn lightning_box_custodial_receiving_restart_and_limits() {
             query_box_status_balance(&http, &base_url, &mut alice_lnd, &alice_pubkey).await,
             15_000
         );
+        // Dunder deletes its expired invoice from lnd, so that public invoice requests do
+        // not fill lnd's database.
+        let gone_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let found = dunder_lnd
+                .lightning()
+                .lookup_invoice(PaymentHash {
+                    r_hash: must(dunder::hex::decode(&hash3_hex), "decode hash3"),
+                    ..Default::default()
+                })
+                .await;
+            if found.is_err() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < gone_deadline,
+                "the cancelled custodial invoice is still in lnd"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
 
         // Create one more small invoice (5_000 msat) while offline so we can also test live
         // WebSocket `balance` push after the restart!
@@ -1627,7 +1646,6 @@ async fn lightning_box_custodial_receiving_restart_and_limits() {
         // Run two additional worker passes and verify the balance does not change.
         for _ in 0..2 {
             let before = restarted_app.box_payment_passes();
-            restarted_app.wake_box_payment_worker();
             let pass_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             while restarted_app.box_payment_passes() <= before {
                 assert!(

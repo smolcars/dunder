@@ -9,3 +9,5 @@
 
 # lnrpc.Lightning
 uri:/lnrpc.Lightning/AddInvoice
+# Deletes one cancelled invoice: Dunder removes its own expired custodial invoices.
+uri:/lnrpc.Lightning/DeleteCanceledInvoice
