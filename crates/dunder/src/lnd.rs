@@ -18,10 +18,10 @@ use lnd_grpc_rust::lnrpc::payment::PaymentStatus as ProtoPaymentStatus;
 use lnd_grpc_rust::lnrpc::{
     AddressType, ChannelPoint as ProtoChannelPoint, ClosedChannelsRequest, CommitmentType,
     DelCanceledInvoiceReq, DisconnectPeerRequest, EstimateFeeRequest, GetInfoRequest,
-    HtlcAttempt as ProtoHtlcAttempt, Initiator as ProtoInitiator, Invoice as ProtoInvoice,
-    InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest, ListInvoiceRequest,
-    ListPaymentsRequest, ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest,
-    OpenChannelRequest, PayReqString, Payment as ProtoPayment,
+    Hop as ProtoHop, HtlcAttempt as ProtoHtlcAttempt, Initiator as ProtoInitiator,
+    Invoice as ProtoInvoice, InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest,
+    ListInvoiceRequest, ListPaymentsRequest, ListPeersRequest, LookupHtlcResolutionRequest,
+    NewAddressRequest, OpenChannelRequest, PayReqString, Payment as ProtoPayment,
     PaymentFailureReason as ProtoPaymentFailureReason, PaymentHash, PendingChannelsRequest,
     VerifyMessageRequest, WalletBalanceRequest, WalletBalanceResponse,
 };
@@ -2460,10 +2460,11 @@ fn parse_audit_payment(payment: ProtoPayment) -> Result<AuditLndPaymentRaw, LndE
 
 /// The public key a payment was sent to: the last hop of its succeeded attempts' routes, or of
 /// its in-flight attempts' if none succeeded, or of its failed attempts' if none is in flight
-/// (lnd reports a payment between two tries as in flight with only failed attempts). `None`
-/// when the payment has no attempt yet, and when the attempts end at different keys, as the
-/// parts of a payment over blinded paths do: such a payment has no destination that can be
-/// read from the routes.
+/// (lnd reports a payment between two tries as in flight with only failed attempts).
+///
+/// `None` when the destination cannot be read from the routes: the payment has no attempt yet;
+/// an attempt ends in a blinded hop, whose key is a blinded one that names no node; or the
+/// attempts end at different keys.
 fn extract_payment_destination_pubkey(htlcs: &[ProtoHtlcAttempt]) -> Option<String> {
     for target in [
         ProtoHtlcStatus::Succeeded,
@@ -2473,16 +2474,107 @@ fn extract_payment_destination_pubkey(htlcs: &[ProtoHtlcAttempt]) -> Option<Stri
         let mut last_hops = htlcs
             .iter()
             .filter(|attempt| ProtoHtlcStatus::try_from(attempt.status).ok() == Some(target))
-            .filter_map(|attempt| attempt.route.as_ref().and_then(|r| r.hops.last()))
-            .map(|hop| hop.pub_key.as_str())
-            .filter(|pub_key| !pub_key.is_empty());
+            .filter_map(|attempt| attempt.route.as_ref().and_then(|r| r.hops.last()));
         let Some(first) = last_hops.next() else {
             continue;
         };
-        if last_hops.any(|other| other != first) {
+        let names_a_node = |hop: &ProtoHop| {
+            !hop.pub_key.is_empty()
+                && hop.encrypted_data.is_empty()
+                && hop.blinding_point.is_empty()
+        };
+        if !names_a_node(first)
+            || last_hops.any(|other| !names_a_node(other) || other.pub_key != first.pub_key)
+        {
             return None;
         }
-        return Some(first.to_string());
+        return Some(first.pub_key.clone());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lnd_grpc_rust::lnrpc::Route as ProtoRoute;
+
+    /// The audit counts a payout for the wallet this function names, so a wrong key hides a
+    /// payout and a guessed one charges it to the wrong wallet.
+    #[test]
+    fn payment_destination_is_read_only_when_the_routes_name_one_node() {
+        let attempt = |status: ProtoHtlcStatus, last_hop: ProtoHop| ProtoHtlcAttempt {
+            status: status as i32,
+            route: Some(ProtoRoute {
+                hops: vec![
+                    ProtoHop {
+                        pub_key: "first-hop".to_string(),
+                        ..ProtoHop::default()
+                    },
+                    last_hop,
+                ],
+                ..ProtoRoute::default()
+            }),
+            ..ProtoHtlcAttempt::default()
+        };
+        let to = |pub_key: &str| ProtoHop {
+            pub_key: pub_key.to_string(),
+            ..ProtoHop::default()
+        };
+        let blinded = |pub_key: &str| ProtoHop {
+            encrypted_data: vec![1],
+            ..to(pub_key)
+        };
+        use ProtoHtlcStatus::{Failed, InFlight, Succeeded};
+
+        let cases: Vec<(&str, Vec<ProtoHtlcAttempt>, Option<&str>)> = vec![
+            ("no attempt yet", vec![], None),
+            (
+                "succeeded attempts decide, whatever failed ones tried",
+                vec![
+                    attempt(Failed, to("other")),
+                    attempt(Succeeded, to("alice")),
+                    attempt(Succeeded, to("alice")),
+                ],
+                Some("alice"),
+            ),
+            (
+                "in flight before failed",
+                vec![attempt(Failed, to("other")), attempt(InFlight, to("alice"))],
+                Some("alice"),
+            ),
+            (
+                "between two tries only failed attempts exist",
+                vec![attempt(Failed, to("alice"))],
+                Some("alice"),
+            ),
+            (
+                "attempts ending at different keys",
+                vec![
+                    attempt(Succeeded, to("alice")),
+                    attempt(Succeeded, to("bob")),
+                ],
+                None,
+            ),
+            (
+                "a single blinded route names no node",
+                vec![attempt(Succeeded, blinded("blinded-key"))],
+                None,
+            ),
+            (
+                "one blinded part among others",
+                vec![
+                    attempt(Succeeded, to("alice")),
+                    attempt(Succeeded, blinded("alice")),
+                ],
+                None,
+            ),
+        ];
+        for (name, htlcs, expected) in cases {
+            assert_eq!(
+                extract_payment_destination_pubkey(&htlcs).as_deref(),
+                expected,
+                "{name}"
+            );
+        }
+    }
 }
