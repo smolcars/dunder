@@ -246,12 +246,13 @@ impl App {
         let opening_switch =
             ChannelOpeningSwitch::new(config.channel.opening_enabled, opening_paused);
 
-        let lightning_box = if config.lightning_box_enabled() {
+        // `lightning_box_domain` is `Some` exactly when Lightning Box is enabled: validation
+        // refuses an enabled config without a usable domain.
+        let lightning_box = if let Some(domain) = config.lightning_box_domain() {
             let box_paused = db
                 .call(|conn| Ok(::lightning_box::store::is_paused(conn)?))
                 .await?;
             let switch = LightningBoxSwitch::new(box_paused);
-            let domain = config.lightning_box_domain().unwrap_or_default();
             let reserved_aliases = config
                 .lightning_box
                 .as_ref()
