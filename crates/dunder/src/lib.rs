@@ -9,6 +9,7 @@ pub mod eligibility;
 pub mod fees;
 pub mod hex;
 pub mod http;
+pub mod lightning_box;
 pub mod lnd;
 pub mod lnurl;
 pub mod logging;
@@ -34,6 +35,7 @@ use crate::channels::ChannelTimings;
 use crate::config::{Config, ConfigError};
 use crate::dashboard::{DashboardAssets, DashboardError};
 use crate::db::{Db, DbError};
+use crate::lightning_box::{LightningBoxRuntime, LightningBoxSwitch};
 use crate::lnd::{Lnd, LndError, NodeInfo};
 use crate::payments::PaymentWorkerTimings;
 
@@ -244,6 +246,35 @@ impl App {
         let opening_switch =
             ChannelOpeningSwitch::new(config.channel.opening_enabled, opening_paused);
 
+        let lightning_box = if config.lightning_box_enabled() {
+            let box_paused = db
+                .call(|conn| Ok(::lightning_box::store::is_paused(conn)?))
+                .await?;
+            let switch = LightningBoxSwitch::new(box_paused);
+            let domain = config.lightning_box_domain().unwrap_or_default();
+            let reserved_aliases = config
+                .lightning_box
+                .as_ref()
+                .map(|lb| {
+                    lb.reserved_aliases
+                        .iter()
+                        .filter_map(|raw| ::lightning_box::Alias::parse(raw).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            log::info!(
+                "lightning box enabled (domain={domain} runtime_paused={})",
+                switch.is_paused()
+            );
+            Some(LightningBoxRuntime {
+                domain,
+                reserved_aliases,
+                switch,
+            })
+        } else {
+            None
+        };
+
         log::info!("connecting to lnd at {}", config.lnd.grpc_address);
         let lnd = Lnd::connect(&config.lnd).await?;
         let node_info = lnd.get_info().await?;
@@ -366,6 +397,7 @@ impl App {
                     started,
                     login_secret,
                     dashboard,
+                    lightning_box,
                 },
                 http_shutdown_rx,
             )
