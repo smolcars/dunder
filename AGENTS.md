@@ -2,6 +2,8 @@
 
 Dunder is a Lightning Service Provider for Blixt Wallet, built on lnd. This repository is a Rust rewrite of [hsjoberg/dunder-lsp](https://github.com/hsjoberg/dunder-lsp) (TypeScript). It is not a drop-in replacement.
 
+The same process also runs Lightning Box, a Rust rewrite of [hsjoberg/lightning-box](https://github.com/hsjoberg/lightning-box): Lightning Addresses for wallets, with an optional custodial inbox. Its rules live in `crates/lightning-box`; `crates/dunder` mounts them.
+
 ## Commands
 
 - Build: `cargo build`
@@ -19,11 +21,12 @@ Dunder is a Lightning Service Provider for Blixt Wallet, built on lnd. This repo
 ## Read first
 
 - [docs/design.md](docs/design.md): how the new version works, what was decided and what is still open.
+- [docs/lightning-box.md](docs/lightning-box.md): the same for Lightning Box.
 - [TODO.md](TODO.md): the work list. Tick items off as they land.
 
 ## Priorities, in order
 
-1. **Security.** Dunder must never lose funds. A code path where Dunder pays out (opens a channel with a pushed amount) before it is certain of being paid is a bug, whatever else it achieves.
+1. **Security.** Dunder must never lose funds. A code path where Dunder pays out (opens a channel with a pushed amount, or pays a Lightning Box withdrawal) before it is certain of being paid is a bug, whatever else it achieves.
 2. **Few dependencies.** Add a crate only when it is really needed. Write small things by hand (hex, rate limiting, caches) instead of pulling in a crate. Say why in the commit message when you add one.
 3. **Fast CI.** Before adding a CI step, check what it costs in time. Keep caching working.
 
@@ -31,7 +34,7 @@ Dunder is a Lightning Service Provider for Blixt Wallet, built on lnd. This repo
 
 - Order of operations is fixed: check while the invoice is held, record the decision in the database, settle, then open the channel. See docs/design.md.
 - Write the decision to the database before the lnd call that acts on it, so a crash at any point can be recovered from.
-- Never retry a channel open whose result is unknown. Find out from lnd what happened first.
+- Never retry a channel open or a payout whose result is unknown. Find out from lnd what happened first.
 - Amounts are integers: millisatoshi for Lightning payment amounts, satoshi for on-chain values, channel sizes and pushed amounts; every column and field name carries its unit (`_msat`, `_sat`). No floating point for money.
 - Each money-handling change needs a test, and an end-to-end test where it involves lnd.
 
@@ -65,5 +68,5 @@ The aim is correctness, not a coverage number.
 ## Working in this repository
 
 - The default branch is `master`. Work lands through pull requests: one branch per milestone in TODO.md, reviewed, then squash-merged once CI passes.
-- The original TypeScript code is the reference when porting behaviour. Clone https://github.com/hsjoberg/dunder-lsp outside this repository and read it; do not copy its structure.
-- Keep the docs in step with the code: a change that makes docs/design.md or TODO.md wrong updates them in the same commit.
+- The original TypeScript code is the reference when porting behaviour. Clone https://github.com/hsjoberg/dunder-lsp (or https://github.com/hsjoberg/lightning-box) outside this repository and read it; do not copy its structure.
+- Keep the docs in step with the code: a change that makes docs/design.md, docs/lightning-box.md or TODO.md wrong updates them in the same commit.
