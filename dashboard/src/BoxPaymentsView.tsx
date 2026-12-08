@@ -144,13 +144,14 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
     form: Extract<CreditFormState, { readonly phase: "editing" | "refused" | "reviewing" }>,
     subject: string,
     summary: string,
+    pageReloaded = true,
   ): void => {
     submissions.invalidate();
     confirmDelay.clear();
     setAmountError(null);
     setNoteError(null);
     setForm(null);
-    setWriteNotice(buildFormClosedNotice(form, subject, summary));
+    setWriteNotice(buildFormClosedNotice(form, subject, summary, pageReloaded));
   };
 
   const runLoad = async (
@@ -219,6 +220,7 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
             currentForm,
             `Payment #${currentForm.draft.paymentId}`,
             "The list could not be loaded. The form was closed and nothing more was sent.",
+            false,
           );
         }
       }

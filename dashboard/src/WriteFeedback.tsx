@@ -100,13 +100,16 @@ export function buildFormClosedNotice<TDraft, TPayload, TResult>(
   >,
   subject: string,
   summary: string,
+  pageReloaded = true,
 ): PageWriteNotice {
-  // The form that showed why the send was refused is gone, so the notice has to say it.
+  // The form that showed why the send was refused is gone, so the notice has to say it. The
+  // note about a copy recorded earlier speaks of what the page now shows, so it is left out
+  // when the page could not be loaded.
   let detail: string | null = null;
   if (form.phase === "refused") {
     const { code, explanation, reason } = form.refusal;
     detail = `The previous send was refused (${code}): ${explanation ?? reason}`;
-    if (refusalMayFollowRecordedCopy(form.refusal)) {
+    if (pageReloaded && refusalMayFollowRecordedCopy(form.refusal)) {
       detail += ` ${POSSIBLE_DUPLICATE_SEND_NOTE}`;
     }
   }

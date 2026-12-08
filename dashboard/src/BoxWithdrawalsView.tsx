@@ -154,12 +154,13 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
     form: Extract<FailWithdrawalFormState, { readonly phase: "editing" | "refused" | "reviewing" }>,
     subject: string,
     summary: string,
+    pageReloaded = true,
   ): void => {
     submissions.invalidate();
     confirmDelay.clear();
     setNoteError(null);
     setForm(null);
-    setWriteNotice(buildFormClosedNotice(form, subject, summary));
+    setWriteNotice(buildFormClosedNotice(form, subject, summary, pageReloaded));
   };
 
   const runLoad = async (
@@ -225,6 +226,7 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
             currentForm,
             `Withdrawal #${currentForm.draft.withdrawalId}`,
             "The list could not be loaded. The form was closed and nothing more was sent.",
+            false,
           );
         }
       }

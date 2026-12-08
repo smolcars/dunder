@@ -122,12 +122,13 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
     form: Extract<UserActionFormState, { readonly phase: "editing" | "refused" | "reviewing" }>,
     subject: string,
     summary: string,
+    pageReloaded = true,
   ): void => {
     submissions.invalidate();
     confirmDelay.clear();
     setNoteError(null);
     setForm(null);
-    setWriteNotice(buildFormClosedNotice(form, subject, summary));
+    setWriteNotice(buildFormClosedNotice(form, subject, summary, pageReloaded));
   };
 
   const runLoad = async (id: number, unlockUnknown = false): Promise<void> => {
@@ -206,6 +207,7 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
             currentForm,
             `User #${id}`,
             "This user could not be loaded. The form was closed and nothing more was sent.",
+            false,
           );
         }
       }

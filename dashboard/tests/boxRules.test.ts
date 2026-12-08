@@ -17,8 +17,6 @@ import {
   getBoxWithdrawalFailEligibility,
   isBoxAliasSearch,
   reloadUnknownBoxListRow,
-  resolveUnknownRowCheck,
-  unknownRowLookupBeforeId,
 } from "../src/boxRules.ts";
 import { RequestGuard } from "../src/stale.ts";
 import { UnknownOutcomeStore } from "../src/unknownOutcomes.ts";
@@ -283,24 +281,6 @@ describe("Lightning Box action eligibility rules", () => {
 });
 
 describe("Lightning Box unknown-outcome row check", () => {
-  it("releases the lock only when the answer contains the affected row id", () => {
-    const p14 = makePayment({ id: 14, state: "review" });
-    const p15 = makePayment({ id: 15, state: "credited", creditedMsat: 45_000, parts: null });
-
-    assert.deepEqual(resolveUnknownRowCheck(15, [p15, p14]), { release: true, row: p15 });
-    assert.deepEqual(resolveUnknownRowCheck(15, [p14]), { release: false });
-    assert.deepEqual(resolveUnknownRowCheck(15, []), { release: false });
-    assert.deepEqual(resolveUnknownRowCheck(undefined, [p15]), { release: false });
-    assert.deepEqual(resolveUnknownRowCheck(0, [p15]), { release: false });
-    assert.deepEqual(resolveUnknownRowCheck(Number.MAX_SAFE_INTEGER + 1, [p15]), {
-      release: false,
-    });
-
-    assert.equal(unknownRowLookupBeforeId(15), 16);
-    assert.equal(unknownRowLookupBeforeId(Number.MAX_SAFE_INTEGER), null);
-    assert.equal(unknownRowLookupBeforeId(0), null);
-  });
-
   it("queries beforeId = rowId + 1, keeps the lock if the row is absent, and unlocks with state when found", async () => {
     const store = new UnknownOutcomeStore();
     const guard = new RequestGuard();

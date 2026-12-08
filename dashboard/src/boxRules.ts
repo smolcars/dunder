@@ -186,43 +186,6 @@ export function getBoxUserRemoveEligibility(
   return { offered: true };
 }
 
-export type UnknownRowCheckResult<T> =
-  | { readonly release: true; readonly row: T }
-  | { readonly release: false };
-
-/**
- * Computes the `beforeId` cursor for an unfiltered lookup that returns `rowId` first (`id < rowId + 1`).
- * Returns `null` when `rowId === Number.MAX_SAFE_INTEGER` (newest page starts at the highest id).
- */
-export function unknownRowLookupBeforeId(rowId: number): number | null {
-  return Number.isSafeInteger(rowId) && rowId >= 1 && rowId < Number.MAX_SAFE_INTEGER
-    ? rowId + 1
-    : null;
-}
-
-/**
- * Decides whether a list reload answer may release an unknown-outcome lock for a specific row id.
- * The lock may be released only when `expectedRowId` is a positive safe integer and the answer
- * contains a row with that exact `id`.
- */
-export function resolveUnknownRowCheck<T extends { readonly id: number }>(
-  expectedRowId: number | undefined,
-  rows: readonly T[],
-): UnknownRowCheckResult<T> {
-  if (
-    expectedRowId === undefined ||
-    !Number.isSafeInteger(expectedRowId) ||
-    expectedRowId < 1
-  ) {
-    return { release: false };
-  }
-  const match = rows.find((row) => row.id === expectedRowId);
-  if (match === undefined) {
-    return { release: false };
-  }
-  return { release: true, row: match };
-}
-
 export function describeCheckedBoxPaymentState(payment: BoxPayment): string {
   if (payment.state === "credited") {
     const amount =
@@ -247,7 +210,7 @@ export interface UnknownBoxRowReloadOptions<T extends { readonly id: number }> {
   readonly rowLabel: "payment" | "withdrawal";
   readonly unknownOutcomes: UnknownOutcomeStore;
   readonly guard: RequestGuard;
-  readonly fetchRows: (beforeId: number | null, signal: AbortSignal) => Promise<readonly T[]>;
+  readonly fetchRows: (beforeId: number, signal: AbortSignal) => Promise<readonly T[]>;
   readonly subjectForRow: (row: T) => string;
   readonly describeRow: (row: T) => string;
   readonly onLoaded: () => void;
@@ -295,20 +258,20 @@ export async function reloadUnknownBoxListRow<T extends { readonly id: number }>
   }
 
   const rowId = pending.rowId;
-  const beforeId = unknownRowLookupBeforeId(rowId);
   const { stamp, signal } = opts.guard.begin(`${opts.page}:unknown-check:${rowId}`);
   opts.setReloading(true);
 
   try {
-    const rows = await opts.fetchRows(beforeId, signal);
+    // Rows come newest first and `beforeId` is exclusive, so the row is the first one back.
+    const rows = await opts.fetchRows(rowId + 1, signal);
     if (!opts.guard.isCurrent(stamp)) {
       return;
     }
     opts.onLoaded();
     opts.setReloading(false);
 
-    const check = resolveUnknownRowCheck(rowId, rows);
-    if (!check.release) {
+    const row = rows.find((candidate) => candidate.id === rowId);
+    if (row === undefined) {
       const updated: PendingUnknownOutcome = {
         ...pending,
         detail: `Reload succeeded, but ${opts.rowLabel} #${rowId} was not in the response. The lock remains active; check the Lightning Box actions log before taking further action.`,
@@ -323,8 +286,8 @@ export async function reloadUnknownBoxListRow<T extends { readonly id: number }>
     opts.setWriteNotice({
       kind: "closed",
       badge: "State reloaded",
-      subject: opts.subjectForRow(check.row),
-      summary: opts.describeRow(check.row),
+      subject: opts.subjectForRow(row),
+      summary: opts.describeRow(row),
     });
     opts.reloadCurrentList();
   } catch (err) {
