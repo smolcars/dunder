@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,17 +12,18 @@ use futures_core::Stream;
 use lnd_grpc_rust::invoicesrpc::{
     AddHoldInvoiceRequest, CancelInvoiceMsg, SettleInvoiceMsg, SubscribeSingleInvoiceRequest,
 };
+use lnd_grpc_rust::lnrpc::htlc_attempt::HtlcStatus as ProtoHtlcStatus;
 use lnd_grpc_rust::lnrpc::invoice::InvoiceState as ProtoInvoiceState;
 use lnd_grpc_rust::lnrpc::payment::PaymentStatus as ProtoPaymentStatus;
 use lnd_grpc_rust::lnrpc::{
     AddressType, ChannelPoint as ProtoChannelPoint, ClosedChannelsRequest, CommitmentType,
     DelCanceledInvoiceReq, DisconnectPeerRequest, EstimateFeeRequest, GetInfoRequest,
-    Initiator as ProtoInitiator, Invoice as ProtoInvoice,
+    HtlcAttempt as ProtoHtlcAttempt, Initiator as ProtoInitiator, Invoice as ProtoInvoice,
     InvoiceHtlcState as ProtoInvoiceHtlcState, ListChannelsRequest, ListInvoiceRequest,
-    ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest, OpenChannelRequest,
-    PayReqString, Payment as ProtoPayment, PaymentFailureReason as ProtoPaymentFailureReason,
-    PaymentHash, PendingChannelsRequest, VerifyMessageRequest, WalletBalanceRequest,
-    WalletBalanceResponse,
+    ListPaymentsRequest, ListPeersRequest, LookupHtlcResolutionRequest, NewAddressRequest,
+    OpenChannelRequest, PayReqString, Payment as ProtoPayment,
+    PaymentFailureReason as ProtoPaymentFailureReason, PaymentHash, PendingChannelsRequest,
+    VerifyMessageRequest, WalletBalanceRequest, WalletBalanceResponse,
 };
 use lnd_grpc_rust::routerrpc::{
     ForwardHtlcInterceptRequest, ForwardHtlcInterceptResponse, SendPaymentRequest,
@@ -132,6 +133,9 @@ const GRPC_CODE_OUT_OF_RANGE: i32 = 11;
 
 /// Page size used when paginating `ListInvoices`.
 const LIST_INVOICES_PAGE_SIZE: u64 = 100;
+
+/// Page size used when paginating `ListPayments`.
+const LIST_PAYMENTS_PAGE_SIZE: u64 = 100;
 
 /// Payment timeout passed to `SendPaymentV2` for Lightning Box withdrawals (60 seconds).
 const WITHDRAWAL_SEND_TIMEOUT_SECS: i32 = 60;
@@ -574,6 +578,43 @@ pub struct HtlcFinalResolution {
     pub offchain: bool,
 }
 
+/// One settled HTLC part on a custodial invoice read by `dunder box audit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditLndInvoiceHtlc {
+    pub chan_id: u64,
+    pub htlc_index: u64,
+    pub amount_msat: i64,
+}
+
+/// A custodial invoice observed in lnd's `ListInvoices` for `dunder box audit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditLndInvoiceRaw {
+    pub payment_hash: String,
+    pub memo: String,
+    pub state: LndInvoiceState,
+    /// Only populated when `state == LndInvoiceState::Settled`: every HTLC on the invoice
+    /// in state `SETTLED`.
+    pub settled_htlcs: Vec<AuditLndInvoiceHtlc>,
+}
+
+/// Result of paging all invoices in lnd for `dunder box audit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditLndInvoices {
+    pub total_invoices_read: u64,
+    pub custodial_invoices: Vec<AuditLndInvoiceRaw>,
+}
+
+/// One payment observed in lnd's `ListPayments` (with incomplete payments included) for
+/// `dunder box audit`. Never carries preimages or payment requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditLndPaymentRaw {
+    pub payment_hash: String,
+    pub status: ObservedLndPaymentStatus,
+    pub value_msat: i64,
+    /// Last hop's public key from a succeeded or in-flight HTLC attempt's route, if any.
+    pub destination_pubkey: Option<String>,
+}
+
 /// Channel identity and visibility fields returned by `ListChannels`, used by the
 /// node-policy HTLC interceptor.
 ///
@@ -635,8 +676,19 @@ impl fmt::Debug for Lnd {
 
 impl Lnd {
     pub async fn connect(config: &LndConfig) -> Result<Self, LndError> {
+        Self::connect_with_macaroon(config, None).await
+    }
+
+    /// Connects to lnd using `config`, optionally substituting a different macaroon file
+    /// (used by `dunder box audit --macaroon <path>`).
+    pub async fn connect_with_macaroon(
+        config: &LndConfig,
+        macaroon_override: Option<&Path>,
+    ) -> Result<Self, LndError> {
         let cert_path = PathBuf::from(&config.tls_cert_path);
-        let macaroon_path = PathBuf::from(&config.macaroon_path);
+        let macaroon_path = macaroon_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(&config.macaroon_path));
         let (cert_bytes, macaroon_bytes) = tokio::task::spawn_blocking(move || {
             let cert_bytes = fs::read(&cert_path).map_err(|source| LndError::ReadCredential {
                 kind: "TLS certificate",
@@ -1352,6 +1404,198 @@ impl Lnd {
         }
 
         Ok(out)
+    }
+
+    /// Pages `ListInvoices` from the start to the end (`pending_only = false`,
+    /// `reversed = false`) and returns every invoice whose memo matches `match_memo`, along
+    /// with the total number of invoices read from lnd.
+    ///
+    /// Keeps the gRPC client's default message size per page for multi-invoice pages and
+    /// halves the page size on `OutOfRange` (oversized page), falling back to
+    /// `MAX_INVOICE_MESSAGE_BYTES` only when reading a single invoice (`page_size == 1`).
+    /// Never returns a partial list: any RPC, decode, or pagination error fails the call.
+    pub async fn list_all_invoices_for_audit<F>(
+        &self,
+        mut match_memo: F,
+    ) -> Result<AuditLndInvoices, LndError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut total_invoices_read: u64 = 0;
+        let mut custodial_invoices = Vec::new();
+        let mut index_offset: u64 = 0;
+        let mut page_size = LIST_INVOICES_PAGE_SIZE;
+        let mut use_large_single_limit = false;
+
+        loop {
+            let mut client = self.client.clone();
+            let req = ListInvoiceRequest {
+                pending_only: false,
+                index_offset,
+                num_max_invoices: page_size,
+                reversed: false,
+                creation_date_start: 0,
+                creation_date_end: 0,
+            };
+            let call_res = self
+                .with_timeout("ListInvoices", async move {
+                    if use_large_single_limit {
+                        client
+                            .lightning()
+                            .clone()
+                            .max_decoding_message_size(MAX_INVOICE_MESSAGE_BYTES)
+                            .list_invoices(req)
+                            .await
+                    } else {
+                        client.lightning().list_invoices(req).await
+                    }
+                })
+                .await;
+
+            let resp = match call_res {
+                Ok(resp) => resp.into_inner(),
+                Err(LndError::Rpc {
+                    code: GRPC_CODE_OUT_OF_RANGE,
+                    ..
+                }) if page_size > 1 => {
+                    page_size = (page_size / 2).max(1);
+                    continue;
+                }
+                Err(LndError::Rpc {
+                    code: GRPC_CODE_OUT_OF_RANGE,
+                    ..
+                }) if !use_large_single_limit => {
+                    use_large_single_limit = true;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
+            let count = resp.invoices.len();
+            if count == 0 {
+                break;
+            }
+            if resp.last_index_offset <= index_offset {
+                return Err(LndError::InvalidResponse {
+                    method: "ListInvoices",
+                    details: format!(
+                        "pagination did not advance: last_index_offset={} <= index_offset={}",
+                        resp.last_index_offset, index_offset
+                    ),
+                });
+            }
+
+            for inv in resp.invoices {
+                total_invoices_read = total_invoices_read.checked_add(1).ok_or_else(|| {
+                    LndError::InvalidResponse {
+                        method: "ListInvoices",
+                        details: "invoice count overflows u64".to_string(),
+                    }
+                })?;
+                if !match_memo(&inv.memo) {
+                    continue;
+                }
+                custodial_invoices.push(parse_audit_invoice(inv)?);
+            }
+
+            index_offset = resp.last_index_offset;
+            if (count as u64) < page_size {
+                break;
+            }
+            page_size = LIST_INVOICES_PAGE_SIZE;
+            use_large_single_limit = false;
+        }
+
+        Ok(AuditLndInvoices {
+            total_invoices_read,
+            custodial_invoices,
+        })
+    }
+
+    /// Pages `ListPayments` (`include_incomplete = true`, `reversed = false`) from the start
+    /// to the end. Keeps the default gRPC message size for multi-payment pages and halves the
+    /// page size on `OutOfRange`, falling back to `MAX_INVOICE_MESSAGE_BYTES` only when
+    /// reading a single payment (`page_size == 1`).
+    /// Never returns a partial list: any RPC, decode, or pagination error fails the call.
+    pub async fn list_all_payments_for_audit(&self) -> Result<Vec<AuditLndPaymentRaw>, LndError> {
+        let mut payments = Vec::new();
+        let mut index_offset: u64 = 0;
+        let mut page_size = LIST_PAYMENTS_PAGE_SIZE;
+        let mut use_large_single_limit = false;
+
+        loop {
+            let mut client = self.client.clone();
+            let req = ListPaymentsRequest {
+                include_incomplete: true,
+                index_offset,
+                max_payments: page_size,
+                reversed: false,
+                count_total_payments: false,
+                creation_date_start: 0,
+                creation_date_end: 0,
+                omit_hops: false,
+            };
+            let call_res = self
+                .with_timeout("ListPayments", async move {
+                    if use_large_single_limit {
+                        client
+                            .lightning()
+                            .clone()
+                            .max_decoding_message_size(MAX_INVOICE_MESSAGE_BYTES)
+                            .list_payments(req)
+                            .await
+                    } else {
+                        client.lightning().list_payments(req).await
+                    }
+                })
+                .await;
+
+            let resp = match call_res {
+                Ok(resp) => resp.into_inner(),
+                Err(LndError::Rpc {
+                    code: GRPC_CODE_OUT_OF_RANGE,
+                    ..
+                }) if page_size > 1 => {
+                    page_size = (page_size / 2).max(1);
+                    continue;
+                }
+                Err(LndError::Rpc {
+                    code: GRPC_CODE_OUT_OF_RANGE,
+                    ..
+                }) if !use_large_single_limit => {
+                    use_large_single_limit = true;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
+            let count = resp.payments.len();
+            if count == 0 {
+                break;
+            }
+            if resp.last_index_offset <= index_offset {
+                return Err(LndError::InvalidResponse {
+                    method: "ListPayments",
+                    details: format!(
+                        "pagination did not advance: last_index_offset={} <= index_offset={}",
+                        resp.last_index_offset, index_offset
+                    ),
+                });
+            }
+
+            for payment in resp.payments {
+                payments.push(parse_audit_payment(payment)?);
+            }
+
+            index_offset = resp.last_index_offset;
+            if (count as u64) < page_size {
+                break;
+            }
+            page_size = LIST_PAYMENTS_PAGE_SIZE;
+            use_large_single_limit = false;
+        }
+
+        Ok(payments)
     }
 
     /// Number of messages received on invoice streams so far.
@@ -2109,4 +2353,124 @@ fn parse_invoice(method: &'static str, inv: ProtoInvoice) -> Result<LndInvoice, 
         htlcs,
         encoded_bytes,
     })
+}
+
+fn parse_audit_invoice(inv: ProtoInvoice) -> Result<AuditLndInvoiceRaw, LndError> {
+    if inv.r_hash.len() != 32 {
+        return Err(LndError::InvalidResponse {
+            method: "ListInvoices",
+            details: format!("expected 32-byte r_hash, got {} bytes", inv.r_hash.len()),
+        });
+    }
+    let state = match ProtoInvoiceState::try_from(inv.state) {
+        Ok(ProtoInvoiceState::Open) => LndInvoiceState::Open,
+        Ok(ProtoInvoiceState::Accepted) => LndInvoiceState::Accepted,
+        Ok(ProtoInvoiceState::Settled) => LndInvoiceState::Settled,
+        Ok(ProtoInvoiceState::Canceled) => LndInvoiceState::Cancelled,
+        Err(_) => {
+            return Err(LndError::InvalidResponse {
+                method: "ListInvoices",
+                details: format!("unknown invoice state {}", inv.state),
+            });
+        }
+    };
+
+    let mut settled_htlcs = Vec::new();
+    if state == LndInvoiceState::Settled {
+        for htlc in inv.htlcs {
+            let htlc_state = ProtoInvoiceHtlcState::try_from(htlc.state).map_err(|_| {
+                LndError::InvalidResponse {
+                    method: "ListInvoices",
+                    details: format!("unknown invoice HTLC state {}", htlc.state),
+                }
+            })?;
+            if htlc_state != ProtoInvoiceHtlcState::Settled {
+                continue;
+            }
+            let amount_msat =
+                i64::try_from(htlc.amt_msat).map_err(|_| LndError::InvalidResponse {
+                    method: "ListInvoices",
+                    details: format!("htlc amt_msat {} exceeds i64::MAX", htlc.amt_msat),
+                })?;
+            settled_htlcs.push(AuditLndInvoiceHtlc {
+                chan_id: htlc.chan_id,
+                htlc_index: htlc.htlc_index,
+                amount_msat,
+            });
+        }
+    }
+
+    Ok(AuditLndInvoiceRaw {
+        payment_hash: hex::encode(&inv.r_hash),
+        memo: inv.memo,
+        state,
+        settled_htlcs,
+    })
+}
+
+fn parse_audit_payment(payment: ProtoPayment) -> Result<AuditLndPaymentRaw, LndError> {
+    if !hex::is_lower_hex(&payment.payment_hash, 64) {
+        return Err(LndError::InvalidResponse {
+            method: "ListPayments",
+            details: format!(
+                "payment_hash is not 64 lower-case hex characters (len={})",
+                payment.payment_hash.len()
+            ),
+        });
+    }
+    if payment.value_msat < 0 {
+        return Err(LndError::InvalidResponse {
+            method: "ListPayments",
+            details: format!("negative value_msat {}", payment.value_msat),
+        });
+    }
+    let status = match ProtoPaymentStatus::try_from(payment.status) {
+        Ok(ProtoPaymentStatus::Initiated) => ObservedLndPaymentStatus::Initiated,
+        Ok(ProtoPaymentStatus::InFlight) => ObservedLndPaymentStatus::InFlight,
+        Ok(ProtoPaymentStatus::Succeeded) => ObservedLndPaymentStatus::Succeeded,
+        Ok(ProtoPaymentStatus::Failed) => ObservedLndPaymentStatus::Failed,
+        #[allow(deprecated)]
+        Ok(ProtoPaymentStatus::Unknown) | Err(_) => ObservedLndPaymentStatus::Other,
+    };
+    let destination_pubkey = extract_payment_destination_pubkey(&payment.htlcs)?;
+
+    Ok(AuditLndPaymentRaw {
+        payment_hash: payment.payment_hash,
+        status,
+        value_msat: payment.value_msat,
+        destination_pubkey,
+    })
+}
+
+fn extract_payment_destination_pubkey(
+    htlcs: &[ProtoHtlcAttempt],
+) -> Result<Option<String>, LndError> {
+    for target in [ProtoHtlcStatus::Succeeded, ProtoHtlcStatus::InFlight] {
+        let mut found: Option<&str> = None;
+        for attempt in htlcs {
+            if ProtoHtlcStatus::try_from(attempt.status).ok() != Some(target) {
+                continue;
+            }
+            let Some(last_hop) = attempt.route.as_ref().and_then(|r| r.hops.last()) else {
+                continue;
+            };
+            if last_hop.pub_key.is_empty() {
+                continue;
+            }
+            if let Some(prev) = found {
+                if prev != last_hop.pub_key {
+                    return Err(LndError::InvalidResponse {
+                        method: "ListPayments",
+                        details: "payment HTLC attempts disagree on final hop pubkey".to_string(),
+                    });
+                }
+            } else {
+                found = Some(last_hop.pub_key.as_str());
+            }
+        }
+        if let Some(pk) = found {
+            return Ok(Some(pk.to_string()));
+        }
+    }
+    Ok(None)
 }

@@ -1,0 +1,14 @@
+# Read-only lnd macaroon permissions for `dunder box audit`.
+#
+# Baked on demand for auditing Lightning Box custodial balances against lnd.
+# Never pass this macaroon to a running Dunder daemon (Dunder does not need
+# `ListPayments`, and the audit command does not need write permissions).
+#
+# One lnd URI permission per line (`uri:/<package>.<Service>/<Method>`).
+# Blank lines and `#` comments are ignored.
+
+# lnrpc.Lightning
+uri:/lnrpc.Lightning/GetInfo
+uri:/lnrpc.Lightning/ListInvoices
+uri:/lnrpc.Lightning/ListPayments
+uri:/lnrpc.Lightning/LookupHtlcResolution
