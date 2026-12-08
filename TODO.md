@@ -123,12 +123,12 @@ Lightning Addresses for wallets, in the same process as the LSP. The design is i
 
 ### LB1. Crate, accounts and switches
 
-- [ ] `crates/lightning-box` in the workspace and in the default members, so its unit tests run in the normal test job; no dependency the workspace does not already have
-- [ ] Config section `lightningBox` (enabled, domain, reserved aliases, connection limit, custodial limits), validated at startup; absent means off and no route exists
-- [ ] Database: the Lightning Box schema is SQL text exported by the crate and applied by Dunder's migration; `box_user`, and `box_setting` with the runtime pause flag, loaded at startup into a switch like the one for channel opening
-- [ ] Alias rules, and registration as a signed request: one alias per public key, a channel with Dunder's node required
-- [ ] `POST /api/v1/box/status` and `POST /api/v1/box/register`, documented in docs/api.md
-- [ ] End-to-end: a wallet with a channel registers; a wallet without a channel, a taken alias, a second alias for the same wallet and a replayed request are refused
+- [x] `crates/lightning-box` in the workspace and in the default members, so its unit tests run in the normal test job; no dependency the workspace does not already have
+- [x] Config section `lightningBox` (`enabled`, `domain`, `reservedAliases`), validated at startup; absent or `enabled: false` means off and no route exists (connection and custodial settings are added by LB2–LB4)
+- [x] Database: the Lightning Box schema is SQL text exported by the crate and applied by Dunder's migration; `box_user`, and `box_setting` with the runtime pause flag, loaded at startup into a switch like the one for channel opening
+- [x] Alias rules, and registration as a signed request: one alias per public key, a channel with Dunder's node required
+- [x] `POST /api/v1/box/status` and `POST /api/v1/box/register`, documented in docs/api.md
+- [x] End-to-end: a wallet with a channel registers; a wallet without a channel, a taken alias, a second alias for the same wallet and a replayed request are refused
 
 ### LB2. Wallet connection and forwarding
 
