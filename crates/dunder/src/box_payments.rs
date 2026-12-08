@@ -16,6 +16,7 @@ use tokio::sync::{Notify, oneshot};
 use crate::client_ip::ClientKey;
 use crate::db::{Db, DbError};
 use crate::hex;
+use crate::lightning_box::push_balance;
 use crate::lnd::{InvoiceLookup, Lnd, LndError, LndHtlcState, LndInvoice, LndInvoiceState};
 use crate::time;
 
@@ -572,18 +573,15 @@ async fn check_htlc_resolutions(
     }
 
     let user_id = row.user_id;
-    let (outcome, balance_notify) = db
+    let hub = hub.clone();
+    let outcome = db
         .call(move |conn| {
             let outcome =
                 store::apply_payment_htlc_resolutions(conn, payment_id, &updates, now_secs)?;
-            let notify = if outcome.moved_to_credited.is_some() {
-                let user = store::get_user_by_id(conn, user_id)?;
-                let balance_msat = store::get_user_balance_msat(conn, user_id)?;
-                user.map(|u| (u.pubkey, balance_msat))
-            } else {
-                None
-            };
-            Ok((outcome, notify))
+            if outcome.moved_to_credited.is_some() {
+                push_balance(conn, &hub, user_id);
+            }
+            Ok(outcome)
         })
         .await?;
 
@@ -593,16 +591,6 @@ async fn check_htlc_resolutions(
             row.id,
             row.payment_hash
         );
-        if let Some((pubkey, balance_msat)) = balance_notify {
-            if let Ok(balance_u64) = u64::try_from(balance_msat) {
-                hub.send_balance(&pubkey, balance_u64);
-            } else {
-                log::error!(
-                    "box_payment_id={} negative balance_msat={balance_msat} for user_id={user_id}",
-                    row.id
-                );
-            }
-        }
     } else if outcome.moved_to_review {
         log::warn!(
             "box_payment_id={} payment_hash={} state settled -> review (an HTLC part failed or was resolved on-chain)",

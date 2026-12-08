@@ -226,8 +226,8 @@ impl WsTaskRegistry {
 }
 
 /// Runtime pause switches for Lightning Box, loaded from `box_setting` at startup alongside
-/// the config file's `withdrawalsEnabled` flag. The admin API that changes the runtime flags
-/// comes with a later milestone.
+/// the config file's `withdrawalsEnabled` flag. The runtime flags are updated in memory only
+/// after the corresponding database transaction has committed.
 #[derive(Debug, Clone)]
 pub struct LightningBoxSwitch {
     paused: Arc<AtomicBool>,
@@ -249,6 +249,12 @@ impl LightningBoxSwitch {
         self.paused.load(Ordering::Acquire)
     }
 
+    /// Updates the in-memory `paused` flag. Callers must only call this after the
+    /// corresponding database transaction has committed.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
     /// Config file value (`lightningBox.custodial.withdrawalsEnabled`, default `true`).
     pub const fn withdrawals_config_enabled(&self) -> bool {
         self.withdrawals_config_enabled
@@ -257,6 +263,12 @@ impl LightningBoxSwitch {
     /// Runtime pause flag persisted in `box_setting.withdrawals_paused`.
     pub fn is_withdrawals_paused(&self) -> bool {
         self.withdrawals_paused.load(Ordering::Acquire)
+    }
+
+    /// Updates the in-memory `withdrawals_paused` flag. Callers must only call this after
+    /// the corresponding database transaction has committed.
+    pub fn set_withdrawals_paused(&self, paused: bool) {
+        self.withdrawals_paused.store(paused, Ordering::Release);
     }
 }
 
@@ -492,6 +504,38 @@ fn lnurl_error_response(reason: &str) -> Response<Full<Bytes>> {
         status: "ERROR",
         reason,
     })
+}
+
+/// Sends a user's current balance to their connected wallet, if one is connected.
+///
+/// Call it inside the database job that changed the balance, after the change is committed.
+/// Every balance change is a job on the one database connection, so reading and sending
+/// inside the job puts the `balance` messages in the order of the changes. Sent after the
+/// job, a message could overtake the one for a later change and leave the wallet showing an
+/// old balance.
+///
+/// A failure is logged and not returned: the change it follows is already committed, and
+/// the wallet reads its balance again when it next connects or asks for its status.
+pub(crate) fn push_balance(conn: &rusqlite::Connection, hub: &Hub<ClientKey>, user_id: i64) {
+    let read = || -> Result<Option<(String, i64)>, store::StoreError> {
+        let Some(user) = store::get_user_by_id(conn, user_id)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            user.pubkey,
+            store::get_user_balance_msat(conn, user_id)?,
+        )))
+    };
+    match read() {
+        Ok(Some((pubkey, balance_msat))) => match u64::try_from(balance_msat) {
+            Ok(balance_msat) => {
+                hub.send_balance(&pubkey, balance_msat);
+            }
+            Err(_) => log::error!("negative balance_msat={balance_msat} for user_id={user_id}"),
+        },
+        Ok(None) => {}
+        Err(err) => log::error!("failed to read the balance to push for user_id={user_id}: {err}"),
+    }
 }
 
 pub(crate) async fn handle_status(state: &HttpState, body: &[u8]) -> Response<Full<Bytes>> {
@@ -1419,32 +1463,78 @@ async fn run_ws_connection(
         }
     };
 
-    // Re-check pause after registration so a concurrent pause cannot leave a stale connection.
+    // Re-check pause after registration: the admin pause writes the switch first and calls
+    // `hub.close_all` second, while this task registers in the hub first and reads the switch
+    // second. Both orders on the hub mutex are therefore covered.
     if lb.switch.is_paused() {
         drop(auth_conn);
         send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
         return;
     }
 
-    // Read the balance after registering in the hub so a payment credited concurrently
-    // either appears in `ready` or is delivered right afterwards as a `balance` message.
-    let user_id = user.id;
-    let balance_msat = match state
+    // Re-read the user together with their balance after registering in the hub.
+    //
+    // Why both orders with a concurrent admin block or removal are covered:
+    // - An admin block/remove commits the `box_user` change in SQLite first and calls
+    //   `hub.close_user` second (in the after-commit step).
+    // - This task calls `hub.authenticate` first and reads `box_user` from SQLite second.
+    // The two hub operations serialize on the hub's mutex:
+    // 1. If `hub.authenticate` ran before `hub.close_user`, then `hub.close_user` finds this
+    //    connection in the hub, removes it, and signals `close_rx` so the loop closes it.
+    // 2. If `hub.close_user` ran before `hub.authenticate`, then by transitivity the SQLite
+    //    commit strictly preceded this read, so this read sees the user gone or blocked and
+    //    closes the connection immediately without sending `ready`.
+    //
+    // The read is by public key, not by the row id found before registration: the wallet
+    // proved it holds this key, and the hub knows a connection by its key. If the account
+    // was removed and registered again in between, this connection has already replaced the
+    // new account's connection in the hub, so it must serve the new account (its alias and
+    // balance) and not close.
+    //
+    // Reading the balance in the same post-registration call also ensures any payment credited
+    // concurrently either appears in `ready` or is delivered right afterwards via `balance`.
+    let recheck_pubkey = user.pubkey;
+    let (user, balance_msat) = match state
         .db
-        .call(move |conn| Ok(store::get_user_balance_msat(conn, user_id)?))
+        .call(move |conn| {
+            let Some(current_user) = store::get_user_by_pubkey(conn, &recheck_pubkey)? else {
+                return Ok(None);
+            };
+            if current_user.blocked {
+                return Ok(None);
+            }
+            let bal = store::get_user_balance_msat(conn, current_user.id)?;
+            Ok(Some((current_user, bal)))
+        })
         .await
     {
-        Ok(bal) => match u64::try_from(bal) {
-            Ok(val) => val,
+        Ok(Some((current_user, bal))) => match u64::try_from(bal) {
+            Ok(val) => (current_user, val),
             Err(_) => {
-                log::error!("negative balance_msat={bal} for user_id={user_id}");
+                log::error!(
+                    "negative balance_msat={bal} for user_id={}",
+                    current_user.id
+                );
                 drop(auth_conn);
                 send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
                 return;
             }
         },
+        Ok(None) => {
+            log::debug!(
+                "closing Lightning Box connection for {}: user was blocked or removed during setup",
+                auth_conn.pubkey()
+            );
+            drop(auth_conn);
+            send_close_best_effort(&mut io, CLOSE_POLICY_VIOLATION, "", timings.write_timeout)
+                .await;
+            return;
+        }
         Err(err) => {
-            log::error!("failed to read balance for WebSocket ready (user_id={user_id}): {err}");
+            log::error!(
+                "failed to re-check user and balance for WebSocket ready (pubkey={}): {err}",
+                auth_conn.pubkey()
+            );
             drop(auth_conn);
             send_close_best_effort(&mut io, CLOSE_GOING_AWAY, "", timings.write_timeout).await;
             return;
@@ -1946,8 +2036,17 @@ enum UserLookup {
 
 enum CustodialInsertResult {
     Paused,
+    Unavailable,
     WalletOnline,
     Outcome(InsertPaymentOutcome),
+}
+
+/// What the last step of the custodial pay callback found after storing the invoice.
+enum StoreInvoiceResult {
+    Stored,
+    NotUnpaid,
+    Paused,
+    Unavailable,
 }
 
 /// Handles `GET /api/v1/box/pay/<pay id>/<mode>` (LNURL-pay step 2).
@@ -2113,6 +2212,9 @@ async fn handle_custodial_pay_callback(
             if hub.is_connected(&pubkey_check) {
                 return Ok(CustodialInsertResult::WalletOnline);
             }
+            if store::get_user_by_id(conn, user_id)?.is_none_or(|u| u.blocked) {
+                return Ok(CustodialInsertResult::Unavailable);
+            }
             // The clock is read here and not before this job was queued, so that the
             // expiry counts from the moment the row exists.
             let created_at = time::unix_now_secs();
@@ -2137,6 +2239,9 @@ async fn handle_custodial_pay_callback(
     {
         Ok(CustodialInsertResult::Paused) => {
             return lnurl_error_response("Lightning Box is currently paused.");
+        }
+        Ok(CustodialInsertResult::Unavailable) => {
+            return lnurl_error_response("This address is not available.");
         }
         Ok(CustodialInsertResult::WalletOnline) => {
             return lnurl_error_response("Wallet is now online. Please start the payment again.");
@@ -2204,19 +2309,36 @@ async fn handle_custodial_pay_callback(
     // Step 4: store payment_request and lnd_add_index on the row and return the invoice.
     // The worker meets the row at its next pass, within its poll interval; nobody can pay
     // the invoice before this function has returned it.
+    //
+    // The invoice is stored whatever else is found, so that the worker watches the row and
+    // deletes it once it has expired. But `AddInvoice` took time: if Lightning Box was
+    // paused or the user was blocked meanwhile, the invoice is not handed out. This job and
+    // an admin's pause or block run one after the other on the database connection, so an
+    // invoice is only ever returned if it was stored before the pause or block took effect.
     let payment_id = payment.id;
     let pr_to_store = added.payment_request.clone();
     let add_index = added.add_index;
+    let switch = lb.switch.clone();
     let stored = match state
         .db
         .call(move |conn| {
-            Ok(store::set_payment_invoice(
+            let stored = store::set_payment_invoice(
                 conn,
                 payment_id,
                 &pr_to_store,
                 add_index,
                 time::unix_now_secs(),
-            )?)
+            )?;
+            if !stored {
+                return Ok(StoreInvoiceResult::NotUnpaid);
+            }
+            if switch.is_paused() {
+                return Ok(StoreInvoiceResult::Paused);
+            }
+            if store::get_user_by_id(conn, user_id)?.is_none_or(|u| u.blocked) {
+                return Ok(StoreInvoiceResult::Unavailable);
+            }
+            Ok(StoreInvoiceResult::Stored)
         })
         .await
     {
@@ -2231,13 +2353,32 @@ async fn handle_custodial_pay_callback(
         }
     };
 
-    if !stored {
-        log::warn!(
-            "box_payment_id={} payment_hash={} row was no longer unpaid when storing invoice",
-            payment.id,
-            payment.payment_hash
-        );
-        return lnurl_error_response("Unable to create invoice right now.");
+    match stored {
+        StoreInvoiceResult::Stored => {}
+        StoreInvoiceResult::NotUnpaid => {
+            log::warn!(
+                "box_payment_id={} payment_hash={} row was no longer unpaid when storing invoice",
+                payment.id,
+                payment.payment_hash
+            );
+            return lnurl_error_response("Unable to create invoice right now.");
+        }
+        StoreInvoiceResult::Paused => {
+            log::info!(
+                "box_payment_id={} payment_hash={} invoice not handed out: Lightning Box was paused while it was made",
+                payment.id,
+                payment.payment_hash
+            );
+            return lnurl_error_response("Lightning Box is currently paused.");
+        }
+        StoreInvoiceResult::Unavailable => {
+            log::info!(
+                "box_payment_id={} payment_hash={} invoice not handed out: the user was blocked while it was made",
+                payment.id,
+                payment.payment_hash
+            );
+            return lnurl_error_response("This address is not available.");
+        }
     }
 
     lnurl_response(&LnurlPayInvoiceResponse {

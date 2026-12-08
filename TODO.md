@@ -163,13 +163,13 @@ This is where funds leave. The rules are in docs/lightning-box.md under "Custodi
 
 ### LB5. Admin API
 
-- [ ] Pause and resume Lightning Box and withdrawals, persisted, recorded in `box_admin_action`
-- [ ] Users: paged list with search, detail with payments and withdrawals, connected or not; block, unblock, remove
-- [ ] Custodial: paged payments and withdrawals, credit a payment in `review`, record as failed a withdrawal lnd has no payment for
-- [ ] End-to-end: `fail-withdrawal` is refused while lnd has the payment, while the invoice has not been expired long enough, and without the admin's two statements (lnd restarted, payment history intact), and returns the amount to the balance when allowed; a pause stops registration, forwarding and payouts
-- [ ] Overview: switch states, users, connected wallets, total owed, payments in review, withdrawals with an unknown result, forwarding counts since start
-- [ ] Daily statistics: registrations, custodial payments, withdrawals
-- [ ] docs/admin-api.md
+- [x] Pause and resume Lightning Box and withdrawals, persisted, recorded in `box_admin_action`
+- [x] Users: paged list with search, detail with payments and withdrawals, connected or not; block, unblock, remove
+- [x] Custodial: paged payments and withdrawals, credit a payment in `review`, record as failed a withdrawal lnd has no payment for
+- [x] End-to-end: `fail-withdrawal` is refused while lnd has the payment, while the invoice has not been expired long enough, and without the admin's two statements (lnd restarted, payment history intact), and returns the amount to the balance when allowed; a pause stops registration, forwarding and payouts
+- [x] Overview: switch states, users, connected wallets, total owed, payments in review, withdrawals with an unknown result, forwarding counts since start
+- [x] Daily statistics: registrations, custodial payments, withdrawals
+- [x] docs/admin-api.md
 
 ### LB6. Admin dashboard
 

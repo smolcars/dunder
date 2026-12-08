@@ -2759,3 +2759,1109 @@ async fn lightning_box_custodial_withdrawing_restart_unknown_and_race() {
     })
     .await;
 }
+
+struct SeededAdmin {
+    pubkey: String,
+    cookie: String,
+    origin: String,
+}
+
+impl SeededAdmin {
+    async fn seed(app: &AppHandle) -> Self {
+        let pubkey = format!("02{}", "e".repeat(64));
+        let session_token = must(dunder::random::random_hex::<32>(), "random session token");
+        let token_hash = dunder::admin::auth::hash_session_token(&session_token);
+        let pk = pubkey.clone();
+        let th = token_hash.clone();
+        let now = dunder::time::unix_now_secs();
+        must(
+            app.db()
+                .call(move |conn| {
+                    let _ = dunder::db::insert_admin(conn, &pk, "LB5 Admin", now)?;
+                    let sess = dunder::db::create_admin_session(conn, &th, &pk, &|| now)?;
+                    assert!(sess.is_some());
+                    Ok(())
+                })
+                .await,
+            "seed admin session",
+        );
+        Self {
+            pubkey,
+            cookie: format!("__Host-dunder_session={session_token}"),
+            origin: format!("https://{TEST_DOMAIN}"),
+        }
+    }
+
+    async fn get(&self, http: &Client, base_url: &str, path: &str) -> (u16, Value) {
+        let resp = must(
+            http.get(format!("{base_url}{path}"))
+                .header("x-forwarded-proto", "https")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &self.cookie)
+                .send()
+                .await,
+            &format!("admin GET {path}"),
+        );
+        let status = resp.status().as_u16();
+        let body: Value = must(resp.json().await, &format!("parse admin GET {path}"));
+        (status, body)
+    }
+
+    async fn post(
+        &self,
+        http: &Client,
+        base_url: &str,
+        path: &str,
+        payload: Value,
+    ) -> (u16, Value) {
+        let resp = must(
+            http.post(format!("{base_url}{path}"))
+                .header("x-forwarded-proto", "https")
+                .header("origin", &self.origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &self.cookie)
+                .header("dunder-acting-admin", &self.pubkey)
+                .json(&payload)
+                .send()
+                .await,
+            &format!("admin POST {path}"),
+        );
+        let status = resp.status().as_u16();
+        let body: Value = must(resp.json().await, &format!("parse admin POST {path}"));
+        (status, body)
+    }
+}
+
+struct AdminScenarioCtx<'a> {
+    cluster: &'a dunder_e2e::TestCluster,
+    http: &'a Client,
+    dunder_lnd: &'a mut lnd_grpc_rust::LndClient,
+    alice_lnd: &'a mut lnd_grpc_rust::LndClient,
+    payer_lnd: &'a mut lnd_grpc_rust::LndClient,
+    alice_pubkey: &'a str,
+    payer_pubkey: &'a str,
+    fast_timings: dunder::lightning_box::LightningBoxTimings,
+}
+
+async fn write_admin_lb_config(
+    cluster: &dunder_e2e::TestCluster,
+    dir: &std::path::Path,
+) -> dunder::config::Config {
+    let (mut cfg, _) = must(
+        write_dunder_config_with_custodial_lightning_box(
+            cluster,
+            "dunder",
+            dir,
+            custodial_lb_config(true, true),
+        )
+        .await,
+        "write admin lb config",
+    );
+    cfg.limits.trusted_proxies = vec!["127.0.0.1".to_string()];
+    cfg
+}
+
+async fn seed_unknown_withdrawal_while_stopped(
+    db_path: &str,
+    user_id: i64,
+    payment_hash: &str,
+    payment_request: &str,
+    amount_msat: i64,
+    expires_at: i64,
+) -> i64 {
+    let db = must(dunder::db::Db::open(db_path).await, "open stopped db");
+    let now = dunder::time::unix_now_secs();
+    let hash = payment_hash.to_string();
+    let pr = payment_request.to_string();
+    let w_id: i64 = must(
+        db.call(move |conn| {
+            let created_at = now.saturating_sub(7_200);
+            let sent_at = now.saturating_sub(7_100);
+            let unknown_at = now.saturating_sub(7_000);
+            conn.execute(
+                "INSERT INTO box_withdrawal (
+                    user_id, payment_hash, payment_request, amount_msat, state,
+                    expires_at, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, 'reserved', ?5, ?6, ?6)",
+                (user_id, hash, pr, amount_msat, expires_at, created_at),
+            )?;
+            let id = conn.last_insert_rowid();
+            conn.execute(
+                "UPDATE box_withdrawal SET state = 'sent', updated_at = ?1 WHERE id = ?2",
+                (sent_at, id),
+            )?;
+            conn.execute(
+                "UPDATE box_withdrawal
+                 SET state = 'unknown', unknown_since = ?1, updated_at = ?1
+                 WHERE id = ?2",
+                (unknown_at, id),
+            )?;
+            Ok(id)
+        })
+        .await,
+        "seed unknown withdrawal",
+    );
+    db.close().await;
+    w_id
+}
+
+async fn run_admin_scenario_1_fail_withdrawal(
+    ctx: &mut AdminScenarioCtx<'_>,
+    dir: &std::path::Path,
+) {
+    use lnd_grpc_rust::invoicesrpc::CancelInvoiceMsg;
+    use lnd_grpc_rust::lnrpc::invoice::InvoiceState;
+    use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
+
+    let cfg = write_admin_lb_config(ctx.cluster, dir).await;
+    let app = must(
+        App::start_with_box_timings(cfg.clone(), ctx.fast_timings).await,
+        "start admin s1 dunder",
+    );
+    let admin = SeededAdmin::seed(&app).await;
+    let base_url = format!("http://{}", app.listen_addr());
+
+    register_box_user(
+        ctx.http,
+        &base_url,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        "alice1",
+    )
+    .await;
+    credit_custodial_balance(
+        ctx.http,
+        &base_url,
+        ctx.payer_lnd,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        "alice1",
+        40_000,
+    )
+    .await;
+
+    // Verify overview, users search/detail, and daily stats.
+    let (status, ov) = admin
+        .get(ctx.http, &base_url, "/admin/api/box/overview")
+        .await;
+    assert_eq!(status, 200, "overview={ov}");
+    assert_eq!(ov["enabled"], true);
+    assert_eq!(ov["custodialEnabled"], true);
+    assert_eq!(ov["withdrawalsEnabled"], true);
+    assert_eq!(ov["paused"], false);
+    assert_eq!(ov["withdrawalsPaused"], false);
+    assert_eq!(ov["users"]["total"], 1);
+    assert_eq!(ov["users"]["blocked"], 0);
+    assert_eq!(ov["totalOwedMsat"], 40_000);
+
+    let (status, users_body) = admin
+        .get(ctx.http, &base_url, "/admin/api/box/users?q=alice")
+        .await;
+    assert_eq!(status, 200, "users={users_body}");
+    let users_arr = must_some(users_body["users"].as_array(), "users array");
+    assert_eq!(users_arr.len(), 1);
+    let alice_id = must_some(users_arr[0]["id"].as_i64(), "alice id");
+    assert_eq!(users_arr[0]["balanceMsat"], 40_000);
+
+    let (status, detail_body) = admin
+        .get(
+            ctx.http,
+            &base_url,
+            &format!("/admin/api/box/users/{alice_id}"),
+        )
+        .await;
+    assert_eq!(status, 200, "user detail={detail_body}");
+    assert_eq!(detail_body["user"]["alias"], "alice1");
+    assert_eq!(
+        must_some(detail_body["payments"].as_array(), "detail payments").len(),
+        1
+    );
+
+    let (status, stats_body) = admin
+        .get(ctx.http, &base_url, "/admin/api/box/stats/daily?days=1")
+        .await;
+    assert_eq!(status, 200, "daily stats={stats_body}");
+    let daily = must_some(stats_body["daily"].as_array(), "daily array");
+    assert_eq!(daily.len(), 1);
+    assert_eq!(daily[0]["usersRegistered"], 1);
+    assert_eq!(daily[0]["paymentsCredited"]["count"], 1);
+    assert_eq!(daily[0]["paymentsCredited"]["creditedMsat"], 40_000);
+
+    // 1a. Refused while lnd has the payment (in-flight hold invoice paid by Dunder's lnd by hand).
+    must(
+        app.shutdown().await,
+        "stop s1 before seeding inflight unknown",
+    );
+    let (_preimage, hold_hash, hold_pr) =
+        add_wallet_hold_invoice(ctx.alice_lnd, 10_000, 600, 40).await;
+    let hold_hash_hex = dunder::hex::encode(&hold_hash);
+
+    let mut dunder_payer = ctx.dunder_lnd.clone();
+    let hold_pr_for_pay = hold_pr.clone();
+    let pay_handle = tokio::spawn(async move {
+        send_payment_to_completion(&mut dunder_payer, &hold_pr_for_pay).await
+    });
+    wait_for_invoice_state(
+        ctx.alice_lnd,
+        &hold_hash,
+        InvoiceState::Accepted as i32,
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let now = dunder::time::unix_now_secs();
+    let w_inflight_id = seed_unknown_withdrawal_while_stopped(
+        &cfg.database_path,
+        alice_id,
+        &hold_hash_hex,
+        &hold_pr,
+        10_000,
+        now - 3_600,
+    )
+    .await;
+
+    let app = must(
+        App::start_with_box_timings(cfg.clone(), ctx.fast_timings).await,
+        "restart s1 with inflight unknown",
+    );
+    let base_url = format!("http://{}", app.listen_addr());
+
+    // List withdrawals: paymentRequest must never appear.
+    let (status, w_list) = admin
+        .get(
+            ctx.http,
+            &base_url,
+            "/admin/api/box/withdrawals?state=unknown",
+        )
+        .await;
+    assert_eq!(status, 200, "withdrawals list={w_list}");
+    let w_arr = must_some(w_list["withdrawals"].as_array(), "withdrawals array");
+    assert_eq!(w_arr.len(), 1);
+    assert_eq!(w_arr[0]["id"], w_inflight_id);
+    assert!(w_arr[0].get("paymentRequest").is_none());
+
+    let fail_path = format!("/admin/api/box/withdrawals/{w_inflight_id}/fail");
+
+    // Refused without each of the two statements (400, nothing else looked at).
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            &fail_path,
+            json!({ "lndRestarted": false, "paymentHistoryIntact": true, "note": "e2e" }),
+        )
+        .await;
+    assert_eq!(status, 400, "missing lndRestarted body={body}");
+    assert_eq!(body["code"], "INVALID_REQUEST");
+
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            &fail_path,
+            json!({ "lndRestarted": true, "paymentHistoryIntact": false, "note": "e2e" }),
+        )
+        .await;
+    assert_eq!(status, 400, "missing paymentHistoryIntact body={body}");
+    assert_eq!(body["code"], "INVALID_REQUEST");
+
+    // And without a note saying why.
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            &fail_path,
+            json!({ "lndRestarted": true, "paymentHistoryIntact": true }),
+        )
+        .await;
+    assert_eq!(status, 400, "missing note body={body}");
+    assert_eq!(body["code"], "INVALID_REQUEST");
+
+    // Refused while lnd has the in-flight payment (409 LND_HAS_PAYMENT).
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            &fail_path,
+            json!({ "lndRestarted": true, "paymentHistoryIntact": true, "note": "e2e" }),
+        )
+        .await;
+    assert_eq!(status, 409, "inflight lnd payment body={body}");
+    assert_eq!(body["code"], "LND_HAS_PAYMENT");
+    assert_eq!(
+        query_box_status_balance(ctx.http, &base_url, ctx.alice_lnd, ctx.alice_pubkey).await,
+        30_000
+    );
+
+    // Cancel the held invoice on Alice so lnd fails the payment and the worker clears w_inflight_id.
+    must(
+        ctx.alice_lnd
+            .invoices()
+            .cancel_invoice(CancelInvoiceMsg {
+                payment_hash: hold_hash.to_vec(),
+            })
+            .await,
+        "cancel held invoice on alice",
+    );
+    let pay_status = must(
+        tokio::time::timeout(Duration::from_secs(15), pay_handle).await,
+        "join cancelled hold payment",
+    );
+    assert_eq!(must(pay_status, "pay task"), PaymentStatus::Failed as i32);
+    wait_for_withdrawal_state(&app, w_inflight_id, "failed", Duration::from_secs(10)).await;
+    assert_eq!(
+        query_box_status_balance(ctx.http, &base_url, ctx.alice_lnd, ctx.alice_pubkey).await,
+        40_000
+    );
+
+    // 1b. Refused while the invoice has not been expired for 10 minutes.
+    must(
+        app.shutdown().await,
+        "stop s1 before seeding recent unknown",
+    );
+    let fresh_hash = must(dunder::random::random_hex::<32>(), "fresh unseen hash");
+    let now = dunder::time::unix_now_secs();
+    let w_fresh_id = seed_unknown_withdrawal_while_stopped(
+        &cfg.database_path,
+        alice_id,
+        &fresh_hash,
+        "lnbc150n1unseenrecent",
+        15_000,
+        now - 100,
+    )
+    .await;
+
+    let app = must(
+        App::start_with_box_timings(cfg.clone(), ctx.fast_timings).await,
+        "restart s1 with recent unknown",
+    );
+    let base_url = format!("http://{}", app.listen_addr());
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            &format!("/admin/api/box/withdrawals/{w_fresh_id}/fail"),
+            json!({ "lndRestarted": true, "paymentHistoryIntact": true, "note": "e2e" }),
+        )
+        .await;
+    assert_eq!(status, 409, "not expired 10m body={body}");
+    assert_eq!(body["code"], "WITHDRAWAL_NOT_EXPIRED_LONG_ENOUGH");
+
+    // 1c. Accepted for an `unknown` row whose hash lnd has never seen and expiry is long past.
+    must(app.shutdown().await, "stop s1 before seeding old unknown");
+    {
+        let db = must(
+            dunder::db::Db::open(&cfg.database_path).await,
+            "open db to clear w_fresh",
+        );
+        let now = dunder::time::unix_now_secs();
+        must(
+            db.call(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE box_withdrawal
+                     SET state = 'failed', failure = 'lnd_failed',
+                         lnd_failure_reason = 'FAILURE_REASON_TIMEOUT', updated_at = ?1
+                     WHERE id = ?2",
+                    (now, w_fresh_id),
+                )?;
+                assert_eq!(changed, 1);
+                Ok(())
+            })
+            .await,
+            "clear w_fresh_id",
+        );
+        db.close().await;
+    }
+
+    let old_hash = must(dunder::random::random_hex::<32>(), "old unseen hash");
+    let now = dunder::time::unix_now_secs();
+    let w_old_id = seed_unknown_withdrawal_while_stopped(
+        &cfg.database_path,
+        alice_id,
+        &old_hash,
+        "lnbc150n1unseenold",
+        15_000,
+        now - 3_600,
+    )
+    .await;
+
+    let app = must(
+        App::start_with_box_timings(cfg, ctx.fast_timings).await,
+        "restart s1 with old unseen unknown",
+    );
+    let addr = app.listen_addr();
+    let base_url = format!("http://{addr}");
+    let old_fail_path = format!("/admin/api/box/withdrawals/{w_old_id}/fail");
+
+    // Connect Alice WS to verify balance push when admin fails the withdrawal.
+    let (mut alice_ws, ready) = connect_and_auth_ws(addr, ctx.alice_lnd, ctx.alice_pubkey).await;
+    assert_eq!(ready["balanceMsat"], 25_000);
+
+    // Unauthenticated call changes nothing.
+    let unauth_resp = must(
+        ctx.http
+            .post(format!("{base_url}{old_fail_path}"))
+            .header("x-forwarded-proto", "https")
+            .header("origin", &admin.origin)
+            .json(&json!({ "lndRestarted": true, "paymentHistoryIntact": true, "note": "e2e" }))
+            .send()
+            .await,
+        "unauthenticated fail-withdrawal",
+    );
+    assert_eq!(unauth_resp.status(), 401);
+
+    // Call without Dunder-Acting-Admin header changes nothing.
+    let no_header_resp = must(
+        ctx.http
+            .post(format!("{base_url}{old_fail_path}"))
+            .header("x-forwarded-proto", "https")
+            .header("origin", &admin.origin)
+            .header("cookie", &admin.cookie)
+            .json(&json!({ "lndRestarted": true, "paymentHistoryIntact": true, "note": "e2e" }))
+            .send()
+            .await,
+        "missing acting-admin fail-withdrawal",
+    );
+    assert_eq!(no_header_resp.status(), 400);
+    let no_header_body: Value = must(no_header_resp.json().await, "parse missing acting-admin");
+    assert_eq!(no_header_body["code"], "ACTING_ADMIN_REQUIRED");
+    assert_eq!(
+        query_box_status_balance(ctx.http, &base_url, ctx.alice_lnd, ctx.alice_pubkey).await,
+        25_000
+    );
+
+    // Authenticated call with both statements succeeds and returns amount to balance.
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            &old_fail_path,
+            json!({
+                "lndRestarted": true,
+                "paymentHistoryIntact": true,
+                "note": "verified lnd restart and history"
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "accepted fail-withdrawal body={body}");
+    assert_eq!(body["withdrawal"]["state"], "failed");
+    assert_eq!(body["withdrawal"]["failure"], "admin");
+    assert!(body["withdrawal"].get("paymentRequest").is_none());
+    assert_eq!(body["balanceMsat"], 40_000);
+    assert_eq!(body["action"]["action"], "fail_withdrawal");
+    assert_eq!(body["action"]["lndRestarted"], true);
+    assert_eq!(body["action"]["paymentHistoryIntact"], true);
+    assert_eq!(body["action"]["note"], "verified lnd restart and history");
+
+    // Live balance push arrived on Alice's WebSocket.
+    let bal_msg = must(
+        alice_ws.recv_json(Duration::from_secs(5)).await,
+        "alice ws balance push after admin fail",
+    );
+    assert_eq!(bal_msg["type"], "balance");
+    assert_eq!(bal_msg["balanceMsat"], 40_000);
+    drop(alice_ws);
+
+    assert_eq!(
+        query_box_status_balance(ctx.http, &base_url, ctx.alice_lnd, ctx.alice_pubkey).await,
+        40_000
+    );
+
+    // One fail_withdrawal action row exists with both statements.
+    let (status, actions_body) = admin
+        .get(ctx.http, &base_url, "/admin/api/box/actions")
+        .await;
+    assert_eq!(status, 200, "actions={actions_body}");
+    let actions = must_some(actions_body["actions"].as_array(), "actions array");
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["action"], "fail_withdrawal");
+    assert_eq!(actions[0]["withdrawalId"], w_old_id);
+    assert_eq!(actions[0]["lndRestarted"], true);
+    assert_eq!(actions[0]["paymentHistoryIntact"], true);
+
+    // Second call is refused.
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            &old_fail_path,
+            json!({ "lndRestarted": true, "paymentHistoryIntact": true, "note": "e2e" }),
+        )
+        .await;
+    assert_eq!(status, 409, "second fail-withdrawal body={body}");
+    assert_eq!(body["code"], "WITHDRAWAL_NOT_UNKNOWN");
+
+    must(app.shutdown().await, "shutdown admin s1");
+}
+
+async fn run_admin_scenario_2_pause(ctx: &mut AdminScenarioCtx<'_>, dir: &std::path::Path) {
+    use dunder_e2e::ws_client::TestWsClient;
+
+    let cfg = write_admin_lb_config(ctx.cluster, dir).await;
+    let app = must(
+        App::start_with_box_timings(cfg.clone(), ctx.fast_timings).await,
+        "start admin s2 dunder",
+    );
+    let admin = SeededAdmin::seed(&app).await;
+    let addr = app.listen_addr();
+    let base_url = format!("http://{addr}");
+
+    register_box_user(
+        ctx.http,
+        &base_url,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        "alice1",
+    )
+    .await;
+    credit_custodial_balance(
+        ctx.http,
+        &base_url,
+        ctx.payer_lnd,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        "alice1",
+        20_000,
+    )
+    .await;
+
+    let (mut alice_ws, _ready) = connect_and_auth_ws(addr, ctx.alice_lnd, ctx.alice_pubkey).await;
+
+    // Pause Lightning Box.
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            "/admin/api/box/paused",
+            json!({ "paused": true, "note": "planned pause" }),
+        )
+        .await;
+    assert_eq!(status, 200, "pause body={body}");
+    assert_eq!(body["paused"], true);
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["action"]["action"], "pause");
+
+    // Connected wallet is disconnected immediately.
+    let close_code = must(
+        alice_ws.expect_closed(Duration::from_secs(5)).await,
+        "connected wallet must be disconnected on pause",
+    );
+    assert_eq!(close_code, Some(1001));
+
+    // Wallet cannot connect again while paused (503 BOX_PAUSED before upgrade).
+    let err = TestWsClient::connect(addr, "/api/v1/box/connect").await;
+    assert!(err.is_err(), "ws connect must be refused while paused");
+
+    // Registration is refused while paused.
+    let reg_req = must(
+        sign_wallet_request(
+            ctx.payer_lnd,
+            ctx.payer_pubkey,
+            "/api/v1/box/register",
+            json!({ "alias": "payer1" }),
+        )
+        .await,
+        "sign payer register while paused",
+    );
+    let resp = must(
+        ctx.http
+            .post(format!("{base_url}/api/v1/box/register"))
+            .json(&reg_req)
+            .send()
+            .await,
+        "POST register while paused",
+    );
+    assert_eq!(resp.status(), 503);
+    let reg_body: Value = must(resp.json().await, "parse paused register");
+    assert_eq!(reg_body["code"], "BOX_PAUSED");
+
+    // LNURL-pay answers an error while paused.
+    let lnurl_resp = must(
+        ctx.http
+            .get(format!("{base_url}/.well-known/lnurlp/alice1"))
+            .send()
+            .await,
+        "GET lnurlp while paused",
+    );
+    assert_eq!(lnurl_resp.status(), 200);
+    let lnurl_body: Value = must(lnurl_resp.json().await, "parse paused lnurlp");
+    assert_eq!(lnurl_body["status"], "ERROR");
+
+    // Pause survives a restart.
+    must(app.shutdown().await, "stop s2 while box paused");
+    let app = must(
+        App::start_with_box_timings(cfg.clone(), ctx.fast_timings).await,
+        "restart s2 while box paused",
+    );
+    let addr = app.listen_addr();
+    let base_url = format!("http://{addr}");
+
+    let (status, ov) = admin
+        .get(ctx.http, &base_url, "/admin/api/box/overview")
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(ov["paused"], true);
+    assert!(
+        TestWsClient::connect(addr, "/api/v1/box/connect")
+            .await
+            .is_err()
+    );
+
+    // Resume Lightning Box -> registration, WS connect, and LNURL-pay work again.
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            "/admin/api/box/paused",
+            json!({ "paused": false }),
+        )
+        .await;
+    assert_eq!(status, 200, "resume body={body}");
+    assert_eq!(body["paused"], false);
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["action"]["action"], "resume");
+
+    register_box_user(
+        ctx.http,
+        &base_url,
+        ctx.payer_lnd,
+        ctx.payer_pubkey,
+        "payer1",
+    )
+    .await;
+    let (mut alice_ws, _ready) = connect_and_auth_ws(addr, ctx.alice_lnd, ctx.alice_pubkey).await;
+
+    // LNURL-pay forwards to Alice's connected wallet again.
+    let http_clone = ctx.http.clone();
+    let lnurl_url = format!("{base_url}/.well-known/lnurlp/alice1");
+    let terms_task = tokio::spawn(async move {
+        let resp = must(
+            http_clone.get(lnurl_url).send().await,
+            "GET lnurlp after resume",
+        );
+        must(resp.json::<Value>().await, "parse lnurlp after resume")
+    });
+    let pay_req = must(
+        alice_ws.recv_json(Duration::from_secs(5)).await,
+        "alice ws recv payRequest",
+    );
+    assert_eq!(pay_req["type"], "payRequest");
+    let qid = must_some(pay_req["id"].as_u64(), "payRequest id");
+    must(
+        alice_ws
+            .send_text(
+                &json!({
+                    "type": "payResponse",
+                    "id": qid,
+                    "minSendableMsat": 1_000,
+                    "maxSendableMsat": 50_000,
+                    "metadata": "[[\"text/plain\",\"hi\"]]"
+                })
+                .to_string(),
+            )
+            .await,
+        "send payResponse",
+    );
+    let terms = must(
+        tokio::time::timeout(Duration::from_secs(10), terms_task).await,
+        "join lnurlp after resume",
+    );
+    let terms = must(terms, "lnurlp task");
+    assert_eq!(terms["tag"], "payRequest");
+    drop(alice_ws);
+
+    // Pause withdrawals -> withdrawal request is refused, and survives a restart.
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            "/admin/api/box/withdrawals-paused",
+            json!({ "paused": true, "note": "pause payouts" }),
+        )
+        .await;
+    assert_eq!(status, 200, "pause withdrawals body={body}");
+    assert_eq!(body["withdrawalsPaused"], true);
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["action"]["action"], "pause_withdrawals");
+
+    let (w_pr, _) = add_wallet_invoice(ctx.alice_lnd, 5_000, 600, 40).await;
+    let (code, body) =
+        post_withdraw(ctx.http, &base_url, ctx.alice_lnd, ctx.alice_pubkey, &w_pr).await;
+    assert_eq!(code, 503, "withdraw while paused body={body}");
+    assert_eq!(body["code"], "WITHDRAWALS_PAUSED");
+
+    must(app.shutdown().await, "stop s2 while withdrawals paused");
+    let app = must(
+        App::start_with_box_timings(cfg, ctx.fast_timings).await,
+        "restart s2 while withdrawals paused",
+    );
+    let base_url = format!("http://{}", app.listen_addr());
+
+    let (status, ov) = admin
+        .get(ctx.http, &base_url, "/admin/api/box/overview")
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(ov["withdrawalsPaused"], true);
+
+    let (code, body) =
+        post_withdraw(ctx.http, &base_url, ctx.alice_lnd, ctx.alice_pubkey, &w_pr).await;
+    assert_eq!(code, 503, "withdraw after restart still paused body={body}");
+    assert_eq!(body["code"], "WITHDRAWALS_PAUSED");
+
+    // Resume withdrawals -> accepted and paid.
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            "/admin/api/box/withdrawals-paused",
+            json!({ "paused": false }),
+        )
+        .await;
+    assert_eq!(status, 200, "resume withdrawals body={body}");
+    assert_eq!(body["withdrawalsPaused"], false);
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["action"]["action"], "resume_withdrawals");
+
+    let (code, body) =
+        post_withdraw(ctx.http, &base_url, ctx.alice_lnd, ctx.alice_pubkey, &w_pr).await;
+    assert_eq!(code, 200, "withdraw after resume body={body}");
+    let w_id = must_some(body["withdrawal"]["id"].as_i64(), "w_id after resume");
+    wait_for_withdrawal_state(&app, w_id, "paid", Duration::from_secs(10)).await;
+    assert_eq!(
+        query_box_status_balance(ctx.http, &base_url, ctx.alice_lnd, ctx.alice_pubkey).await,
+        15_000
+    );
+
+    must(app.shutdown().await, "shutdown admin s2");
+}
+
+async fn run_admin_scenario_3_block(ctx: &mut AdminScenarioCtx<'_>, dir: &std::path::Path) {
+    use dunder_e2e::ws_client::TestWsClient;
+
+    let cfg = write_admin_lb_config(ctx.cluster, dir).await;
+    let app = must(
+        App::start_with_box_timings(cfg, ctx.fast_timings).await,
+        "start admin s3 dunder",
+    );
+    let admin = SeededAdmin::seed(&app).await;
+    let addr = app.listen_addr();
+    let base_url = format!("http://{addr}");
+
+    register_box_user(
+        ctx.http,
+        &base_url,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        "alice1",
+    )
+    .await;
+    credit_custodial_balance(
+        ctx.http,
+        &base_url,
+        ctx.payer_lnd,
+        ctx.alice_lnd,
+        ctx.alice_pubkey,
+        "alice1",
+        15_000,
+    )
+    .await;
+
+    let (alice_id, alice_pay_id): (i64, String) = must(
+        app.db()
+            .call({
+                let pk = ctx.alice_pubkey.to_string();
+                move |conn| {
+                    let row: (i64, String) = conn.query_row(
+                        "SELECT id, pay_id FROM box_user WHERE pubkey = ?1",
+                        [&pk],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    Ok(row)
+                }
+            })
+            .await,
+        "load alice id and pay_id",
+    );
+
+    // Connect Alice over WebSocket, then block her.
+    let (mut alice_ws, _ready) = connect_and_auth_ws(addr, ctx.alice_lnd, ctx.alice_pubkey).await;
+
+    let (status, body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            &format!("/admin/api/box/users/{alice_id}/block"),
+            json!({ "note": "blocked for test" }),
+        )
+        .await;
+    assert_eq!(status, 200, "block body={body}");
+    assert_eq!(body["user"]["blocked"], true);
+    assert_eq!(body["user"]["connected"], false);
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["action"]["action"], "block_user");
+
+    // Existing WebSocket connection is closed.
+    let close_code = must(
+        alice_ws.expect_closed(Duration::from_secs(5)).await,
+        "blocked user's ws must close",
+    );
+    assert_eq!(close_code, Some(1008));
+
+    // Blocked user cannot authenticate a new WebSocket connection.
+    let mut blocked_ws = must(
+        TestWsClient::connect(addr, "/api/v1/box/connect").await,
+        "connect ws as blocked alice",
+    );
+    let ch = must(
+        blocked_ws.recv_json(Duration::from_secs(5)).await,
+        "recv challenge for blocked alice",
+    );
+    let challenge = must_some(ch["challenge"].as_str(), "challenge str");
+    let auth_body = must(
+        sign_wallet_request(
+            ctx.alice_lnd,
+            ctx.alice_pubkey,
+            "/api/v1/box/connect",
+            json!({ "challenge": challenge }),
+        )
+        .await,
+        "sign auth as blocked alice",
+    );
+    must(
+        blocked_ws.send_text(&auth_body.to_string()).await,
+        "send auth as blocked alice",
+    );
+    let blocked_code = must(
+        blocked_ws.expect_closed(Duration::from_secs(5)).await,
+        "blocked user must be closed after auth",
+    );
+    assert_eq!(blocked_code, Some(1008));
+
+    // Payers get an LNURL error on terms and on both callback modes (wallet & custodial).
+    for path in [
+        "/.well-known/lnurlp/alice1".to_string(),
+        format!("/api/v1/box/pay/{alice_pay_id}/wallet?amount=5000"),
+        format!("/api/v1/box/pay/{alice_pay_id}/custodial?amount=5000"),
+    ] {
+        let resp = must(
+            ctx.http.get(format!("{base_url}{path}")).send().await,
+            &format!("GET {path} for blocked user"),
+        );
+        assert_eq!(resp.status(), 200);
+        let err_body: Value = must(resp.json().await, &format!("parse {path}"));
+        assert_eq!(
+            err_body["status"], "ERROR",
+            "expected LNURL ERROR for blocked user on {path}, got {err_body}"
+        );
+    }
+
+    // Blocked user can still check status and withdraw their balance.
+    let status_body = query_box_status(ctx.http, &base_url, ctx.alice_lnd, ctx.alice_pubkey).await;
+    assert_eq!(status_body["user"]["blocked"], true);
+    assert_eq!(status_body["balanceMsat"], 15_000);
+
+    let (w_pr, _) = add_wallet_invoice(ctx.alice_lnd, 10_000, 600, 40).await;
+    let (code, w_body) =
+        post_withdraw(ctx.http, &base_url, ctx.alice_lnd, ctx.alice_pubkey, &w_pr).await;
+    assert_eq!(code, 200, "blocked user withdraw body={w_body}");
+    let w_id = must_some(w_body["withdrawal"]["id"].as_i64(), "blocked withdraw id");
+    wait_for_withdrawal_state(&app, w_id, "paid", Duration::from_secs(10)).await;
+    assert_eq!(
+        query_box_status_balance(ctx.http, &base_url, ctx.alice_lnd, ctx.alice_pubkey).await,
+        5_000
+    );
+
+    // Removing a user with records is refused; removing a clean user frees their alias.
+    let (status, rm_body) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            &format!("/admin/api/box/users/{alice_id}/remove"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 409, "remove user with records={rm_body}");
+    assert_eq!(rm_body["code"], "USER_HAS_RECORDS");
+
+    register_box_user(
+        ctx.http,
+        &base_url,
+        ctx.payer_lnd,
+        ctx.payer_pubkey,
+        "payer1",
+    )
+    .await;
+    let (status, payer_list) = admin
+        .get(ctx.http, &base_url, "/admin/api/box/users?q=payer1")
+        .await;
+    assert_eq!(status, 200);
+    let payer_id = must_some(payer_list["users"][0]["id"].as_i64(), "payer id");
+    let (status, rm_payer) = admin
+        .post(
+            ctx.http,
+            &base_url,
+            &format!("/admin/api/box/users/{payer_id}/remove"),
+            json!({ "note": "clean remove" }),
+        )
+        .await;
+    assert_eq!(status, 200, "remove clean user={rm_payer}");
+    assert_eq!(rm_payer["action"]["action"], "remove_user");
+    assert_eq!(rm_payer["action"]["userAlias"], "payer1");
+    assert_eq!(rm_payer["action"]["userPubkey"], ctx.payer_pubkey);
+    // Alias is free again.
+    register_box_user(
+        ctx.http,
+        &base_url,
+        ctx.payer_lnd,
+        ctx.payer_pubkey,
+        "payer1",
+    )
+    .await;
+
+    must(app.shutdown().await, "shutdown admin s3");
+
+    // Disabled config check: overview answers `{"status":"OK","enabled":false}` and other box
+    // admin routes answer `404 NOT_FOUND`.
+    let off_dir = dir.join("disabled");
+    let (mut off_cfg, _) = must(
+        write_dunder_config_with_lightning_box(ctx.cluster, "dunder", &off_dir, None).await,
+        "write disabled lb config",
+    );
+    off_cfg.limits.trusted_proxies = vec!["127.0.0.1".to_string()];
+    let off_app = must(App::start(off_cfg).await, "start disabled lb dunder");
+    let off_admin = SeededAdmin::seed(&off_app).await;
+    let off_url = format!("http://{}", off_app.listen_addr());
+
+    let (status, ov) = off_admin
+        .get(ctx.http, &off_url, "/admin/api/box/overview")
+        .await;
+    assert_eq!(status, 200, "disabled overview={ov}");
+    assert_eq!(ov, json!({ "status": "OK", "enabled": false }));
+
+    let (status, body) = off_admin
+        .get(ctx.http, &off_url, "/admin/api/box/users")
+        .await;
+    assert_eq!(status, 404, "disabled users={body}");
+    assert_eq!(body["code"], "NOT_FOUND");
+
+    let (status, body) = off_admin
+        .post(
+            ctx.http,
+            &off_url,
+            "/admin/api/box/paused",
+            json!({ "paused": true }),
+        )
+        .await;
+    assert_eq!(status, 404, "disabled paused={body}");
+    assert_eq!(body["code"], "NOT_FOUND");
+
+    must(off_app.shutdown().await, "shutdown disabled lb dunder");
+}
+
+/// Runs the Lightning Box LB5 admin API end-to-end scenarios on real lnd nodes:
+/// 1. `fail-withdrawal`: refused without each statement, refused before 10m post-expiry,
+///    refused while lnd has an in-flight payment (hold invoice), accepted for an unseen hash
+///    past expiry + 10m (returns amount to balance, pushes WS balance, records one action row,
+///    second call refused), and unauthenticated / missing acting-admin calls change nothing.
+/// 2. Pause: Lightning Box pause disconnects wallets and refuses connect/register/LNURL-pay,
+///    survives restart, resumes cleanly; withdrawals pause refuses withdrawals, survives restart,
+///    resumes cleanly and pays.
+/// 3. Block: blocked user is disconnected and cannot reconnect, payers get LNURL errors in
+///    both modes, user can still check status and withdraw balance; clean removal frees alias;
+///    disabled config answers `enabled: false` on overview and `404` elsewhere.
+#[tokio::test]
+async fn lightning_box_admin_api_fail_pause_and_block() {
+    use dunder::lightning_box::LightningBoxTimings;
+    use lnd_grpc_rust::lnrpc::payment::PaymentStatus;
+
+    let nodes = [
+        dunder_lnd_node("dunder"),
+        wallet_lnd_node("alice"),
+        wallet_lnd_node("payer"),
+    ];
+
+    with_cluster(nodes, |cluster| async move {
+        let temp_dir = must(TempDir::new("lightning-box-admin"), "create temp dir");
+
+        must(
+            cluster
+                .fund_nodes_with_amount(["dunder", "payer"], 0.1)
+                .await,
+            "fund dunder and payer",
+        );
+        must(
+            cluster
+                .open_channel_with_amount("dunder", "alice", 200_000)
+                .await,
+            "open dunder -> alice channel",
+        );
+        must(
+            cluster
+                .open_channel_with_amount("payer", "dunder", 300_000)
+                .await,
+            "open payer -> dunder channel",
+        );
+
+        let alice_pubkey = must_some(cluster.node("alice"), "alice node")
+            .lnd()
+            .public_key
+            .clone();
+        let payer_pubkey = must_some(cluster.node("payer"), "payer node")
+            .lnd()
+            .public_key
+            .clone();
+
+        let clients = must(cluster.connect_nodes().await, "connect lnd clients");
+        let mut dunder_lnd = must_some(clients.get_cloned("dunder"), "dunder client");
+        let mut alice_lnd = must_some(clients.get_cloned("alice"), "alice client");
+        let mut payer_lnd = must_some(clients.get_cloned("payer"), "payer client");
+
+        // Warm up the dunder -> alice channel before withdrawals.
+        let (warmup_pr, _) = add_wallet_invoice(&mut alice_lnd, 1_000, 600, 40).await;
+        assert_eq!(
+            send_payment_to_completion(&mut dunder_lnd, &warmup_pr).await,
+            PaymentStatus::Succeeded as i32
+        );
+
+        let http = must(
+            Client::builder().timeout(Duration::from_secs(20)).build(),
+            "build reqwest client",
+        );
+
+        let fast_timings = LightningBoxTimings {
+            custodial_poll_interval: Duration::from_millis(100),
+            withdrawal_poll_interval: Duration::from_millis(100),
+            ..LightningBoxTimings::default()
+        };
+
+        let mut ctx = AdminScenarioCtx {
+            cluster: &cluster,
+            http: &http,
+            dunder_lnd: &mut dunder_lnd,
+            alice_lnd: &mut alice_lnd,
+            payer_lnd: &mut payer_lnd,
+            alice_pubkey: &alice_pubkey,
+            payer_pubkey: &payer_pubkey,
+            fast_timings,
+        };
+
+        Box::pin(run_admin_scenario_1_fail_withdrawal(
+            &mut ctx,
+            &temp_dir.path().join("s1"),
+        ))
+        .await;
+        Box::pin(run_admin_scenario_2_pause(
+            &mut ctx,
+            &temp_dir.path().join("s2"),
+        ))
+        .await;
+        Box::pin(run_admin_scenario_3_block(
+            &mut ctx,
+            &temp_dir.path().join("s3"),
+        ))
+        .await;
+
+        cluster
+    })
+    .await;
+}

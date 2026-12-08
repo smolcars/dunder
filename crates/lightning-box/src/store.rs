@@ -1,15 +1,19 @@
 use std::fmt;
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, ffi, params};
+use rusqlite::types::Value;
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, ffi, params,
+    params_from_iter,
+};
 
-use crate::alias::Alias;
+use crate::alias::{Alias, MAX_ALIAS_LEN};
 use crate::custodial::{
     BoxHtlcResolution, BoxHtlcResolutionUpdate, BoxPayment, BoxPaymentHtlc, BoxPaymentState,
     FinalityDecision, MAX_CUSTODIAL_COMMENT_CHARS, NewBoxPaymentHtlc, decide_finality,
 };
 use crate::withdrawal::{
-    BoxWithdrawal, BoxWithdrawalFailure, BoxWithdrawalState, LndPaymentFailureReason,
-    is_valid_withdrawal_payment_request_text,
+    ADMIN_FAIL_WITHDRAWAL_EXPIRY_GRACE_SECS, BoxWithdrawal, BoxWithdrawalFailure,
+    BoxWithdrawalState, LndPaymentFailureReason, is_valid_withdrawal_payment_request_text,
 };
 
 /// Errors returned by custodial store operations.
@@ -1392,6 +1396,1340 @@ pub fn list_unresolved_withdrawals(conn: &Connection) -> Result<Vec<BoxWithdrawa
     Ok(out)
 }
 
+/// Seconds per UTC day (integer arithmetic; no leap seconds in Unix time).
+pub const BOX_SECS_PER_DAY: i64 = 86_400;
+
+/// Kind of recorded Lightning Box admin action (`box_admin_action.action`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoxAdminActionKind {
+    Pause,
+    Resume,
+    PauseWithdrawals,
+    ResumeWithdrawals,
+    BlockUser,
+    UnblockUser,
+    RemoveUser,
+    CreditPayment,
+    FailWithdrawal,
+}
+
+impl BoxAdminActionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::PauseWithdrawals => "pause_withdrawals",
+            Self::ResumeWithdrawals => "resume_withdrawals",
+            Self::BlockUser => "block_user",
+            Self::UnblockUser => "unblock_user",
+            Self::RemoveUser => "remove_user",
+            Self::CreditPayment => "credit_payment",
+            Self::FailWithdrawal => "fail_withdrawal",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pause" => Some(Self::Pause),
+            "resume" => Some(Self::Resume),
+            "pause_withdrawals" => Some(Self::PauseWithdrawals),
+            "resume_withdrawals" => Some(Self::ResumeWithdrawals),
+            "block_user" => Some(Self::BlockUser),
+            "unblock_user" => Some(Self::UnblockUser),
+            "remove_user" => Some(Self::RemoveUser),
+            "credit_payment" => Some(Self::CreditPayment),
+            "fail_withdrawal" => Some(Self::FailWithdrawal),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for BoxAdminActionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Stored `box_admin_action` audit row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxAdminAction {
+    pub id: i64,
+    pub action: BoxAdminActionKind,
+    pub user_pubkey: Option<String>,
+    pub user_alias: Option<String>,
+    pub payment_id: Option<i64>,
+    pub withdrawal_id: Option<i64>,
+    pub amount_msat: Option<i64>,
+    pub lnd_restarted: Option<bool>,
+    pub history_intact: Option<bool>,
+    pub note: Option<String>,
+    pub admin_pubkey: String,
+    pub admin_name: String,
+    pub created_at: i64,
+}
+
+/// Outcome of toggling `box_setting.paused` or `box_setting.withdrawals_paused`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetBoxPauseOutcome {
+    pub paused: bool,
+    pub changed: bool,
+    pub action: Option<BoxAdminAction>,
+}
+
+/// Outcome of blocking or unblocking a Lightning Box user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetUserBlockedOutcome {
+    Updated {
+        user: Box<BoxUser>,
+        balance_msat: i64,
+        changed: bool,
+        action: Option<Box<BoxAdminAction>>,
+    },
+    NotFound,
+}
+
+/// Outcome of removing a Lightning Box user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveUserOutcome {
+    Removed {
+        user: Box<BoxUser>,
+        action: Box<BoxAdminAction>,
+    },
+    NotFound,
+    HasPaymentsOrWithdrawals,
+}
+
+/// Outcome of crediting a `review` custodial payment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreditPaymentOutcome {
+    Credited {
+        payment: Box<BoxPayment>,
+        action: Box<BoxAdminAction>,
+        user_pubkey: String,
+        new_balance_msat: i64,
+    },
+    NotFound,
+    NotInReview {
+        state: BoxPaymentState,
+    },
+    PendingPaymentParts,
+    AmountExceedsSettled {
+        amount_msat: i64,
+        settled_msat: i128,
+    },
+}
+
+/// Outcome of recording an `unknown` withdrawal as `failed` (`admin`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailWithdrawalOutcome {
+    Failed {
+        withdrawal: Box<BoxWithdrawal>,
+        action: Box<BoxAdminAction>,
+        user_pubkey: String,
+        new_balance_msat: i64,
+    },
+    NotFound,
+    NotUnknown {
+        state: BoxWithdrawalState,
+    },
+    NotExpiredLongEnough {
+        eligible_at: i64,
+    },
+}
+
+/// Database-sourced Lightning Box overview numbers (cached for 5 seconds by the admin API;
+/// switches and hub counters are read live alongside this).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoxOverviewDb {
+    pub users_total: u64,
+    pub users_blocked: u64,
+    pub total_owed_msat: i64,
+    pub payments_unpaid: u64,
+    pub payments_settled: u64,
+    pub payments_review: u64,
+    pub withdrawals_reserved: u64,
+    pub withdrawals_sent: u64,
+    pub withdrawals_unknown: u64,
+}
+
+/// Filter for [`list_users`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxUserFilter<'a> {
+    ExactPubkey(&'a str),
+    AliasPrefix(&'a str),
+}
+
+/// A `box_user` row paired with their computed withdrawable balance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxUserWithBalance {
+    pub user: BoxUser,
+    pub balance_msat: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxUsersPage {
+    pub users: Vec<BoxUserWithBalance>,
+    pub next_before_id: Option<i64>,
+}
+
+/// A `box_payment` row paired with its HTLC parts when in `settled` or `review`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxPaymentWithParts {
+    pub payment: BoxPayment,
+    pub parts: Option<Vec<BoxPaymentHtlc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxPaymentsPage {
+    pub payments: Vec<BoxPaymentWithParts>,
+    pub next_before_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxWithdrawalsPage {
+    pub withdrawals: Vec<BoxWithdrawal>,
+    pub next_before_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxAdminActionsPage {
+    pub actions: Vec<BoxAdminAction>,
+    pub next_before_id: Option<i64>,
+}
+
+/// Single user detail with balance, newest payments, and newest withdrawals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxUserDetail {
+    pub user: BoxUser,
+    pub balance_msat: i64,
+    pub payments: Vec<BoxPaymentWithParts>,
+    pub payments_truncated: bool,
+    pub withdrawals: Vec<BoxWithdrawal>,
+    pub withdrawals_truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoxDailyPaymentsStats {
+    pub count: u64,
+    pub credited_msat: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoxDailyWithdrawalsStats {
+    pub count: u64,
+    pub amount_msat: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoxDailyStatsDay {
+    pub day_start_unix: i64,
+    pub users_registered: u64,
+    pub payments_credited: BoxDailyPaymentsStats,
+    pub withdrawals_paid: BoxDailyWithdrawalsStats,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxDailyStats {
+    pub days: u32,
+    pub generated_at: i64,
+    pub daily: Vec<BoxDailyStatsDay>,
+}
+
+struct NewBoxAdminAction<'a> {
+    action: BoxAdminActionKind,
+    user_pubkey: Option<&'a str>,
+    user_alias: Option<&'a str>,
+    payment_id: Option<i64>,
+    withdrawal_id: Option<i64>,
+    amount_msat: Option<i64>,
+    lnd_restarted: Option<bool>,
+    history_intact: Option<bool>,
+    note: Option<&'a str>,
+    admin_pubkey: &'a str,
+    admin_name: &'a str,
+    created_at: i64,
+}
+
+fn insert_box_admin_action_in_tx(
+    tx: &Transaction<'_>,
+    new: NewBoxAdminAction<'_>,
+) -> Result<BoxAdminAction, StoreError> {
+    tx.execute(
+        "INSERT INTO box_admin_action (
+            action, user_pubkey, user_alias, payment_id, withdrawal_id,
+            amount_msat, lnd_restarted, history_intact, note,
+            admin_pubkey, admin_name, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            new.action.as_str(),
+            new.user_pubkey,
+            new.user_alias,
+            new.payment_id,
+            new.withdrawal_id,
+            new.amount_msat,
+            new.lnd_restarted.map(i64::from),
+            new.history_intact.map(i64::from),
+            new.note,
+            new.admin_pubkey,
+            new.admin_name,
+            new.created_at,
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    Ok(BoxAdminAction {
+        id,
+        action: new.action,
+        user_pubkey: new.user_pubkey.map(str::to_string),
+        user_alias: new.user_alias.map(str::to_string),
+        payment_id: new.payment_id,
+        withdrawal_id: new.withdrawal_id,
+        amount_msat: new.amount_msat,
+        lnd_restarted: new.lnd_restarted,
+        history_intact: new.history_intact,
+        note: new.note.map(str::to_string),
+        admin_pubkey: new.admin_pubkey.to_string(),
+        admin_name: new.admin_name.to_string(),
+        created_at: new.created_at,
+    })
+}
+
+fn decode_box_admin_action_row(row: &rusqlite::Row<'_>) -> Result<BoxAdminAction, StoreError> {
+    let id: i64 = row.get(0)?;
+    let action_str: String = row.get(1)?;
+    let user_pubkey: Option<String> = row.get(2)?;
+    let user_alias: Option<String> = row.get(3)?;
+    let payment_id: Option<i64> = row.get(4)?;
+    let withdrawal_id: Option<i64> = row.get(5)?;
+    let amount_msat: Option<i64> = row.get(6)?;
+    let lnd_restarted_raw: Option<i64> = row.get(7)?;
+    let history_intact_raw: Option<i64> = row.get(8)?;
+    let note: Option<String> = row.get(9)?;
+    let admin_pubkey: String = row.get(10)?;
+    let admin_name: String = row.get(11)?;
+    let created_at: i64 = row.get(12)?;
+
+    let action = BoxAdminActionKind::parse(&action_str).ok_or_else(|| {
+        StoreError::CorruptData(format!(
+            "unknown box_admin_action.action {action_str:?} on action {id}"
+        ))
+    })?;
+    let decode_opt_one = |raw: Option<i64>, col: &str| -> Result<Option<bool>, StoreError> {
+        match raw {
+            None => Ok(None),
+            Some(1) => Ok(Some(true)),
+            Some(other) => Err(StoreError::CorruptData(format!(
+                "invalid box_admin_action.{col} value {other} on action {id}"
+            ))),
+        }
+    };
+    let lnd_restarted = decode_opt_one(lnd_restarted_raw, "lnd_restarted")?;
+    let history_intact = decode_opt_one(history_intact_raw, "history_intact")?;
+
+    Ok(BoxAdminAction {
+        id,
+        action,
+        user_pubkey,
+        user_alias,
+        payment_id,
+        withdrawal_id,
+        amount_msat,
+        lnd_restarted,
+        history_intact,
+        note,
+        admin_pubkey,
+        admin_name,
+        created_at,
+    })
+}
+
+/// Sets `box_setting.paused` inside an existing write transaction and records a `pause` or
+/// `resume` row in `box_admin_action` when the value changes.
+///
+/// Setting the value it already has writes no action row and returns `changed: false`.
+pub fn set_paused_in_tx(
+    tx: &Transaction<'_>,
+    admin_pubkey: &str,
+    admin_name: &str,
+    paused: bool,
+    note: Option<&str>,
+    now_secs: i64,
+) -> Result<SetBoxPauseOutcome, StoreError> {
+    let current = is_paused(tx)?;
+    if current == paused {
+        return Ok(SetBoxPauseOutcome {
+            paused,
+            changed: false,
+            action: None,
+        });
+    }
+
+    let updated = tx.execute(
+        "UPDATE box_setting SET paused = ?1, updated_at = ?2 WHERE id = 1",
+        params![i64::from(paused), now_secs],
+    )?;
+    if updated != 1 {
+        return Err(StoreError::CorruptData(
+            "box_setting row missing during pause update".to_string(),
+        ));
+    }
+
+    let kind = if paused {
+        BoxAdminActionKind::Pause
+    } else {
+        BoxAdminActionKind::Resume
+    };
+    let action = insert_box_admin_action_in_tx(
+        tx,
+        NewBoxAdminAction {
+            action: kind,
+            user_pubkey: None,
+            user_alias: None,
+            payment_id: None,
+            withdrawal_id: None,
+            amount_msat: None,
+            lnd_restarted: None,
+            history_intact: None,
+            note,
+            admin_pubkey,
+            admin_name,
+            created_at: now_secs,
+        },
+    )?;
+
+    Ok(SetBoxPauseOutcome {
+        paused,
+        changed: true,
+        action: Some(action),
+    })
+}
+
+/// Sets `box_setting.withdrawals_paused` inside an existing write transaction and records a
+/// `pause_withdrawals` or `resume_withdrawals` row in `box_admin_action` when the value changes.
+///
+/// Setting the value it already has writes no action row and returns `changed: false`.
+pub fn set_withdrawals_paused_in_tx(
+    tx: &Transaction<'_>,
+    admin_pubkey: &str,
+    admin_name: &str,
+    paused: bool,
+    note: Option<&str>,
+    now_secs: i64,
+) -> Result<SetBoxPauseOutcome, StoreError> {
+    let current = is_withdrawals_paused(tx)?;
+    if current == paused {
+        return Ok(SetBoxPauseOutcome {
+            paused,
+            changed: false,
+            action: None,
+        });
+    }
+
+    let updated = tx.execute(
+        "UPDATE box_setting SET withdrawals_paused = ?1, updated_at = ?2 WHERE id = 1",
+        params![i64::from(paused), now_secs],
+    )?;
+    if updated != 1 {
+        return Err(StoreError::CorruptData(
+            "box_setting row missing during withdrawals_paused update".to_string(),
+        ));
+    }
+
+    let kind = if paused {
+        BoxAdminActionKind::PauseWithdrawals
+    } else {
+        BoxAdminActionKind::ResumeWithdrawals
+    };
+    let action = insert_box_admin_action_in_tx(
+        tx,
+        NewBoxAdminAction {
+            action: kind,
+            user_pubkey: None,
+            user_alias: None,
+            payment_id: None,
+            withdrawal_id: None,
+            amount_msat: None,
+            lnd_restarted: None,
+            history_intact: None,
+            note,
+            admin_pubkey,
+            admin_name,
+            created_at: now_secs,
+        },
+    )?;
+
+    Ok(SetBoxPauseOutcome {
+        paused,
+        changed: true,
+        action: Some(action),
+    })
+}
+
+/// Sets `box_user.blocked` inside an existing write transaction and records a `block_user`
+/// or `unblock_user` row in `box_admin_action` when the value changes.
+///
+/// Setting the value it already has writes no action row and returns `changed: false`.
+pub fn set_user_blocked_in_tx(
+    tx: &Transaction<'_>,
+    admin_pubkey: &str,
+    admin_name: &str,
+    user_id: i64,
+    blocked: bool,
+    note: Option<&str>,
+    now_secs: i64,
+) -> Result<SetUserBlockedOutcome, StoreError> {
+    let Some(mut user) = get_user_by_id(tx, user_id)? else {
+        return Ok(SetUserBlockedOutcome::NotFound);
+    };
+    let balance_msat = get_user_balance_msat(tx, user.id)?;
+    if user.blocked == blocked {
+        return Ok(SetUserBlockedOutcome::Updated {
+            user: Box::new(user),
+            balance_msat,
+            changed: false,
+            action: None,
+        });
+    }
+
+    let updated = tx.execute(
+        "UPDATE box_user SET blocked = ?1 WHERE id = ?2",
+        params![i64::from(blocked), user.id],
+    )?;
+    if updated != 1 {
+        return Err(StoreError::CorruptData(format!(
+            "box_user {user_id} disappeared during blocked update"
+        )));
+    }
+    user.blocked = blocked;
+
+    let kind = if blocked {
+        BoxAdminActionKind::BlockUser
+    } else {
+        BoxAdminActionKind::UnblockUser
+    };
+    let action = insert_box_admin_action_in_tx(
+        tx,
+        NewBoxAdminAction {
+            action: kind,
+            user_pubkey: Some(&user.pubkey),
+            user_alias: Some(&user.alias),
+            payment_id: None,
+            withdrawal_id: None,
+            amount_msat: None,
+            lnd_restarted: None,
+            history_intact: None,
+            note,
+            admin_pubkey,
+            admin_name,
+            created_at: now_secs,
+        },
+    )?;
+
+    Ok(SetUserBlockedOutcome::Updated {
+        user: Box::new(user),
+        balance_msat,
+        changed: true,
+        action: Some(Box::new(action)),
+    })
+}
+
+/// Removes a `box_user` row (freeing their alias) inside an existing write transaction,
+/// recording a `remove_user` action row with text copies of the user's pubkey and alias.
+///
+/// Refused while the user has any `box_payment` or `box_withdrawal` row. An `expired` payment
+/// row counts too: it is the record that its invoice is still to be deleted from lnd, and
+/// the payment worker deletes the row once that is done.
+pub fn remove_user_in_tx(
+    tx: &Transaction<'_>,
+    admin_pubkey: &str,
+    admin_name: &str,
+    user_id: i64,
+    note: Option<&str>,
+    now_secs: i64,
+) -> Result<RemoveUserOutcome, StoreError> {
+    let Some(user) = get_user_by_id(tx, user_id)? else {
+        return Ok(RemoveUserOutcome::NotFound);
+    };
+
+    let has_records: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM box_payment WHERE user_id = ?1)
+             OR EXISTS (SELECT 1 FROM box_withdrawal WHERE user_id = ?1)",
+        params![user.id],
+        |row| row.get(0),
+    )?;
+    if has_records {
+        return Ok(RemoveUserOutcome::HasPaymentsOrWithdrawals);
+    }
+
+    let action = insert_box_admin_action_in_tx(
+        tx,
+        NewBoxAdminAction {
+            action: BoxAdminActionKind::RemoveUser,
+            user_pubkey: Some(&user.pubkey),
+            user_alias: Some(&user.alias),
+            payment_id: None,
+            withdrawal_id: None,
+            amount_msat: None,
+            lnd_restarted: None,
+            history_intact: None,
+            note,
+            admin_pubkey,
+            admin_name,
+            created_at: now_secs,
+        },
+    )?;
+
+    let deleted = tx.execute("DELETE FROM box_user WHERE id = ?1", params![user.id])?;
+    if deleted != 1 {
+        return Err(StoreError::CorruptData(format!(
+            "box_user {user_id} disappeared during removal"
+        )));
+    }
+
+    Ok(RemoveUserOutcome::Removed {
+        user: Box::new(user),
+        action: Box::new(action),
+    })
+}
+
+/// Credits a custodial payment in `review` inside an existing write transaction.
+///
+/// Re-checks that the payment is in `review`, no part is `pending`, and
+/// `0 <= amount_msat <=` the sum of its `settled` HTLC parts. Inserts the `credit_payment`
+/// action row first, then moves the payment `review -> credited`.
+pub fn credit_payment_in_tx(
+    tx: &Transaction<'_>,
+    admin_pubkey: &str,
+    admin_name: &str,
+    payment_id: i64,
+    amount_msat: i64,
+    note: &str,
+    now_secs: i64,
+) -> Result<CreditPaymentOutcome, StoreError> {
+    if amount_msat < 0 {
+        return Err(StoreError::InvalidInput(
+            "credit amount_msat must be non-negative",
+        ));
+    }
+
+    let Some(payment) = get_payment(tx, payment_id)? else {
+        return Ok(CreditPaymentOutcome::NotFound);
+    };
+    if payment.state != BoxPaymentState::Review {
+        return Ok(CreditPaymentOutcome::NotInReview {
+            state: payment.state,
+        });
+    }
+
+    let has_pending: bool = tx
+        .query_row(
+            "SELECT 1 FROM box_payment_htlc
+             WHERE payment_id = ?1 AND resolution = 'pending'
+             LIMIT 1",
+            params![payment_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if has_pending {
+        return Ok(CreditPaymentOutcome::PendingPaymentParts);
+    }
+
+    let settled_msat = settled_payment_htlcs_sum_msat(tx, payment_id)?;
+    if i128::from(amount_msat) > settled_msat {
+        return Ok(CreditPaymentOutcome::AmountExceedsSettled {
+            amount_msat,
+            settled_msat,
+        });
+    }
+
+    let action = insert_box_admin_action_in_tx(
+        tx,
+        NewBoxAdminAction {
+            action: BoxAdminActionKind::CreditPayment,
+            user_pubkey: None,
+            user_alias: None,
+            payment_id: Some(payment_id),
+            withdrawal_id: None,
+            amount_msat: Some(amount_msat),
+            lnd_restarted: None,
+            history_intact: None,
+            note: Some(note),
+            admin_pubkey,
+            admin_name,
+            created_at: now_secs,
+        },
+    )?;
+
+    let updated = tx.execute(
+        "UPDATE box_payment
+         SET state = 'credited', credited_msat = ?1, updated_at = ?2
+         WHERE id = ?3 AND state = 'review'",
+        params![amount_msat, now_secs, payment_id],
+    )?;
+    if updated != 1 {
+        return Err(StoreError::CorruptData(format!(
+            "box_payment {payment_id} was not updated from review to credited"
+        )));
+    }
+
+    let updated_payment = get_payment(tx, payment_id)?.ok_or_else(|| {
+        StoreError::CorruptData(format!(
+            "box_payment {payment_id} disappeared after credit update"
+        ))
+    })?;
+    let user = get_user_by_id(tx, updated_payment.user_id)?.ok_or_else(|| {
+        StoreError::CorruptData(format!(
+            "box_user {} missing for box_payment {payment_id}",
+            updated_payment.user_id
+        ))
+    })?;
+    let new_balance_msat = get_user_balance_msat(tx, user.id)?;
+
+    Ok(CreditPaymentOutcome::Credited {
+        payment: Box::new(updated_payment),
+        action: Box::new(action),
+        user_pubkey: user.pubkey,
+        new_balance_msat,
+    })
+}
+
+fn settled_payment_htlcs_sum_msat(conn: &Connection, payment_id: i64) -> Result<i128, StoreError> {
+    let mut sum: i128 = 0;
+    let mut stmt = conn.prepare(
+        "SELECT amount_msat FROM box_payment_htlc
+         WHERE payment_id = ?1 AND resolution = 'settled'",
+    )?;
+    let rows = stmt.query_map(params![payment_id], |row| row.get::<_, i64>(0))?;
+    for row in rows {
+        let amt = row?;
+        if amt < 0 {
+            return Err(StoreError::CorruptData(format!(
+                "negative settled HTLC amount {amt} on box_payment {payment_id}"
+            )));
+        }
+        sum += i128::from(amt);
+    }
+    Ok(sum)
+}
+
+/// Records an `unknown` withdrawal as `failed` (`failure = 'admin'`) inside an existing write
+/// transaction.
+///
+/// Re-checks that the withdrawal is in `unknown` and that `expires_at + 600 <= now_secs`.
+/// Inserts the `fail_withdrawal` action row (with both admin statements recorded as `1`)
+/// first, then moves the withdrawal `unknown -> failed`.
+pub fn fail_withdrawal_in_tx(
+    tx: &Transaction<'_>,
+    admin_pubkey: &str,
+    admin_name: &str,
+    withdrawal_id: i64,
+    note: &str,
+    now_secs: i64,
+) -> Result<FailWithdrawalOutcome, StoreError> {
+    let Some(withdrawal) = get_withdrawal(tx, withdrawal_id)? else {
+        return Ok(FailWithdrawalOutcome::NotFound);
+    };
+    if withdrawal.state != BoxWithdrawalState::Unknown {
+        return Ok(FailWithdrawalOutcome::NotUnknown {
+            state: withdrawal.state,
+        });
+    }
+
+    let eligible_at = withdrawal
+        .expires_at
+        .checked_add(ADMIN_FAIL_WITHDRAWAL_EXPIRY_GRACE_SECS)
+        .ok_or(StoreError::Overflow("withdrawal fail eligible_at"))?;
+    if now_secs < eligible_at {
+        return Ok(FailWithdrawalOutcome::NotExpiredLongEnough { eligible_at });
+    }
+
+    let action = insert_box_admin_action_in_tx(
+        tx,
+        NewBoxAdminAction {
+            action: BoxAdminActionKind::FailWithdrawal,
+            user_pubkey: None,
+            user_alias: None,
+            payment_id: None,
+            withdrawal_id: Some(withdrawal_id),
+            amount_msat: None,
+            lnd_restarted: Some(true),
+            history_intact: Some(true),
+            note: Some(note),
+            admin_pubkey,
+            admin_name,
+            created_at: now_secs,
+        },
+    )?;
+
+    let updated = tx.execute(
+        "UPDATE box_withdrawal
+         SET state = 'failed', failure = 'admin', updated_at = ?1
+         WHERE id = ?2 AND state = 'unknown'",
+        params![now_secs, withdrawal_id],
+    )?;
+    if updated != 1 {
+        return Err(StoreError::CorruptData(format!(
+            "box_withdrawal {withdrawal_id} was not updated from unknown to failed"
+        )));
+    }
+
+    let updated_withdrawal = get_withdrawal(tx, withdrawal_id)?.ok_or_else(|| {
+        StoreError::CorruptData(format!(
+            "box_withdrawal {withdrawal_id} disappeared after admin fail update"
+        ))
+    })?;
+    let user = get_user_by_id(tx, updated_withdrawal.user_id)?.ok_or_else(|| {
+        StoreError::CorruptData(format!(
+            "box_user {} missing for box_withdrawal {withdrawal_id}",
+            updated_withdrawal.user_id
+        ))
+    })?;
+    let new_balance_msat = get_user_balance_msat(tx, user.id)?;
+
+    Ok(FailWithdrawalOutcome::Failed {
+        withdrawal: Box::new(updated_withdrawal),
+        action: Box::new(action),
+        user_pubkey: user.pubkey,
+        new_balance_msat,
+    })
+}
+
+/// Reads the database-sourced Lightning Box overview numbers.
+pub fn get_box_overview(conn: &Connection) -> Result<BoxOverviewDb, StoreError> {
+    let mut overview = BoxOverviewDb::default();
+
+    let (users_total_raw, users_blocked_raw): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(blocked), 0) FROM box_user",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    overview.users_total = u64::try_from(users_total_raw).map_err(|_| {
+        StoreError::CorruptData(format!("negative box_user count {users_total_raw}"))
+    })?;
+    overview.users_blocked = u64::try_from(users_blocked_raw).map_err(|_| {
+        StoreError::CorruptData(format!(
+            "negative blocked box_user count {users_blocked_raw}"
+        ))
+    })?;
+
+    let total_credited = query_non_negative_sum(
+        conn,
+        "SELECT COALESCE(SUM(credited_msat), 0)
+         FROM box_payment
+         WHERE state = 'credited'",
+        &[],
+        "total credited payments",
+    )?;
+    let total_withdrawn = query_non_negative_sum(
+        conn,
+        "SELECT COALESCE(SUM(amount_msat), 0)
+         FROM box_withdrawal
+         WHERE state IN ('reserved', 'sent', 'unknown', 'paid')",
+        &[],
+        "total committed withdrawals",
+    )?;
+    overview.total_owed_msat =
+        checked_net_non_negative(total_credited, total_withdrawn, "total owed balance")?;
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT state, COUNT(*)
+             FROM box_payment
+             WHERE state IN ('unpaid', 'settled', 'review')
+             GROUP BY state",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (state_str, count_raw) = row?;
+            let count = u64::try_from(count_raw).map_err(|_| {
+                StoreError::CorruptData(format!("negative box_payment count {count_raw}"))
+            })?;
+            match BoxPaymentState::parse(&state_str) {
+                Some(BoxPaymentState::Unpaid) => overview.payments_unpaid = count,
+                Some(BoxPaymentState::Settled) => overview.payments_settled = count,
+                Some(BoxPaymentState::Review) => overview.payments_review = count,
+                _ => {
+                    return Err(StoreError::CorruptData(format!(
+                        "unexpected box_payment.state {state_str:?} in overview query"
+                    )));
+                }
+            }
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT state, COUNT(*)
+             FROM box_withdrawal
+             WHERE state IN ('reserved', 'sent', 'unknown')
+             GROUP BY state",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (state_str, count_raw) = row?;
+            let count = u64::try_from(count_raw).map_err(|_| {
+                StoreError::CorruptData(format!("negative box_withdrawal count {count_raw}"))
+            })?;
+            match BoxWithdrawalState::parse(&state_str) {
+                Some(BoxWithdrawalState::Reserved) => overview.withdrawals_reserved = count,
+                Some(BoxWithdrawalState::Sent) => overview.withdrawals_sent = count,
+                Some(BoxWithdrawalState::Unknown) => overview.withdrawals_unknown = count,
+                _ => {
+                    return Err(StoreError::CorruptData(format!(
+                        "unexpected box_withdrawal.state {state_str:?} in overview query"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(overview)
+}
+
+const USER_SELECT_COLUMNS: &str = "id, alias, pubkey, pay_id, blocked, created_at";
+
+/// Lists Lightning Box users with each user's balance: newest first (`id DESC`) and paged by
+/// `before_id`, or the one user with an exact public key, or the first `limit` users in
+/// alphabetical order whose alias starts with a prefix (no further page).
+pub fn list_users(
+    conn: &Connection,
+    filter: Option<BoxUserFilter<'_>>,
+    before_id: Option<i64>,
+    limit: usize,
+) -> Result<BoxUsersPage, StoreError> {
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut raw_users = Vec::new();
+
+    match (filter, before_id) {
+        (None, None) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {USER_SELECT_COLUMNS} FROM box_user ORDER BY id DESC LIMIT ?1"
+            ))?;
+            for row in stmt.query_map(params![fetch_limit], decode_user_row)? {
+                raw_users.push(row?);
+            }
+        }
+        (None, Some(cursor)) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {USER_SELECT_COLUMNS} FROM box_user WHERE id < ?1 ORDER BY id DESC LIMIT ?2"
+            ))?;
+            for row in stmt.query_map(params![cursor, fetch_limit], decode_user_row)? {
+                raw_users.push(row?);
+            }
+        }
+        (Some(BoxUserFilter::ExactPubkey(pk)), None) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {USER_SELECT_COLUMNS} FROM box_user WHERE pubkey = ?1 ORDER BY id DESC LIMIT ?2"
+            ))?;
+            for row in stmt.query_map(params![pk, fetch_limit], decode_user_row)? {
+                raw_users.push(row?);
+            }
+        }
+        (Some(BoxUserFilter::ExactPubkey(pk)), Some(cursor)) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {USER_SELECT_COLUMNS} FROM box_user WHERE pubkey = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
+            ))?;
+            for row in stmt.query_map(params![pk, cursor, fetch_limit], decode_user_row)? {
+                raw_users.push(row?);
+            }
+        }
+        (Some(BoxUserFilter::AliasPrefix(prefix)), before) => {
+            if prefix.is_empty()
+                || prefix.len() > MAX_ALIAS_LEN
+                || !prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                return Err(StoreError::InvalidInput("invalid alias prefix filter"));
+            }
+            if before.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "an alias search has no further page",
+                ));
+            }
+            // A range on the alias index, not LIKE: SQLite cannot use the index for LIKE
+            // here and would read every user. An alias has only the characters 0-9 and a-z
+            // (the table checks it), and '{' is the character after 'z', so the range holds
+            // exactly the aliases that start with the prefix. At most `limit` rows are read.
+            let row_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {USER_SELECT_COLUMNS} FROM box_user
+                 WHERE alias >= ?1 AND alias < ?1 || '{{'
+                 ORDER BY alias LIMIT ?2"
+            ))?;
+            for row in stmt.query_map(params![prefix, row_limit], decode_user_row)? {
+                raw_users.push(row?);
+            }
+        }
+    }
+
+    let next_before_id = if raw_users.len() > limit {
+        raw_users.truncate(limit);
+        raw_users.last().map(|u| u.id)
+    } else {
+        None
+    };
+
+    let mut users = Vec::with_capacity(raw_users.len());
+    for user in raw_users {
+        let balance_msat = get_user_balance_msat(conn, user.id)?;
+        users.push(BoxUserWithBalance { user, balance_msat });
+    }
+
+    Ok(BoxUsersPage {
+        users,
+        next_before_id,
+    })
+}
+
+const PAYMENT_SELECT_COLUMNS: &str = "id, user_id, payment_hash, amount_msat, comment, state,
+    payment_request, lnd_add_index, expires_at, credited_msat, created_at, updated_at";
+
+/// Builds the statement for one page of an admin list, newest first, and its parameters:
+/// `SELECT <columns> FROM <table> [WHERE ...] ORDER BY id DESC LIMIT ?`. Only fixed text goes
+/// into the statement; every value is bound. Each filter that is given is an equality on an
+/// indexed column, so with any combination SQLite reads the rows in id order from an index
+/// (or from the table itself) and stops at the limit.
+fn newest_first_page_sql(
+    columns: &str,
+    table: &str,
+    state: Option<&str>,
+    user_id: Option<i64>,
+    before_id: Option<i64>,
+    fetch_limit: i64,
+) -> (String, Vec<Value>) {
+    let mut conditions = Vec::new();
+    let mut values = Vec::new();
+    if let Some(user_id) = user_id {
+        conditions.push("user_id = ?");
+        values.push(Value::Integer(user_id));
+    }
+    if let Some(state) = state {
+        conditions.push("state = ?");
+        values.push(Value::Text(state.to_string()));
+    }
+    if let Some(before_id) = before_id {
+        conditions.push("id < ?");
+        values.push(Value::Integer(before_id));
+    }
+    let filter = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    };
+    values.push(Value::Integer(fetch_limit));
+    (
+        format!("SELECT {columns} FROM {table}{filter} ORDER BY id DESC LIMIT ?"),
+        values,
+    )
+}
+
+/// Lists custodial payments newest first (`id DESC`), optionally filtered by `state` and/or
+/// `user_id`, paged by `before_id`. Loads HTLC parts for every `settled` or `review` row.
+pub fn list_payments(
+    conn: &Connection,
+    state: Option<BoxPaymentState>,
+    user_id: Option<i64>,
+    before_id: Option<i64>,
+    limit: usize,
+) -> Result<BoxPaymentsPage, StoreError> {
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let (sql, values) = newest_first_page_sql(
+        PAYMENT_SELECT_COLUMNS,
+        "box_payment",
+        state.map(BoxPaymentState::as_str),
+        user_id,
+        before_id,
+        fetch_limit,
+    );
+    let mut raw_payments = Vec::new();
+    let mut stmt = conn.prepare(&sql)?;
+    for row in stmt.query_map(params_from_iter(values), |r| Ok(decode_payment_row(r)))? {
+        raw_payments.push(row??);
+    }
+
+    let next_before_id = if raw_payments.len() > limit {
+        raw_payments.truncate(limit);
+        raw_payments.last().map(|p| p.id)
+    } else {
+        None
+    };
+
+    let mut payments = Vec::with_capacity(raw_payments.len());
+    for payment in raw_payments {
+        let parts = if matches!(
+            payment.state,
+            BoxPaymentState::Settled | BoxPaymentState::Review
+        ) {
+            Some(list_payment_htlcs(conn, payment.id)?)
+        } else {
+            None
+        };
+        payments.push(BoxPaymentWithParts { payment, parts });
+    }
+
+    Ok(BoxPaymentsPage {
+        payments,
+        next_before_id,
+    })
+}
+
+/// Lists custodial withdrawals newest first (`id DESC`), optionally filtered by `state` and/or
+/// `user_id`, paged by `before_id`.
+pub fn list_withdrawals(
+    conn: &Connection,
+    state: Option<BoxWithdrawalState>,
+    user_id: Option<i64>,
+    before_id: Option<i64>,
+    limit: usize,
+) -> Result<BoxWithdrawalsPage, StoreError> {
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let (sql, values) = newest_first_page_sql(
+        WITHDRAWAL_SELECT_COLUMNS,
+        "box_withdrawal",
+        state.map(BoxWithdrawalState::as_str),
+        user_id,
+        before_id,
+        fetch_limit,
+    );
+    let mut withdrawals = Vec::new();
+    let mut stmt = conn.prepare(&sql)?;
+    for row in stmt.query_map(params_from_iter(values), |r| Ok(decode_withdrawal_row(r)))? {
+        withdrawals.push(row??);
+    }
+
+    let next_before_id = if withdrawals.len() > limit {
+        withdrawals.truncate(limit);
+        withdrawals.last().map(|w| w.id)
+    } else {
+        None
+    };
+
+    Ok(BoxWithdrawalsPage {
+        withdrawals,
+        next_before_id,
+    })
+}
+
+/// Loads one user with their balance, up to `max_payments` newest payments (with parts for
+/// `settled` and `review`), and up to `max_withdrawals` newest withdrawals.
+pub fn get_user_detail(
+    conn: &Connection,
+    user_id: i64,
+    max_payments: usize,
+    max_withdrawals: usize,
+) -> Result<Option<BoxUserDetail>, StoreError> {
+    let Some(user) = get_user_by_id(conn, user_id)? else {
+        return Ok(None);
+    };
+    let balance_msat = get_user_balance_msat(conn, user.id)?;
+    let payments_page = list_payments(conn, None, Some(user.id), None, max_payments)?;
+    let withdrawals_page = list_withdrawals(conn, None, Some(user.id), None, max_withdrawals)?;
+
+    Ok(Some(BoxUserDetail {
+        user,
+        balance_msat,
+        payments: payments_page.payments,
+        payments_truncated: payments_page.next_before_id.is_some(),
+        withdrawals: withdrawals_page.withdrawals,
+        withdrawals_truncated: withdrawals_page.next_before_id.is_some(),
+    }))
+}
+
+const BOX_ADMIN_ACTION_SELECT_COLUMNS: &str = "id, action, user_pubkey, user_alias, payment_id,
+    withdrawal_id, amount_msat, lnd_restarted, history_intact, note,
+    admin_pubkey, admin_name, created_at";
+
+/// Lists recorded Lightning Box admin actions newest first (`id DESC`), paged by `before_id`.
+pub fn list_box_admin_actions(
+    conn: &Connection,
+    before_id: Option<i64>,
+    limit: usize,
+) -> Result<BoxAdminActionsPage, StoreError> {
+    let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut actions = Vec::new();
+
+    match before_id {
+        None => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {BOX_ADMIN_ACTION_SELECT_COLUMNS}
+                 FROM box_admin_action
+                 ORDER BY id DESC
+                 LIMIT ?1"
+            ))?;
+            for row in
+                stmt.query_map(params![fetch_limit], |r| Ok(decode_box_admin_action_row(r)))?
+            {
+                actions.push(row??);
+            }
+        }
+        Some(cursor) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {BOX_ADMIN_ACTION_SELECT_COLUMNS}
+                 FROM box_admin_action
+                 WHERE id < ?1
+                 ORDER BY id DESC
+                 LIMIT ?2"
+            ))?;
+            for row in stmt.query_map(params![cursor, fetch_limit], |r| {
+                Ok(decode_box_admin_action_row(r))
+            })? {
+                actions.push(row??);
+            }
+        }
+    }
+
+    let next_before_id = if actions.len() > limit {
+        actions.truncate(limit);
+        actions.last().map(|a| a.id)
+    } else {
+        None
+    };
+
+    Ok(BoxAdminActionsPage {
+        actions,
+        next_before_id,
+    })
+}
+
+/// Computes per-UTC-day Lightning Box statistics over the last `days` UTC days ending with
+/// the UTC day of `now_secs`, oldest first, with zeros on quiet days:
+/// - users registered (`box_user.created_at`);
+/// - custodial payments credited (`box_payment.updated_at`, count and `credited_msat`);
+/// - withdrawals paid (`box_withdrawal.updated_at`, count and `amount_msat`).
+pub fn get_box_daily_stats(
+    conn: &Connection,
+    days: u32,
+    now_secs: i64,
+) -> Result<BoxDailyStats, StoreError> {
+    if !(1..=90).contains(&days) {
+        return Err(StoreError::InvalidInput(
+            "daily stats days must be between 1 and 90",
+        ));
+    }
+
+    let today_day = now_secs.div_euclid(BOX_SECS_PER_DAY);
+    let start_day = today_day - i64::from(days - 1);
+    let window_start = start_day.saturating_mul(BOX_SECS_PER_DAY);
+    let window_end = (today_day + 1).saturating_mul(BOX_SECS_PER_DAY);
+
+    let mut daily: Vec<BoxDailyStatsDay> = (0..i64::from(days))
+        .map(|offset| BoxDailyStatsDay {
+            day_start_unix: (start_day + offset).saturating_mul(BOX_SECS_PER_DAY),
+            users_registered: 0,
+            payments_credited: BoxDailyPaymentsStats::default(),
+            withdrawals_paid: BoxDailyWithdrawalsStats::default(),
+        })
+        .collect();
+
+    let daily_len = daily.len();
+    let day_index = |day_offset: i64| -> Result<usize, StoreError> {
+        usize::try_from(day_offset)
+            .ok()
+            .filter(|&i| i < daily_len)
+            .ok_or_else(|| {
+                StoreError::CorruptData(format!(
+                    "box daily stats day_offset out of range: {day_offset}"
+                ))
+            })
+    };
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT (created_at - ?1) / 86400 AS day_offset, COUNT(*)
+             FROM box_user
+             WHERE created_at >= ?1 AND created_at < ?2
+             GROUP BY day_offset",
+        )?;
+        let rows = stmt.query_map(params![window_start, window_end], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (day_offset, count_raw) = row?;
+            let idx = day_index(day_offset)?;
+            daily[idx].users_registered = u64::try_from(count_raw).map_err(|_| {
+                StoreError::CorruptData(format!("negative daily users count {count_raw}"))
+            })?;
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT (updated_at - ?1) / 86400 AS day_offset, COUNT(*), COALESCE(SUM(credited_msat), 0)
+             FROM box_payment INDEXED BY idx_box_payment_credited_updated_at
+             WHERE state = 'credited' AND updated_at >= ?1 AND updated_at < ?2
+             GROUP BY day_offset",
+        )?;
+        let rows = stmt.query_map(params![window_start, window_end], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (day_offset, count_raw, sum_msat) = row?;
+            let idx = day_index(day_offset)?;
+            let count = u64::try_from(count_raw).map_err(|_| {
+                StoreError::CorruptData(format!("negative daily credited count {count_raw}"))
+            })?;
+            if sum_msat < 0 {
+                return Err(StoreError::CorruptData(format!(
+                    "negative daily credited_msat {sum_msat}"
+                )));
+            }
+            daily[idx].payments_credited = BoxDailyPaymentsStats {
+                count,
+                credited_msat: sum_msat,
+            };
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT (updated_at - ?1) / 86400 AS day_offset, COUNT(*), COALESCE(SUM(amount_msat), 0)
+             FROM box_withdrawal INDEXED BY idx_box_withdrawal_paid_updated_at
+             WHERE state = 'paid' AND updated_at >= ?1 AND updated_at < ?2
+             GROUP BY day_offset",
+        )?;
+        let rows = stmt.query_map(params![window_start, window_end], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (day_offset, count_raw, sum_msat) = row?;
+            let idx = day_index(day_offset)?;
+            let count = u64::try_from(count_raw).map_err(|_| {
+                StoreError::CorruptData(format!(
+                    "negative daily paid withdrawals count {count_raw}"
+                ))
+            })?;
+            if sum_msat < 0 {
+                return Err(StoreError::CorruptData(format!(
+                    "negative daily paid amount_msat {sum_msat}"
+                )));
+            }
+            daily[idx].withdrawals_paid = BoxDailyWithdrawalsStats {
+                count,
+                amount_msat: sum_msat,
+            };
+        }
+    }
+
+    Ok(BoxDailyStats {
+        days,
+        generated_at: now_secs,
+        daily,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1752,8 +3090,8 @@ mod tests {
                 if from == BoxPaymentState::Review && to == BoxPaymentState::Credited {
                     assert!(
                         conn.execute(
-                            "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
-                             VALUES ('credit_payment', ?1, 10000, ?2, 'ops', 1700000300)",
+                            "INSERT INTO box_admin_action (action, payment_id, amount_msat, note, admin_pubkey, admin_name, created_at)
+                             VALUES ('credit_payment', ?1, 10000, 'reason', ?2, 'ops', 1700000300)",
                             params![row.id, admin_pk],
                         )
                         .is_ok()
@@ -2127,8 +3465,8 @@ mod tests {
         // While part 2 is pending, admin action and `review -> credited` are both refused.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
-                 VALUES ('credit_payment', ?1, 0, ?2, 'ops', 1700000030)",
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 0, 'reason', ?2, 'ops', 1700000030)",
                 params![p_failed.id, admin_pk]
             )
             .is_err()
@@ -2178,8 +3516,8 @@ mod tests {
         // Action row above settled parts (4001 > 4000) is refused.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
-                 VALUES ('credit_payment', ?1, 4001, ?2, 'ops', 1700000050)",
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 4001, 'reason', ?2, 'ops', 1700000050)",
                 params![p_failed.id, admin_pk]
             )
             .is_err()
@@ -2187,8 +3525,8 @@ mod tests {
         // Valid action row for 3500 (<= 4000) succeeds; crediting 4000 (mismatch) fails; crediting 3500 succeeds.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
-                 VALUES ('credit_payment', ?1, 3500, ?2, 'ops', 1700000050)",
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 3500, 'reason', ?2, 'ops', 1700000050)",
                 params![p_failed.id, admin_pk]
             )
             .is_ok()
@@ -2475,8 +3813,8 @@ mod tests {
         // Credit the review payment for 0 msat -> neither balance nor unfinished payments remain.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
-                 VALUES ('credit_payment', ?1, 0, ?2, 'ops', 1700000500)",
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 0, 'reason', ?2, 'ops', 1700000500)",
                 params![review.id, admin_pk]
             )
             .is_ok()
@@ -2860,16 +4198,26 @@ mod tests {
         // fail_withdrawal action missing either admin statement -> refused.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
-                 VALUES ('fail_withdrawal', ?1, 0, 1, ?2, 'ops', 1700000140)",
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 0, 1, 'reason', ?2, 'ops', 1700004200)",
                 params![w1.id, admin_pk]
             )
             .is_err()
         );
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
-                 VALUES ('fail_withdrawal', ?1, 1, NULL, ?2, 'ops', 1700000140)",
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 1, NULL, 'reason', ?2, 'ops', 1700004200)",
+                params![w1.id, admin_pk]
+            )
+            .is_err()
+        );
+        // The action is refused until the invoice (expires_at 1_700_003_600) has been expired
+        // for 10 minutes.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 1, 1, 'reason', ?2, 'ops', 1700004199)",
                 params![w1.id, admin_pk]
             )
             .is_err()
@@ -2877,15 +4225,15 @@ mod tests {
         // Insert valid fail_withdrawal action row, then `admin` failure succeeds and balance returns to 50_000!
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
-                 VALUES ('fail_withdrawal', ?1, 1, 1, ?2, 'ops', 1700000140)",
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 1, 1, 'reason', ?2, 'ops', 1700004200)",
                 params![w1.id, admin_pk]
             )
             .is_ok()
         );
         assert!(
             conn.execute(
-                "UPDATE box_withdrawal SET state = 'failed', failure = 'admin', updated_at = 1700000141 WHERE id = ?1",
+                "UPDATE box_withdrawal SET state = 'failed', failure = 'admin', updated_at = 1700004201 WHERE id = ?1",
                 params![w1.id]
             )
             .is_ok()
@@ -2922,8 +4270,8 @@ mod tests {
         // fail_withdrawal action refused for a non-unknown withdrawal.
         assert!(
             conn.execute(
-                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, admin_pubkey, admin_name, created_at)
-                 VALUES ('fail_withdrawal', ?1, 1, 1, ?2, 'ops', 1700000200)",
+                "INSERT INTO box_admin_action (action, withdrawal_id, lnd_restarted, history_intact, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('fail_withdrawal', ?1, 1, 1, 'reason', ?2, 'ops', 1700000200)",
                 params![w_res.id, admin_pk]
             )
             .is_err()
@@ -3055,5 +4403,770 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    fn run_tx<T>(
+        conn: &mut Connection,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+    ) -> T {
+        let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(err) => panic!("begin immediate tx: {err}"),
+        };
+        let out = match f(&tx) {
+            Ok(v) => v,
+            Err(err) => panic!("tx body failed: {err}"),
+        };
+        if let Err(err) = tx.commit() {
+            panic!("commit tx: {err}");
+        }
+        out
+    }
+
+    #[test]
+    fn admin_credit_payment_rules_and_balance() {
+        let mut conn = open_test_db();
+        let alice = create_user(&mut conn, "alice", 'a');
+        let admin_pk = pubkey("03", 'f');
+
+        // Not found -> NotFound.
+        assert!(matches!(
+            run_tx(&mut conn, |tx| credit_payment_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                9999,
+                0,
+                "reason",
+                1_700_001_000
+            )),
+            CreditPaymentOutcome::NotFound
+        ));
+
+        // Refused when not in `review` (`unpaid`, `settled`, `credited`, `expired`).
+        for (i, state) in [
+            BoxPaymentState::Unpaid,
+            BoxPaymentState::Settled,
+            BoxPaymentState::Credited,
+            BoxPaymentState::Expired,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p =
+                seed_payment_in_state(&mut conn, alice.id, (i + 1) as u8, state, (i + 1) as u64);
+            let outcome = run_tx(&mut conn, |tx| {
+                credit_payment_in_tx(tx, &admin_pk, "Ops", p.id, 0, "reason", 1_700_001_000)
+            });
+            assert_eq!(outcome, CreditPaymentOutcome::NotInReview { state });
+        }
+
+        // Balance is 10_000 from the Credited seed above.
+        assert_eq!(get_user_balance_msat(&conn, alice.id).ok(), Some(10_000));
+
+        // Payment in `review` with a still-pending part -> PendingPaymentParts.
+        let p_pending = insert_unpaid(&mut conn, alice.id, 10, 10_000, 1_700_000_000);
+        assert!(matches!(
+            settle_payment_with_htlcs(
+                &mut conn,
+                p_pending.id,
+                &[
+                    NewBoxPaymentHtlc {
+                        chan_id: 2_000,
+                        htlc_index: 1,
+                        amount_msat: 6_000,
+                    },
+                    NewBoxPaymentHtlc {
+                        chan_id: 2_000,
+                        htlc_index: 2,
+                        amount_msat: 4_000,
+                    },
+                ],
+                1_700_000_010,
+            ),
+            Ok(true)
+        ));
+        assert!(matches!(
+            apply_payment_htlc_resolutions(
+                &mut conn,
+                p_pending.id,
+                &[BoxHtlcResolutionUpdate {
+                    chan_id: 2_000,
+                    htlc_index: 1,
+                    resolution: BoxHtlcResolution::Failed,
+                    offchain: true,
+                }],
+                1_700_000_020,
+            ),
+            Ok(ApplyBoxResolutionsOutcome {
+                moved_to_review: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            run_tx(&mut conn, |tx| credit_payment_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                p_pending.id,
+                0,
+                "too early",
+                1_700_001_000,
+            )),
+            CreditPaymentOutcome::PendingPaymentParts
+        );
+
+        // Settle part 2 on-chain (4_000 msat). Over 4_000 -> AmountExceedsSettled; exact 4_000 succeeds.
+        assert!(matches!(
+            apply_payment_htlc_resolutions(
+                &mut conn,
+                p_pending.id,
+                &[BoxHtlcResolutionUpdate {
+                    chan_id: 2_000,
+                    htlc_index: 2,
+                    resolution: BoxHtlcResolution::Settled,
+                    offchain: false,
+                }],
+                1_700_000_030,
+            ),
+            Ok(ApplyBoxResolutionsOutcome {
+                no_part_pending: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            run_tx(&mut conn, |tx| credit_payment_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                p_pending.id,
+                4_001,
+                "reason",
+                1_700_001_000,
+            )),
+            CreditPaymentOutcome::AmountExceedsSettled {
+                amount_msat: 4_001,
+                settled_msat: 4_000,
+            }
+        );
+
+        let credited = run_tx(&mut conn, |tx| {
+            credit_payment_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                p_pending.id,
+                4_000,
+                "confirmed on-chain",
+                1_700_001_010,
+            )
+        });
+        assert!(matches!(
+            credited,
+            CreditPaymentOutcome::Credited {
+                ref payment,
+                ref action,
+                new_balance_msat: 14_000,
+                ..
+            } if payment.state == BoxPaymentState::Credited
+                && payment.credited_msat == Some(4_000)
+                && action.action == BoxAdminActionKind::CreditPayment
+                && action.amount_msat == Some(4_000)
+                && action.note.as_deref() == Some("confirmed on-chain")
+        ));
+        assert_eq!(get_user_balance_msat(&conn, alice.id).ok(), Some(14_000));
+
+        // Second credit on the same payment is refused (now `credited`, not `review`).
+        assert_eq!(
+            run_tx(&mut conn, |tx| credit_payment_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                p_pending.id,
+                0,
+                "reason",
+                1_700_001_020,
+            )),
+            CreditPaymentOutcome::NotInReview {
+                state: BoxPaymentState::Credited,
+            }
+        );
+
+        // Crediting 0 msat on another `review` payment succeeds and leaves balance unchanged.
+        let p_zero = seed_payment_in_state(&mut conn, alice.id, 11, BoxPaymentState::Review, 20);
+        let zero_res = run_tx(&mut conn, |tx| {
+            credit_payment_in_tx(tx, &admin_pk, "Ops", p_zero.id, 0, "reason", 1_700_001_030)
+        });
+        assert!(matches!(
+            zero_res,
+            CreditPaymentOutcome::Credited {
+                ref payment,
+                new_balance_msat: 14_000,
+                ..
+            } if payment.credited_msat == Some(0)
+        ));
+        assert_eq!(get_user_balance_msat(&conn, alice.id).ok(), Some(14_000));
+    }
+
+    #[test]
+    fn admin_fail_withdrawal_rules_and_balance() {
+        let mut conn = open_test_db();
+        let alice = create_user(&mut conn, "alice", 'a');
+        let admin_pk = pubkey("03", 'f');
+        credit_user(&mut conn, alice.id, 1, 50_000, 1);
+
+        // Not found -> NotFound.
+        assert!(matches!(
+            run_tx(&mut conn, |tx| fail_withdrawal_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                9999,
+                "reason",
+                1_800_000_000
+            )),
+            FailWithdrawalOutcome::NotFound
+        ));
+
+        // Refused for non-unknown states (`reserved`, `sent`, `paid`, `failed`).
+        for (i, state) in [
+            BoxWithdrawalState::Reserved,
+            BoxWithdrawalState::Sent,
+            BoxWithdrawalState::Paid,
+            BoxWithdrawalState::Failed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let w = seed_withdrawal_in_state(&mut conn, alice.id, (10 + i) as u8, 1_000, state);
+            let outcome = run_tx(&mut conn, |tx| {
+                fail_withdrawal_in_tx(tx, &admin_pk, "Ops", w.id, "reason", 1_800_000_000)
+            });
+            assert_eq!(outcome, FailWithdrawalOutcome::NotUnknown { state });
+            // Clean up active rows so the next iteration can insert for alice.
+            if state == BoxWithdrawalState::Reserved {
+                assert_eq!(
+                    mark_failed_not_sent(&mut conn, w.id, 1_700_000_200).ok(),
+                    Some(true)
+                );
+            } else if state == BoxWithdrawalState::Sent {
+                assert_eq!(
+                    mark_lnd_failed(
+                        &mut conn,
+                        w.id,
+                        LndPaymentFailureReason::NoRoute,
+                        1_700_000_200,
+                    )
+                    .ok(),
+                    Some(true)
+                );
+            }
+        }
+
+        // Balance is 49_000 (1_000 paid above). Seed an `unknown` withdrawal of 20_000.
+        let w =
+            seed_withdrawal_in_state(&mut conn, alice.id, 50, 20_000, BoxWithdrawalState::Unknown);
+        assert_eq!(get_user_balance_msat(&conn, alice.id).ok(), Some(29_000));
+        let eligible_at = w.expires_at + ADMIN_FAIL_WITHDRAWAL_EXPIRY_GRACE_SECS;
+
+        // Refused 1 second before expires_at + 600.
+        assert_eq!(
+            run_tx(&mut conn, |tx| fail_withdrawal_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                w.id,
+                "too soon",
+                eligible_at - 1,
+            )),
+            FailWithdrawalOutcome::NotExpiredLongEnough { eligible_at }
+        );
+        assert_eq!(get_user_balance_msat(&conn, alice.id).ok(), Some(29_000));
+
+        // Accepted at exact expires_at + 600; amount returns to balance; action records both statements.
+        let failed = run_tx(&mut conn, |tx| {
+            fail_withdrawal_in_tx(tx, &admin_pk, "Ops", w.id, "lnd restarted", eligible_at)
+        });
+        assert!(matches!(
+            failed,
+            FailWithdrawalOutcome::Failed {
+                ref withdrawal,
+                ref action,
+                new_balance_msat: 49_000,
+                ..
+            } if withdrawal.state == BoxWithdrawalState::Failed
+                && withdrawal.failure == Some(BoxWithdrawalFailure::Admin)
+                && action.action == BoxAdminActionKind::FailWithdrawal
+                && action.lnd_restarted == Some(true)
+                && action.history_intact == Some(true)
+                && action.note.as_deref() == Some("lnd restarted")
+        ));
+        assert_eq!(get_user_balance_msat(&conn, alice.id).ok(), Some(49_000));
+
+        // Second call is refused (now `failed`, not `unknown`).
+        assert_eq!(
+            run_tx(&mut conn, |tx| fail_withdrawal_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                w.id,
+                "reason",
+                eligible_at + 10,
+            )),
+            FailWithdrawalOutcome::NotUnknown {
+                state: BoxWithdrawalState::Failed,
+            }
+        );
+    }
+
+    #[test]
+    fn admin_remove_user_and_block_rules() {
+        let mut conn = open_test_db();
+        let alice = create_user(&mut conn, "alice", 'a');
+        let bob = create_user(&mut conn, "bob1", 'b');
+        let carol = create_user(&mut conn, "carol", 'c');
+        let admin_pk = pubkey("03", 'f');
+
+        // Block and unblock are idempotent (no action row when unchanged).
+        let blocked = run_tx(&mut conn, |tx| {
+            set_user_blocked_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                alice.id,
+                true,
+                Some("spam"),
+                1_700_000_500,
+            )
+        });
+        assert!(matches!(
+            blocked,
+            SetUserBlockedOutcome::Updated {
+                changed: true,
+                action: Some(ref a),
+                ..
+            } if a.action == BoxAdminActionKind::BlockUser
+                && a.user_pubkey.as_deref() == Some(alice.pubkey.as_str())
+                && a.user_alias.as_deref() == Some("alice")
+        ));
+        let noop_block = run_tx(&mut conn, |tx| {
+            set_user_blocked_in_tx(tx, &admin_pk, "Ops", alice.id, true, None, 1_700_000_501)
+        });
+        assert!(matches!(
+            noop_block,
+            SetUserBlockedOutcome::Updated {
+                changed: false,
+                action: None,
+                ..
+            }
+        ));
+
+        // Alice has an unpaid payment -> remove refused.
+        let p_alice = insert_unpaid(&mut conn, alice.id, 1, 5_000, 1_700_000_000);
+        assert_eq!(
+            run_tx(&mut conn, |tx| remove_user_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                alice.id,
+                None,
+                1_700_000_600,
+            )),
+            RemoveUserOutcome::HasPaymentsOrWithdrawals
+        );
+
+        // An expired payment still refuses: its row is the record that the invoice is to be
+        // deleted from lnd. Once the worker has deleted the row, the user can be removed; the
+        // action row keeps the public key and alias as text, and the alias is free again.
+        assert_eq!(
+            expire_payment(&conn, p_alice.id, false, 1_700_000_610).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            run_tx(&mut conn, |tx| remove_user_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                alice.id,
+                None,
+                1_700_000_615,
+            )),
+            RemoveUserOutcome::HasPaymentsOrWithdrawals
+        );
+        assert_eq!(delete_expired_payment(&conn, p_alice.id).ok(), Some(true));
+        let removed = run_tx(&mut conn, |tx| {
+            remove_user_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                alice.id,
+                Some("cleanup"),
+                1_700_000_620,
+            )
+        });
+        assert!(matches!(
+            removed,
+            RemoveUserOutcome::Removed { ref action, .. }
+                if action.action == BoxAdminActionKind::RemoveUser
+                    && action.user_pubkey.as_deref() == Some(alice.pubkey.as_str())
+                    && action.user_alias.as_deref() == Some("alice")
+                    && action.note.as_deref() == Some("cleanup")
+        ));
+        assert_eq!(get_user_by_id(&conn, alice.id), Ok(None));
+        // Alias "alice" is now free for a new registration.
+        let alias_alice = match Alias::parse("alice") {
+            Ok(a) => a,
+            Err(err) => panic!("parse alice: {err}"),
+        };
+        assert!(matches!(
+            insert_user(
+                &mut conn,
+                &alias_alice,
+                &pubkey("02", 'd'),
+                &pay_id('d'),
+                1_700_000_700,
+            ),
+            Ok(InsertUserOutcome::Inserted(_))
+        ));
+
+        // Bob has a credited payment and a withdrawal -> remove refused.
+        credit_user(&mut conn, bob.id, 2, 10_000, 1);
+        let _w_bob =
+            seed_withdrawal_in_state(&mut conn, bob.id, 3, 10_000, BoxWithdrawalState::Paid);
+        assert_eq!(
+            run_tx(&mut conn, |tx| remove_user_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                bob.id,
+                None,
+                1_700_000_710,
+            )),
+            RemoveUserOutcome::HasPaymentsOrWithdrawals
+        );
+
+        // Carol has a withdrawal and no payment (with balance trigger disabled) -> still refused.
+        let _ = carol;
+        let mut only_w_conn = open_test_db();
+        let dave = create_user(&mut only_w_conn, "dave", 'e');
+        assert!(
+            only_w_conn
+                .execute_batch("DROP TRIGGER trg_box_withdrawal_before_insert;")
+                .is_ok()
+        );
+        assert!(
+            only_w_conn
+                .execute(
+                    "INSERT INTO box_withdrawal (user_id, payment_hash, payment_request,
+                        amount_msat, state, expires_at, created_at, updated_at)
+                     VALUES (?1, ?2, 'lnbc1', 1000, 'reserved', 1700000600, 1700000000, 1700000000)",
+                    params![dave.id, payment_hash(99)]
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            run_tx(&mut only_w_conn, |tx| remove_user_in_tx(
+                tx,
+                &admin_pk,
+                "Ops",
+                dave.id,
+                None,
+                1_700_000_720,
+            )),
+            RemoveUserOutcome::HasPaymentsOrWithdrawals
+        );
+    }
+
+    #[test]
+    fn box_admin_action_per_kind_check_and_note_constraints() {
+        let mut conn = open_test_db();
+        let alice = create_user(&mut conn, "alice", 'a');
+        let admin_pk = pubkey("03", 'f');
+        let review_p = seed_payment_in_state(&mut conn, alice.id, 1, BoxPaymentState::Review, 1);
+
+        // Pause action with user_pubkey or amount_msat -> refused.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, user_pubkey, admin_pubkey, admin_name, created_at)
+                 VALUES ('pause', ?1, ?2, 'Ops', 1700000000)",
+                params![alice.pubkey, admin_pk]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, amount_msat, admin_pubkey, admin_name, created_at)
+                 VALUES ('resume', 0, ?1, 'Ops', 1700000000)",
+                params![admin_pk]
+            )
+            .is_err()
+        );
+
+        // User action missing user_pubkey or user_alias, or carrying payment_id -> refused.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, user_pubkey, admin_pubkey, admin_name, created_at)
+                 VALUES ('block_user', ?1, ?2, 'Ops', 1700000000)",
+                params![alice.pubkey, admin_pk]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, user_alias, admin_pubkey, admin_name, created_at)
+                 VALUES ('remove_user', 'alice', ?1, 'Ops', 1700000000)",
+                params![admin_pk]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, user_pubkey, user_alias, payment_id, admin_pubkey, admin_name, created_at)
+                 VALUES ('unblock_user', ?1, 'alice', ?2, ?3, 'Ops', 1700000000)",
+                params![alice.pubkey, review_p.id, admin_pk]
+            )
+            .is_err()
+        );
+
+        // credit_payment with user_pubkey -> refused.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, user_pubkey, user_alias, payment_id, amount_msat, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 'alice', ?2, 0, 'reason', ?3, 'Ops', 1700000000)",
+                params![alice.pubkey, review_p.id, admin_pk]
+            )
+            .is_err()
+        );
+
+        // credit_payment without a note -> refused (the payment is in review, so only the
+        // missing note stands in the way).
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 0, ?2, 'Ops', 1700000000)",
+                params![review_p.id, admin_pk]
+            )
+            .is_err()
+        );
+
+        // Note constraints: blank, >500 UTF-8 bytes (both ASCII and multi-byte), or NUL -> refused;
+        // exact 500 bytes -> accepted.
+        let note_500 = "x".repeat(500);
+        let note_501 = "x".repeat(501);
+        let note_utf8_501 = "é".repeat(251); // 502 bytes, 251 chars
+        for bad_note in [
+            "",
+            "   ",
+            note_501.as_str(),
+            note_utf8_501.as_str(),
+            "ok\0bad",
+        ] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO box_admin_action (action, note, admin_pubkey, admin_name, created_at)
+                     VALUES ('pause', ?1, ?2, 'Ops', 1700000000)",
+                    params![bad_note, admin_pk]
+                )
+                .is_err(),
+                "expected bad note (len={}) to be refused",
+                bad_note.len()
+            );
+        }
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, note, admin_pubkey, admin_name, created_at)
+                 VALUES ('pause', ?1, ?2, 'Ops', 1700000000)",
+                params![note_500, admin_pk]
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn admin_reads_search_paging_overview_and_daily_stats() {
+        let mut conn = open_test_db();
+        let day0 = 1_700_006_400i64; // exact UTC midnight: 19676 * 86400
+        assert_eq!(day0 % BOX_SECS_PER_DAY, 0);
+        let day1 = day0 + BOX_SECS_PER_DAY;
+        let day2 = day1 + BOX_SECS_PER_DAY;
+
+        let mk_user = |conn: &mut Connection, name: &str, fill: char, created_at: i64| -> BoxUser {
+            let alias = match Alias::parse(name) {
+                Ok(a) => a,
+                Err(err) => panic!("parse {name}: {err}"),
+            };
+            match insert_user(conn, &alias, &pubkey("02", fill), &pay_id(fill), created_at) {
+                Ok(InsertUserOutcome::Inserted(u)) => u,
+                other => panic!("insert {name}: {other:?}"),
+            }
+        };
+
+        let u1 = mk_user(&mut conn, "alice1", 'a', day0 + 10);
+        let u2 = mk_user(&mut conn, "alice2", 'b', day1 + 20);
+        let u3 = mk_user(&mut conn, "bob1", 'c', day2 + 30);
+
+        let admin_pk = pubkey("03", 'f');
+        let _ = run_tx(&mut conn, |tx| {
+            set_user_blocked_in_tx(tx, &admin_pk, "Ops", u3.id, true, None, day2 + 35)
+        });
+
+        // Credit u1 on day1 (50_000 msat), pay withdrawal of 15_000 msat on day2,
+        // plus leave an unpaid payment, a review payment, and an unknown withdrawal on u2.
+        let p_u1 = insert_unpaid(&mut conn, u1.id, 1, 50_000, day1 + 5);
+        assert!(matches!(
+            settle_payment_with_htlcs(
+                &mut conn,
+                p_u1.id,
+                &[NewBoxPaymentHtlc {
+                    chan_id: 1,
+                    htlc_index: 1,
+                    amount_msat: 50_000,
+                }],
+                day1 + 6,
+            ),
+            Ok(true)
+        ));
+        assert!(matches!(
+            apply_payment_htlc_resolutions(
+                &mut conn,
+                p_u1.id,
+                &[BoxHtlcResolutionUpdate {
+                    chan_id: 1,
+                    htlc_index: 1,
+                    resolution: BoxHtlcResolution::Settled,
+                    offchain: true,
+                }],
+                day1 + 100,
+            ),
+            Ok(ApplyBoxResolutionsOutcome {
+                moved_to_credited: Some(50_000),
+                ..
+            })
+        ));
+        let w_u1 = match insert_withdrawal(
+            &mut conn,
+            &NewBoxWithdrawal {
+                user_id: u1.id,
+                payment_hash: payment_hash(2),
+                payment_request: "lnbc15000n1paid".to_string(),
+                amount_msat: 15_000,
+                expires_at: day2 + 1_000,
+                created_at: day2 + 10,
+            },
+        ) {
+            Ok(InsertWithdrawalOutcome::Inserted(w)) => w,
+            other => panic!("insert w_u1: {other:?}"),
+        };
+        assert_eq!(
+            mark_sent(&mut conn, w_u1.id, day2 + 11).ok(),
+            Some(MarkSentOutcome::MarkedSent)
+        );
+        assert_eq!(mark_paid(&mut conn, w_u1.id, day2 + 12).ok(), Some(true));
+
+        let _p_unpaid = insert_unpaid(&mut conn, u2.id, 3, 5_000, day2 + 20);
+        let p_review = seed_payment_in_state(&mut conn, u2.id, 4, BoxPaymentState::Review, 5);
+
+        // Overview numbers.
+        let overview = match get_box_overview(&conn) {
+            Ok(o) => o,
+            Err(err) => panic!("overview: {err}"),
+        };
+        assert_eq!(
+            overview,
+            BoxOverviewDb {
+                users_total: 3,
+                users_blocked: 1,
+                total_owed_msat: 35_000,
+                payments_unpaid: 1,
+                payments_settled: 0,
+                payments_review: 1,
+                withdrawals_reserved: 0,
+                withdrawals_sent: 0,
+                withdrawals_unknown: 0,
+            }
+        );
+
+        // Alias search: the prefix "alice" matches u1 then u2 in alphabetical order and not
+        // "bob1"; at most `limit` rows and no further page; characters outside an alias and a
+        // page cursor are refused.
+        assert!(list_users(&conn, Some(BoxUserFilter::AliasPrefix("al%")), None, 10).is_err());
+        assert!(
+            list_users(
+                &conn,
+                Some(BoxUserFilter::AliasPrefix("alice")),
+                Some(u2.id),
+                10
+            )
+            .is_err()
+        );
+        let alice_page =
+            match list_users(&conn, Some(BoxUserFilter::AliasPrefix("alice")), None, 10) {
+                Ok(p) => p,
+                Err(err) => panic!("list alice: {err}"),
+            };
+        let aliases: Vec<&str> = alice_page
+            .users
+            .iter()
+            .map(|u| u.user.alias.as_str())
+            .collect();
+        assert_eq!(aliases, ["alice1", "alice2"]);
+        assert_eq!(alice_page.users[0].balance_msat, 35_000);
+        assert_eq!(alice_page.next_before_id, None);
+        let first_only = match list_users(&conn, Some(BoxUserFilter::AliasPrefix("alice")), None, 1)
+        {
+            Ok(p) => p,
+            Err(err) => panic!("list alice limit 1: {err}"),
+        };
+        assert_eq!(first_only.users.len(), 1);
+        assert_eq!(first_only.users[0].user.id, u1.id);
+        assert_eq!(first_only.next_before_id, None);
+
+        // Exact pubkey search matches u3 only.
+        let pk_page = match list_users(
+            &conn,
+            Some(BoxUserFilter::ExactPubkey(&u3.pubkey)),
+            None,
+            10,
+        ) {
+            Ok(p) => p,
+            Err(err) => panic!("list pubkey: {err}"),
+        };
+        assert_eq!(pk_page.users.len(), 1);
+        assert_eq!(pk_page.users[0].user.id, u3.id);
+
+        // Payments list loads parts ONLY for `settled` / `review`.
+        let payments_page = match list_payments(&conn, None, None, None, 10) {
+            Ok(p) => p,
+            Err(err) => panic!("list payments: {err}"),
+        };
+        assert_eq!(payments_page.payments.len(), 3);
+        let review_item = payments_page
+            .payments
+            .iter()
+            .find(|p| p.payment.id == p_review.id);
+        assert!(matches!(review_item, Some(p) if p.parts.as_ref().is_some_and(|v| v.len() == 1)));
+        let credited_item = payments_page
+            .payments
+            .iter()
+            .find(|p| p.payment.id == p_u1.id);
+        assert!(matches!(credited_item, Some(p) if p.parts.is_none()));
+
+        // Daily stats across the 3-day window.
+        let stats = match get_box_daily_stats(&conn, 3, day2 + 500) {
+            Ok(s) => s,
+            Err(err) => panic!("daily stats: {err}"),
+        };
+        assert_eq!(stats.daily.len(), 3);
+        assert_eq!(stats.daily[0].day_start_unix, day0);
+        assert_eq!(stats.daily[0].users_registered, 1);
+        assert_eq!(stats.daily[0].payments_credited.count, 0);
+        assert_eq!(stats.daily[1].day_start_unix, day1);
+        assert_eq!(stats.daily[1].users_registered, 1);
+        assert_eq!(stats.daily[1].payments_credited.count, 1);
+        assert_eq!(stats.daily[1].payments_credited.credited_msat, 50_000);
+        assert_eq!(stats.daily[2].day_start_unix, day2);
+        assert_eq!(stats.daily[2].users_registered, 1);
+        assert_eq!(stats.daily[2].withdrawals_paid.count, 1);
+        assert_eq!(stats.daily[2].withdrawals_paid.amount_msat, 15_000);
     }
 }
