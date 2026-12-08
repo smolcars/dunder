@@ -1,6 +1,6 @@
 # To-do
 
-The work list for the Rust rewrite. The design behind it is in [docs/design.md](docs/design.md). "A" is receive on demand and "B" is buy a channel.
+The work list for the Rust rewrite. The design behind the LSP is in [docs/design.md](docs/design.md), and the design of Lightning Box in [docs/lightning-box.md](docs/lightning-box.md). "A" is receive on demand and "B" is buy a channel.
 
 Each milestone below is one pull request. Tick items off in the pull request that lands them.
 
@@ -116,6 +116,74 @@ This is where funds move. Port the original's logic with care.
 - [ ] Move the end-to-end harness's cluster start-up (`crates/e2e/src/lib.rs`: concurrent node start, time limits, cleanup that waits for Docker creates under way) into `spawn-lnd`, then delete the copy here
 - [x] Cutover notes: pay out everything owed on the original instance, and ship the Blixt Wallet change, before switching
 - [ ] Recovery after restoring an old database: today a person must compare the restored database with lnd by hand, and there is no admin action that marks a `settled` request as already paid out (see "What restoring an old backup means" in docs/deployment.md). Decide what Dunder should offer: at least a start-up mode that reports where lnd and the database disagree
+
+## Lightning Box
+
+Lightning Addresses for wallets, in the same process as the LSP. The design is in [docs/lightning-box.md](docs/lightning-box.md). Each milestone is one pull request.
+
+### LB1. Crate, accounts and switches
+
+- [ ] `crates/lightning-box` in the workspace and in the default members, so its unit tests run in the normal test job; no dependency the workspace does not already have
+- [ ] Config section `lightningBox` (enabled, domain, reserved aliases, connection limit, custodial limits), validated at startup; absent means off and no route exists
+- [ ] Database: the Lightning Box schema is SQL text exported by the crate and applied by Dunder's migration; `box_user`, and `box_setting` with the runtime pause flag, loaded at startup into a switch like the one for channel opening
+- [ ] Alias rules, and registration as a signed request: one alias per public key, a channel with Dunder's node required
+- [ ] `POST /api/v1/box/status` and `POST /api/v1/box/register`, documented in docs/api.md
+- [ ] End-to-end: a wallet with a channel registers; a wallet without a channel, a taken alias, a second alias for the same wallet and a replayed request are refused
+
+### LB2. Wallet connection and forwarding
+
+- [ ] WebSocket server side written by hand (handshake, text with fragments, ping, pong, close; size limit on the whole message; masked frames only), tested against the examples in RFC 6455
+- [ ] `GET /api/v1/box/connect`: authentication by a signed answer to a challenge sent on that connection, one connection per wallet, its own limits on authenticated and not yet authenticated connections (an upgraded connection gives back its HTTP connection place), bounded writes, ping and idle close, closed on shutdown
+- [ ] `GET /.well-known/lnurlp/<name>` and `GET /api/v1/box/pay/<pay id>/wallet` (a random id stored with the user): forwarded to the connected wallet, answers matched per connection, 20 second limit, at most 16 waiting per wallet
+- [ ] Wallet answers checked against a fixed shape before they reach the payer
+- [ ] docs/api.md: the connection, its messages and the LNURL-pay endpoints, for the Blixt Wallet change
+- [ ] End-to-end: a payer gets the wallet's terms and invoice and pays it; an unauthenticated connection gets nothing; a wallet cannot answer a question put to another wallet; an oversized or malformed answer never reaches the payer; an offline wallet gives an error
+
+### LB3. Custodial inbox: receiving
+
+- [ ] `box_payment` and its parts, with the allowed moves and the crediting rules enforced by the database
+- [ ] Dunder answers LNURL-pay itself for a wallet that is not connected (`/api/v1/box/pay/<pay id>/custodial`): row first, then `AddInvoice` with a preimage Dunder made and the user's public key in the memo; limits per user and in total, and a rate limit per client IP on custodial invoices
+- [ ] Dunder refuses to start with Lightning Box switched off while a balance or an unfinished payment exists
+- [ ] Second lnd permissions file for the custodial inbox, starting with `AddInvoice`; the custodial end-to-end tests run on a macaroon baked from both files
+- [ ] One worker advances payments from lnd's invoice state, records the settled parts, waits for each to be final, credits or sends to `review`, and keeps resolving the pending parts of a payment in `review`
+- [ ] Balance in `status` and in the `ready` and `balance` messages
+- [ ] End-to-end: a payment to an offline wallet is credited once final; an invoice over the balance limit is refused; Dunder restarts between payment and credit
+
+### LB4. Custodial inbox: withdrawing
+
+This is where funds leave. The rules are in docs/lightning-box.md under "Custodial money rules".
+
+- [ ] `box_withdrawal` with its allowed moves, one in progress per user, and the balance check enforced by the database
+- [ ] `POST /api/v1/box/withdraw`: the invoice must be an ordinary one that pays the user's own node, have an amount within the balance, expire within the accepted window, and have a payment hash lnd has no payment for
+- [ ] `lightningBox.custodial.withdrawalsEnabled` and the withdrawals pause flag in `box_setting`; `DecodePayReq`, `SendPaymentV2` and `TrackPaymentV2` in the custodial permissions file
+- [ ] One worker owns every payout: mark as sent, `SendPaymentV2` with a zero fee limit and one part, record the final status; an unknown result is resolved with `TrackPaymentV2` and never by sending again; a status counts only if lnd's payment carries the same invoice and amount; a payment lnd does not know leaves the withdrawal `unknown`, its amount still taken from the balance, for an admin
+- [ ] Deployment guide: the procedure in docs/lightning-box.md under "Restoring a backup" (a restored database must never pay out again), and lnd's payment history must be kept for as long as the custodial inbox is in use
+- [ ] End-to-end: a withdrawal is paid and the balance drops by exactly that amount; an invoice for another node, an amount over the balance, the same invoice twice, an invoice lnd has already paid and two withdrawals at once are refused; Dunder restarts between marking as sent and the result; a withdrawal marked as sent that lnd has no payment for stays `unknown` across restarts with its amount still taken from the balance
+- [ ] End-to-end: what Dunder pays out to a user never exceeds what it finally received for that user
+
+### LB5. Admin API
+
+- [ ] Pause and resume Lightning Box and withdrawals, persisted, recorded in `box_admin_action`
+- [ ] Users: paged list with search, detail with payments and withdrawals, connected or not; block, unblock, remove
+- [ ] Custodial: paged payments and withdrawals, credit a payment in `review`, record as failed a withdrawal lnd has no payment for
+- [ ] End-to-end: `fail-withdrawal` is refused while lnd has the payment, while the invoice has not been expired long enough, and without the admin's two statements (lnd restarted, payment history intact), and returns the amount to the balance when allowed; a pause stops registration, forwarding and payouts
+- [ ] Overview: switch states, users, connected wallets, total owed, payments in review, withdrawals with an unknown result, forwarding counts since start
+- [ ] Daily statistics: registrations, custodial payments, withdrawals
+- [ ] docs/admin-api.md
+
+### LB6. Admin dashboard
+
+- [ ] Overview section with the two switches
+- [ ] Users list and detail with block, unblock and remove
+- [ ] Custodial payments and withdrawals, crediting a payment in review, and failing a withdrawal lnd has no payment for
+- [ ] Daily statistics: registrations, custodial payments, withdrawals
+
+### LB7. Operations
+
+- [ ] Deployment guide: the `lightningBox` config section, the reverse proxy route for `/.well-known/lnurlp/`, WebSocket pass-through, the open-file limit for many connections, the two macaroon permission files, lnd's `gc-canceled-invoices-on-the-fly`, backups now that Dunder holds balances
+- [ ] A way to bring a restored database back in line with lnd's payment history (today a person compares them by hand; see "Restoring a backup" in docs/lightning-box.md)
+- [ ] README and example config
+- [ ] Cutover notes: users of the original register again; nothing is migrated
 
 ## Open questions
 

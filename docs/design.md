@@ -2,6 +2,8 @@
 
 This describes how the Rust version of Dunder works and how it differs from the original, [hsjoberg/dunder-lsp](https://github.com/hsjoberg/dunder-lsp). It records what has been decided and what is still open.
 
+Lightning Box, which runs in the same process, has its own document: [lightning-box.md](lightning-box.md).
+
 ## Products
 
 Dunder sells channels in two ways. Both use the same flow; a request has a `kind` that decides the invoice amount, the channel size and how much is pushed to the wallet.
