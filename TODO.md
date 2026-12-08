@@ -173,10 +173,10 @@ This is where funds leave. The rules are in docs/lightning-box.md under "Custodi
 
 ### LB6. Admin dashboard
 
-- [ ] Overview section with the two switches
-- [ ] Users list and detail with block, unblock and remove
-- [ ] Custodial payments and withdrawals, crediting a payment in review, and failing a withdrawal lnd has no payment for
-- [ ] Daily statistics: registrations, custodial payments, withdrawals
+- [x] Overview section with the two switches
+- [x] Users list and detail with block, unblock and remove
+- [x] Custodial payments and withdrawals, crediting a payment in review, and failing a withdrawal lnd has no payment for
+- [x] Daily statistics: registrations, custodial payments, withdrawals
 
 ### LB7. Operations
 
