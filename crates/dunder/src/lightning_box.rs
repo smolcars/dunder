@@ -844,14 +844,11 @@ async fn run_ws_connection(
     let auth_deadline = tokio::time::sleep(timings.auth_timeout);
     tokio::pin!(auth_deadline);
 
-    // One read can hold many pings. Only the latest is answered (RFC 6455 section 5.5.3),
-    // after the frames of that read are handled, so at most one write stands between two
-    // looks at the close signal. Before authentication that write also gives way to the
-    // authentication deadline.
-    let mut pong_due: Option<Vec<u8>> = None;
-
     let auth_text = loop {
         let mut got_auth_text = None;
+        // One read can hold many pings. Only the latest is answered (RFC 6455 section
+        // 5.5.3), after the frames of that read are handled.
+        let mut pong_due: Option<Vec<u8>> = None;
         while leftover_start < leftover_end {
             match decoder.feed(&read_buf[leftover_start..leftover_end]) {
                 Ok((consumed, Some(ClientFrame::Text(text)))) => {
@@ -881,6 +878,21 @@ async fn run_ws_connection(
                 }
             }
         }
+        // The pong is written before the signed text is checked, and gives way to the close
+        // signal and the authentication deadline. A write that was cut off may have sent
+        // part of a frame, so the connection is then dropped without a closing frame.
+        if let Some(payload) = pong_due {
+            let pong = ws::encode_pong(&payload);
+            let written = tokio::select! {
+                biased;
+                res = write_frame(&mut io, &pong, timings.write_timeout) => res.is_ok(),
+                _ = slot.close_rx_mut() => false,
+                _ = &mut auth_deadline => false,
+            };
+            if !written {
+                return;
+            }
+        }
         if let Some(text) = got_auth_text {
             break text;
         }
@@ -896,13 +908,7 @@ async fn run_ws_connection(
                 send_close_best_effort(&mut io, CLOSE_POLICY_VIOLATION, "", timings.write_timeout).await;
                 return;
             }
-            read_res = async {
-                if let Some(payload) = pong_due.take() {
-                    io.write_all(&ws::encode_pong(&payload)).await?;
-                    io.flush().await?;
-                }
-                io.read(&mut read_buf).await
-            } => match read_res {
+            read_res = io.read(&mut read_buf) => match read_res {
                 Ok(0) | Err(_) => return,
                 Ok(n) => {
                     leftover_start = 0;
@@ -1020,6 +1026,9 @@ async fn run_ws_connection(
 
     // Authenticated read/write loop.
     loop {
+        // As before authentication: one pong for the latest ping of a read, so at most one
+        // write stands between two looks at the close signal.
+        let mut pong_due: Option<Vec<u8>> = None;
         while leftover_start < leftover_end {
             match decoder.feed(&read_buf[leftover_start..leftover_end]) {
                 Ok((consumed, Some(frame))) => {
@@ -1102,7 +1111,7 @@ async fn run_ws_connection(
         }
         leftover_start = 0;
         leftover_end = 0;
-        if let Some(payload) = pong_due.take()
+        if let Some(payload) = pong_due
             && write_frame(&mut io, &ws::encode_pong(&payload), timings.write_timeout)
                 .await
                 .is_err()
