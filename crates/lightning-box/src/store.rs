@@ -1,6 +1,47 @@
+use std::fmt;
+
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, ffi, params};
 
 use crate::alias::Alias;
+use crate::custodial::{
+    BoxHtlcResolution, BoxHtlcResolutionUpdate, BoxPayment, BoxPaymentHtlc, BoxPaymentState,
+    FinalityDecision, MAX_CUSTODIAL_COMMENT_CHARS, NewBoxPaymentHtlc, decide_finality,
+};
+
+/// Errors returned by custodial store operations.
+#[derive(Debug)]
+pub enum StoreError {
+    Sqlite(rusqlite::Error),
+    CorruptData(String),
+    Overflow(&'static str),
+    InvalidInput(&'static str),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite(err) => write!(f, "sqlite error: {err}"),
+            Self::CorruptData(msg) => write!(f, "corrupt lightning-box data: {msg}"),
+            Self::Overflow(ctx) => write!(f, "arithmetic overflow while computing {ctx}"),
+            Self::InvalidInput(msg) => write!(f, "invalid custodial payment input: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sqlite(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(err)
+    }
+}
 
 /// Stored `box_user` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +107,18 @@ pub fn get_user_by_alias(conn: &Connection, alias: &Alias) -> rusqlite::Result<O
          FROM box_user
          WHERE alias = ?1",
         params![alias.as_str()],
+        decode_user_row,
+    )
+    .optional()
+}
+
+/// Looks up a Lightning Box user by row id.
+pub fn get_user_by_id(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<BoxUser>> {
+    conn.query_row(
+        "SELECT id, alias, pubkey, pay_id, blocked, created_at
+         FROM box_user
+         WHERE id = ?1",
+        params![user_id],
         decode_user_row,
     )
     .optional()
@@ -147,6 +200,734 @@ pub fn is_paused(conn: &Connection) -> rusqlite::Result<bool> {
             )),
         )),
     }
+}
+
+/// Limits checked inside the transaction when creating a custodial `box_payment`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustodialLimits {
+    pub max_unpaid_invoices_per_user: u32,
+    pub max_balance_msat: i64,
+    pub max_total_balance_msat: i64,
+}
+
+/// Fields for inserting a new `unpaid` `box_payment` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewBoxPayment {
+    pub user_id: i64,
+    pub payment_hash: String,
+    pub amount_msat: i64,
+    pub comment: Option<String>,
+    pub expires_at: i64,
+    pub created_at: i64,
+}
+
+/// Outcome of attempting to insert a new custodial payment after checking all three limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertPaymentOutcome {
+    Inserted(BoxPayment),
+    TooManyUnpaid,
+    UserBalanceLimitExceeded,
+    TotalBalanceLimitExceeded,
+}
+
+/// Result of applying final HTLC resolutions to a `settled` or `review` custodial payment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyBoxResolutionsOutcome {
+    pub updated_parts: usize,
+    /// `Some(credited_msat)` if this call moved the payment `settled -> credited`.
+    pub moved_to_credited: Option<i64>,
+    /// `true` if this call moved the payment `settled -> review`.
+    pub moved_to_review: bool,
+    /// `true` if no HTLC part of this payment remains in `pending`.
+    pub no_part_pending: bool,
+}
+
+/// Summary of custodial funds and unfinished payments checked at startup when Lightning Box
+/// is switched off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustodialStateSummary {
+    pub total_balance_msat: i64,
+    pub unfinished_payments: u64,
+}
+
+impl CustodialStateSummary {
+    pub const fn has_funds_or_unfinished(&self) -> bool {
+        self.total_balance_msat > 0 || self.unfinished_payments > 0
+    }
+}
+
+fn decode_payment_row(row: &rusqlite::Row<'_>) -> Result<BoxPayment, StoreError> {
+    let id: i64 = row.get(0)?;
+    let user_id: i64 = row.get(1)?;
+    let payment_hash: String = row.get(2)?;
+    let amount_msat: i64 = row.get(3)?;
+    let comment: Option<String> = row.get(4)?;
+    let state_str: String = row.get(5)?;
+    let payment_request: Option<String> = row.get(6)?;
+    let lnd_add_index_raw: Option<i64> = row.get(7)?;
+    let expires_at: i64 = row.get(8)?;
+    let credited_msat: Option<i64> = row.get(9)?;
+    let created_at: i64 = row.get(10)?;
+    let updated_at: i64 = row.get(11)?;
+
+    let state = BoxPaymentState::parse(&state_str).ok_or_else(|| {
+        StoreError::CorruptData(format!(
+            "unknown box_payment.state {state_str:?} on payment {id}"
+        ))
+    })?;
+    let lnd_add_index = lnd_add_index_raw
+        .map(|raw| {
+            u64::try_from(raw).map_err(|_| {
+                StoreError::CorruptData(format!("negative lnd_add_index {raw} on box_payment {id}"))
+            })
+        })
+        .transpose()?;
+
+    Ok(BoxPayment {
+        id,
+        user_id,
+        payment_hash,
+        amount_msat,
+        comment,
+        state,
+        payment_request,
+        lnd_add_index,
+        expires_at,
+        credited_msat,
+        created_at,
+        updated_at,
+    })
+}
+
+fn decode_htlc_row(row: &rusqlite::Row<'_>) -> Result<BoxPaymentHtlc, StoreError> {
+    let payment_id: i64 = row.get(0)?;
+    let chan_id_str: String = row.get(1)?;
+    let htlc_index_str: String = row.get(2)?;
+    let amount_msat: i64 = row.get(3)?;
+    let res_str: String = row.get(4)?;
+    let offchain_raw: Option<i64> = row.get(5)?;
+
+    let chan_id = chan_id_str.parse::<u64>().map_err(|_| {
+        StoreError::CorruptData(format!(
+            "invalid chan_id {chan_id_str:?} on box_payment {payment_id}"
+        ))
+    })?;
+    let htlc_index = htlc_index_str.parse::<u64>().map_err(|_| {
+        StoreError::CorruptData(format!(
+            "invalid htlc_index {htlc_index_str:?} on box_payment {payment_id}"
+        ))
+    })?;
+    let resolution = BoxHtlcResolution::parse(&res_str).ok_or_else(|| {
+        StoreError::CorruptData(format!(
+            "unknown box_payment_htlc.resolution {res_str:?} on box_payment {payment_id}"
+        ))
+    })?;
+    let offchain = match offchain_raw {
+        None => None,
+        Some(0) => Some(false),
+        Some(1) => Some(true),
+        Some(other) => {
+            return Err(StoreError::CorruptData(format!(
+                "invalid box_payment_htlc.offchain value {other} on box_payment {payment_id}"
+            )));
+        }
+    };
+
+    Ok(BoxPaymentHtlc {
+        payment_id,
+        chan_id,
+        htlc_index,
+        amount_msat,
+        resolution,
+        offchain,
+    })
+}
+
+// Withdrawal hooks (LB4 subtracts withdrawals in one place here).
+fn user_paid_withdrawals_msat(_conn: &Connection, _user_id: i64) -> Result<i64, StoreError> {
+    Ok(0)
+}
+
+fn user_reserved_or_paid_withdrawals_msat(
+    _conn: &Connection,
+    _user_id: i64,
+) -> Result<i64, StoreError> {
+    Ok(0)
+}
+
+fn total_paid_withdrawals_msat(_conn: &Connection) -> Result<i64, StoreError> {
+    Ok(0)
+}
+
+fn total_reserved_or_paid_withdrawals_msat(_conn: &Connection) -> Result<i64, StoreError> {
+    Ok(0)
+}
+
+fn query_non_negative_sum(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+    ctx: &'static str,
+) -> Result<i64, StoreError> {
+    let sum: i64 = conn.query_row(sql, params, |row| row.get(0))?;
+    if sum < 0 {
+        return Err(StoreError::CorruptData(format!(
+            "negative sum ({sum}) while computing {ctx}"
+        )));
+    }
+    Ok(sum)
+}
+
+/// What Dunder owes or may come to owe `user_id` for the per-user balance limit:
+/// credited payments minus `paid` withdrawals, plus invoice amounts of the user's
+/// `unpaid`, `settled` and `review` payments.
+fn user_exposure_msat(conn: &Connection, user_id: i64) -> Result<i64, StoreError> {
+    let credited = query_non_negative_sum(
+        conn,
+        "SELECT COALESCE(SUM(credited_msat), 0)
+         FROM box_payment
+         WHERE user_id = ?1 AND state = 'credited'",
+        &[&user_id],
+        "user credited payments",
+    )?;
+    let paid_withdrawals = user_paid_withdrawals_msat(conn, user_id)?;
+    let owed = credited
+        .checked_sub(paid_withdrawals)
+        .ok_or(StoreError::Overflow("user owed balance"))?;
+    if owed < 0 {
+        return Err(StoreError::CorruptData(format!(
+            "user {user_id} paid withdrawals ({paid_withdrawals}) exceed credited payments ({credited})"
+        )));
+    }
+    let in_flight = query_non_negative_sum(
+        conn,
+        "SELECT COALESCE(SUM(amount_msat), 0)
+         FROM box_payment
+         WHERE user_id = ?1 AND state IN ('unpaid', 'settled', 'review')",
+        &[&user_id],
+        "user in-flight payments",
+    )?;
+    owed.checked_add(in_flight)
+        .ok_or(StoreError::Overflow("user exposure"))
+}
+
+/// What Dunder owes or may come to owe across all users for the total balance limit:
+/// credited payments minus `paid` withdrawals, plus invoice amounts of `settled` and
+/// `review` payments (`unpaid` invoices are intentionally excluded).
+fn total_exposure_msat(conn: &Connection) -> Result<i64, StoreError> {
+    let credited = query_non_negative_sum(
+        conn,
+        "SELECT COALESCE(SUM(credited_msat), 0)
+         FROM box_payment
+         WHERE state = 'credited'",
+        &[],
+        "total credited payments",
+    )?;
+    let paid_withdrawals = total_paid_withdrawals_msat(conn)?;
+    let owed = credited
+        .checked_sub(paid_withdrawals)
+        .ok_or(StoreError::Overflow("total owed balance"))?;
+    if owed < 0 {
+        return Err(StoreError::CorruptData(format!(
+            "total paid withdrawals ({paid_withdrawals}) exceed credited payments ({credited})"
+        )));
+    }
+    let in_flight = query_non_negative_sum(
+        conn,
+        "SELECT COALESCE(SUM(amount_msat), 0)
+         FROM box_payment
+         WHERE state IN ('settled', 'review')",
+        &[],
+        "total in-flight payments",
+    )?;
+    owed.checked_add(in_flight)
+        .ok_or(StoreError::Overflow("total exposure"))
+}
+
+/// Computes `user_id`'s current custodial balance in millisatoshi from stored rows:
+/// sum of `credited_msat` over `credited` payments minus `reserved`/`sent`/`unknown`/`paid`
+/// withdrawals.
+pub fn get_user_balance_msat(conn: &Connection, user_id: i64) -> Result<i64, StoreError> {
+    let credited = query_non_negative_sum(
+        conn,
+        "SELECT COALESCE(SUM(credited_msat), 0)
+         FROM box_payment
+         WHERE user_id = ?1 AND state = 'credited'",
+        &[&user_id],
+        "user credited balance",
+    )?;
+    let withdrawals = user_reserved_or_paid_withdrawals_msat(conn, user_id)?;
+    let balance = credited
+        .checked_sub(withdrawals)
+        .ok_or(StoreError::Overflow("user balance"))?;
+    if balance < 0 {
+        return Err(StoreError::CorruptData(format!(
+            "user {user_id} withdrawals ({withdrawals}) exceed credited payments ({credited})"
+        )));
+    }
+    Ok(balance)
+}
+
+/// Computes how much room (in msat) remains under `user_id`'s `max_balance_msat` limit,
+/// for answering LNURL-pay step 1 terms. Returns `0` if the user is at or above the limit.
+pub fn user_balance_room_msat(
+    conn: &Connection,
+    user_id: i64,
+    max_balance_msat: i64,
+) -> Result<i64, StoreError> {
+    if max_balance_msat <= 0 {
+        return Err(StoreError::InvalidInput(
+            "max_balance_msat must be positive",
+        ));
+    }
+    let exposure = user_exposure_msat(conn, user_id)?;
+    if exposure >= max_balance_msat {
+        Ok(0)
+    } else {
+        max_balance_msat
+            .checked_sub(exposure)
+            .ok_or(StoreError::Overflow("user balance room"))
+    }
+}
+
+/// Reports whether the database holds any custodial balance or unfinished payment
+/// (`unpaid`, `settled`, or `review`), used by the startup check when Lightning Box is off.
+pub fn custodial_state_summary(conn: &Connection) -> Result<CustodialStateSummary, StoreError> {
+    let total_credited = query_non_negative_sum(
+        conn,
+        "SELECT COALESCE(SUM(credited_msat), 0)
+         FROM box_payment
+         WHERE state = 'credited'",
+        &[],
+        "total credited balance",
+    )?;
+    let total_withdrawals = total_reserved_or_paid_withdrawals_msat(conn)?;
+    let total_balance_msat = total_credited
+        .checked_sub(total_withdrawals)
+        .ok_or(StoreError::Overflow("total custodial balance"))?;
+    if total_balance_msat < 0 {
+        return Err(StoreError::CorruptData(format!(
+            "total withdrawals ({total_withdrawals}) exceed total credited payments ({total_credited})"
+        )));
+    }
+
+    let unfinished_raw: i64 = conn.query_row(
+        "SELECT COUNT(*)
+         FROM box_payment
+         WHERE state IN ('unpaid', 'settled', 'review')",
+        [],
+        |row| row.get(0),
+    )?;
+    let unfinished_payments = u64::try_from(unfinished_raw).map_err(|_| {
+        StoreError::CorruptData(format!(
+            "negative unfinished payment count {unfinished_raw}"
+        ))
+    })?;
+
+    Ok(CustodialStateSummary {
+        total_balance_msat,
+        unfinished_payments,
+    })
+}
+
+/// Inserts an `unpaid` `box_payment` row after checking the three custodial limits inside
+/// one `BEGIN IMMEDIATE` transaction.
+pub fn insert_payment(
+    conn: &mut Connection,
+    payment: &NewBoxPayment,
+    limits: CustodialLimits,
+) -> Result<InsertPaymentOutcome, StoreError> {
+    if payment.amount_msat <= 0 {
+        return Err(StoreError::InvalidInput("amount_msat must be positive"));
+    }
+    if limits.max_unpaid_invoices_per_user == 0 {
+        return Err(StoreError::InvalidInput(
+            "max_unpaid_invoices_per_user must be positive",
+        ));
+    }
+    if limits.max_balance_msat <= 0 || limits.max_total_balance_msat <= 0 {
+        return Err(StoreError::InvalidInput("balance limits must be positive"));
+    }
+    if let Some(ref comment) = payment.comment
+        && (comment.chars().count() > MAX_CUSTODIAL_COMMENT_CHARS || comment.contains('\0'))
+    {
+        return Err(StoreError::InvalidInput(
+            "comment exceeds 144 characters or contains NUL",
+        ));
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let unpaid_count: i64 = tx.query_row(
+        "SELECT COUNT(*)
+         FROM box_payment
+         WHERE user_id = ?1 AND state = 'unpaid'",
+        params![payment.user_id],
+        |row| row.get(0),
+    )?;
+    if unpaid_count >= i64::from(limits.max_unpaid_invoices_per_user) {
+        return Ok(InsertPaymentOutcome::TooManyUnpaid);
+    }
+
+    let user_exposure = user_exposure_msat(&tx, payment.user_id)?;
+    let user_after = user_exposure
+        .checked_add(payment.amount_msat)
+        .ok_or(StoreError::Overflow("user exposure plus payment amount"))?;
+    if user_after > limits.max_balance_msat {
+        return Ok(InsertPaymentOutcome::UserBalanceLimitExceeded);
+    }
+
+    let total_exposure = total_exposure_msat(&tx)?;
+    let total_after = total_exposure
+        .checked_add(payment.amount_msat)
+        .ok_or(StoreError::Overflow("total exposure plus payment amount"))?;
+    if total_after > limits.max_total_balance_msat {
+        return Ok(InsertPaymentOutcome::TotalBalanceLimitExceeded);
+    }
+
+    tx.execute(
+        "INSERT INTO box_payment (
+            user_id, payment_hash, amount_msat, comment, state,
+            payment_request, lnd_add_index, expires_at, credited_msat,
+            created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, 'unpaid', NULL, NULL, ?5, NULL, ?6, ?6)",
+        params![
+            payment.user_id,
+            payment.payment_hash,
+            payment.amount_msat,
+            payment.comment,
+            payment.expires_at,
+            payment.created_at,
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    tx.commit()?;
+
+    Ok(InsertPaymentOutcome::Inserted(BoxPayment {
+        id,
+        user_id: payment.user_id,
+        payment_hash: payment.payment_hash.clone(),
+        amount_msat: payment.amount_msat,
+        comment: payment.comment.clone(),
+        state: BoxPaymentState::Unpaid,
+        payment_request: None,
+        lnd_add_index: None,
+        expires_at: payment.expires_at,
+        credited_msat: None,
+        created_at: payment.created_at,
+        updated_at: payment.created_at,
+    }))
+}
+
+/// Stores `payment_request` and `lnd_add_index` on an `unpaid` `box_payment` row (once only).
+pub fn set_payment_invoice(
+    conn: &mut Connection,
+    payment_id: i64,
+    payment_request: &str,
+    lnd_add_index: u64,
+    now_secs: i64,
+) -> Result<bool, StoreError> {
+    if payment_request.trim().is_empty() || payment_request.contains('\0') {
+        return Err(StoreError::InvalidInput("invalid payment_request"));
+    }
+    if lnd_add_index == 0 {
+        return Err(StoreError::InvalidInput("lnd_add_index must be positive"));
+    }
+    let add_index_i64 = i64::try_from(lnd_add_index)
+        .map_err(|_| StoreError::Overflow("lnd_add_index exceeds i64::MAX"))?;
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE box_payment
+         SET payment_request = ?1, lnd_add_index = ?2, updated_at = ?3
+         WHERE id = ?4
+           AND state = 'unpaid'
+           AND payment_request IS NULL
+           AND lnd_add_index IS NULL",
+        params![payment_request, add_index_i64, now_secs, payment_id],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
+/// Looks up one `box_payment` row by id.
+pub fn get_payment(conn: &Connection, payment_id: i64) -> Result<Option<BoxPayment>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT id, user_id, payment_hash, amount_msat, comment, state,
+                    payment_request, lnd_add_index, expires_at, credited_msat,
+                    created_at, updated_at
+             FROM box_payment
+             WHERE id = ?1",
+            params![payment_id],
+            |row| Ok(decode_payment_row(row)),
+        )
+        .optional()?;
+    row.transpose()
+}
+
+/// Lists all rows the custodial payment worker must examine: `unpaid`, `settled`, and
+/// `review` rows that still have a `pending` HTLC part. Ordered oldest first (`id ASC`).
+pub fn list_active_payments(conn: &Connection) -> Result<Vec<BoxPayment>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, user_id, payment_hash, amount_msat, comment, state,
+                payment_request, lnd_add_index, expires_at, credited_msat,
+                created_at, updated_at
+         FROM box_payment
+         WHERE state IN ('unpaid', 'settled')
+            OR (
+                state = 'review'
+                AND EXISTS (
+                    SELECT 1 FROM box_payment_htlc h
+                    WHERE h.payment_id = box_payment.id
+                      AND h.resolution = 'pending'
+                )
+            )
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| Ok(decode_payment_row(row)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row??);
+    }
+    Ok(out)
+}
+
+/// Lists all recorded HTLC parts for `payment_id`.
+pub fn list_payment_htlcs(
+    conn: &Connection,
+    payment_id: i64,
+) -> Result<Vec<BoxPaymentHtlc>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT payment_id, chan_id, htlc_index, amount_msat, resolution, offchain
+         FROM box_payment_htlc
+         WHERE payment_id = ?1
+         ORDER BY chan_id ASC, htlc_index ASC",
+    )?;
+    let rows = stmt.query_map(params![payment_id], |row| Ok(decode_htlc_row(row)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row??);
+    }
+    Ok(out)
+}
+
+/// Atomically moves `payment_id` from `unpaid` to `settled` and inserts every settled HTLC
+/// part with resolution `pending` inside one `BEGIN IMMEDIATE` transaction.
+pub fn settle_payment_with_htlcs(
+    conn: &mut Connection,
+    payment_id: i64,
+    htlcs: &[NewBoxPaymentHtlc],
+    now_secs: i64,
+) -> Result<bool, StoreError> {
+    if htlcs.is_empty() {
+        return Err(StoreError::InvalidInput("htlcs must not be empty"));
+    }
+    let mut sum_msat: i64 = 0;
+    for htlc in htlcs {
+        if htlc.amount_msat < 0 {
+            return Err(StoreError::InvalidInput(
+                "HTLC part amount_msat is negative",
+            ));
+        }
+        sum_msat = sum_msat
+            .checked_add(htlc.amount_msat)
+            .ok_or(StoreError::Overflow("settled HTLC parts sum"))?;
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT state, amount_msat FROM box_payment WHERE id = ?1",
+            params![payment_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((state_str, invoice_amount_msat)) = current else {
+        return Ok(false);
+    };
+    if state_str != BoxPaymentState::Unpaid.as_str() {
+        return Ok(false);
+    }
+    if sum_msat < invoice_amount_msat {
+        return Err(StoreError::InvalidInput(
+            "settled HTLC parts sum to less than payment amount_msat",
+        ));
+    }
+
+    let changed = tx.execute(
+        "UPDATE box_payment
+         SET state = 'settled', updated_at = ?1
+         WHERE id = ?2 AND state = 'unpaid'",
+        params![now_secs, payment_id],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO box_payment_htlc (
+                payment_id, chan_id, htlc_index, amount_msat, resolution, offchain
+            ) VALUES (?1, ?2, ?3, ?4, 'pending', NULL)",
+        )?;
+        for htlc in htlcs {
+            stmt.execute(params![
+                payment_id,
+                htlc.chan_id.to_string(),
+                htlc.htlc_index.to_string(),
+                htlc.amount_msat,
+            ])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Atomically records final HTLC resolutions (`pending -> settled` or `pending -> failed`)
+/// for a `settled` or `review` payment, and in the same `BEGIN IMMEDIATE` transaction
+/// moves a `settled` payment to `credited` (when every part settled off-chain) or `review`
+/// (when any part failed or was claimed on-chain).
+pub fn apply_payment_htlc_resolutions(
+    conn: &mut Connection,
+    payment_id: i64,
+    updates: &[BoxHtlcResolutionUpdate],
+    now_secs: i64,
+) -> Result<ApplyBoxResolutionsOutcome, StoreError> {
+    for upd in updates {
+        if !BoxHtlcResolution::Pending.can_transition_to(upd.resolution) {
+            return Err(StoreError::InvalidInput(
+                "disallowed box_payment_htlc resolution target",
+            ));
+        }
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let state_raw: Option<String> = tx
+        .query_row(
+            "SELECT state FROM box_payment WHERE id = ?1",
+            params![payment_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(state_str) = state_raw else {
+        return Ok(ApplyBoxResolutionsOutcome {
+            updated_parts: 0,
+            moved_to_credited: None,
+            moved_to_review: false,
+            no_part_pending: true,
+        });
+    };
+    let state = BoxPaymentState::parse(&state_str).ok_or_else(|| {
+        StoreError::CorruptData(format!(
+            "unknown box_payment.state {state_str:?} on payment {payment_id}"
+        ))
+    })?;
+    if !matches!(state, BoxPaymentState::Settled | BoxPaymentState::Review) {
+        return Ok(ApplyBoxResolutionsOutcome {
+            updated_parts: 0,
+            moved_to_credited: None,
+            moved_to_review: false,
+            no_part_pending: true,
+        });
+    }
+
+    let mut updated_parts = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE box_payment_htlc
+             SET resolution = ?1, offchain = ?2
+             WHERE payment_id = ?3
+               AND chan_id = ?4
+               AND htlc_index = ?5
+               AND resolution = 'pending'",
+        )?;
+        for upd in updates {
+            let n = stmt.execute(params![
+                upd.resolution.as_str(),
+                i64::from(upd.offchain),
+                payment_id,
+                upd.chan_id.to_string(),
+                upd.htlc_index.to_string(),
+            ])?;
+            updated_parts += n;
+        }
+    }
+
+    let parts = list_payment_htlcs(&tx, payment_id)?;
+    let no_part_pending = !parts
+        .iter()
+        .any(|p| p.resolution == BoxHtlcResolution::Pending);
+
+    let decision = decide_finality(state, &parts)
+        .map_err(|msg| StoreError::CorruptData(format!("box_payment {payment_id}: {msg}")))?;
+
+    let mut moved_to_credited = None;
+    let mut moved_to_review = false;
+    match decision {
+        FinalityDecision::Credit { credited_msat } => {
+            let changed = tx.execute(
+                "UPDATE box_payment
+                 SET state = 'credited', credited_msat = ?1, updated_at = ?2
+                 WHERE id = ?3 AND state = 'settled'",
+                params![credited_msat, now_secs, payment_id],
+            )?;
+            if changed == 1 {
+                moved_to_credited = Some(credited_msat);
+            }
+        }
+        FinalityDecision::Review => {
+            let changed = tx.execute(
+                "UPDATE box_payment
+                 SET state = 'review', updated_at = ?1
+                 WHERE id = ?2 AND state = 'settled'",
+                params![now_secs, payment_id],
+            )?;
+            moved_to_review = changed == 1;
+        }
+        FinalityDecision::Wait => {}
+    }
+
+    tx.commit()?;
+    Ok(ApplyBoxResolutionsOutcome {
+        updated_parts,
+        moved_to_credited,
+        moved_to_review,
+        no_part_pending,
+    })
+}
+
+/// Moves an `unpaid` `box_payment` row to `expired` inside a `BEGIN IMMEDIATE` transaction.
+pub fn expire_payment(
+    conn: &mut Connection,
+    payment_id: i64,
+    now_secs: i64,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE box_payment
+         SET state = 'expired', updated_at = ?1
+         WHERE id = ?2 AND state = 'unpaid'",
+        params![now_secs, payment_id],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
+/// Deletes `expired` `box_payment` rows whose `updated_at <= cutoff_secs`.
+pub fn delete_old_expired_payments(
+    conn: &mut Connection,
+    cutoff_secs: i64,
+) -> Result<usize, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted = tx.execute(
+        "DELETE FROM box_payment
+         WHERE state = 'expired' AND updated_at <= ?1",
+        params![cutoff_secs],
+    )?;
+    tx.commit()?;
+    Ok(deleted)
 }
 
 #[cfg(test)]
@@ -329,5 +1110,867 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    fn payment_hash(byte: u8) -> String {
+        format!("{byte:02x}").repeat(32)
+    }
+
+    fn create_user(conn: &mut Connection, alias_str: &str, fill: char) -> BoxUser {
+        let alias = match Alias::parse(alias_str) {
+            Ok(a) => a,
+            Err(err) => panic!("parse alias {alias_str}: {err}"),
+        };
+        let pk = pubkey("02", fill);
+        let pid = pay_id(fill);
+        match insert_user(conn, &alias, &pk, &pid, 1_700_000_000) {
+            Ok(InsertUserOutcome::Inserted(u)) => u,
+            other => panic!("expected Inserted for {alias_str}, got {other:?}"),
+        }
+    }
+
+    fn wide_limits() -> CustodialLimits {
+        CustodialLimits {
+            max_unpaid_invoices_per_user: 100,
+            max_balance_msat: 1_000_000_000,
+            max_total_balance_msat: 10_000_000_000,
+        }
+    }
+
+    fn insert_unpaid(
+        conn: &mut Connection,
+        user_id: i64,
+        hash_byte: u8,
+        amount_msat: i64,
+        created_at: i64,
+    ) -> BoxPayment {
+        let new = NewBoxPayment {
+            user_id,
+            payment_hash: payment_hash(hash_byte),
+            amount_msat,
+            comment: None,
+            expires_at: created_at + 600,
+            created_at,
+        };
+        match insert_payment(conn, &new, wide_limits()) {
+            Ok(InsertPaymentOutcome::Inserted(p)) => p,
+            other => panic!("expected Inserted payment, got {other:?}"),
+        }
+    }
+
+    fn seed_payment_in_state(
+        conn: &mut Connection,
+        user_id: i64,
+        hash_byte: u8,
+        state: BoxPaymentState,
+        htlc_base: u64,
+    ) -> BoxPayment {
+        match state {
+            BoxPaymentState::Unpaid => {
+                insert_unpaid(conn, user_id, hash_byte, 10_000, 1_700_000_000)
+            }
+            BoxPaymentState::Expired => {
+                let p = insert_unpaid(conn, user_id, hash_byte, 10_000, 1_700_000_000);
+                assert!(matches!(
+                    expire_payment(conn, p.id, 1_700_000_100),
+                    Ok(true)
+                ));
+                match get_payment(conn, p.id) {
+                    Ok(Some(row)) => row,
+                    other => panic!("load expired payment: {other:?}"),
+                }
+            }
+            BoxPaymentState::Settled => {
+                let p = insert_unpaid(conn, user_id, hash_byte, 10_000, 1_700_000_000);
+                let htlcs = [NewBoxPaymentHtlc {
+                    chan_id: 1_000 + htlc_base,
+                    htlc_index: 1,
+                    amount_msat: 10_000,
+                }];
+                assert!(matches!(
+                    settle_payment_with_htlcs(conn, p.id, &htlcs, 1_700_000_100),
+                    Ok(true)
+                ));
+                match get_payment(conn, p.id) {
+                    Ok(Some(row)) => row,
+                    other => panic!("load settled payment: {other:?}"),
+                }
+            }
+            BoxPaymentState::Credited => {
+                let settled = seed_payment_in_state(
+                    conn,
+                    user_id,
+                    hash_byte,
+                    BoxPaymentState::Settled,
+                    htlc_base,
+                );
+                let res = apply_payment_htlc_resolutions(
+                    conn,
+                    settled.id,
+                    &[BoxHtlcResolutionUpdate {
+                        chan_id: 1_000 + htlc_base,
+                        htlc_index: 1,
+                        resolution: BoxHtlcResolution::Settled,
+                        offchain: true,
+                    }],
+                    1_700_000_200,
+                );
+                assert!(matches!(
+                    res,
+                    Ok(ApplyBoxResolutionsOutcome {
+                        moved_to_credited: Some(10_000),
+                        ..
+                    })
+                ));
+                match get_payment(conn, settled.id) {
+                    Ok(Some(row)) => row,
+                    other => panic!("load credited payment: {other:?}"),
+                }
+            }
+            BoxPaymentState::Review => {
+                let settled = seed_payment_in_state(
+                    conn,
+                    user_id,
+                    hash_byte,
+                    BoxPaymentState::Settled,
+                    htlc_base,
+                );
+                let res = apply_payment_htlc_resolutions(
+                    conn,
+                    settled.id,
+                    &[BoxHtlcResolutionUpdate {
+                        chan_id: 1_000 + htlc_base,
+                        htlc_index: 1,
+                        resolution: BoxHtlcResolution::Settled,
+                        offchain: false,
+                    }],
+                    1_700_000_200,
+                );
+                assert!(matches!(
+                    res,
+                    Ok(ApplyBoxResolutionsOutcome {
+                        moved_to_review: true,
+                        ..
+                    })
+                ));
+                match get_payment(conn, settled.id) {
+                    Ok(Some(row)) => row,
+                    other => panic!("load review payment: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn payment_and_htlc_state_transition_matrix() {
+        let mut conn = open_test_db();
+        let alice = create_user(&mut conn, "alice", 'a');
+        let admin_pk = pubkey("03", 'f');
+
+        // Exhaustive 5x5 matrix of box_payment state transitions.
+        let mut next_hash: u8 = 1;
+        let mut next_htlc: u64 = 1;
+        for from in BoxPaymentState::ALL {
+            for to in BoxPaymentState::ALL {
+                let row = seed_payment_in_state(&mut conn, alice.id, next_hash, from, next_htlc);
+                next_hash += 1;
+                next_htlc += 1;
+
+                // Satisfy prerequisites for the two valid moves into `credited` so the matrix
+                // tests the transition table itself (guard tests are in their own test below).
+                if from == BoxPaymentState::Settled && to == BoxPaymentState::Credited {
+                    assert!(
+                        conn.execute(
+                            "UPDATE box_payment_htlc SET resolution = 'settled', offchain = 1 WHERE payment_id = ?1",
+                            params![row.id],
+                        )
+                        .is_ok()
+                    );
+                }
+                if from == BoxPaymentState::Review && to == BoxPaymentState::Credited {
+                    assert!(
+                        conn.execute(
+                            "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
+                             VALUES ('credit_payment', ?1, 10000, ?2, 'ops', 1700000300)",
+                            params![row.id, admin_pk],
+                        )
+                        .is_ok()
+                    );
+                }
+
+                let credited: Option<i64> = (to == BoxPaymentState::Credited).then_some(10_000);
+                let result = conn.execute(
+                    "UPDATE box_payment SET state = ?1, credited_msat = ?2, updated_at = 1700000400 WHERE id = ?3",
+                    params![to.as_str(), credited, row.id],
+                );
+                assert_eq!(
+                    result.is_ok(),
+                    from.can_transition_to(to),
+                    "transition {from} -> {to} mismatch: {result:?}"
+                );
+            }
+        }
+
+        // Exhaustive 3x3 matrix of box_payment_htlc resolution transitions.
+        for from in BoxHtlcResolution::ALL {
+            for to in BoxHtlcResolution::ALL {
+                let p = seed_payment_in_state(
+                    &mut conn,
+                    alice.id,
+                    next_hash,
+                    BoxPaymentState::Settled,
+                    next_htlc,
+                );
+                let chan_id = (1_000 + next_htlc).to_string();
+                next_hash += 1;
+                next_htlc += 1;
+
+                if from != BoxHtlcResolution::Pending {
+                    assert!(
+                        conn.execute(
+                            "UPDATE box_payment_htlc SET resolution = ?1, offchain = 1
+                             WHERE payment_id = ?2 AND chan_id = ?3 AND htlc_index = '1'",
+                            params![from.as_str(), p.id, chan_id],
+                        )
+                        .is_ok()
+                    );
+                }
+
+                let offchain: Option<i64> = (to != BoxHtlcResolution::Pending).then_some(1);
+                let result = conn.execute(
+                    "UPDATE box_payment_htlc SET resolution = ?1, offchain = ?2
+                     WHERE payment_id = ?3 AND chan_id = ?4 AND htlc_index = '1'",
+                    params![to.as_str(), offchain, p.id, chan_id],
+                );
+                assert_eq!(
+                    result.is_ok(),
+                    from.can_transition_to(to),
+                    "htlc transition {from} -> {to} mismatch: {result:?}"
+                );
+            }
+        }
+
+        // Only `expired` rows may be deleted; user with a payment cannot be deleted; HTLCs cannot be deleted.
+        let p_unpaid = insert_unpaid(&mut conn, alice.id, 200, 5_000, 1_700_000_000);
+        assert!(
+            conn.execute(
+                "DELETE FROM box_payment WHERE id = ?1",
+                params![p_unpaid.id]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute("DELETE FROM box_user WHERE id = ?1", params![alice.id])
+                .is_err()
+        );
+        assert!(conn.execute("DELETE FROM box_payment_htlc", []).is_err());
+
+        // payment_request / lnd_add_index can be set once while unpaid and never changed.
+        assert!(matches!(
+            set_payment_invoice(&mut conn, p_unpaid.id, "lnbc50n1first", 99, 1_700_000_010),
+            Ok(true)
+        ));
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET payment_request = 'lnbc50n1second' WHERE id = ?1",
+                params![p_unpaid.id]
+            )
+            .is_err()
+        );
+        // Terms cannot change (including id via rowid).
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET amount_msat = 99999 WHERE id = ?1",
+                params![p_unpaid.id]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET rowid = 999999 WHERE id = ?1",
+                params![p_unpaid.id]
+            )
+            .is_err()
+        );
+
+        // Expire and delete older-than-cutoff works: older expired rows from the matrix
+        // above (updated_at <= 1_700_000_400) are removed at cutoff 1_700_000_499 while
+        // p_unpaid (expired at 1_700_000_500) survives until cutoff 1_700_000_500.
+        assert!(matches!(
+            expire_payment(&mut conn, p_unpaid.id, 1_700_000_500),
+            Ok(true)
+        ));
+        assert!(
+            delete_old_expired_payments(&mut conn, 1_700_000_499)
+                .ok()
+                .is_some_and(|n| n > 0)
+        );
+        assert!(matches!(get_payment(&conn, p_unpaid.id), Ok(Some(_))));
+        assert_eq!(
+            delete_old_expired_payments(&mut conn, 1_700_000_500).ok(),
+            Some(1)
+        );
+        assert!(matches!(get_payment(&conn, p_unpaid.id), Ok(None)));
+    }
+
+    #[test]
+    fn crediting_and_review_database_guards() {
+        let mut conn = open_test_db();
+        let alice = create_user(&mut conn, "alice", 'a');
+        let admin_pk = pubkey("03", 'e');
+
+        // 1. `settled -> credited` refused with zero parts.
+        let p_no_parts = insert_unpaid(&mut conn, alice.id, 1, 10_000, 1_700_000_000);
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET state = 'settled', updated_at = 1700000010 WHERE id = ?1",
+                params![p_no_parts.id]
+            )
+            .is_ok()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET state = 'credited', credited_msat = 10000, updated_at = 1700000020 WHERE id = ?1",
+                params![p_no_parts.id]
+            )
+            .is_err()
+        );
+
+        // 2. `settled -> credited` refused with pending, failed, or on-chain part, and wrong sum.
+        let p_guards = insert_unpaid(&mut conn, alice.id, 2, 10_000, 1_700_000_000);
+        assert!(matches!(
+            settle_payment_with_htlcs(
+                &mut conn,
+                p_guards.id,
+                &[
+                    NewBoxPaymentHtlc {
+                        chan_id: 500,
+                        htlc_index: 1,
+                        amount_msat: 6_000,
+                    },
+                    NewBoxPaymentHtlc {
+                        chan_id: 500,
+                        htlc_index: 2,
+                        amount_msat: 5_000,
+                    },
+                ],
+                1_700_000_010,
+            ),
+            Ok(true)
+        ));
+        // Both pending -> refused.
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET state = 'credited', credited_msat = 11000, updated_at = 1700000020 WHERE id = ?1",
+                params![p_guards.id]
+            )
+            .is_err()
+        );
+        // Resolve part 1 settled off-chain, part 2 still pending -> refused.
+        assert!(matches!(
+            apply_payment_htlc_resolutions(
+                &mut conn,
+                p_guards.id,
+                &[BoxHtlcResolutionUpdate {
+                    chan_id: 500,
+                    htlc_index: 1,
+                    resolution: BoxHtlcResolution::Settled,
+                    offchain: true,
+                }],
+                1_700_000_020,
+            ),
+            Ok(ApplyBoxResolutionsOutcome {
+                updated_parts: 1,
+                moved_to_credited: None,
+                moved_to_review: false,
+                no_part_pending: false,
+            })
+        ));
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET state = 'credited', credited_msat = 11000, updated_at = 1700000030 WHERE id = ?1",
+                params![p_guards.id]
+            )
+            .is_err()
+        );
+        // Resolve part 2 off-chain manually, then try wrong credited_msat (10000 or 11001) -> refused;
+        // exact sum (11000, including overpayment) -> succeeds.
+        assert!(
+            conn.execute(
+                "UPDATE box_payment_htlc SET resolution = 'settled', offchain = 1
+                 WHERE payment_id = ?1 AND htlc_index = '2'",
+                params![p_guards.id]
+            )
+            .is_ok()
+        );
+        for wrong in [10_000i64, 11_001, 0] {
+            assert!(
+                conn.execute(
+                    "UPDATE box_payment SET state = 'credited', credited_msat = ?1, updated_at = 1700000040 WHERE id = ?2",
+                    params![wrong, p_guards.id]
+                )
+                .is_err(),
+                "expected wrong credited_msat={wrong} to fail"
+            );
+        }
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET state = 'credited', credited_msat = 11000, updated_at = 1700000040 WHERE id = ?1",
+                params![p_guards.id]
+            )
+            .is_ok()
+        );
+        // Final credited row cannot have credited_msat changed.
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET credited_msat = 12000 WHERE id = ?1",
+                params![p_guards.id]
+            )
+            .is_err()
+        );
+
+        // 3. `settled -> credited` refused directly when a part is on-chain or failed.
+        let p_onchain = insert_unpaid(&mut conn, alice.id, 3, 10_000, 1_700_000_000);
+        assert!(matches!(
+            settle_payment_with_htlcs(
+                &mut conn,
+                p_onchain.id,
+                &[NewBoxPaymentHtlc {
+                    chan_id: 600,
+                    htlc_index: 1,
+                    amount_msat: 10_000,
+                }],
+                1_700_000_010,
+            ),
+            Ok(true)
+        ));
+        assert!(
+            conn.execute(
+                "UPDATE box_payment_htlc SET resolution = 'settled', offchain = 0 WHERE payment_id = ?1",
+                params![p_onchain.id]
+            )
+            .is_ok()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET state = 'credited', credited_msat = 10000, updated_at = 1700000020 WHERE id = ?1",
+                params![p_onchain.id]
+            )
+            .is_err()
+        );
+
+        let p_failed = insert_unpaid(&mut conn, alice.id, 4, 10_000, 1_700_000_000);
+        assert!(matches!(
+            settle_payment_with_htlcs(
+                &mut conn,
+                p_failed.id,
+                &[
+                    NewBoxPaymentHtlc {
+                        chan_id: 700,
+                        htlc_index: 1,
+                        amount_msat: 6_000,
+                    },
+                    NewBoxPaymentHtlc {
+                        chan_id: 700,
+                        htlc_index: 2,
+                        amount_msat: 4_000,
+                    },
+                ],
+                1_700_000_010,
+            ),
+            Ok(true)
+        ));
+        // Part 1 fails while part 2 is still pending -> moves `settled -> review`.
+        assert!(matches!(
+            apply_payment_htlc_resolutions(
+                &mut conn,
+                p_failed.id,
+                &[BoxHtlcResolutionUpdate {
+                    chan_id: 700,
+                    htlc_index: 1,
+                    resolution: BoxHtlcResolution::Failed,
+                    offchain: true,
+                }],
+                1_700_000_020,
+            ),
+            Ok(ApplyBoxResolutionsOutcome {
+                updated_parts: 1,
+                moved_to_credited: None,
+                moved_to_review: true,
+                no_part_pending: false,
+            })
+        ));
+        // Still listed as active because part 2 is pending!
+        let active_ids: Vec<i64> = match list_active_payments(&conn) {
+            Ok(rows) => rows.into_iter().map(|r| r.id).collect(),
+            Err(err) => panic!("list_active_payments: {err}"),
+        };
+        assert!(active_ids.contains(&p_failed.id));
+
+        // While part 2 is pending, admin action and `review -> credited` are both refused.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 0, ?2, 'ops', 1700000030)",
+                params![p_failed.id, admin_pk]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET state = 'credited', credited_msat = 0, updated_at = 1700000030 WHERE id = ?1",
+                params![p_failed.id]
+            )
+            .is_err()
+        );
+
+        // Resolve part 2 as settled off-chain; payment stays in `review` and leaves active list.
+        assert!(matches!(
+            apply_payment_htlc_resolutions(
+                &mut conn,
+                p_failed.id,
+                &[BoxHtlcResolutionUpdate {
+                    chan_id: 700,
+                    htlc_index: 2,
+                    resolution: BoxHtlcResolution::Settled,
+                    offchain: true,
+                }],
+                1_700_000_040,
+            ),
+            Ok(ApplyBoxResolutionsOutcome {
+                updated_parts: 1,
+                moved_to_credited: None,
+                moved_to_review: false,
+                no_part_pending: true,
+            })
+        ));
+        let active_after: Vec<i64> = match list_active_payments(&conn) {
+            Ok(rows) => rows.into_iter().map(|r| r.id).collect(),
+            Err(err) => panic!("list_active_payments: {err}"),
+        };
+        assert!(!active_after.contains(&p_failed.id));
+
+        // `review -> credited` refused without an action row.
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET state = 'credited', credited_msat = 4000, updated_at = 1700000050 WHERE id = ?1",
+                params![p_failed.id]
+            )
+            .is_err()
+        );
+        // Action row above settled parts (4001 > 4000) is refused.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 4001, ?2, 'ops', 1700000050)",
+                params![p_failed.id, admin_pk]
+            )
+            .is_err()
+        );
+        // Valid action row for 3500 (<= 4000) succeeds; crediting 4000 (mismatch) fails; crediting 3500 succeeds.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 3500, ?2, 'ops', 1700000050)",
+                params![p_failed.id, admin_pk]
+            )
+            .is_ok()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET state = 'credited', credited_msat = 4000, updated_at = 1700000060 WHERE id = ?1",
+                params![p_failed.id]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET state = 'credited', credited_msat = 3500, updated_at = 1700000060 WHERE id = ?1",
+                params![p_failed.id]
+            )
+            .is_ok()
+        );
+        // box_admin_action rows cannot be updated or deleted.
+        assert!(
+            conn.execute("UPDATE box_admin_action SET amount_msat = 0", [])
+                .is_err()
+        );
+        assert!(conn.execute("DELETE FROM box_admin_action", []).is_err());
+
+        // Balance equals exactly the sum of credited_msat (11_000 + 3_500 = 14_500).
+        assert_eq!(get_user_balance_msat(&conn, alice.id).ok(), Some(14_500));
+    }
+
+    #[test]
+    fn custodial_limits_boundaries_and_balance() {
+        let mut conn = open_test_db();
+        let alice = create_user(&mut conn, "alice", 'a');
+        let bob = create_user(&mut conn, "bob1", 'b');
+
+        let limits = CustodialLimits {
+            max_unpaid_invoices_per_user: 2,
+            max_balance_msat: 50_000,
+            max_total_balance_msat: 70_000,
+        };
+
+        // 1. Unpaid cap: 2 unpaid allowed for alice, 3rd refused with TooManyUnpaid.
+        let p1 = match insert_payment(
+            &mut conn,
+            &NewBoxPayment {
+                user_id: alice.id,
+                payment_hash: payment_hash(1),
+                amount_msat: 20_000,
+                comment: None,
+                expires_at: 2_000,
+                created_at: 1_400,
+            },
+            limits,
+        ) {
+            Ok(InsertPaymentOutcome::Inserted(p)) => p,
+            other => panic!("p1 insert: {other:?}"),
+        };
+        let p2 = match insert_payment(
+            &mut conn,
+            &NewBoxPayment {
+                user_id: alice.id,
+                payment_hash: payment_hash(2),
+                amount_msat: 20_000,
+                comment: None,
+                expires_at: 2_000,
+                created_at: 1_400,
+            },
+            limits,
+        ) {
+            Ok(InsertPaymentOutcome::Inserted(p)) => p,
+            other => panic!("p2 insert: {other:?}"),
+        };
+        // User exposure for alice is 40_000, unpaid count is 2 -> 3rd unpaid fails cap.
+        assert_eq!(
+            insert_payment(
+                &mut conn,
+                &NewBoxPayment {
+                    user_id: alice.id,
+                    payment_hash: payment_hash(3),
+                    amount_msat: 1_000,
+                    comment: None,
+                    expires_at: 2_000,
+                    created_at: 1_400,
+                },
+                limits,
+            )
+            .ok(),
+            Some(InsertPaymentOutcome::TooManyUnpaid)
+        );
+        // Room left for alice: 50_000 - 40_000 = 10_000; balance is still 0 (unpaid does not count).
+        assert_eq!(
+            user_balance_room_msat(&conn, alice.id, limits.max_balance_msat).ok(),
+            Some(10_000)
+        );
+        assert_eq!(get_user_balance_msat(&conn, alice.id).ok(), Some(0));
+
+        // 2. Unpaid rows do NOT count toward the total limit across users!
+        // Alice has 40_000 unpaid; bob can still insert 50_000 (40_000 + 50_000 > 70_000,
+        // yet total_exposure is 0 + 50_000 <= 70_000).
+        let b1 = match insert_payment(
+            &mut conn,
+            &NewBoxPayment {
+                user_id: bob.id,
+                payment_hash: payment_hash(10),
+                amount_msat: 50_000,
+                comment: None,
+                expires_at: 2_000,
+                created_at: 1_400,
+            },
+            limits,
+        ) {
+            Ok(InsertPaymentOutcome::Inserted(p)) => p,
+            other => panic!("b1 insert: {other:?}"),
+        };
+        assert_eq!(
+            user_balance_room_msat(&conn, bob.id, limits.max_balance_msat).ok(),
+            Some(0)
+        );
+
+        // 3. Expire p2 -> alice's unpaid count drops to 1 and exposure drops to 20_000.
+        assert!(matches!(expire_payment(&mut conn, p2.id, 1_500), Ok(true)));
+        assert_eq!(
+            user_balance_room_msat(&conn, alice.id, limits.max_balance_msat).ok(),
+            Some(30_000)
+        );
+        // Exact user boundary (20_000 + 30_000 = 50_000) allowed; +1 msat refused.
+        assert_eq!(
+            insert_payment(
+                &mut conn,
+                &NewBoxPayment {
+                    user_id: alice.id,
+                    payment_hash: payment_hash(4),
+                    amount_msat: 30_001,
+                    comment: None,
+                    expires_at: 2_000,
+                    created_at: 1_500,
+                },
+                limits,
+            )
+            .ok(),
+            Some(InsertPaymentOutcome::UserBalanceLimitExceeded)
+        );
+
+        // 4. Settle and credit b1 (50_000 msat) and settle p1 (20_000 msat, stays settled).
+        // Total exposure is now 50_000 (credited) + 20_000 (settled) = 70_000 (exact total cap).
+        assert!(matches!(
+            settle_payment_with_htlcs(
+                &mut conn,
+                b1.id,
+                &[NewBoxPaymentHtlc {
+                    chan_id: 1,
+                    htlc_index: 1,
+                    amount_msat: 50_000,
+                }],
+                1_510,
+            ),
+            Ok(true)
+        ));
+        assert!(matches!(
+            apply_payment_htlc_resolutions(
+                &mut conn,
+                b1.id,
+                &[BoxHtlcResolutionUpdate {
+                    chan_id: 1,
+                    htlc_index: 1,
+                    resolution: BoxHtlcResolution::Settled,
+                    offchain: true,
+                }],
+                1_520,
+            ),
+            Ok(ApplyBoxResolutionsOutcome {
+                moved_to_credited: Some(50_000),
+                ..
+            })
+        ));
+        assert!(matches!(
+            settle_payment_with_htlcs(
+                &mut conn,
+                p1.id,
+                &[NewBoxPaymentHtlc {
+                    chan_id: 2,
+                    htlc_index: 1,
+                    amount_msat: 20_000,
+                }],
+                1_530,
+            ),
+            Ok(true)
+        ));
+
+        // Alice still has 30_000 user room, so even 1 msat fails the total limit (70_000 + 1 > 70_000).
+        assert_eq!(
+            insert_payment(
+                &mut conn,
+                &NewBoxPayment {
+                    user_id: alice.id,
+                    payment_hash: payment_hash(5),
+                    amount_msat: 1,
+                    comment: None,
+                    expires_at: 2_000,
+                    created_at: 1_540,
+                },
+                limits,
+            )
+            .ok(),
+            Some(InsertPaymentOutcome::TotalBalanceLimitExceeded)
+        );
+        // Raising total cap by 10_000 allows exact boundary (70_000 + 10_000 = 80_000) and refuses 10_001.
+        let limits_80k = CustodialLimits {
+            max_total_balance_msat: 80_000,
+            ..limits
+        };
+        assert_eq!(
+            insert_payment(
+                &mut conn,
+                &NewBoxPayment {
+                    user_id: alice.id,
+                    payment_hash: payment_hash(6),
+                    amount_msat: 10_001,
+                    comment: None,
+                    expires_at: 2_000,
+                    created_at: 1_550,
+                },
+                limits_80k,
+            )
+            .ok(),
+            Some(InsertPaymentOutcome::TotalBalanceLimitExceeded)
+        );
+        assert!(matches!(
+            insert_payment(
+                &mut conn,
+                &NewBoxPayment {
+                    user_id: alice.id,
+                    payment_hash: payment_hash(7),
+                    amount_msat: 10_000,
+                    comment: None,
+                    expires_at: 2_000,
+                    created_at: 1_560,
+                },
+                limits_80k,
+            ),
+            Ok(InsertPaymentOutcome::Inserted(_))
+        ));
+
+        // Balance and startup summary check.
+        assert_eq!(get_user_balance_msat(&conn, bob.id).ok(), Some(50_000));
+        assert_eq!(get_user_balance_msat(&conn, alice.id).ok(), Some(0));
+        let summary = match custodial_state_summary(&conn) {
+            Ok(s) => s,
+            Err(err) => panic!("custodial_state_summary: {err}"),
+        };
+        assert_eq!(summary.total_balance_msat, 50_000);
+        // p1 (settled) + payment_hash(7) (unpaid) = 2 unfinished; p2 (expired) and b1 (credited) excluded.
+        assert_eq!(summary.unfinished_payments, 2);
+        assert!(summary.has_funds_or_unfinished());
+    }
+
+    #[test]
+    fn startup_summary_false_for_only_expired_and_zero_credited() {
+        let mut conn = open_test_db();
+        let alice = create_user(&mut conn, "alice", 'a');
+        let admin_pk = pubkey("03", 'd');
+
+        assert_eq!(
+            custodial_state_summary(&conn).ok(),
+            Some(CustodialStateSummary {
+                total_balance_msat: 0,
+                unfinished_payments: 0,
+            })
+        );
+
+        let _expired = seed_payment_in_state(&mut conn, alice.id, 1, BoxPaymentState::Expired, 1);
+        let review = seed_payment_in_state(&mut conn, alice.id, 2, BoxPaymentState::Review, 2);
+        // While in review, startup check sees 1 unfinished payment.
+        assert!(
+            custodial_state_summary(&conn)
+                .ok()
+                .is_some_and(|s| s.has_funds_or_unfinished())
+        );
+
+        // Credit the review payment for 0 msat -> neither balance nor unfinished payments remain.
+        assert!(
+            conn.execute(
+                "INSERT INTO box_admin_action (action, payment_id, amount_msat, admin_pubkey, admin_name, created_at)
+                 VALUES ('credit_payment', ?1, 0, ?2, 'ops', 1700000500)",
+                params![review.id, admin_pk]
+            )
+            .is_ok()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE box_payment SET state = 'credited', credited_msat = 0, updated_at = 1700000501 WHERE id = ?1",
+                params![review.id]
+            )
+            .is_ok()
+        );
+        let summary = match custodial_state_summary(&conn) {
+            Ok(s) => s,
+            Err(err) => panic!("custodial_state_summary: {err}"),
+        };
+        assert!(!summary.has_funds_or_unfinished());
     }
 }

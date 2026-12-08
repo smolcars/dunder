@@ -576,6 +576,39 @@ impl<K: Eq + Hash + Clone> Hub<K> {
         false
     }
 
+    /// Sends a `balance` message to the connected wallet for `pubkey`, if one is connected.
+    ///
+    /// A full outbound queue closes the connection, just as for forwarded questions.
+    pub fn send_balance(&self, pubkey: &str, balance_msat: u64) -> bool {
+        let mut dropped_entry: Option<(AuthenticatedEntry, CloseReason)> = None;
+        let sent = {
+            let mut state = self.lock_state();
+            let Some(entry) = state.authenticated.get_mut(pubkey) else {
+                return false;
+            };
+            match entry.tx.try_send(ServerMessage::Balance { balance_msat }) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    if let Some(old) = state.authenticated.remove(pubkey) {
+                        dropped_entry = Some((old, CloseReason::QueueFull));
+                    }
+                    false
+                }
+                Err(TrySendError::Closed(_)) => {
+                    if let Some(old) = state.authenticated.remove(pubkey) {
+                        dropped_entry = Some((old, CloseReason::Replaced));
+                    }
+                    false
+                }
+            }
+        };
+
+        if let Some((entry, reason)) = dropped_entry {
+            entry.close_and_fail_pending(reason);
+        }
+        sent
+    }
+
     /// Returns a snapshot of the forwarding counters since start-up.
     pub fn counters(&self) -> HubCountersSnapshot {
         HubCountersSnapshot {
