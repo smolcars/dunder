@@ -1686,9 +1686,11 @@ async fn lightning_box_custodial_receiving_restart_and_limits() {
             Err(AppError::LightningBoxDisabledWithCustodialState {
                 total_balance_msat,
                 unfinished_payments,
+                unfinished_withdrawals,
             }) => {
                 assert_eq!(total_balance_msat, 30_000);
                 assert_eq!(unfinished_payments, 0);
+                assert_eq!(unfinished_withdrawals, 0);
             }
             other => panic!("expected startup refusal when lightningBox absent, got {other:?}"),
         }

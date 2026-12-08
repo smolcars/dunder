@@ -183,10 +183,10 @@ It is always computed from those rows; no balance column exists that could drift
 
 ### Withdrawals
 
-`POST /api/v1/box/withdraw` is a signed wallet request carrying a BOLT 11 invoice the wallet made. Dunder decodes it with lnd (`DecodePayReq`) and refuses it unless:
+`POST /api/v1/box/withdraw` is a signed wallet request carrying a BOLT 11 invoice the wallet made (1 to 2,048 lower-case ASCII letters and digits). Dunder decodes it with lnd (`DecodePayReq`) and refuses it unless:
 
 - its destination is the user's own public key: a balance can only be paid to the node it belongs to;
-- it is an ordinary invoice: it has a payment address, no blinded path and is not an AMP invoice. For those, the destination lnd decodes is not where the money goes, or the hash is not what lnd tracks the payment by;
+- it is an ordinary invoice: it has a payment address, no blinded path, is not an AMP invoice, and requires no feature unknown to lnd. For those, the destination lnd decodes is not where the money goes, the hash is not what lnd tracks the payment by, or lnd would refuse the payment before recording it;
 - it has an amount, greater than zero and at most the balance (a part of the balance can be withdrawn);
 - it expires no sooner than 2 minutes and no later than 24 hours from now;
 - its final CLTV delta is at most 300 blocks. The wallet chooses it, and it decides how long the wallet can hold the payment without settling;
