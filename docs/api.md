@@ -8,7 +8,7 @@ Dunder serves plain HTTP and must run behind a TLS-terminating reverse proxy lis
 - All responses are JSON (`Content-Type: application/json`).
 - Success responses include `"status": "OK"`.
 - Error responses include `"status": "ERROR"`, a stable machine `"code"`, and a human-readable `"reason"`.
-- CORS (`Access-Control-Allow-Origin: *`) and `OPTIONS` preflight responses are enabled only for paths starting with `/api/v1/`.
+- CORS (`Access-Control-Allow-Origin: *`) and `OPTIONS` preflight responses are enabled only for paths starting with `/api/v1/` (and `/.well-known/lnurlp/` when Lightning Box is enabled).
 - All monetary amounts are integers. Field names carry their unit (`Sat` for satoshi, `Msat` for millisatoshi). Timestamps are Unix seconds in UTC.
 
 ## Limits
@@ -308,7 +308,7 @@ Response (`200 OK`) when nothing is owed (no request in `settled` or `review`; u
 
 ## Lightning Box
 
-Lightning Box routes are served only when `lightningBox.enabled` is `true` in Dunder's config. When the `lightningBox` section is absent or `enabled` is `false`, both paths are unknown paths: they return `404 NOT_FOUND` for every HTTP method including `OPTIONS` (or `429 RATE_LIMITED`, which comes before routing, as for any path under `/api/v1/`).
+Lightning Box routes are served only when `lightningBox.enabled` is `true` in Dunder's config. When the `lightningBox` section is absent or `enabled` is `false`, every Lightning Box path (`/api/v1/box/status`, `/api/v1/box/register`, `/api/v1/box/connect`, `/.well-known/lnurlp/<name>`, and `/api/v1/box/pay/<pay id>/<mode>`) is an unknown path and returns `404 NOT_FOUND` for every HTTP method including `OPTIONS` (paths under `/api/v1/` still pass through the per-IP rate limit first and can return `429 RATE_LIMITED`).
 
 ### `POST /api/v1/box/status`
 
@@ -378,6 +378,263 @@ Response (`200 OK`):
 ```
 
 When the wallet is already registered, Dunder returns `409 Conflict` with `"code": "ALREADY_REGISTERED"` and includes the existing `"user"` object in the error body.
+
+### `GET /api/v1/box/connect` (WebSocket)
+
+Upgrades to a WebSocket (RFC 6455) so a registered wallet can receive forwarded LNURL-pay requests while online.
+
+#### Handshake
+
+The upgrade request must be `HTTP/1.1` `GET /api/v1/box/connect` with:
+
+- `Upgrade: websocket` (case-insensitive token)
+- `Connection: Upgrade` (case-insensitive token; comma-separated values such as `keep-alive, Upgrade` are accepted)
+- `Sec-WebSocket-Version: 13` (unsupported versions receive `426 Upgrade Required` with `Sec-WebSocket-Version: 13`)
+- `Sec-WebSocket-Key`: canonical standard base64 of exactly 16 bytes (22 base64 characters followed by `==`, unused trailing 4 bits zero)
+
+Dunder accepts no subprotocol and no extension (`Sec-WebSocket-Protocol` and `Sec-WebSocket-Extensions` are never sent in the `101` response).
+
+Before upgrading, Dunder applies the per-IP rate limit (`429 RATE_LIMITED`), refuses while Lightning Box is paused (`503 BOX_PAUSED`), and reserves one unauthenticated connection slot (at most 256 total, at most 4 per client IP; exceeding those returns `429 RATE_LIMITED` or `503 SERVICE_UNAVAILABLE`). On success Dunder responds `101 Switching Protocols` with `Upgrade: websocket`, `Connection: Upgrade`, and `Sec-WebSocket-Accept`.
+
+#### Framing and connection limits
+
+| Rule / Limit | Value |
+| --- | --- |
+| Client masking | Every client frame must be masked; unmasked frames close the connection (`1002`). |
+| RSV bits | Must be zero (`1002`). |
+| Allowed opcodes | Continuation (`0x0`), Text (`0x1`), Close (`0x8`), Ping (`0x9`), Pong (`0xA`). Binary frames (`0x2`) close the connection (`1003`); reserved opcodes close (`1002`). |
+| Control frames | At most 125 bytes and never fragmented (`FIN = 1`). May be interleaved between fragments of a text message. |
+| Max message size | 16 KiB once all fragments of a text message are reassembled (`1009`, enforced from declared lengths before buffering). Valid UTF-8 required (`1007`). |
+| Length encodings | Non-minimal 16-bit/64-bit encodings and 64-bit lengths with the top bit set close the connection (`1002`). |
+| Authentication deadline | 10 seconds after upgrade to send the signed challenge response. |
+| Unauthenticated capacity | At most 256 concurrent connections, at most 4 per client IP (IPv6 bucketed by `/64`). |
+| Authenticated capacity | Configured `lightningBox.maxConnections` (default 10,000). One connection per wallet public key; a new authenticated connection replaces the old one, closing the old connection (`1001`) and failing its waiting payers immediately. |
+| Keepalive & idle timeout | Dunder sends a Ping every 30 seconds and closes (`1001`) when no complete WebSocket frame has arrived for 70 seconds. Client Pings are answered with Pongs. |
+| Outbound queue & write timeout | At most 32 queued messages per connection; a full queue or a write taking longer than 10 seconds closes the connection. |
+| Pending LNURL-pay questions | At most 16 concurrent questions per wallet; each times out after 20 seconds. |
+
+#### Authentication
+
+1. Immediately after the `101` upgrade, Dunder sends one `challenge` text frame:
+
+   ```json
+   {
+     "type": "challenge",
+     "challenge": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+   }
+   ```
+
+   `challenge` is 32 random bytes encoded as 64 lower-case hex characters, unique to this connection. Nothing else is sent before authentication succeeds (except Pong replies to client Pings).
+
+2. Within 10 seconds the wallet sends one text frame containing a standard [signed request](#signed-requests) with `endpoint: "/api/v1/box/connect"`, `domain` matching Dunder's configured `publicDomain`, a fresh `timestamp` and `nonce`, and `data`:
+
+   ```json
+   {
+     "challenge": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+   }
+   ```
+
+   Dunder checks the challenge matches the one sent on this connection, verifies the signature via lnd `VerifyMessage`, enforces the replay table and per-pubkey rate limit, and requires the public key to belong to a registered, non-blocked user while Lightning Box is not paused and an authenticated slot is available (or replacing the wallet's existing connection).
+
+3. On any failure Dunder sends a WebSocket Close frame and nothing else. On success Dunder sends `ready`:
+
+   ```json
+   {
+     "type": "ready",
+     "alias": "alice",
+     "address": "alice@dunder.example.com",
+     "balanceMsat": 0
+   }
+   ```
+
+   (`balanceMsat` is `0` until the custodial inbox is enabled in a later milestone.)
+
+#### Messages: Dunder to wallet
+
+Every server message is a JSON object with a `"type"` field:
+
+- `challenge`:
+
+  ```json
+  {
+    "type": "challenge",
+    "challenge": "<64 lower-case hex characters>"
+  }
+  ```
+
+- `ready`:
+
+  ```json
+  {
+    "type": "ready",
+    "alias": "alice",
+    "address": "alice@dunder.example.com",
+    "balanceMsat": 0
+  }
+  ```
+
+- `payRequest` (LNURL-pay step 1):
+
+  ```json
+  {
+    "type": "payRequest",
+    "id": 1,
+    "address": "alice@dunder.example.com"
+  }
+  ```
+
+- `invoiceRequest` (LNURL-pay step 2; `comment` and `payerData` are omitted when the payer did not supply them):
+
+  ```json
+  {
+    "type": "invoiceRequest",
+    "id": 2,
+    "address": "alice@dunder.example.com",
+    "amountMsat": 50000,
+    "comment": "Coffee",
+    "payerData": {
+      "name": "Bob"
+    }
+  }
+  ```
+
+- `balance` (sent when the custodial balance changes, added with the custodial inbox):
+
+  ```json
+  {
+    "type": "balance",
+    "balanceMsat": 100000
+  }
+  ```
+
+#### Messages: wallet to Dunder (after `ready`)
+
+Every post-authentication wallet message must be a JSON object with a `"type"` field. Unknown types, unknown fields, duplicate JSON keys (at any object level), wrong JSON types (including floats such as `1.0` or negative numbers), integers above `2^53 - 1` (`9007199254740991`), a second signed request, or any field failing validation below closes the connection (`1008`) and immediately fails waiting payers.
+
+An otherwise valid response whose `id` is unknown on this connection, or whose kind does not match the pending question (for example `invoiceResponse` for a `payRequest`), is dropped and logged without closing the connection.
+
+- `payResponse` (answering `payRequest`):
+
+  ```json
+  {
+    "type": "payResponse",
+    "id": 1,
+    "minSendableMsat": 1000,
+    "maxSendableMsat": 100000000,
+    "metadata": "[[\"text/plain\",\"Pay alice@dunder.example.com\"],[\"text/identifier\",\"alice@dunder.example.com\"]]",
+    "commentAllowed": 144,
+    "payerData": {
+      "name": { "mandatory": false },
+      "identifier": { "mandatory": false }
+    }
+  }
+  ```
+
+  Validation rules:
+  - `id`: integer `0..=2^53 - 1`.
+  - `minSendableMsat`, `maxSendableMsat`: integers with `1 <= minSendableMsat <= maxSendableMsat <= 2^53 - 1`.
+  - `metadata`: string of at most 4 KiB that parses as a JSON array of `[string, string]` pairs containing **exactly one** `"text/plain"` entry. Forwarded verbatim without re-serialization so the wallet's invoice `description_hash` matches.
+  - `commentAllowed` (optional; defaults to `0` if omitted or `null`): integer `0..=1000`.
+  - `payerData` (optional; omitted or `null` if none): JSON object containing only `"name"` and/or `"identifier"`, each an object `{"mandatory": true}` or `{"mandatory": false}`. An empty `{}` is treated as absent.
+
+- `invoiceResponse` (answering `invoiceRequest`):
+
+  ```json
+  {
+    "type": "invoiceResponse",
+    "id": 2,
+    "paymentRequest": "lnbc500n1...",
+    "successMessage": "Thank you!"
+  }
+  ```
+
+  Validation rules:
+  - `id`: integer `0..=2^53 - 1`.
+  - `paymentRequest`: string of 3 to 4,096 lower-case ASCII letters and digits (`a-z0-9`) starting with `"ln"`.
+  - `successMessage` (optional; omitted or `null` if none): 1 to 144 characters with no control characters. Becomes a LUD-09 `"message"` `successAction`.
+
+- `error` (refusing either `payRequest` or `invoiceRequest`):
+
+  ```json
+  {
+    "type": "error",
+    "id": 2,
+    "reason": "Amount is outside allowed limits."
+  }
+  ```
+
+  Validation rules:
+  - `id`: integer `0..=2^53 - 1`.
+  - `reason`: 1 to 144 characters with no control characters. Forwarded directly as the LNURL error `reason`.
+
+### `GET /.well-known/lnurlp/<name>`
+
+Public LNURL-pay step 1 (LUD-06 / LUD-16). Makes no lnd calls. Receives the per-IP rate limit and wallet API CORS headers (including `OPTIONS` preflight). Exact raw path matching applies: no trailing slash and no percent-decoding.
+
+`<name>` is either a Lightning Address alias (4–16 ASCII letters/digits, lower-cased with ASCII rules) or a 66-character lower-case hex public key of a registered wallet.
+
+Response (`200 OK`) when the wallet is connected and answers within 20 seconds:
+
+```json
+{
+  "tag": "payRequest",
+  "callback": "https://dunder.example.com/api/v1/box/pay/0123456789abcdef0123456789abcdef/wallet",
+  "minSendable": 1000,
+  "maxSendable": 100000000,
+  "metadata": "[[\"text/plain\",\"Pay alice@dunder.example.com\"]]",
+  "commentAllowed": 144,
+  "payerData": {
+    "name": { "mandatory": false }
+  }
+}
+```
+
+- `callback` always points at `<publicDomain origin>/api/v1/box/pay/<pay id>/wallet`, where `<pay id>` is the user's immutable 32-character hex pay id (not exposed by `/api/v1/box/status` or `/register`).
+- `commentAllowed` is omitted when `0`.
+- `payerData` is omitted when the wallet requested none.
+
+### `GET /api/v1/box/pay/<pay id>/<mode>`
+
+Public LNURL-pay step 2 (LUD-06 / LUD-09 / LUD-12 / LUD-18). Makes no lnd calls. Receives the per-IP rate limit and wallet API CORS headers.
+
+- `<pay id>`: 32 lower-case hex characters (paths with any other shape return `404 NOT_FOUND`).
+- `<mode>`: `"wallet"` or `"custodial"` (any other segment returns `404 NOT_FOUND`). `"custodial"` currently returns an LNURL error until the custodial inbox is implemented.
+
+Query parameters (unknown keys are ignored; repeating `amount`, `comment`, or `payerdata` is an error):
+
+- `amount` (required): positive decimal integer in millisatoshis, digits only, no sign, no leading zero, `1..=2^53 - 1`.
+- `comment` (optional): percent-decoded (`+` decoded as space), valid UTF-8, at most 1,000 characters.
+- `payerdata` (optional): percent-decoded (`+` decoded as space), valid UTF-8, at most 2 KiB, must parse as a JSON object; forwarded to the wallet as a JSON value.
+
+Response (`200 OK`) when the wallet answers within 20 seconds:
+
+```json
+{
+  "pr": "lnbc500n1...",
+  "routes": [],
+  "successAction": {
+    "tag": "message",
+    "message": "Thank you!"
+  }
+}
+```
+
+`successAction` is omitted when the wallet sent no `successMessage`.
+
+#### LNURL-pay errors
+
+LNURL-pay errors on `/.well-known/lnurlp/<name>` and `/api/v1/box/pay/<pay id>/<mode>` return `HTTP 200 OK` so payer wallets read the error body:
+
+```json
+{
+  "status": "ERROR",
+  "reason": "Wallet is offline."
+}
+```
+
+Returned for: unknown or blocked user, paused Lightning Box, offline wallet, `custodial` mode (not yet enabled), wallet busy (> 16 pending questions), wallet disconnect or invalid answer, 20-second timeout, invalid query parameters, or a validated `error` from the wallet (whose `reason` is passed through).
+
+HTTP-level errors keep their standard status codes: `429 RATE_LIMITED`, `405 METHOD_NOT_ALLOWED`, and `404 NOT_FOUND` (for unmatched routes or when Lightning Box is disabled).
 
 ## Error codes
 
