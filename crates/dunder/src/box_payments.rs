@@ -1,0 +1,455 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use ::lightning_box::hub::Hub;
+use ::lightning_box::{
+    BoxHtlcResolution, BoxHtlcResolutionUpdate, BoxPayment, BoxPaymentState, CustodialPaymentStep,
+    EXPIRED_PAYMENT_RETENTION_SECS, LndPaymentView, ObservedHtlc, ObservedHtlcState,
+    decide_payment_step, store,
+};
+use tokio::sync::{Notify, oneshot};
+
+use crate::client_ip::ClientKey;
+use crate::db::{Db, DbError};
+use crate::hex;
+use crate::lnd::{InvoiceLookup, Lnd, LndError, LndHtlcState, LndInvoice, LndInvoiceState};
+use crate::time;
+
+/// Default poll interval while any custodial payment needs attention (5 seconds).
+pub const DEFAULT_CUSTODIAL_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Minimum gap between consecutive passes so rapid invoice creation cannot spin back-to-back.
+const MIN_PASS_GAP: Duration = Duration::from_millis(100);
+
+/// Extra seconds added to `lnd.callTimeoutSecs` before expiring an `unpaid` custodial
+/// payment that lnd has no invoice for.
+const NOT_FOUND_EXPIRY_MARGIN_SECS: u64 = 5;
+
+#[derive(Debug)]
+enum AdvanceError {
+    Db(DbError),
+    Lnd(LndError),
+    CorruptPaymentHash { payment_id: i64 },
+}
+
+impl fmt::Display for AdvanceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Db(err) => write!(f, "database error: {err}"),
+            Self::Lnd(err) => write!(f, "lnd error: {err}"),
+            Self::CorruptPaymentHash { payment_id } => {
+                write!(f, "corrupt payment_hash on box_payment_id={payment_id}")
+            }
+        }
+    }
+}
+
+impl From<DbError> for AdvanceError {
+    fn from(err: DbError) -> Self {
+        Self::Db(err)
+    }
+}
+
+impl From<LndError> for AdvanceError {
+    fn from(err: LndError) -> Self {
+        Self::Lnd(err)
+    }
+}
+
+enum PassOutcome {
+    Completed { has_work: bool },
+    DbClosed,
+}
+
+fn lnd_invoice_to_view(inv: &LndInvoice) -> LndPaymentView {
+    match inv.state {
+        LndInvoiceState::Open => LndPaymentView::Open,
+        LndInvoiceState::Accepted => LndPaymentView::Accepted,
+        LndInvoiceState::Cancelled => LndPaymentView::Cancelled,
+        LndInvoiceState::Settled => LndPaymentView::Settled {
+            payment_hash: inv.payment_hash.clone(),
+            htlcs: inv
+                .htlcs
+                .iter()
+                .map(|h| ObservedHtlc {
+                    chan_id: h.chan_id,
+                    htlc_index: h.htlc_index,
+                    amount_msat: h.amount_msat,
+                    state: match h.state {
+                        LndHtlcState::Accepted => ObservedHtlcState::Accepted,
+                        LndHtlcState::Settled => ObservedHtlcState::Settled,
+                        LndHtlcState::Cancelled => ObservedHtlcState::Cancelled,
+                    },
+                })
+                .collect(),
+        },
+    }
+}
+
+fn decode_payment_hash(row: &BoxPayment) -> Result<[u8; 32], AdvanceError> {
+    let bytes = hex::decode(&row.payment_hash)
+        .map_err(|_| AdvanceError::CorruptPaymentHash { payment_id: row.id })?;
+    bytes
+        .try_into()
+        .map_err(|_| AdvanceError::CorruptPaymentHash { payment_id: row.id })
+}
+
+/// Runs the Lightning Box custodial incoming-payment worker.
+///
+/// Runs a pass immediately at startup, whenever woken (e.g. a new custodial invoice row was
+/// stored), and every `poll_interval` (default 5 seconds) while the store lists any row to
+/// examine (`unpaid`, `settled`, or `review` with a `pending` part). When there is nothing
+/// to examine, it waits only for a wake or shutdown.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_worker(
+    lnd_call_timeout_secs: u64,
+    poll_interval: Duration,
+    db: Db,
+    lnd: Lnd,
+    hub: Hub<ClientKey>,
+    wake: Arc<Notify>,
+    completed_passes: Arc<AtomicU64>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) {
+    let not_found_grace_secs = lnd_call_timeout_secs.saturating_add(NOT_FOUND_EXPIRY_MARGIN_SECS);
+    let pass_gap = MIN_PASS_GAP.min(poll_interval);
+
+    loop {
+        let pass = tokio::select! {
+            biased;
+            _ = &mut shutdown_rx => break,
+            pass = Box::pin(run_pass(&db, &lnd, &hub, not_found_grace_secs)) => pass,
+        };
+
+        let has_work = match pass {
+            PassOutcome::Completed { has_work } => {
+                completed_passes.fetch_add(1, Ordering::Release);
+                has_work
+            }
+            PassOutcome::DbClosed => break,
+        };
+
+        if !has_work {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => break,
+                () = wake.notified() => {}
+            }
+            continue;
+        }
+
+        if !pass_gap.is_zero() {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => break,
+                () = tokio::time::sleep(pass_gap) => {}
+            }
+        }
+
+        let remaining = poll_interval.saturating_sub(pass_gap);
+        tokio::select! {
+            biased;
+            _ = &mut shutdown_rx => break,
+            () = wake.notified() => {}
+            () = tokio::time::sleep(remaining) => {}
+        }
+    }
+
+    log::info!("lightning box payment worker stopped cleanly");
+}
+
+async fn run_pass(
+    db: &Db,
+    lnd: &Lnd,
+    hub: &Hub<ClientKey>,
+    not_found_grace_secs: u64,
+) -> PassOutcome {
+    let active = match db.call(|conn| Ok(store::list_active_payments(conn)?)).await {
+        Ok(rows) => rows,
+        Err(DbError::Closed) => return PassOutcome::DbClosed,
+        Err(err) => {
+            log::warn!("lightning box payment pass failed to list active payments: {err}");
+            return PassOutcome::Completed { has_work: true };
+        }
+    };
+
+    let mut had_error = false;
+    if !active.is_empty() {
+        let mut min_add_index: Option<u64> = None;
+        let mut wanted_hashes = HashSet::new();
+        for row in &active {
+            if row.state == BoxPaymentState::Unpaid
+                && let Some(idx) = row.lnd_add_index
+            {
+                wanted_hashes.insert(row.payment_hash.clone());
+                min_add_index = Some(match min_add_index {
+                    Some(cur) => cur.min(idx),
+                    None => idx,
+                });
+            }
+        }
+
+        let pending_invoices: HashMap<String, LndInvoice> = match min_add_index {
+            Some(min_idx) => match lnd.list_pending_invoices(min_idx, &wanted_hashes).await {
+                Ok(map) => map,
+                Err(err) => {
+                    log::warn!(
+                        "lightning box payment pass ListInvoices failed, looking up each invoice instead: {err}"
+                    );
+                    had_error = true;
+                    HashMap::new()
+                }
+            },
+            None => HashMap::new(),
+        };
+
+        for row in &active {
+            let prefetched = if row.lnd_add_index.is_some() {
+                pending_invoices.get(&row.payment_hash)
+            } else {
+                None
+            };
+            match advance_payment(db, lnd, hub, row.id, prefetched, not_found_grace_secs).await {
+                Ok(()) => {}
+                Err(AdvanceError::Db(DbError::Closed)) => return PassOutcome::DbClosed,
+                Err(err) => {
+                    had_error = true;
+                    log::warn!(
+                        "failed to advance box_payment_id={} payment_hash={}: {err}",
+                        row.id,
+                        row.payment_hash
+                    );
+                }
+            }
+        }
+    }
+
+    let cutoff = time::unix_now_secs().saturating_sub(EXPIRED_PAYMENT_RETENTION_SECS);
+    match db
+        .call(move |conn| Ok(store::delete_old_expired_payments(conn, cutoff)?))
+        .await
+    {
+        Ok(0) => {}
+        Ok(deleted) => {
+            log::debug!(
+                "deleted {deleted} expired lightning box payment row(s) older than 24 hours"
+            );
+        }
+        Err(DbError::Closed) => return PassOutcome::DbClosed,
+        Err(err) => {
+            log::warn!("failed to prune old expired lightning box payments: {err}");
+        }
+    }
+
+    PassOutcome::Completed {
+        has_work: !active.is_empty() || had_error,
+    }
+}
+
+async fn advance_payment(
+    db: &Db,
+    lnd: &Lnd,
+    hub: &Hub<ClientKey>,
+    payment_id: i64,
+    prefetched: Option<&LndInvoice>,
+    not_found_grace_secs: u64,
+) -> Result<(), AdvanceError> {
+    let Some(row) = db
+        .call(move |conn| Ok(store::get_payment(conn, payment_id)?))
+        .await?
+    else {
+        return Ok(());
+    };
+
+    if row.state.is_final() {
+        return Ok(());
+    }
+
+    let lnd_view = if matches!(
+        row.state,
+        BoxPaymentState::Settled | BoxPaymentState::Review
+    ) {
+        LndPaymentView::NotAsked
+    } else if let Some(inv) = prefetched {
+        lnd_invoice_to_view(inv)
+    } else {
+        let hash_bytes = decode_payment_hash(&row)?;
+        match lnd.lookup_invoice(&hash_bytes).await? {
+            InvoiceLookup::Found(inv) => lnd_invoice_to_view(&inv),
+            InvoiceLookup::NotFound => LndPaymentView::NotFound,
+            InvoiceLookup::TooLarge => LndPaymentView::TooLarge,
+        }
+    };
+
+    let now_secs = time::unix_now_secs();
+    let step = decide_payment_step(&row, &lnd_view, now_secs, not_found_grace_secs);
+    match step {
+        CustodialPaymentStep::Wait => Ok(()),
+
+        CustodialPaymentStep::LogError(msg) => {
+            log::error!(
+                "box_payment_id={} payment_hash={} state={}: {msg}",
+                row.id,
+                row.payment_hash,
+                row.state
+            );
+            Ok(())
+        }
+
+        CustodialPaymentStep::MarkExpired { reason } => {
+            let moved = db
+                .call(move |conn| Ok(store::expire_payment(conn, payment_id, now_secs)?))
+                .await?;
+            if moved {
+                log::info!(
+                    "box_payment_id={} payment_hash={} state unpaid -> expired ({reason})",
+                    row.id,
+                    row.payment_hash
+                );
+            }
+            Ok(())
+        }
+
+        CustodialPaymentStep::MarkSettled { htlcs } => {
+            let htlc_count = htlcs.len();
+            let moved = db
+                .call(move |conn| {
+                    Ok(store::settle_payment_with_htlcs(
+                        conn, payment_id, &htlcs, now_secs,
+                    )?)
+                })
+                .await?;
+            if moved {
+                log::info!(
+                    "box_payment_id={} payment_hash={} state unpaid -> settled htlc_parts={htlc_count}",
+                    row.id,
+                    row.payment_hash
+                );
+            }
+            Ok(())
+        }
+
+        CustodialPaymentStep::CheckHtlcResolutions => {
+            check_htlc_resolutions(db, lnd, hub, &row, now_secs).await
+        }
+    }
+}
+
+async fn check_htlc_resolutions(
+    db: &Db,
+    lnd: &Lnd,
+    hub: &Hub<ClientKey>,
+    row: &BoxPayment,
+    now_secs: i64,
+) -> Result<(), AdvanceError> {
+    let payment_id = row.id;
+    let parts = db
+        .call(move |conn| Ok(store::list_payment_htlcs(conn, payment_id)?))
+        .await?;
+    if parts.is_empty() {
+        log::error!(
+            "box_payment_id={} payment_hash={} {} payment has no recorded box_payment_htlc rows",
+            row.id,
+            row.payment_hash,
+            row.state
+        );
+        return Ok(());
+    }
+
+    let mut has_pending = false;
+    let mut updates = Vec::new();
+    for part in &parts {
+        if part.resolution != BoxHtlcResolution::Pending {
+            continue;
+        }
+        has_pending = true;
+        match lnd
+            .lookup_htlc_resolution(part.chan_id, part.htlc_index)
+            .await
+        {
+            Ok(Some(res)) => {
+                let target = if res.settled {
+                    BoxHtlcResolution::Settled
+                } else {
+                    BoxHtlcResolution::Failed
+                };
+                updates.push(BoxHtlcResolutionUpdate {
+                    chan_id: part.chan_id,
+                    htlc_index: part.htlc_index,
+                    resolution: target,
+                    offchain: res.offchain,
+                });
+            }
+            Ok(None) => {
+                // Not final yet; leave pending until a later pass.
+            }
+            Err(err) => {
+                // Never treat an error as settled; retry on the next pass.
+                log::warn!(
+                    "box_payment_id={} payment_hash={} LookupHtlcResolution failed for chan_id={} htlc_index={}: {err}",
+                    row.id,
+                    row.payment_hash,
+                    part.chan_id,
+                    part.htlc_index
+                );
+            }
+        }
+    }
+
+    if updates.is_empty() && (has_pending || row.state != BoxPaymentState::Settled) {
+        return Ok(());
+    }
+
+    let user_id = row.user_id;
+    let (outcome, balance_notify) = db
+        .call(move |conn| {
+            let outcome =
+                store::apply_payment_htlc_resolutions(conn, payment_id, &updates, now_secs)?;
+            let notify = if outcome.moved_to_credited.is_some() {
+                let user = store::get_user_by_id(conn, user_id)?;
+                let balance_msat = store::get_user_balance_msat(conn, user_id)?;
+                user.map(|u| (u.pubkey, balance_msat))
+            } else {
+                None
+            };
+            Ok((outcome, notify))
+        })
+        .await?;
+
+    if let Some(credited_msat) = outcome.moved_to_credited {
+        log::info!(
+            "box_payment_id={} payment_hash={} state settled -> credited credited_msat={credited_msat}",
+            row.id,
+            row.payment_hash
+        );
+        if let Some((pubkey, balance_msat)) = balance_notify {
+            if let Ok(balance_u64) = u64::try_from(balance_msat) {
+                hub.send_balance(&pubkey, balance_u64);
+            } else {
+                log::error!(
+                    "box_payment_id={} negative balance_msat={balance_msat} for user_id={user_id}",
+                    row.id
+                );
+            }
+        }
+    } else if outcome.moved_to_review {
+        log::warn!(
+            "box_payment_id={} payment_hash={} state settled -> review (an HTLC part failed or was resolved on-chain)",
+            row.id,
+            row.payment_hash
+        );
+    } else if outcome.no_part_pending && outcome.updated_parts > 0 {
+        log::info!(
+            "box_payment_id={} payment_hash={} state={} all {} HTLC part(s) are final",
+            row.id,
+            row.payment_hash,
+            row.state,
+            parts.len()
+        );
+    }
+
+    Ok(())
+}

@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod box_payments;
 pub mod cache;
 pub mod channels;
 pub mod client_ip;
@@ -24,7 +25,7 @@ pub mod time;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use tokio::net::TcpListener;
@@ -36,10 +37,11 @@ use crate::config::{Config, ConfigError};
 use crate::dashboard::{DashboardAssets, DashboardError};
 use crate::db::{Db, DbError};
 use crate::lightning_box::{
-    LightningBoxRuntime, LightningBoxSwitch, LightningBoxTimings, WsTaskRegistry,
+    CustodialRuntime, LightningBoxRuntime, LightningBoxSwitch, LightningBoxTimings, WsTaskRegistry,
 };
 use crate::lnd::{Lnd, LndError, NodeInfo};
 use crate::payments::PaymentWorkerTimings;
+use crate::rate_limit::{FixedWindowLimiter, MAX_RATE_LIMIT_ENTRIES, RATE_LIMIT_WINDOW};
 
 #[derive(Debug)]
 pub enum AppError {
@@ -53,6 +55,10 @@ pub enum AppError {
     },
     Random(std::io::Error),
     Shutdown(tokio::task::JoinError),
+    LightningBoxDisabledWithCustodialState {
+        total_balance_msat: i64,
+        unfinished_payments: u64,
+    },
 }
 
 impl fmt::Display for AppError {
@@ -68,6 +74,16 @@ impl fmt::Display for AppError {
             } => write!(f, "failed to bind HTTP server on {listen_addr}: {source}"),
             Self::Random(err) => write!(f, "failed to read OS randomness: {err}"),
             Self::Shutdown(err) => write!(f, "shutdown task failed: {err}"),
+            Self::LightningBoxDisabledWithCustodialState {
+                total_balance_msat,
+                unfinished_payments,
+            } => write!(
+                f,
+                "cannot start with lightningBox.enabled off (or lightningBox omitted): \
+                 database still holds {total_balance_msat} msat in custodial balances and \
+                 {unfinished_payments} unfinished custodial payment(s) (unpaid, settled, or review); \
+                 keep lightningBox.enabled true (and set lightningBox.custodial.enabled to false to stop new custodial payments)"
+            ),
         }
     }
 }
@@ -82,6 +98,7 @@ impl std::error::Error for AppError {
             Self::Http { source, .. } => Some(source),
             Self::Random(err) => Some(err),
             Self::Shutdown(err) => Some(err),
+            Self::LightningBoxDisabledWithCustodialState { .. } => None,
         }
     }
 }
@@ -186,10 +203,14 @@ pub struct AppHandle {
     payment_shutdown_tx: Option<oneshot::Sender<()>>,
     channel_shutdown_tx: Option<oneshot::Sender<()>>,
     policy_shutdown_tx: Option<oneshot::Sender<()>>,
+    box_payment_shutdown_tx: Option<oneshot::Sender<()>>,
     http_task: JoinHandle<()>,
     payment_task: JoinHandle<()>,
     channel_task: JoinHandle<()>,
     policy_task: Option<JoinHandle<()>>,
+    box_payment_task: Option<JoinHandle<()>>,
+    box_payment_wake: Option<Arc<Notify>>,
+    box_payment_passes: Option<Arc<AtomicU64>>,
 }
 
 impl fmt::Debug for AppHandle {
@@ -303,8 +324,30 @@ impl App {
                 .map_or(crate::config::DEFAULT_LIGHTNING_BOX_MAX_CONNECTIONS, |lb| {
                     lb.max_connections
                 });
+            let custodial = config
+                .lightning_box
+                .as_ref()
+                .and_then(|lb| lb.custodial.as_ref())
+                .filter(|c| c.enabled)
+                .and_then(|c| {
+                    Some(CustodialRuntime {
+                        max_payment_msat: c.max_payment_msat()?,
+                        limits: ::lightning_box::CustodialLimits {
+                            max_unpaid_invoices_per_user: c.max_unpaid_invoices_per_user,
+                            max_balance_msat: c.max_balance_msat()?,
+                            max_total_balance_msat: c.max_total_balance_msat()?,
+                        },
+                        invoice_expiry_secs: c.invoice_expiry_secs,
+                        invoice_limiter: Arc::new(FixedWindowLimiter::new(
+                            c.invoices_per_ip_per_minute,
+                            RATE_LIMIT_WINDOW,
+                            MAX_RATE_LIMIT_ENTRIES,
+                        )),
+                    })
+                });
             log::info!(
-                "lightning box enabled (domain={domain} max_connections={max_connections} runtime_paused={})",
+                "lightning box enabled (domain={domain} max_connections={max_connections} custodial_enabled={} runtime_paused={})",
+                custodial.is_some(),
                 switch.is_paused()
             );
             Some(LightningBoxRuntime {
@@ -314,8 +357,20 @@ impl App {
                 hub: ::lightning_box::hub::Hub::new(max_connections),
                 timings: box_timings,
                 ws_tasks: WsTaskRegistry::new(),
+                custodial,
+                custodial_wake: Arc::new(Notify::new()),
             })
         } else {
+            let custodial_state = db
+                .call(|conn| Ok(::lightning_box::store::custodial_state_summary(conn)?))
+                .await?;
+            if custodial_state.has_funds_or_unfinished() {
+                db.close().await;
+                return Err(AppError::LightningBoxDisabledWithCustodialState {
+                    total_balance_msat: custodial_state.total_balance_msat,
+                    unfinished_payments: custodial_state.unfinished_payments,
+                });
+            }
             None
         };
 
@@ -423,6 +478,40 @@ impl App {
                 (None, None)
             };
 
+        let (box_payment_shutdown_tx, box_payment_task, box_payment_wake, box_payment_passes) =
+            if let Some(ref lb) = lightning_box {
+                let (tx, rx) = oneshot::channel();
+                let bp_db = db.clone();
+                let bp_lnd = lnd.clone();
+                let bp_hub = lb.hub.clone();
+                let bp_wake = Arc::clone(&lb.custodial_wake);
+                let bp_passes = Arc::new(AtomicU64::new(0));
+                let bp_passes_task = Arc::clone(&bp_passes);
+                let lnd_timeout = config.lnd.call_timeout_secs;
+                let poll_interval = lb.timings.custodial_poll_interval;
+                let task = tokio::spawn(async move {
+                    box_payments::run_worker(
+                        lnd_timeout,
+                        poll_interval,
+                        bp_db,
+                        bp_lnd,
+                        bp_hub,
+                        bp_wake,
+                        bp_passes_task,
+                        rx,
+                    )
+                    .await;
+                });
+                (
+                    Some(tx),
+                    Some(task),
+                    Some(Arc::clone(&lb.custodial_wake)),
+                    Some(bp_passes),
+                )
+            } else {
+                (None, None, None, None)
+            };
+
         let server_db = db.clone();
         let server_lnd = lnd.clone();
         let server_node_info = node_info.clone();
@@ -458,10 +547,14 @@ impl App {
             payment_shutdown_tx: Some(payment_shutdown_tx),
             channel_shutdown_tx: Some(channel_shutdown_tx),
             policy_shutdown_tx,
+            box_payment_shutdown_tx,
             http_task,
             payment_task,
             channel_task,
             policy_task,
+            box_payment_task,
+            box_payment_wake,
+            box_payment_passes,
         })
     }
 }
@@ -483,6 +576,20 @@ impl AppHandle {
         &self.lnd
     }
 
+    /// Number of completed custodial incoming-payment worker passes since start-up.
+    pub fn box_payment_passes(&self) -> u64 {
+        self.box_payment_passes
+            .as_ref()
+            .map_or(0, |counter| counter.load(Ordering::Acquire))
+    }
+
+    /// Wakes the custodial incoming-payment worker if Lightning Box is enabled.
+    pub fn wake_box_payment_worker(&self) {
+        if let Some(ref wake) = self.box_payment_wake {
+            wake.notify_one();
+        }
+    }
+
     pub async fn shutdown(mut self) -> Result<(), AppError> {
         if let Some(tx) = self.http_shutdown_tx.take() {
             let _ = tx.send(());
@@ -496,22 +603,33 @@ impl AppHandle {
         if let Some(tx) = self.policy_shutdown_tx.take() {
             let _ = tx.send(());
         }
+        if let Some(tx) = self.box_payment_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
         let policy_fut = async {
             match self.policy_task.take() {
                 Some(task) => task.await,
                 None => Ok(()),
             }
         };
-        let (http_res, payment_res, channel_res, policy_res) = tokio::join!(
+        let box_payment_fut = async {
+            match self.box_payment_task.take() {
+                Some(task) => task.await,
+                None => Ok(()),
+            }
+        };
+        let (http_res, payment_res, channel_res, policy_res, box_payment_res) = tokio::join!(
             self.http_task,
             self.payment_task,
             self.channel_task,
-            policy_fut
+            policy_fut,
+            box_payment_fut
         );
         let stopped = http_res
             .and(payment_res)
             .and(channel_res)
             .and(policy_res)
+            .and(box_payment_res)
             .map_err(AppError::Shutdown);
         // The HTTP, payment, and channel tasks are gone, but a database write one of them
         // submitted may still be queued or running. Wait for it, so nothing is written
