@@ -39,7 +39,7 @@ The split is there so the Lightning Box rules can be read and tested without lnd
 
 ## Switches
 
-- **`lightningBox` in the config file.** Absent or `"enabled": false`: no Lightning Box route exists (they answer `404`) and no worker starts. This is the start-up switch. Dunder refuses to start with it off while the database holds a balance, a payment that is `unpaid`, `settled` or `review`, or a withdrawal that is `reserved`, `sent` or `unknown`: with no worker, payments would not be credited, payouts would not be followed and balances could not be withdrawn. An operator who wants to wind Lightning Box down leaves it on and uses the runtime pause.
+- **`lightningBox` in the config file.** Absent or `"enabled": false`: no Lightning Box wallet or LNURL-pay route exists (they answer `404`) and no worker starts; under the admin API, `GET /admin/api/box/overview` answers `{"status":"OK","enabled":false}` and every other `/admin/api/box/` route answers `404 NOT_FOUND`. This is the start-up switch. Dunder refuses to start with it off while the database holds a balance, a payment that is `unpaid`, `settled` or `review`, or a withdrawal that is `reserved`, `sent` or `unknown`: with no worker, payments would not be credited, payouts would not be followed and balances could not be withdrawn. An operator who wants to wind Lightning Box down leaves it on and uses the runtime pause.
 - **`lightningBox.custodial.enabled`.** Off: a payment to a wallet that is not connected is refused, and no custodial invoice is created. Balances that already exist can still be withdrawn, and payments already made are still credited.
 - **`lightningBox.custodial.withdrawalsEnabled`** (default `true`). Off: no withdrawal is accepted and no payout is sent. This is the switch to set before starting Dunder on a restored database, because the runtime switch below is stored in the database and a restore can turn it off (see "Restoring a backup").
 - **Runtime pause (admin dashboard), persisted in `box_setting.paused`.** While paused: no new address is registered, LNURL-pay answers with an error, wallets cannot connect and connected wallets are disconnected. Custodial payments already made are still credited.
@@ -53,7 +53,9 @@ A runtime switch can only switch off what the config file switched on, as with c
 - One alias per wallet public key, one public key per alias. Neither can change. The database enforces both.
 - Registration is a signed wallet request (the same signed-message format as the rest of the wallet API: endpoint, domain, timestamp, nonce, checked with lnd's `VerifyMessage`).
 - The wallet must have an open channel with Dunder's node when it registers (`ListChannels` for that peer returns at least one channel). This ties addresses to Dunder's customers and makes taking many aliases cost a channel each.
-- An admin can block a user (the address stops working and the wallet cannot connect; a withdrawal is still possible, because the balance is the user's) and unblock them, and can remove a user that has no custodial payment or withdrawal on record, which frees the alias. A payer who was quoted terms for a removed user cannot be answered for whoever takes the alias next, because the second LNURL-pay request names the user by a random id, not by alias (see "LNURL-pay").
+- An admin can block and unblock a user, and can remove a user Dunder never owed anything.
+  - **Blocked:** a blocked user stops receiving and keeps what is theirs. Their wallet cannot connect, an active connection is closed, and LNURL-pay for the address is refused in both `wallet` and `custodial` modes. `POST /api/v1/box/status` and `POST /api/v1/box/withdraw` remain allowed, and custodial payments already made are still credited.
+  - **Removed:** removing a user deletes the `box_user` row, freeing the alias, and closes any active connection. Removal is refused while the user has any `box_payment` row other than `expired` ones, or any `box_withdrawal` row; any `expired` payment rows of that user are deleted in the same transaction. The `remove_user` action row keeps the user's public key and alias as text. A payer who was quoted terms for a removed user cannot be answered for whoever takes the alias next, because the second LNURL-pay request names the user by a random id, not by alias (see "LNURL-pay").
 - The address domain is `lightningBox.domain`, by default the host of `publicDomain`. The reverse proxy of that domain must route `/.well-known/lnurlp/` to Dunder.
 
 ## Wallet connection
@@ -243,7 +245,7 @@ The wallet learns the result from its own node, which receives the payment, and 
 - `settled` → `credited` requires that no part is `pending`, every part is `settled` in the channel, and `credited_msat` equals their sum. `review` → `credited` requires that no part is `pending` and a matching `credit_payment` row in `box_admin_action` whose amount is between 0 and the sum of the settled parts.
 - `credited_msat` is set only on a `credited` row and never changes.
 - A withdrawal starts as `reserved`, only while `box_setting.withdrawals_paused = 0`, for an amount greater than zero and at most the user's balance at that moment. It moves to `sent` only while `withdrawals_paused = 0`. A `failed` withdrawal has a `failure` reason, which must be one allowed from the state it left: `not_sent` from `reserved` only, `lnd_failed` from `sent` or `unknown` only and only with one of lnd's failure reasons stored beside it, `admin` from `unknown` only and only with a matching `fail_withdrawal` row in `box_admin_action`.
-- `box_admin_action` rows cannot be changed or deleted. Each copies the acting admin's public key and name as text, as `admin_action` does.
+- `box_admin_action` rows cannot be changed or deleted. Each copies the acting admin's public key and name as text (and for user actions, the user's public key and alias as text), as `admin_action` does, and a table-level `CHECK` enforces which columns each action kind must and must not carry.
 - A user has at most one withdrawal in `reserved`, `sent` or `unknown`. A payment hash appears on at most one withdrawal and on at most one payment.
 - Only `expired` payments can be deleted; withdrawals never.
 
@@ -254,7 +256,7 @@ The wallet learns the result from its own node, which receives the payment, and 
 - Credit a payment in `review`, once none of its parts is pending.
 - Record as `failed` a withdrawal that lnd has no payment for, once its invoice has been expired for 10 minutes, stating in the request that lnd was restarted since and that its payment history is intact.
 
-An admin can never mark a withdrawal `paid`, and cannot fail one that lnd has a payment for: lnd's record decides those, and the worker reads it.
+An admin can never mark a withdrawal `paid`, and cannot fail one that lnd has a payment for: lnd's record decides those, and the worker reads it. All Lightning Box admin routes are documented in [admin-api.md](admin-api.md#lightning-box).
 
 ## lnd permissions
 

@@ -860,6 +860,458 @@ Response (`200 OK`):
 }
 ```
 
+## Lightning Box
+
+All Lightning Box admin endpoints live under `/admin/api/box/` and follow the same session, HTTPS, `Origin`, `Content-Type`, `Sec-Fetch-Site`, `Dunder-Acting-Admin`, `Cache-Control: no-store`, and rate-limit rules as the LSP admin endpoints above.
+
+When Lightning Box is absent or `"enabled": false` in the config file:
+
+- `GET /admin/api/box/overview` (authenticated) answers `200 OK` with `{"status":"OK","enabled":false}`.
+- Every other `/admin/api/box/` route answers `404` (`NOT_FOUND`).
+
+Every Lightning Box write route records its `box_admin_action` row in the same `BEGIN IMMEDIATE` transaction as the change it describes (re-verifying the acting session inside the transaction) and applies post-commit side effects (in-memory switches, hub disconnects, wallet `balance` notifications, overview cache invalidation, and payout worker wakes) immediately after SQLite commits. On all write routes, `note` is optional; when provided and non-blank, it is trimmed and must be 1 to 500 UTF-8 bytes with no control characters (empty or whitespace-only values without control characters are stored as `null`).
+
+### `GET /admin/api/box/overview`
+
+Summary counts, switches, connection counts, and forwarding counters for Lightning Box. Reads SQLite, config, runtime switches, and the in-memory `Hub` only (no lnd calls). Database numbers are cached in memory for up to **5 seconds** (with single-flight coalescing) and invalidated by admin writes that change users, balances, or states; switches, connections, and forwarding counters are read live outside the cache.
+
+Response (`200 OK`) when Lightning Box is disabled:
+
+```json
+{
+  "status": "OK",
+  "enabled": false
+}
+```
+
+Response (`200 OK`) when Lightning Box is enabled:
+
+```json
+{
+  "status": "OK",
+  "enabled": true,
+  "custodialEnabled": true,
+  "withdrawalsEnabled": true,
+  "paused": false,
+  "withdrawalsPaused": false,
+  "users": {
+    "total": 12,
+    "blocked": 1
+  },
+  "connections": {
+    "authenticated": 4,
+    "unauthenticated": 0
+  },
+  "totalOwedMsat": 500000,
+  "payments": {
+    "unpaid": 2,
+    "settled": 0,
+    "review": 1
+  },
+  "withdrawals": {
+    "reserved": 0,
+    "sent": 0,
+    "unknown": 1
+  },
+  "forwarding": {
+    "answered": 42,
+    "refusedByWallet": 1,
+    "timedOut": 0,
+    "walletOffline": 5
+  }
+}
+```
+
+- `enabled`, `custodialEnabled`, and `withdrawalsEnabled` reflect the config file (`lightningBox.enabled`, `lightningBox.custodial.enabled`, and `lightningBox.custodial.withdrawalsEnabled`).
+- `paused` and `withdrawalsPaused` reflect the persisted runtime pause switches (`box_setting.paused`, `box_setting.withdrawals_paused`).
+- `totalOwedMsat` is the sum of all users' current withdrawable balances (`SUM(credited_msat)` over `credited` payments minus `SUM(amount_msat)` over withdrawals in `reserved`, `sent`, `unknown`, or `paid`).
+- `forwarding` reports the in-memory forwarding counters since process start-up.
+
+### `GET /admin/api/box/users`
+
+Lists registered Lightning Box users newest first (`id DESC`), with live connection state and computed withdrawable balance.
+
+Query parameters (all optional):
+
+- `q`: search filter — either an exact 66-character lower-case hex public key, or an alias prefix of 1 to 16 ASCII letters and digits (folded to lower-case). Any other value returns `400` (`INVALID_REQUEST`).
+- `beforeId`: positive integer cursor; returns rows with `id < beforeId`.
+- `limit`: integer `1` to `100` (default `50`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "users": [
+    {
+      "id": 7,
+      "alias": "alice1",
+      "pubkey": "66-char-lowercase-hex",
+      "blocked": false,
+      "createdAt": 1731628800,
+      "connected": true,
+      "balanceMsat": 50000
+    }
+  ],
+  "nextBeforeId": null
+}
+```
+
+### `GET /admin/api/box/users/<id>`
+
+Returns one Lightning Box user by positive integer `<id>`, together with their live `connected` status, `balanceMsat`, 20 newest custodial payments (including HTLC parts on `settled` and `review` payments), and 20 newest withdrawals (without `paymentRequest`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "user": { "...": "same shape as GET /admin/api/box/users" },
+  "payments": [
+    { "...": "same shape as GET /admin/api/box/payments" }
+  ],
+  "paymentsTruncated": false,
+  "withdrawals": [
+    { "...": "same shape as GET /admin/api/box/withdrawals" }
+  ],
+  "withdrawalsTruncated": false
+}
+```
+
+### `GET /admin/api/box/payments`
+
+Lists custodial incoming payments newest first (`id DESC`). For each payment in state `settled` or `review`, includes its recorded HTLC parts (`box_payment_htlc`) so an admin can inspect them before choosing a credit amount; for `unpaid`, `credited`, and `expired` payments, `parts` is `null`.
+
+Query parameters (all optional):
+
+- `state`: one of `unpaid`, `settled`, `credited`, `review`, `expired`.
+- `userId`: positive integer user id.
+- `beforeId`: positive integer cursor; returns rows with `id < beforeId`.
+- `limit`: integer `1` to `100` (default `50`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "payments": [
+    {
+      "id": 15,
+      "userId": 7,
+      "paymentHash": "64-char-lowercase-hex",
+      "amountMsat": 50000,
+      "comment": "coffee",
+      "state": "review",
+      "lndAddIndex": 42,
+      "expiresAt": 1731629400,
+      "creditedMsat": null,
+      "createdAt": 1731628800,
+      "updatedAt": 1731628850,
+      "parts": [
+        {
+          "chanId": "17592186044416000001",
+          "htlcIndex": "0",
+          "amountMsat": 50000,
+          "resolution": "settled",
+          "offchain": false
+        }
+      ]
+    }
+  ],
+  "nextBeforeId": null
+}
+```
+
+`chanId` and `htlcIndex` are unsigned decimal strings (same reason as `GET /admin/api/requests/<id>`). `offchain` is `null` while `resolution` is `"pending"`, `true` when resolved in the channel, and `false` when resolved on-chain.
+
+### `GET /admin/api/box/withdrawals`
+
+Lists custodial withdrawals newest first (`id DESC`). The full BOLT 11 `paymentRequest` is never returned.
+
+Query parameters (all optional):
+
+- `state`: one of `reserved`, `sent`, `unknown`, `paid`, `failed`.
+- `userId`: positive integer user id.
+- `beforeId`: positive integer cursor; returns rows with `id < beforeId`.
+- `limit`: integer `1` to `100` (default `50`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "withdrawals": [
+    {
+      "id": 9,
+      "userId": 7,
+      "paymentHash": "64-char-lowercase-hex",
+      "amountMsat": 25000,
+      "state": "unknown",
+      "failure": null,
+      "lndFailureReason": null,
+      "expiresAt": 1731629400,
+      "unknownSince": 1731628890,
+      "createdAt": 1731628800,
+      "updatedAt": 1731628890
+    }
+  ],
+  "nextBeforeId": null
+}
+```
+
+`failure` is `null` unless `state` is `"failed"`, when it is one of `"not_sent"`, `"lnd_failed"`, or `"admin"`. `lndFailureReason` is non-null only when `failure` is `"lnd_failed"`.
+
+### `GET /admin/api/box/actions`
+
+Lists recorded Lightning Box admin actions (`box_admin_action`) newest first (`id DESC`). Each row copies the acting admin's public key and name (and for user actions, the user's public key and alias) as text and cannot be updated or deleted.
+
+Query parameters (all optional):
+
+- `beforeId`: positive integer cursor; returns rows with `id < beforeId`.
+- `limit`: integer `1` to `100` (default `50`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "actions": [
+    {
+      "id": 3,
+      "action": "fail_withdrawal",
+      "adminPubkey": "66-char-lowercase-hex",
+      "adminName": "Alice",
+      "userPubkey": null,
+      "userAlias": null,
+      "paymentId": null,
+      "withdrawalId": 9,
+      "amountMsat": null,
+      "lndRestarted": true,
+      "paymentHistoryIntact": true,
+      "note": "Restarted lnd at 12:00 UTC",
+      "createdAt": 1731630100
+    }
+  ],
+  "nextBeforeId": null
+}
+```
+
+`action` is one of `pause`, `resume`, `pause_withdrawals`, `resume_withdrawals`, `block_user`, `unblock_user`, `remove_user`, `credit_payment`, `fail_withdrawal`.
+
+### `GET /admin/api/box/stats/daily`
+
+Returns per-UTC-day Lightning Box statistics over the last `days` UTC days ending with today (oldest first), with zeros on days with no activity. Cached in memory via `SingleFlightCache`, keyed by `days`, for **60 seconds** on success and **3 seconds** on error, with the same UTC day-rollover eviction as `GET /admin/api/stats/daily`.
+
+Query parameters (all optional):
+
+- `days`: integer `1` to `90` (default `30`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "days": 2,
+  "generatedAt": 1731672000,
+  "daily": [
+    {
+      "dayStartUnix": 1731542400,
+      "usersRegistered": 0,
+      "paymentsCredited": {
+        "count": 0,
+        "creditedMsat": 0
+      },
+      "withdrawalsPaid": {
+        "count": 0,
+        "amountMsat": 0
+      }
+    },
+    {
+      "dayStartUnix": 1731628800,
+      "usersRegistered": 3,
+      "paymentsCredited": {
+        "count": 5,
+        "creditedMsat": 250000
+      },
+      "withdrawalsPaid": {
+        "count": 2,
+        "amountMsat": 100000
+      }
+    }
+  ]
+}
+```
+
+### `POST /admin/api/box/paused`
+
+Sets the persisted runtime Lightning Box pause flag (`box_setting.paused`), which survives restarts. Setting `paused` to its current value is a no-op (`"changed": false`, `"action": null`) and writes no `box_admin_action` row. After commit, updates the in-memory switch; when pausing, closes every connected and not-yet-authenticated wallet WebSocket.
+
+Request body:
+
+```json
+{
+  "paused": true,
+  "note": "Planned maintenance"
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "paused": true,
+  "changed": true,
+  "action": { "...": "recorded pause/resume box_admin_action or null" }
+}
+```
+
+### `POST /admin/api/box/withdrawals-paused`
+
+Sets the persisted runtime withdrawals pause flag (`box_setting.withdrawals_paused`), which survives restarts. Setting `paused` to its current value is a no-op (`"changed": false`, `"action": null`) and writes no `box_admin_action` row. After commit, updates the in-memory switch; when resuming, wakes the payout worker.
+
+Request body:
+
+```json
+{
+  "paused": true,
+  "note": "Holding payouts during channel rebalance"
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "withdrawalsEnabled": true,
+  "withdrawalsPaused": true,
+  "changed": true,
+  "action": { "...": "recorded pause_withdrawals/resume_withdrawals box_admin_action or null" }
+}
+```
+
+### `POST /admin/api/box/users/<id>/block` and `POST /admin/api/box/users/<id>/unblock`
+
+Blocks or unblocks user `<id>`. A blocked user cannot connect, is disconnected immediately after commit, and receives LNURL-pay errors in both `wallet` and `custodial` modes, while `POST /api/v1/box/status` and `POST /api/v1/box/withdraw` remain allowed and already-paid custodial payments are still credited. Setting the flag to its current value is a no-op (`"changed": false`, `"action": null`) and writes no action row.
+
+Request body:
+
+```json
+{
+  "note": "Optional reason"
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "user": { "...": "updated user object (same shape as GET /admin/api/box/users)" },
+  "changed": true,
+  "action": { "...": "recorded block_user/unblock_user box_admin_action or null" }
+}
+```
+
+Returns `404` (`NOT_FOUND`) if user `<id>` does not exist.
+
+### `POST /admin/api/box/users/<id>/remove`
+
+Removes user `<id>` from `box_user`, freeing their alias, and closes any active WebSocket connection after commit. Refused with `409` (`USER_HAS_RECORDS`) while the user has any `box_payment` other than `expired` ones or any `box_withdrawal`; any `expired` payments of that user are deleted in the same transaction. The `remove_user` action row records text copies of the user's public key and alias.
+
+Request body:
+
+```json
+{
+  "note": "Optional reason"
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "userId": 7,
+  "alias": "alice1",
+  "pubkey": "66-char-lowercase-hex",
+  "action": { "...": "recorded remove_user box_admin_action" }
+}
+```
+
+Returns `404` (`NOT_FOUND`) if user `<id>` does not exist, or `409` (`USER_HAS_RECORDS`) if the user has non-expired payments or any withdrawal.
+
+### `POST /admin/api/box/payments/<id>/credit`
+
+Credits a custodial payment `<id>` in `review` with `amountMsat` (`0 <= amountMsat <=` sum of its `settled` HTLC parts), inserting a `credit_payment` `box_admin_action` row first and moving the payment `review -> credited` in the same transaction. After commit, pushes a `balance` message to the user's wallet if connected.
+
+Request body:
+
+```json
+{
+  "amountMsat": 45000,
+  "note": "On-chain claim confirmed 12 blocks deep minus sweep fee"
+}
+```
+
+- `amountMsat` is required and must be a non-negative integer (`400 INVALID_REQUEST` otherwise).
+- `note` is optional.
+
+Preconditions checked inside the write transaction (and enforced by database triggers):
+
+- Payment exists (`404 NOT_FOUND`) and is in `review` (`409 PAYMENT_NOT_IN_REVIEW`).
+- No HTLC part of the payment is `pending` (`409 PENDING_PAYMENT_PARTS`).
+- `amountMsat` is at most the sum of its `settled` HTLC parts (`409 CREDIT_AMOUNT_EXCEEDS_SETTLED`).
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "payment": { "...": "updated payment (state: \"credited\", creditedMsat set)" },
+  "balanceMsat": 45000,
+  "action": { "...": "recorded credit_payment box_admin_action" }
+}
+```
+
+### `POST /admin/api/box/withdrawals/<id>/fail`
+
+Records an `unknown` custodial withdrawal `<id>` as `failed` (`failure: "admin"`), returning its amount to the user's balance. Inserts the `fail_withdrawal` `box_admin_action` row (carrying both admin statements) first and moves the withdrawal `unknown -> failed` in the same transaction. After commit, pushes a `balance` message to the user's wallet if connected.
+
+An admin can never mark a withdrawal `paid`, and cannot fail a withdrawal lnd has any payment on record for.
+
+Request body:
+
+```json
+{
+  "lndRestarted": true,
+  "paymentHistoryIntact": true,
+  "note": "Restarted lnd at 12:00 UTC and verified payment history"
+}
+```
+
+Checked in this order:
+
+1. Both `lndRestarted` and `paymentHistoryIntact` must be `true`. Otherwise `400` (`INVALID_REQUEST`) without looking at the database or lnd.
+2. The withdrawal must exist (`404 NOT_FOUND`), be in state `unknown` (`409 WITHDRAWAL_NOT_UNKNOWN`), and its invoice must have been expired for at least 10 minutes (`expiresAt + 600 <= now`, otherwise `409 WITHDRAWAL_NOT_EXPIRED_LONG_ENOUGH`).
+3. Dunder asks lnd via `TrackPaymentV2` within 20 seconds:
+   - lnd answers `NOT_FOUND` (no such payment): allowed to proceed.
+   - lnd has any payment for the payment hash (whatever its status): `409` (`LND_HAS_PAYMENT`); nothing is recorded.
+   - lnd is unreachable, times out, or returns any other error: `503` (`LND_UNAVAILABLE`, `"Nothing was recorded"`); nothing is recorded.
+4. Inside the authenticated write transaction, state (`unknown`) and expiry (`expiresAt + 600 <= now`) are checked again before writing the action row and failing the withdrawal.
+
+Response (`200 OK`):
+
+```json
+{
+  "status": "OK",
+  "withdrawal": { "...": "updated withdrawal (state: \"failed\", failure: \"admin\", no paymentRequest)" },
+  "balanceMsat": 50000,
+  "action": { "...": "recorded fail_withdrawal box_admin_action" }
+}
+```
+
 ## Error codes
 
 | HTTP status | `code` | Meaning |
@@ -871,14 +1323,14 @@ Response (`200 OK`):
 | `403` | `ADMIN_API_DISABLED` | `publicDomain` is not configured with `https://`, so the admin API is off. |
 | `403` | `FORBIDDEN` | Missing or mismatched `Origin` header on a non-`GET` admin endpoint, or disallowed `Sec-Fetch-Site` on an authenticated endpoint. |
 | `403` | `HTTPS_REQUIRED` | `/admin/api/` request did not arrive from a trusted proxy with `X-Forwarded-Proto: https`. |
-| `404` | `NOT_FOUND` | Unknown path, request id, open attempt id, or admin pubkey. |
+| `404` | `NOT_FOUND` | Unknown path (including `/admin/api/box/` routes other than `overview` when Lightning Box is disabled), request id, open attempt id, admin pubkey, or Lightning Box user/payment/withdrawal id. |
 | `405` | `METHOD_NOT_ALLOWED` | Known path called with a disallowed HTTP method. |
 | `409` | `ACTING_ADMIN_MISMATCH` | `Dunder-Acting-Admin` header on an authenticated admin write named a different admin than the authenticated session (for example, another tab signed in as a different admin). Nothing was written. |
 | `409` | `ADMIN_ALREADY_EXISTS` | `POST /admin/api/admins` for a pubkey that is already an admin. |
 | `409` | `LAST_ADMIN` | `DELETE /admin/api/admins/<pubkey>` would remove the last remaining admin. |
 | `409` | `REQUEST_NOT_REFUNDABLE` | `POST /admin/api/requests/<id>/refund` for a request not in `review` and not a `settled` `purchase` (including already-`refunded` requests and `settled` `receive` requests). |
 | `409` | `REQUEST_NOT_IN_REVIEW` | `POST /admin/api/requests/<id>/return-to-settled` for a request whose state is not `review`. |
-| `409` | `PENDING_PAYMENT_PARTS` | Refund or return-to-settled attempted while one or more `request_htlc` parts are still `pending`. |
+| `409` | `PENDING_PAYMENT_PARTS` | Refund, return-to-settled, or Lightning Box `credit` attempted while one or more HTLC payment parts are still `pending`. |
 | `409` | `ACTIVE_OPEN_ATTEMPT` | Refund, return-to-settled, or mark-opened attempted while the request has another `channel_open_attempt` in `reserved`, `sent`, `unknown`, or `opened`. |
 | `409` | `CHANNEL_EXISTS_FOR_REQUEST` | Refund attempted for a request one of whose sent open attempts left a channel carrying its memo. |
 | `409` | `UNEXPLAINED_WALLET_CHANNEL` | Refund attempted for a request with a sent open attempt, and a channel with that wallet appeared since the attempt (open or closed) and cannot be explained by its baselines or acknowledged channels (or a channel lacked a channel point or a baseline was unreadable). Nothing was recorded. |
@@ -903,7 +1355,13 @@ Response (`200 OK`):
 | `409` | `REQUEST_NOT_SETTLING` | `cancel-settling` attempted on a request whose state is not `settling`. |
 | `409` | `INVOICE_EXISTS_ON_LND` | `cancel-settling` refused because lnd still has the request's invoice (the payment worker handles it). |
 | `409` | `INVOICE_TOO_LARGE` | `cancel-settling` refused because lnd has the request's invoice but it is too large for Dunder to read. Nothing was written. |
-| `503` | `LND_UNAVAILABLE` | Node query (`GET /admin/api/node`) or admin action (`refund`, `acknowledge-channel`, `mark-opened`, or `cancel-settling`) refused because Dunder got no usable answer from lnd: lnd was unreachable, did not answer within 20 seconds, or refused or failed the call. Nothing was recorded. |
+| `409` | `USER_HAS_RECORDS` | `POST /admin/api/box/users/<id>/remove` refused because the user has a non-expired custodial payment or a withdrawal on record. |
+| `409` | `PAYMENT_NOT_IN_REVIEW` | `POST /admin/api/box/payments/<id>/credit` attempted on a custodial payment whose state is not `review`. |
+| `409` | `CREDIT_AMOUNT_EXCEEDS_SETTLED` | `POST /admin/api/box/payments/<id>/credit` attempted with `amountMsat` greater than the sum of the payment's `settled` HTLC parts. |
+| `409` | `WITHDRAWAL_NOT_UNKNOWN` | `POST /admin/api/box/withdrawals/<id>/fail` attempted on a withdrawal whose state is not `unknown`. |
+| `409` | `WITHDRAWAL_NOT_EXPIRED_LONG_ENOUGH` | `POST /admin/api/box/withdrawals/<id>/fail` attempted before the withdrawal invoice has been expired for 10 minutes (`expiresAt + 600`). |
+| `409` | `LND_HAS_PAYMENT` | `POST /admin/api/box/withdrawals/<id>/fail` refused because lnd has a payment on record for the withdrawal's payment hash. Nothing was recorded. |
+| `503` | `LND_UNAVAILABLE` | Node query (`GET /admin/api/node`) or admin action (`refund`, `acknowledge-channel`, `mark-opened`, `cancel-settling`, or Lightning Box `withdrawals/<id>/fail`) refused because Dunder got no usable answer from lnd: lnd was unreachable, did not answer within 20 seconds, or refused or failed the call. Nothing was recorded. |
 | `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds 16 KiB. |
 | `415` | `UNSUPPORTED_MEDIA_TYPE` | Missing or non-JSON `Content-Type` on a non-`GET` admin endpoint. |
 | `429` | `RATE_LIMITED` | Per-IP rate limit exceeded (`Retry-After` header set). |
