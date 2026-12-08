@@ -18,3 +18,7 @@ export function describeLoadError(reason: unknown, fallback: string): string | n
   }
   return fallback;
 }
+
+export function isNotFoundError(reason: unknown): boolean {
+  return reason instanceof ApiError && reason.httpStatus === 404 && reason.code === "NOT_FOUND";
+}

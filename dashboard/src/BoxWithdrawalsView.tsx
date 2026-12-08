@@ -18,7 +18,7 @@ import {
 } from "./boxRules.ts";
 import { CopyButton } from "./CopyButton.tsx";
 import { shortenMiddle } from "./ids.ts";
-import { describeLoadError } from "./loadError.ts";
+import { describeLoadError, isNotFoundError } from "./loadError.ts";
 import {
   boxUserDetailHash,
   boxWithdrawalsHash,
@@ -60,6 +60,7 @@ export interface BoxWithdrawalsViewProps {
   readonly unknownOutcomes: UnknownOutcomeStore;
   readonly onLoaded: () => void;
   readonly onActingAdminMismatch: () => void;
+  readonly onNotFound?: () => void;
   readonly state: BoxWithdrawalState | null;
   readonly userId: number | null;
   readonly beforeId: number | null;
@@ -223,6 +224,9 @@ export function BoxWithdrawalsView(props: BoxWithdrawalsViewProps) {
       if (pendingUnknownUnlock) {
         pendingUnknownUnlock = false;
         setReloadingAfterUnknown(false);
+      }
+      if (isNotFoundError(err)) {
+        props.onNotFound?.();
       }
       const message = describeLoadError(
         err,

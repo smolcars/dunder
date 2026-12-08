@@ -13,7 +13,7 @@ import {
 } from "./api.ts";
 import { boxPaymentStateTone, htlcOffchainLabel, htlcResolutionTone } from "./badges.ts";
 import { getBoxPaymentCreditEligibility, sumSettledPartsMsat } from "./boxRules.ts";
-import { describeLoadError } from "./loadError.ts";
+import { describeLoadError, isNotFoundError } from "./loadError.ts";
 import {
   boxPaymentsHash,
   boxUserDetailHash,
@@ -55,6 +55,7 @@ export interface BoxPaymentsViewProps {
   readonly unknownOutcomes: UnknownOutcomeStore;
   readonly onLoaded: () => void;
   readonly onActingAdminMismatch: () => void;
+  readonly onNotFound?: () => void;
   readonly state: BoxPaymentState | null;
   readonly userId: number | null;
   readonly beforeId: number | null;
@@ -215,6 +216,9 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
       if (pendingUnknownUnlock) {
         pendingUnknownUnlock = false;
         setReloadingAfterUnknown(false);
+      }
+      if (isNotFoundError(err)) {
+        props.onNotFound?.();
       }
       const message = describeLoadError(err, "Failed to load Lightning Box payments from Dunder.");
       if (message !== null) {

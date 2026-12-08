@@ -5,7 +5,7 @@ import { type BoxUsersListResponse, getBoxUsers } from "./api.ts";
 import { classifyBoxUserSearch, isBoxAliasSearch } from "./boxRules.ts";
 import { CopyButton } from "./CopyButton.tsx";
 import { shortenMiddle } from "./ids.ts";
-import { describeLoadError } from "./loadError.ts";
+import { describeLoadError, isNotFoundError } from "./loadError.ts";
 import { boxUserDetailHash, boxUsersHash, isValidPubkeyHex } from "./router.ts";
 import { RequestGuard } from "./stale.ts";
 import { formatClockTime, formatLocalDateTime } from "./time.ts";
@@ -15,6 +15,7 @@ const BOX_USERS_PAGE_LIMIT = 50;
 export interface BoxUsersViewProps {
   /** Called after a load has succeeded: the server has counted it as activity. */
   readonly onLoaded: () => void;
+  readonly onNotFound?: () => void;
   readonly q: string | null;
   readonly beforeId: number | null;
 }
@@ -65,6 +66,9 @@ export function BoxUsersView(props: BoxUsersViewProps) {
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
         return;
+      }
+      if (isNotFoundError(err)) {
+        props.onNotFound?.();
       }
       const message = describeLoadError(err, "Failed to load Lightning Box users from Dunder.");
       if (message !== null) {

@@ -3,7 +3,6 @@ import { For, Show, createEffect, createMemo, createSignal, onSettled } from "so
 import { formatInteger, formatMsatAsSat } from "./amounts.ts";
 import {
   type AdminIdentity,
-  ApiError,
   type BoxUserDetailResponse,
   type RemoveBoxUserResponse,
   type SetBoxUserBlockedResponse,
@@ -15,7 +14,7 @@ import { boxPaymentStateTone, boxWithdrawalStateTone } from "./badges.ts";
 import { getBoxUserRemoveEligibility } from "./boxRules.ts";
 import { CopyButton } from "./CopyButton.tsx";
 import { shortenMiddle } from "./ids.ts";
-import { describeLoadError } from "./loadError.ts";
+import { describeLoadError, isNotFoundError } from "./loadError.ts";
 import {
   boxActionsHash,
   boxPaymentsHash,
@@ -59,6 +58,7 @@ export interface BoxUserDetailViewProps {
   readonly unknownOutcomes: UnknownOutcomeStore;
   readonly onLoaded: () => void;
   readonly onActingAdminMismatch: () => void;
+  readonly onNotFound?: () => void;
 }
 
 type UserActionKind = "block" | "unblock" | "remove";
@@ -187,7 +187,10 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
       if (!guard.isCurrent(stamp)) {
         return;
       }
-      const is404 = err instanceof ApiError && err.httpStatus === 404 && err.code === "NOT_FOUND";
+      const is404 = isNotFoundError(err);
+      if (is404) {
+        props.onNotFound?.();
+      }
       if (pendingUnknownUnlock) {
         pendingUnknownUnlock = false;
         setReloadingAfterUnknown(false);

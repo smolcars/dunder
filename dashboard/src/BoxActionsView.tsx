@@ -5,7 +5,7 @@ import { type BoxActionsListResponse, type BoxAdminAction, getBoxActions } from 
 import { boxActionKindLabel } from "./badges.ts";
 import { CopyButton } from "./CopyButton.tsx";
 import { shortenMiddle } from "./ids.ts";
-import { describeLoadError } from "./loadError.ts";
+import { describeLoadError, isNotFoundError } from "./loadError.ts";
 import {
   boxActionsHash,
   boxOverviewHash,
@@ -19,6 +19,7 @@ import { formatClockTime, formatLocalDateTime } from "./time.ts";
 
 export interface BoxActionsViewProps {
   readonly onLoaded: () => void;
+  readonly onNotFound?: () => void;
   readonly beforeId: number | null;
 }
 
@@ -62,6 +63,9 @@ export function BoxActionsView(props: BoxActionsViewProps) {
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
         return;
+      }
+      if (isNotFoundError(err)) {
+        props.onNotFound?.();
       }
       const message = describeLoadError(
         err,

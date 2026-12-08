@@ -2,7 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onSettled } from "so
 
 import { formatInteger, formatMsatAsSat } from "./amounts.ts";
 import { type BoxDailyStatsResponse, getBoxDailyStats } from "./api.ts";
-import { describeLoadError } from "./loadError.ts";
+import { describeLoadError, isNotFoundError } from "./loadError.ts";
 import { STATS_WINDOWS, type StatsWindowDays, boxStatisticsHash } from "./router.ts";
 import { RequestGuard } from "./stale.ts";
 import { type ChartDayInput, computeChartLayout } from "./statsChart.ts";
@@ -10,6 +10,7 @@ import { formatClockTime, formatLocalDateTime, formatUtcDate } from "./time.ts";
 
 export interface BoxStatisticsViewProps {
   readonly onLoaded: () => void;
+  readonly onNotFound?: () => void;
   readonly days: StatsWindowDays;
 }
 
@@ -201,6 +202,9 @@ export function BoxStatisticsView(props: BoxStatisticsViewProps) {
     } catch (err) {
       if (!guard.isCurrent(stamp)) {
         return;
+      }
+      if (isNotFoundError(err)) {
+        props.onNotFound?.();
       }
       const message = describeLoadError(
         err,

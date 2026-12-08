@@ -79,6 +79,20 @@ export function BoxSection(props: BoxSectionProps) {
     setBoxEnabled(ov.enabled);
   };
 
+  const recheckEnabled = (): void => {
+    const { stamp, signal } = guard.begin("box-recheck");
+    getBoxOverview(signal).then(
+      (ov) => {
+        if (guard.isCurrent(stamp)) {
+          handleOverviewLoaded(ov);
+        }
+      },
+      () => {
+        // Keep the sub-page's own error on screen if the overview check fails.
+      },
+    );
+  };
+
   // When deep-linking directly to a sub-route (anything other than `#/box`), probe
   // `GET /admin/api/box/overview` once first so we know whether Lightning Box is enabled
   // before showing sub-navigation or issuing sub-route requests.
@@ -202,6 +216,7 @@ export function BoxSection(props: BoxSectionProps) {
                   q={r().q}
                   beforeId={r().beforeId}
                   onLoaded={props.onLoaded}
+                  onNotFound={recheckEnabled}
                 />
               )}
             </Match>
@@ -213,6 +228,7 @@ export function BoxSection(props: BoxSectionProps) {
                   unknownOutcomes={props.unknownOutcomes}
                   onLoaded={props.onLoaded}
                   onActingAdminMismatch={props.onActingAdminMismatch}
+                  onNotFound={recheckEnabled}
                 />
               )}
             </Match>
@@ -226,6 +242,7 @@ export function BoxSection(props: BoxSectionProps) {
                   unknownOutcomes={props.unknownOutcomes}
                   onLoaded={props.onLoaded}
                   onActingAdminMismatch={props.onActingAdminMismatch}
+                  onNotFound={recheckEnabled}
                 />
               )}
             </Match>
@@ -239,14 +256,27 @@ export function BoxSection(props: BoxSectionProps) {
                   unknownOutcomes={props.unknownOutcomes}
                   onLoaded={props.onLoaded}
                   onActingAdminMismatch={props.onActingAdminMismatch}
+                  onNotFound={recheckEnabled}
                 />
               )}
             </Match>
             <Match when={actionsRoute()}>
-              {(r) => <BoxActionsView beforeId={r().beforeId} onLoaded={props.onLoaded} />}
+              {(r) => (
+                <BoxActionsView
+                  beforeId={r().beforeId}
+                  onLoaded={props.onLoaded}
+                  onNotFound={recheckEnabled}
+                />
+              )}
             </Match>
             <Match when={statisticsRoute()}>
-              {(r) => <BoxStatisticsView days={r().days} onLoaded={props.onLoaded} />}
+              {(r) => (
+                <BoxStatisticsView
+                  days={r().days}
+                  onLoaded={props.onLoaded}
+                  onNotFound={recheckEnabled}
+                />
+              )}
             </Match>
           </Switch>
         </Show>
