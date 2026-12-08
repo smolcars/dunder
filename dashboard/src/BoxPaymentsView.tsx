@@ -836,6 +836,10 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
                         <For each={page().payments}>
                           {(payment) => {
                             const creditElig = () => getBoxPaymentCreditEligibility(payment);
+                            const creditReason = () => {
+                              const elig = creditElig();
+                              return elig.offered ? null : elig.reason;
+                            };
                             const showParts = () =>
                               (payment.state === "settled" || payment.state === "review") &&
                               payment.parts !== null;
@@ -873,23 +877,15 @@ export function BoxPaymentsView(props: BoxPaymentsViewProps) {
                                   </td>
                                   <td class="ts-cell">{formatLocalDateTime(payment.createdAt)}</td>
                                   <td class="ts-cell">{formatLocalDateTime(payment.updatedAt)}</td>
-                                  <td class="nowrap">
+                                  <td class={creditReason() !== null ? "wrap-cell" : "nowrap"}>
                                     <Show
                                       when={creditElig().offered}
                                       fallback={
                                         <Show
-                                          when={
-                                            !creditElig().offered &&
-                                            (
-                                              creditElig() as {
-                                                readonly offered: false;
-                                                readonly reason: string | null;
-                                              }
-                                            ).reason !== null
-                                          }
+                                          when={creditReason()}
                                           fallback={<span class="muted">—</span>}
                                         >
-                                          <span class="panel-meta">Pending parts</span>
+                                          {(reason) => <span class="panel-meta">{reason()}</span>}
                                         </Show>
                                       }
                                     >

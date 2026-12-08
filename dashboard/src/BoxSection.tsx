@@ -70,13 +70,45 @@ export function BoxSection(props: BoxSectionProps) {
   const [boxEnabled, setBoxEnabled] = createSignal<boolean | null>(null);
   const [probeError, setProbeError] = createSignal<string | null>(null);
   const [probeTick, setProbeTick] = createSignal(0);
+  const [checkingAgain, setCheckingAgain] = createSignal(false);
 
   const guard = new RequestGuard();
   onSettled(() => () => guard.dispose());
 
   const handleOverviewLoaded = (ov: BoxOverviewResponse): void => {
     setProbeError(null);
+    setCheckingAgain(false);
     setBoxEnabled(ov.enabled);
+  };
+
+  const checkAgain = (): void => {
+    if (checkingAgain()) {
+      return;
+    }
+    const { stamp, signal } = guard.begin("box-check-again");
+    setCheckingAgain(true);
+    setProbeError(null);
+    getBoxOverview(signal).then(
+      (ov) => {
+        if (!guard.isCurrent(stamp)) {
+          return;
+        }
+        handleOverviewLoaded(ov);
+        if (!ov.enabled) {
+          props.onLoaded();
+        }
+      },
+      (err: unknown) => {
+        if (!guard.isCurrent(stamp)) {
+          return;
+        }
+        setCheckingAgain(false);
+        const msg = describeLoadError(err, "Failed to load Lightning Box status from Dunder.");
+        if (msg !== null) {
+          setProbeError(msg);
+        }
+      },
+    );
   };
 
   const recheckEnabled = (): void => {
@@ -148,7 +180,25 @@ export function BoxSection(props: BoxSectionProps) {
       when={boxEnabled() !== false}
       fallback={
         <section class="panel">
-          <p class="muted">Lightning Box is turned off in the configuration.</p>
+          <div class="action-trigger-row">
+            <span class="muted">Lightning Box is turned off in the configuration.</span>
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={checkingAgain()}
+              onClick={checkAgain}
+            >
+              {checkingAgain() ? "Checking…" : "Check again"}
+            </button>
+          </div>
+          <Show when={probeError()}>
+            {(msg) => (
+              <div class="alert alert-danger panel-actions" role="alert">
+                <span class="badge">Load failed</span>
+                <span class="alert-body">{msg()}</span>
+              </div>
+            )}
+          </Show>
         </section>
       }
     >

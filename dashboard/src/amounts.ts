@@ -203,8 +203,8 @@ export function parseSatToMsat(raw: string): ParseSatToMsatResult {
 /**
  * Parses a user-typed non-negative integer millisatoshi amount using pure string + BigInt
  * arithmetic — never floating point, `parseFloat`, or `Number()` on user input.
- * Rejects empty input, fractional values, signs, exponents, spaces, commas, and values
- * above `Number.MAX_SAFE_INTEGER`.
+ * Trims leading and trailing whitespace, and rejects empty input, fractional values, signs,
+ * exponents, internal spaces, commas, and values above `Number.MAX_SAFE_INTEGER`.
  */
 export function parseNonNegMsat(raw: string): ParseSatToMsatResult {
   const trimmed = raw.trim();
