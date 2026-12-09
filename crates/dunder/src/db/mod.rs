@@ -220,6 +220,33 @@ impl Db {
         Ok(conn)
     }
 
+    /// Opens an existing database strictly read-only without taking the daemon's `.lock`
+    /// file, running migrations, or modifying the file.
+    ///
+    /// Used by `dunder box audit` so it can safely inspect both an untouched backup copy
+    /// (including one created with `sqlite3 ... ".backup"`) and a live database.
+    ///
+    /// The database file is never written. A copy of a write-ahead-log database is marked
+    /// as one too, and SQLite creates its `-wal` and `-shm` files beside it even for a
+    /// read-only connection, so the directory must be writable.
+    pub fn open_read_only(path: &Path) -> Result<Connection, DbError> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        let found = migrations::current_version(&conn)?;
+        if found != migrations::LATEST_SCHEMA_VERSION {
+            return Err(DbError::UnsupportedSchemaVersion {
+                found,
+                supported: migrations::LATEST_SCHEMA_VERSION,
+            });
+        }
+        migrations::verify_schema(&conn)?;
+        Ok(conn)
+    }
+
     /// Opens an in-memory SQLite database, applies pragmas, and runs migrations.
     pub fn open_in_memory() -> Result<Self, DbError> {
         let mut conn = Connection::open_in_memory()?;

@@ -50,6 +50,7 @@
   },
   "lightningBox": {
     "enabled": false,
+    "domain": null,
     "reservedAliases": ["satoshi", "admin", "support"],
     "maxConnections": 10000,
     "custodial": {

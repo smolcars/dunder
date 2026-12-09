@@ -180,10 +180,10 @@ This is where funds leave. The rules are in docs/lightning-box.md under "Custodi
 
 ### LB7. Operations
 
-- [ ] Deployment guide: the `lightningBox` config section, the reverse proxy route for `/.well-known/lnurlp/`, WebSocket pass-through, the open-file limit for many connections, the two macaroon permission files, backups now that Dunder holds balances
-- [ ] A way to bring a restored database back in line with lnd's payment history (today a person compares them by hand; see "Restoring a backup" in docs/lightning-box.md)
-- [ ] README and example config
-- [ ] Cutover notes: users of the original register again; nothing is migrated
+- [x] Deployment guide: the `lightningBox` config section, the reverse proxy route for `/.well-known/lnurlp/`, WebSocket pass-through, the open-file limit for many connections, the two macaroon permission files, backups now that Dunder holds balances
+- [x] Read-only custodial audit command (`dunder box audit`) comparing a database copy with lnd's invoices, HTLC resolutions and payment history (correcting a restored database stays a manual settlement; see "Restoring a backup" in docs/lightning-box.md)
+- [x] README and example config
+- [x] Cutover notes: users of the original register again; nothing is migrated
 
 ## Open questions
 

@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod box_audit;
 pub mod box_payments;
 pub mod box_withdrawals;
 pub mod cache;

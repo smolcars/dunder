@@ -3865,3 +3865,271 @@ async fn lightning_box_admin_api_fail_pause_and_block() {
     })
     .await;
 }
+
+/// Runs the LB7 read-only custodial audit end-to-end scenario on real lnd nodes:
+/// 1. Credits a custodial payment for Alice, takes a clean pre-withdrawal copy of `dunder.db`,
+///    then processes a custodial withdrawal for Alice.
+/// 2. Runs the audit against the live database using a macaroon baked strictly from
+///    `deploy/lnd-macaroon-permissions-audit.txt` and asserts matching numbers and exit code 0
+///    (and confirms the audit macaroon cannot call write RPCs like `AddInvoice`).
+/// 3. Stops Dunder, runs the audit against the untouched pre-withdrawal copy, and asserts it
+///    reports the post-backup payout as a payment with no withdrawal row, the balance
+///    difference, and exit code 2, while leaving the copy byte-for-byte unchanged.
+#[tokio::test]
+async fn lightning_box_custodial_audit_matches_live_and_catches_pre_withdrawal_backup() {
+    use dunder::box_audit::{AuditMismatchKind, EXIT_CODE_NEEDS_PERSON, EXIT_CODE_OK, run_audit};
+    use dunder::lightning_box::LightningBoxTimings;
+    use lnd_grpc_rust::lnrpc::Invoice;
+
+    let nodes = [
+        dunder_lnd_node("dunder"),
+        wallet_lnd_node("alice"),
+        wallet_lnd_node("payer"),
+    ];
+
+    with_cluster(nodes, |cluster| async move {
+        let temp_dir = must(TempDir::new("lightning-box-audit"), "create temp dir");
+
+        must(
+            cluster
+                .fund_nodes_with_amount(["dunder", "payer"], 0.1)
+                .await,
+            "fund dunder and payer",
+        );
+        must(
+            cluster
+                .open_channel_with_amount("dunder", "alice", 200_000)
+                .await,
+            "open dunder -> alice channel",
+        );
+        must(
+            cluster
+                .open_channel_with_amount("payer", "dunder", 300_000)
+                .await,
+            "open payer -> dunder channel",
+        );
+
+        let dunder_pubkey = must_some(cluster.node("dunder"), "dunder node")
+            .lnd()
+            .public_key
+            .clone();
+        let alice_pubkey = must_some(cluster.node("alice"), "alice node")
+            .lnd()
+            .public_key
+            .clone();
+
+        let clients = must(cluster.connect_nodes().await, "connect lnd clients");
+        let mut alice_lnd = must_some(clients.get_cloned("alice"), "alice client");
+        let mut payer_lnd = must_some(clients.get_cloned("payer"), "payer client");
+
+        // Bake the read-only audit macaroon strictly from deploy/lnd-macaroon-permissions-audit.txt.
+        let audit_macaroon_hex = must(
+            cluster.bake_dunder_audit_macaroon_hex("dunder").await,
+            "bake audit macaroon",
+        );
+        let audit_macaroon_path = temp_dir.path().join("audit.macaroon");
+        must(
+            std::fs::write(
+                &audit_macaroon_path,
+                must(dunder::hex::decode(&audit_macaroon_hex), "decode audit mac"),
+            ),
+            "write audit.macaroon",
+        );
+
+        // Confirm the audit macaroon is read-only (refused for AddInvoice).
+        let dunder_node = must_some(cluster.node("dunder"), "dunder node").lnd();
+        let mut audit_client = must(
+            lnd_grpc_rust::connect(
+                dunder_node.cert_hex.clone(),
+                audit_macaroon_hex,
+                dunder_node.rpc_socket.clone(),
+            )
+            .await,
+            "connect lnd with audit macaroon",
+        );
+        let add_inv_err = match audit_client
+            .lightning()
+            .add_invoice(Invoice {
+                value_msat: 1_000,
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(_) => panic!("AddInvoice must be refused with the read-only audit macaroon"),
+            Err(err) => err,
+        };
+        assert!(
+            add_inv_err
+                .message()
+                .to_ascii_lowercase()
+                .contains("permission denied"),
+            "expected permission denied for AddInvoice on audit macaroon, got: {add_inv_err}"
+        );
+
+        let http = must(
+            Client::builder().timeout(Duration::from_secs(20)).build(),
+            "build reqwest client",
+        );
+        let fast_timings = LightningBoxTimings {
+            custodial_poll_interval: Duration::from_millis(100),
+            withdrawal_poll_interval: Duration::from_millis(100),
+            ..LightningBoxTimings::default()
+        };
+
+        let (config, _) = must(
+            write_dunder_config_with_custodial_lightning_box(
+                &cluster,
+                "dunder",
+                temp_dir.path(),
+                custodial_lb_config(true, true),
+            )
+            .await,
+            "write audit scenario config",
+        );
+
+        // 1. Register Alice and credit 30,000 msat.
+        let app = must(
+            App::start_with_box_timings(config.clone(), fast_timings).await,
+            "start dunder before backup",
+        );
+        let base_url = format!("http://{}", app.listen_addr());
+        register_box_user(&http, &base_url, &mut alice_lnd, &alice_pubkey, "alice1").await;
+        credit_custodial_balance(
+            &http,
+            &base_url,
+            &mut payer_lnd,
+            &mut alice_lnd,
+            &alice_pubkey,
+            "alice1",
+            30_000,
+        )
+        .await;
+
+        // 2. Stop Dunder cleanly to take a consistent copy of the database BEFORE the withdrawal.
+        must(app.shutdown().await, "shutdown dunder before backup copy");
+        let pre_withdraw_copy = temp_dir.path().join("pre-withdraw.db");
+        must(
+            std::fs::copy(&config.database_path, &pre_withdraw_copy),
+            "copy pre-withdrawal database",
+        );
+
+        // 3. Restart Dunder and have Alice withdraw 20,000 msat (leaving 10,000 msat).
+        let app = must(
+            App::start_with_box_timings(config.clone(), fast_timings).await,
+            "restart dunder for withdrawal",
+        );
+        let base_url = format!("http://{}", app.listen_addr());
+        let (withdraw_pr, withdraw_hash) =
+            add_wallet_invoice(&mut alice_lnd, 20_000, 600, 40).await;
+        let withdraw_hash_hex = dunder::hex::encode(&withdraw_hash);
+        let (status, body) = post_withdraw(
+            &http,
+            &base_url,
+            &mut alice_lnd,
+            &alice_pubkey,
+            &withdraw_pr,
+        )
+        .await;
+        assert_eq!(status, 200, "withdraw accepted: {body}");
+        let withdrawal_id = must_some(body["withdrawal"]["id"].as_i64(), "withdrawal id");
+        wait_for_withdrawal_state(&app, withdrawal_id, "paid", Duration::from_secs(15)).await;
+        assert_eq!(
+            query_box_status_balance(&http, &base_url, &mut alice_lnd, &alice_pubkey).await,
+            10_000
+        );
+
+        // 4. Clean audit while Dunder is running, using the baked read-only audit macaroon.
+        let live_report = must(
+            run_audit(&config, None, Some(&audit_macaroon_path)).await,
+            "run live audit with audit macaroon",
+        );
+        assert_eq!(live_report.lnd_pubkey, dunder_pubkey);
+        assert_eq!(live_report.exit_code(), EXIT_CODE_OK);
+        assert!(!live_report.needs_person());
+        assert!(
+            live_report.mismatches.is_empty(),
+            "unexpected mismatches on live db: {:?}",
+            live_report.mismatches
+        );
+        assert_eq!(live_report.wallets.len(), 1);
+        let live_alice = &live_report.wallets[0];
+        assert_eq!(live_alice.pubkey, alice_pubkey);
+        assert_eq!(live_alice.alias.as_deref(), Some("alice1"));
+        assert_eq!(live_alice.received_final_msat, 30_000);
+        assert_eq!(live_alice.received_not_final_msat, 0);
+        assert_eq!(live_alice.received_needs_review_msat, 0);
+        assert_eq!(live_alice.paid_out_msat, 20_000);
+        assert_eq!(live_alice.in_flight_msat, 0);
+        assert_eq!(live_alice.owed_by_lnd_msat, 10_000);
+        assert_eq!(live_alice.db_balance_msat, 10_000);
+        assert_eq!(live_alice.difference_msat, 0);
+        let live_text = live_report.format_plain_text();
+        assert!(
+            live_text.contains("Result: OK"),
+            "live report:\n{live_text}"
+        );
+
+        // 5. Stop Dunder and audit the untouched pre-withdrawal copy.
+        must(app.shutdown().await, "shutdown dunder before backup audit");
+
+        let copy_before = must(
+            std::fs::read(&pre_withdraw_copy),
+            "read pre-withdrawal copy before audit",
+        );
+        let backup_report = must(
+            run_audit(
+                &config,
+                Some(&pre_withdraw_copy),
+                Some(&audit_macaroon_path),
+            )
+            .await,
+            "run audit on pre-withdrawal copy",
+        );
+        let copy_after = must(
+            std::fs::read(&pre_withdraw_copy),
+            "read pre-withdrawal copy after audit",
+        );
+        assert_eq!(
+            copy_before, copy_after,
+            "audit must leave the database file byte-for-byte unchanged"
+        );
+        assert!(
+            !temp_dir.path().join("pre-withdraw.db.lock").exists(),
+            "audit must not create a .lock file"
+        );
+
+        assert_eq!(backup_report.exit_code(), EXIT_CODE_NEEDS_PERSON);
+        assert!(backup_report.needs_person());
+        assert_eq!(backup_report.wallets.len(), 1);
+        let stale_alice = &backup_report.wallets[0];
+        assert_eq!(stale_alice.pubkey, alice_pubkey);
+        assert_eq!(stale_alice.alias.as_deref(), Some("alice1"));
+        assert_eq!(stale_alice.received_final_msat, 30_000);
+        assert_eq!(stale_alice.paid_out_msat, 20_000);
+        assert_eq!(stale_alice.owed_by_lnd_msat, 10_000);
+        assert_eq!(stale_alice.db_balance_msat, 30_000);
+        assert_eq!(stale_alice.difference_msat, -20_000);
+
+        assert_eq!(
+            backup_report.mismatches.len(),
+            1,
+            "expected exactly 1 mismatch on pre-withdrawal copy: {:?}",
+            backup_report.mismatches
+        );
+        assert_eq!(
+            backup_report.mismatches[0].kind,
+            AuditMismatchKind::LndPaymentMissingWithdrawalRow
+        );
+        assert_eq!(backup_report.mismatches[0].payment_hash, withdraw_hash_hex);
+        let backup_text = backup_report.format_plain_text();
+        assert!(
+            backup_text.contains("Result: NEEDS_PERSON")
+                && backup_text.contains(&withdraw_hash_hex)
+                && backup_text.contains("-20000"),
+            "backup report:\n{backup_text}"
+        );
+
+        cluster
+    })
+    .await;
+}

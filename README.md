@@ -1,6 +1,6 @@
 # Dunder
 
-Dunder is a Lightning Service Provider (LSP) for [Blixt Wallet](https://blixtwallet.github.io). It runs next to an [lnd](https://github.com/lightningnetwork/lnd) node and opens channels to wallets in exchange for a fee.
+Dunder is a Lightning Service Provider (LSP) for [Blixt Wallet](https://blixtwallet.github.io). It runs next to an [lnd](https://github.com/lightningnetwork/lnd) node and opens channels to wallets in exchange for a fee. The same process can also run **Lightning Box**, giving wallets Lightning Addresses (`alias@domain`) via WebSocket forwarding and an optional custodial inbox.
 
 - [What it does](#what-it-does)
 - [How a sale works](#how-a-sale-works)
@@ -20,6 +20,7 @@ A new Lightning wallet has no channels, so it cannot receive payments. Dunder op
 
 - **Receive on demand.** Someone pays the wallet user. Dunder keeps its fee from that payment and opens a channel to the wallet with the rest already on the wallet's side.
 - **Buy a channel.** The wallet user pays Dunder a fee and gets an empty channel to receive into.
+- **Lightning Box (optional).** Gives wallets with a channel a Lightning Address (`alias@domain`). When the wallet is connected over WebSocket, Dunder forwards LNURL-pay requests directly to it; when offline and the custodial inbox is enabled, Dunder receives the payment once final and holds the balance until the wallet withdraws to its own node. See [docs/lightning-box.md](docs/lightning-box.md).
 
 ## How a sale works
 
@@ -46,6 +47,8 @@ Dunder is in development and has not been released.
 | Admin actions for channel opens and payments that need a person to decide | Done |
 | Admin dashboard (web page) | Done |
 | Deployment guide, container image, and restricted macaroon | Done (see [docs/deployment.md](docs/deployment.md)) |
+| Lightning Box (accounts, WebSocket forwarding, custodial inbox, audit CLI) | Done (see [docs/lightning-box.md](docs/lightning-box.md)) |
+| Lightning Box admin API and dashboard | In progress (see [TODO.md](TODO.md)) |
 
 [TODO.md](TODO.md) has the full work list.
 
@@ -97,7 +100,7 @@ Dunder reads one JSON file. [config.example.json](config.example.json) lists eve
 | `limits` | Rate limits per wallet and per IP address, the cap on unpaid requests, and the list of trusted proxies. |
 | `nodePolicy` | Whether Dunder rejects forwards between two public channels. |
 | `dashboard` | Optional. Directory of built static files (`dir`) served at `/admin/`. Omit to disable serving the web dashboard. |
-| `lightningBox` | Optional. Lightning Addresses (`enabled`, optional bare `domain` defaulting to `publicDomain`'s host, `reservedAliases`, `maxConnections`, default 10,000, and optional `custodial` inbox limits and rate limit). Omit or set `enabled: false` to disable. |
+| `lightningBox` | Optional. Lightning Addresses (`enabled`, optional bare `domain` defaulting to `publicDomain`'s host, `reservedAliases`, `maxConnections`, default 10,000, and optional `custodial` inbox limits, `withdrawalsEnabled`, expiry, and rate limit). Omit or set `enabled: false` to disable. |
 
 Run one Dunder per database. A running Dunder locks its database, and a second one refuses to start.
 
@@ -121,7 +124,7 @@ Dunder needs lnd configured in a certain way. It checks what it can at startup.
 - Keep several confirmed coins in lnd's wallet. Dunder only spends confirmed coins, so the change from one channel open cannot fund the next until it confirms.
 - Keep lnd's clock and Dunder's clock in step. Running both on the same host is enough.
 - Leave `max-commit-fee-rate-anchors` at its default of 10 sat/vB. If you raise it, raise `receive.extraChannelCapacitySat` too: 281 sat for each sat/vB, plus 2,000 sat.
-- Run Dunder with a restricted macaroon baked from [deploy/lnd-macaroon-permissions.txt](deploy/lnd-macaroon-permissions.txt) (plus [deploy/lnd-macaroon-permissions-custodial.txt](deploy/lnd-macaroon-permissions-custodial.txt) if `lightningBox.custodial.enabled` is true) rather than `admin.macaroon`. See [docs/deployment.md](docs/deployment.md) for the exact `lncli bakemacaroon` command and full setup instructions.
+- Run Dunder with a restricted macaroon baked from [deploy/lnd-macaroon-permissions.txt](deploy/lnd-macaroon-permissions.txt) (plus [deploy/lnd-macaroon-permissions-custodial.txt](deploy/lnd-macaroon-permissions-custodial.txt) if `lightningBox.custodial.enabled` is true) rather than `admin.macaroon`. For read-only custodial audits (`dunder box audit`), bake a separate macaroon on demand from [deploy/lnd-macaroon-permissions-audit.txt](deploy/lnd-macaroon-permissions-audit.txt). See [docs/deployment.md](docs/deployment.md) for the exact `lncli bakemacaroon` commands and full setup instructions.
 
 ## Reverse proxy
 
@@ -139,6 +142,7 @@ Manage admins from the command line. These commands can be run while Dunder is r
 ./target/release/dunder --config config.json admin add <66-hex-pubkey> "<name>"
 ./target/release/dunder --config config.json admin list
 ./target/release/dunder --config config.json admin remove <66-hex-pubkey>
+./target/release/dunder --config config.json box audit [--database <path>] [--macaroon <path>]
 ```
 
 To find the key your wallet uses, start a login and scan the code before you are an admin. Dunder refuses the login and prints the key in its log; add that key with `admin add`. Removing an admin ends their sessions at once.
@@ -190,6 +194,7 @@ Layout:
 | --- | --- |
 | `crates/dunder` | The service. |
 | `crates/dunder/migrations` | The database schema. |
+| `crates/lightning-box` | Lightning Box rules, protocol, WebSocket, and SQLite schema. |
 | `crates/e2e` | End-to-end tests. |
 | `dashboard` | Admin web dashboard (SolidJS 2 and Vite). |
 | `deploy` | Restricted lnd macaroon permissions, Compose file, and systemd unit. |
@@ -200,7 +205,8 @@ Changes land through pull requests against `master`. [AGENTS.md](AGENTS.md) has 
 ## Documentation
 
 - [docs/design.md](docs/design.md): how Dunder works and why.
-- [docs/deployment.md](docs/deployment.md): how to deploy Dunder (with or without Docker), bake the restricted macaroon, and cut over from the original.
+- [docs/lightning-box.md](docs/lightning-box.md): how Lightning Box (Lightning Addresses and custodial inbox) works and why.
+- [docs/deployment.md](docs/deployment.md): how to deploy Dunder (with or without Docker), bake the restricted macaroons, audit custodial balances, and cut over from the originals.
 - [docs/api.md](docs/api.md): the API wallets use.
 - [docs/admin-api.md](docs/admin-api.md): the API admins use.
 - [TODO.md](TODO.md): what is done and what is left.

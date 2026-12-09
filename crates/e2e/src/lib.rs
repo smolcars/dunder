@@ -47,6 +47,10 @@ const LND_MACAROON_PERMISSIONS_FILE: &str =
 const LND_MACAROON_PERMISSIONS_CUSTODIAL_FILE: &str =
     include_str!("../../../deploy/lnd-macaroon-permissions-custodial.txt");
 
+/// Read-only restricted lnd macaroon URI permissions for `dunder box audit`.
+const LND_MACAROON_PERMISSIONS_AUDIT_FILE: &str =
+    include_str!("../../../deploy/lnd-macaroon-permissions-audit.txt");
+
 /// Parses one or more permission files (`deploy/lnd-macaroon-permissions*.txt`) into
 /// `MacaroonPermission` entries.
 ///
@@ -590,6 +594,32 @@ impl TestCluster {
         alias: &str,
     ) -> Result<String, BoxError> {
         self.bake_dunder_macaroon_hex_inner(alias, true).await
+    }
+
+    /// Bakes a read-only audit macaroon on `alias` strictly from
+    /// `deploy/lnd-macaroon-permissions-audit.txt`.
+    pub async fn bake_dunder_audit_macaroon_hex(&self, alias: &str) -> Result<String, BoxError> {
+        let permissions = parse_dunder_macaroon_permissions(&[(
+            "deploy/lnd-macaroon-permissions-audit.txt",
+            LND_MACAROON_PERMISSIONS_AUDIT_FILE,
+        )])?;
+        let mut client = self.client(alias)?;
+        let resp = bounded(&format!("bake_dunder_audit_macaroon {alias}"), async move {
+            let resp = client
+                .lightning()
+                .bake_macaroon(BakeMacaroonRequest {
+                    permissions,
+                    root_key_id: 0,
+                    allow_external_permissions: false,
+                })
+                .await?;
+            Ok(resp.into_inner())
+        })
+        .await?;
+        if resp.macaroon.is_empty() {
+            return Err(format!("BakeMacaroon({alias}) returned an empty audit macaroon").into());
+        }
+        Ok(resp.macaroon)
     }
 
     async fn bake_dunder_macaroon_hex_inner(
