@@ -444,7 +444,7 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
               )}
             </Show>
           </h2>
-          <Show when={data()}>
+          <Show when={removed() === null && data()}>
             {(d) => (
               <span class="inline-badges">
                 <span
@@ -466,7 +466,7 @@ export function BoxUserDetailView(props: BoxUserDetailViewProps) {
               </span>
             )}
           </Show>
-          <Show when={loadedAt() && removed() === null}>
+          <Show when={removed() === null && loadedAt()}>
             {(time) => <span class="panel-meta">As of {time()}</span>}
           </Show>
         </div>
